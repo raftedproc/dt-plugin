@@ -27,6 +27,7 @@ p.add_argument('--batched-only', action='store_true')
 p.add_argument('--capture-only', action='store_true', help='Validate received cursor with an instrumented capture-only plugin')
 p.add_argument('--capture-no-fsync', action='store_true', help='Label an instrumented non-durable capture experiment; does not change plugin behavior')
 p.add_argument('--plugin', default='/git/duckdb-engine/build/ha_duckdb.so')
+p.add_argument('--cdc-plugin', default='/git/duckdb-engine/build-cdc/duckdb_cdc.so')
 p.add_argument('--source-server', default='/usr/sbin/mariadbd')
 p.add_argument('--target-server', default='/git/BuildOf_mdb-w-duckdb/sql/mariadbd')
 p.add_argument('--table-filter', action='store_true', help='Select all workload tables via include_tables=cdc_bench.*')
@@ -49,6 +50,9 @@ if a.capture_no_fsync and not a.capture_only:
 plugin = Path(a.plugin).resolve()
 if plugin.name != 'ha_duckdb.so' or not plugin.is_file():
     p.error('--plugin must point to an existing ha_duckdb.so')
+cdc_plugin = Path(a.cdc_plugin).resolve()
+if cdc_plugin.name != 'duckdb_cdc.so' or not cdc_plugin.is_file():
+    p.error('--cdc-plugin must point to an existing duckdb_cdc.so')
 tls = Path('/usr/share/mariadb/mariadb-test/std_data')
 password = 'cdc_isolated_test_42'
 servers, children, handles = {}, [], []
@@ -160,6 +164,19 @@ def launch(node, cmd):
     raise TimeoutError(node + ' startup')
 
 
+def module_info(module):
+    stat = module.stat()
+    return {'path': str(module), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}
+
+
+def stage_plugins():
+    plugin_dir = root / 'plugins'
+    plugin_dir.mkdir()
+    for module in (plugin, cdc_plugin):
+        (plugin_dir / module.name).symlink_to(module)
+    return plugin_dir
+
+
 def reuse_fixture():
     if not a.batched_only or a.capture_only or a.capture_no_fsync:
         raise RuntimeError('--reuse requires normal --batched-only mode')
@@ -167,6 +184,14 @@ def reuse_fixture():
     old = json.loads((oldroot / 'summary.json').read_text())
     if old['status'] != 'pass' or old['clean_shutdown'] is not True:
         raise RuntimeError('Reuse requires a successful clean shutdown')
+    if 'cdc_plugin' not in old['arguments'] or 'cdc_plugin' not in old:
+        raise RuntimeError('Reuse requires a split-module fixture; legacy bundled fixtures cannot be reused')
+    for key, module in (('plugin', plugin), ('cdc_plugin', cdc_plugin)):
+        if Path(old['arguments'][key]).resolve() != module or old.get(key) != module_info(module):
+            raise RuntimeError('Reuse module differs: ' + key)
+        staged = oldroot / 'plugins' / module.name
+        if not staged.is_symlink() or staged.resolve() != module:
+            raise RuntimeError('Reuse staged module differs: ' + key)
     for key in ('rows', 'tables', 'threads', 'rate', 'seconds', 'table_filter', 'batched_only',
                 'capture_only', 'capture_no_fsync', 'batch_timeout_ms', 'spool_group_timeout_ms', 'spool_group_bytes'):
         if old['arguments'][key] != getattr(a, key):
@@ -227,8 +252,11 @@ def reuse_fixture():
             if not Path(option('log-bin')).is_absolute():
                 raise RuntimeError('Reuse requires an absolute retained binlog path')
         else:
-            if option('plugin-dir') != str(plugin.parent) or Path(old['arguments']['plugin']).resolve() != plugin:
-                raise RuntimeError('Reuse plugin path differs')
+            if option('plugin-dir') != str(oldroot / 'plugins'):
+                raise RuntimeError('Reuse plugin directory differs')
+            loads = [arg for arg in cmd if arg.startswith('--plugin-load-add=')]
+            if loads != ['--plugin-load-add=ha_duckdb.so', '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so'] or option('plugin-maturity') != 'gamma':
+                raise RuntimeError('Reuse requires explicit split-module loading under gamma')
             if option('duckdb-cdc-spool-directory') != str(oldroot / (node + '-spool')) or not Path(option('duckdb-cdc-spool-directory')).is_dir():
                 raise RuntimeError('Reuse requires the original spool directory')
             if [option('duckdb-cdc-source-file'), option('duckdb-cdc-source-position')] != old['snapshot_position']:
@@ -388,7 +416,8 @@ def verify(nodes, label, expected=None):
 def main():
     summary['initial_resources'] = resources()
     guard()
-    summary['plugin'] = {'size': plugin.stat().st_size, 'mtime_ns': plugin.stat().st_mtime_ns}
+    summary['plugin'] = module_info(plugin)
+    summary['cdc_plugin'] = module_info(cdc_plugin)
     old = None
     base_sequence = 0
     if a.reuse:
@@ -397,6 +426,7 @@ def main():
             launch(node, cmd)
         reuse_checkpoint(old)
     else:
+        plugin_dir = stage_plugins()
         boot('source', a.source_server, 24591, ['--log-bin=' + str(root / 'source-bin'),
              '--ssl-cert=' + str(tls / 'server-cert.pem'), '--ssl-key=' + str(tls / 'server-key.pem'), '--ssl-ca=' + str(tls / 'cacert.pem')])
         sql('source', "CREATE DATABASE cdc_bench; CREATE USER 'bench'@'127.0.0.1' IDENTIFIED BY '" + password +
@@ -445,7 +475,8 @@ end
         group_options.append('--duckdb-cdc-spool-group-bytes=' + str(a.spool_group_bytes))
     for node, port, reader, size in ([] if old else target_specs):
         boot(node, a.target_server, port,
-             ['--plugin-dir=' + str(plugin.parent), '--plugin-maturity=experimental', '--plugin-load-add=ha_duckdb.so',
+             ['--plugin-dir=' + str(plugin_dir), '--plugin-maturity=gamma', '--plugin-load-add=ha_duckdb.so',
+              '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
               '--duckdb-memory-limit=1073741824', '--duckdb-dml-in-batch=ON', '--duckdb-cdc-source-host=localhost',
               '--duckdb-cdc-source-port=24591', '--duckdb-cdc-source-user=cdc', '--duckdb-cdc-source-password=' + password,
               '--duckdb-cdc-source-tls-ca=' + str(tls / 'cacert.pem'), '--duckdb-cdc-server-id=' + str(reader),

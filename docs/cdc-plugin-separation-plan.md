@@ -2,7 +2,22 @@
 
 Дата согласования: 2026-11-29. Исходная ветка: `repl`, baseline commit: `683be0462e8`.
 
-**Статус: этап 0 (воспроизводимый baseline) завершён; этапы 1–7 ещё не начаты.** Этот документ фиксирует целевую архитектуру и критерии приёмки, а не наличие готового API или отдельных пакетов.
+**Статус: разделение реализовано; локальная приёмка на MariaDB/SDK 13.2.2 пройдена для DEB, RPM и TGZ.** Не закрыты полная SDK/OS CI-матрица, отдельный performance comparison и тест миграции старых persistent plugin registrations. Ниже сохранены согласованные решения и отмечены проверенные этапы; это не production certification.
+
+### Текущая реализация и результаты проверки
+
+- Общая версия `2.0.2` берётся из `VERSIONS`. Root engine `ha_duckdb.so` больше не содержит CDC descriptor/implementation или Connector/C linkage. Отдельный `cmake -S cdc -B build-cdc && cmake --build build-cdc -j 4` собирает `duckdb_cdc.so` без DuckDB backend/runtime dependencies.
+- `cmake --build build` собирает только engine, не CDC. Root option `DUCKDB_CDC=ON` по умолчанию относится **только к packaging**: native root CPack post-build hook независимо собирает и упаковывает CDC в тот же output directory для CI. `-DDUCKDB_CDC=OFF` даёт engine-only packaging. Child staging использует отдельный `CPACK_TOPLEVEL_TAG`, чтобы не удалить промежуточные файлы parent CPack.
+- `build.sh` по умолчанию независимо оркестрирует оба проекта (`build` и `build-cdc`, либо `<build-dir>-cdc`); `--cdc OFF` или environment `DUCKDB_CDC=OFF` оставляет только engine. Script отключает root CPack hook, поскольку сам упаковывает оба проекта, без дублирования CDC package.
+- Native DEB/RPM dependencies требуют точную версию engine-пакета с SDK version; TGZ содержит установленный pair manifest `duckdb-cdc-pair.txt`. Оба пакета по умолчанию не загружают CDC: CDC поставляет `duckdb-cdc.cnf.example`, не active config. Защищённый operator config должен явно содержать `plugin-load-add=DUCKDB_CDC=duckdb_cdc.so`; runtime остаётся OFF.
+- `duckdb_plugin_api.h` задаёт C ABI v1. До cast расширенного `info` проверяется точная строка metadata `PLUGIN_VERSION ";duckdb-api=1"`, затем native interface, ABI/struct size и функции. Caller-owned bounded buffer сохраняет старую length-prefixed N/V snapshot serialization. Все DuckDB objects принадлежат только engine.
+- `quack_pre_shutdown()` (`ha_duckdb_quack.cc`) сохраняет остановку Quack и вызывает root `duckdb_stop_cdc()` (`duckdb_plugin_api.cc`): временный plugin-manager pin удерживает CDC `info` во время StopAndJoin. CDC deinit имеет сериализованный stop/join fallback; engine init также отвергает несовместимую CDC metadata. Поддержан restart-only lifecycle без FORCE_PLUS_PERMANENT. Неуспешный lookup сам по себе не доказывает join; произвольный hot unload остаётся вне контракта.
+- Добавлен `cdc_api_integration.py` с test-only root targets `cdc_api_probe`, `cdc_api_legacy_engine`, `cdc_api_bad_engine` (`EXCLUDE_FROM_ALL`): buffer bounds, golden bytes, missing engine, old info, bad ABI и восстановление пары. Общий fixture принимает `CDC_TEST_PLUGIN` и optional `CDC_TEST_CDC_PLUGIN`, создавая owned `ROOT/plugins` с symlinks на оба модуля. Команды — в [описании Python tests](cdc-python-tests.md).
+- Собраны шесть архивов: по два пакета (engine и CDC) в каждом формате DEB/RPM/TGZ; точные DEB и RPM engine dependencies проверены. RPM tools извлечены только в `/tmp`, на хост не устанавливались. Smoke извлечённых пар: DEB **95**, RPM **95**, TGZ **95**; engine-only **34**. RPM generation/payload проверены на этом Ubuntu SDK host, не как native RHEL runtime certification.
+- Свежая functional/fault кампания: **876 assertions**, native API **48** (golden bytes/buffer bounds/legacy metadata/bad ABI/missing engine), повторный GDB barrier **23**; standalone targets **9**, Python **19+10+8**, API validation под ASan/UBSan pass. Отличие от исторических 875 — polling assertions в batch-ready test, не заявленная новая семантика.
+- Плановый переход с bundled 2.0.1 на split 2.0.2 после полного drain проверен без reset/reload в двух свежих fixtures: legacy **23**, filtered **40** checks. Данные, checkpoint/source coordinates и filter/spool identity сохранены; новые transactions после перехода применяются ровно один раз. Эти tests использовали named-load configs; persistent `mysql.plugin` migration требует отдельной проверки.
+- Артефакты, SHA256 всех шести пакетов и per-fixture summaries: `/tmp/cdc-two-packages.2vsfs4/split-summary.json`. Root CPack без staging override реально выпустил обе TGZ и обе RPM; host `/etc/mysql/mariadb.conf.d/duckdb.cnf` сохранил исходный hash. Нет host install/restart, commit/push или performance rerun. SDK 11.4/12.3 и GitHub CI не исполнялись локально.
+- В обоих CMake entry points `CPACK_SET_DESTDIR=ON` теперь принудительно задан до SDK. Инцидент со старым cached OFF в этапе 0 — история, не текущий default; старые generated configs требуют reconfigure либо явного `-D CPACK_SET_DESTDIR=ON`. Исправленный staging не требует изменения host `/etc`.
 
 ## 1. Цель и границы
 
@@ -62,7 +77,9 @@ MariaDB source
 
 Нельзя подключать `duckdb_runtime` ко второму модулю ради доступа к manager: это не допустимая замена API. CDC не должен создавать собственный экземпляр DuckDB или самостоятельно открывать `duckdb.db`.
 
-## 4. Текущие зависимости и ограничения
+## 4. Исторические зависимости до split и lifecycle-ограничения
+
+Следующие шесть пунктов описывают bundled baseline до разделения, а не текущую структуру сборки:
 
 - `CMakeLists.txt` добавляет `cdc/*.cc`, reader OBJECT target и приватный Connector/C archive в engine target.
 - CDC descriptor находится в `maria_declare_plugin` в `ha_duckdb.cc`.
@@ -84,7 +101,7 @@ MariaDB source
 
 ## 5. Требования к новому API и lifecycle
 
-Ниже определены обязанности интерфейсов; конкретные имена C-структур и функций будут выбраны при реализации.
+Ниже сохранены согласованные обязанности интерфейсов; текущие C-структуры `duckdb_engine_api_v1`/`duckdb_cdc_api_v1` определены в `duckdb_plugin_api.h`, engine implementation — в `duckdb_plugin_api.cc`, CDC negotiation/readiness — в `cdc/plugin.cc`, получение snapshot — в `cdc/applier.cc`.
 
 ### Engine → CDC: остановка
 
@@ -112,7 +129,7 @@ Engine API предоставляет readiness и ограниченное по
 
 ## 6. Этапы реализации
 
-После каждого этапа — проверка и остановка для согласования продолжения. Performance load не запускается автоматически вместе с функциональными tests.
+Первоначально план предусматривал проверку и остановку после каждого этапа. Позднее согласована полная реализация split двух пакетов; следующие checklist/критерии сохраняются для итоговой приёмки, а не как утверждение, что код ещё не написан. Performance load не запускается автоматически вместе с функциональными tests.
 
 ### Этап 0. Воспроизводимый baseline
 
@@ -126,6 +143,8 @@ Engine API предоставляет readiness и ограниченное по
 
 #### Результат этапа 0, 2026-11-29
 
+**Исторический bundled baseline до split; не результаты текущей реализации.**
+
 - В index добавлены девять ранее untracked CDC helpers/tests и этот план; build artifacts не добавлялись. Commit/push не выполнялись.
 - Исходный export index воспроизвёл `ModuleNotFoundError: cdc_benchmark_stats`; новый export содержит все локальные imports. Проверяемый code/test snapshot: tree `617a719d99f8351d08d5779a649bc5895339aa6e`, `/tmp/cdc-split-baseline.CvUs02/source/`. Последующие изменения документации не меняют этот проверенный код.
 - Общий fixture `cdc_plugin_integration.py` теперь выбирает checkout-relative `build/ha_duckdb.so` или явный `CDC_TEST_PLUGIN`; тесты не используют скрытый абсолютный путь к исходному worktree.
@@ -138,61 +157,61 @@ Engine API предоставляет readiness и ограниченное по
 
 ### Этап 1. Контракт API без разделения `.so`
 
-- [ ] Добавить общий versioned C header и безопасную capability/version negotiation.
-- [ ] Определить engine readiness/catalog operations и CDC StopAndJoin interface.
-- [ ] Реализовать bounded caller-owned buffer и обработку ошибок.
-- [ ] Проверить missing/old/incompatible API и startup до готовности engine.
+- [x] Добавить общий versioned C header и безопасную capability/version negotiation.
+- [x] Определить engine readiness/catalog operations и CDC StopAndJoin interface.
+- [x] Реализовать bounded caller-owned buffer и обработку ошибок.
+- [x] Проверить missing/old/incompatible API и startup до готовности engine.
 
 **Приёмка:** несовместимая пара отклоняется до запуска workers; ни DuckDB objects, ни allocator ownership не пересекают границу контракта.
 
 ### Этап 2. Перевести CDC на API внутри общей библиотеки
 
-- [ ] Заменить прямой readiness вызов в `ServerReady()` (`cdc/plugin.cc`).
-- [ ] Перевести DuckDB-часть `Applier::Impl::Snapshot()` (`cdc/applier.cc`) на engine API.
-- [ ] Сохранить прежние catalog checks и сериализацию.
-- [ ] Добавить golden fixtures для snapshot byte compatibility.
+- [x] Заменить прямой readiness вызов в `ServerReady()` (`cdc/plugin.cc`).
+- [x] Перевести DuckDB-часть `Applier::Impl::Snapshot()` (`cdc/applier.cc`) на engine API.
+- [x] Сохранить прежние catalog checks и сериализацию.
+- [x] Добавить golden fixtures для snapshot byte compatibility.
 
 **Приёмка:** DML/DDL/recovery tests и сравнение старого/нового snapshot дают прежние результаты без изменения persisted state.
 
 ### Этап 3. Заменить прямые lifecycle-вызовы
 
-- [ ] Ввести единую engine pre-shutdown точку с сохранением остановки Quack.
-- [ ] Заменить прямые CDC calls на lookup/pin/StopAndJoin/release.
-- [ ] Сериализовать stop/deinit и закрытие SQL connections.
-- [ ] Проверить startup failure, отсутствие CDC и plugin states на поддержанных SDK.
-- [ ] Повторить детерминированную GDB-проверку ранней остановки.
+- [x] Ввести единую engine pre-shutdown точку с сохранением остановки Quack.
+- [x] Заменить прямые CDC calls на lookup/pin/StopAndJoin/release.
+- [x] Сериализовать stop/deinit и закрытие SQL connections.
+- [x] Проверить startup failure, отсутствие CDC и plugin states на SDK 13.2.2; остальные SDK остаются в release matrix ниже.
+- [x] Повторить детерминированную GDB-проверку ранней остановки.
 
 **Приёмка:** teardown не проходит мимо живого SQL worker; нет цикла постоянных plugin refs и обращения к выгруженному модулю. Сомнительные lookup cases блокируют этап до решения, а не игнорируются.
 
 ### Этап 4. Разделить targets и descriptors
 
-- [ ] Убрать CDC implementation/descriptor/Connector linkage из engine target.
-- [ ] Создать отдельный CMake entry point и descriptor для `duckdb_cdc.so`.
-- [ ] Сохранить приватный Connector/C PIC archive и symbol isolation в CDC.
-- [ ] Не включать DuckDB backend/runtime в CDC target.
-- [ ] Обеспечить engine-only build/install без CDC и его Connector/C dependency.
+- [x] Убрать CDC implementation/descriptor/Connector linkage из engine target.
+- [x] Создать отдельный CMake entry point и descriptor для `duckdb_cdc.so`.
+- [x] Сохранить приватный Connector/C PIC archive и symbol isolation в CDC.
+- [x] Не включать DuckDB backend/runtime в CDC target.
+- [x] Обеспечить engine-only build/install без CDC и его Connector/C dependency.
 
 **Приёмка:** обе сборки независимы в пределах общего repo/API header; проверки dependencies/symbols не находят нежелательную C++/backend связь или утечку Connector symbols.
 
 ### Этап 5. Отдельные пакеты
 
-- [ ] Общий источник версии для двух CMake проектов.
-- [ ] Точные package dependencies согласованной пары/SDK.
-- [ ] DEB/RPM/TGZ для обоих модулей.
-- [ ] Только неактивный пример CDC config, runtime OFF; без изменения load policy и maturity.
-- [ ] Package smoke для engine-only, согласованной и несовместимой пары.
+- [x] Общий источник версии для двух CMake проектов.
+- [x] Точные package dependencies согласованной пары/SDK.
+- [x] DEB/RPM/TGZ для обоих модулей.
+- [x] Только неактивный пример CDC config, runtime OFF; без изменения load policy и maturity.
+- [x] Package smoke для engine-only, согласованной и несовместимой пары.
 
 **Приёмка:** состав, зависимости, install paths и opt-in поведение проверены для заявленных форматов. Наличие DEB CI не выдаётся за проверенный RPM/TGZ.
 
 ### Этап 6. Ручная migration/maintenance-процедура
 
-- [ ] Зафиксировать source transaction barrier и обеспечить полный drain, при необходимости приостановив записи source.
-- [ ] Проверить достижение барьера, нулевые buffered/pending и пустой DDL journal. Одного received=applied недостаточно.
-- [ ] Сохранить config и checkpoint/source coordinates; не менять первоначальные bootstrap file/position.
-- [ ] Учесть старые persistent registrations в `mysql.plugin` штатной maintenance-процедурой; не редактировать файлы таблиц вручную.
-- [ ] Остановить server для установки согласованной пары.
-- [ ] Обновить named load с `DUCKDB_CDC=ha_duckdb.so` на `DUCKDB_CDC=duckdb_cdc.so`.
-- [ ] Restart и проверка продолжения без reset/перезаливки.
+- [x] Зафиксировать source transaction barrier и обеспечить полный drain, при необходимости приостановив записи source.
+- [x] Проверить достижение барьера, нулевые buffered/pending и пустой DDL journal. Одного received=applied недостаточно.
+- [x] Сохранить config и checkpoint/source coordinates; не менять первоначальные bootstrap file/position.
+- [ ] Отдельно проверить переход со старыми persistent registrations в `mysql.plugin` штатной maintenance-процедурой; инструкция описана, но выполненные upgrade fixtures использовали named load. Не редактировать файлы таблиц вручную.
+- [x] Остановить server для установки согласованной пары.
+- [x] Обновить named load с `DUCKDB_CDC=ha_duckdb.so` на `DUCKDB_CDC=duckdb_cdc.so`.
+- [x] Restart и проверка продолжения без reset/перезаливки.
 
 Пакет не переписывает credentials/config автоматически. Compatibility stub с дублирующим CDC descriptor не вводится. Плановый переход с pending backlog/journal не входит в первую процедуру, хотя форматы сохраняются и обычное crash recovery остаётся обязательным.
 
@@ -200,15 +219,16 @@ Engine API предоставляет readiness и ограниченное по
 
 ### Этап 7. Release gates
 
-- [ ] Engine-only startup; CDC package установлен, но не загружен.
-- [ ] Missing/incompatible API, daemon-first init, supported restart/shutdown и startup failure.
-- [ ] C API buffer bounds, error handling и snapshot golden fixtures.
-- [ ] Spool/transaction/checkpoint/DDL recovery и fail-closed tests.
-- [ ] GDB stop barrier и полная текущая fault-кампания.
-- [ ] Package tests DEB/RPM/TGZ и SDK-матрица 11.4/12.3/13.2.
+- [x] Engine-only startup; CDC package установлен, но не загружен.
+- [x] Missing/incompatible API, daemon-first init, supported restart/shutdown и startup failure.
+- [x] C API buffer bounds, error handling и snapshot golden fixtures.
+- [x] Spool/transaction/checkpoint/DDL recovery и fail-closed tests.
+- [x] GDB stop barrier и полная текущая fault-кампания.
+- [x] Package generation/content/smoke DEB/RPM/TGZ на установленном SDK 13.2.2.
+- [ ] SDK/OS-матрица 11.4/12.3/13.2 и native RPM runtime в CI.
 - [ ] Отдельно согласованный performance comparison 32 clients / requested 2000 TPS.
 
-Исторический functional baseline: 811 integration assertions в `/tmp/cdc-resilience.9LmxXm/campaign-summary.json`, плюс spool fault units/ASan/UBSan. Исторический fixed batching performance на 80 тысячах строк: steady apply около 2002.59 records/s, drain 2.643 s; `/tmp/cdc-32x2000-fixed.PI2BzJ/analysis.json`. Исходный runner summary этого performance run остался fail из-за старой трактовки sysbench counters; offline revalidation не означает автоматический pass. Это ориентиры для сравнения, не проверка ещё не реализованного split и не production/max-capacity gate.
+Исторический functional baseline: 811 integration assertions в `/tmp/cdc-resilience.9LmxXm/campaign-summary.json`, плюс spool fault units/ASan/UBSan. Исторический fixed batching performance на 80 тысячах строк: steady apply около 2002.59 records/s, drain 2.643 s; `/tmp/cdc-32x2000-fixed.PI2BzJ/analysis.json`. Исходный runner summary этого performance run остался fail из-за старой трактовки sysbench counters; offline revalidation не означает автоматический pass. Это ориентиры для сравнения, не проверка текущего split и не production/max-capacity gate.
 
 ## 7. Неподдерживаемые в первом этапе расширения
 

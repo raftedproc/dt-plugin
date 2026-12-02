@@ -3,7 +3,7 @@
 #include "ddl_recovery.h"
 #include "events.h"
 #include "table_filter.h"
-#include "duckdb_manager.h"
+#include "plugin.h"
 
 #include <mysql/service_sql.h>
 
@@ -258,31 +258,45 @@ struct Applier::Impl
     auto actual_table = tables.empty() ? table : tables[0][1];
     auto sql_rows = Sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE " +
                         TableFilter(actual_db, actual_table) + " ORDER BY ORDINAL_POSITION", 1);
-    auto connection = DuckdbManager::CreateConnection();
-    Require(bool(connection), "DuckDB catalog connection unavailable");
-    auto prepared = connection->Prepare("SELECT column_name,data_type,is_nullable,column_default "
-        "FROM information_schema.columns WHERE table_catalog=current_database() AND " +
-        std::string(folded ? "lower(table_schema)=? AND lower(table_name)=?" : "table_schema=? AND table_name=?") +
-        " ORDER BY ordinal_position");
-    Require(!prepared->HasError(), "DuckDB catalog prepare failed");
-    auto result = prepared->Execute(lookup_db, lookup_table);
-    Require(!result->HasError() && result->RowCount() == sql_rows.size() &&
-            (tables.empty() ? sql_rows.empty() : !sql_rows.empty()), "DDL catalog mismatch");
-    std::string snapshot;
-    size_t i = 0;
-    while (auto chunk = result->Fetch())
+    auto *api = EngineApi();
+    Require(api != nullptr, "DuckDB catalog API unavailable");
+    std::vector<char> buffer;
+    size_t required = 0;
+    int status = DUCKDB_API_BUFFER_TOO_SMALL;
+    for (unsigned attempt = 0; attempt < 3; ++attempt)
     {
-      for (size_t row = 0; row < chunk->size(); ++row, ++i)
-      {
-        Require(i < sql_rows.size() && chunk->GetValue(0, row).ToString() == sql_rows[i][0],
-                "DDL column catalog mismatch");
-        for (size_t col = 0; col < 4; ++col)
-        {
-          auto value = chunk->GetValue(col, row);
-          Cell(snapshot, value.IsNull() ? "N" : "V" + value.ToString());
-        }
-      }
+      status = api->catalog_snapshot(lookup_db.c_str(), lookup_table.c_str(), folded,
+                                    buffer.empty() ? nullptr : buffer.data(), buffer.size(), &required);
+      if (status != DUCKDB_API_BUFFER_TOO_SMALL) break;
+      Require(required > buffer.size() && required <= buffer.max_size(),
+              "invalid DuckDB catalog buffer size");
+      buffer.resize(required);
     }
+    Require(status == DUCKDB_API_OK && required <= buffer.size(),
+            "DuckDB catalog snapshot failed");
+    std::string providerpayload(buffer.begin(), buffer.begin() + required);
+    size_t offset = 0, fields = 0;
+    while (offset < providerpayload.size())
+    {
+      auto colon = providerpayload.find(':', offset);
+      Require(colon != std::string::npos, "invalid DuckDB catalog cell length");
+      auto length = Number(providerpayload.substr(offset, colon - offset));
+      offset = colon + 1;
+      Require(length > 0 && length <= providerpayload.size() - offset,
+              "invalid DuckDB catalog cell bounds");
+      Require(providerpayload[offset] == 'V' ||
+              (length == 1 && providerpayload[offset] == 'N'), "invalid DuckDB catalog cell");
+      Require(fields / 4 < sql_rows.size(), "DDL catalog mismatch");
+      if (fields % 4 == 0)
+        Require(providerpayload.compare(offset, static_cast<size_t>(length),
+                                        "V" + sql_rows[fields / 4][0]) == 0,
+                "DDL column catalog mismatch");
+      offset += static_cast<size_t>(length);
+      ++fields;
+    }
+    Require(fields % 4 == 0 && fields / 4 == sql_rows.size() &&
+            (tables.empty() ? sql_rows.empty() : !sql_rows.empty()), "DDL catalog mismatch");
+    std::string snapshot = providerpayload;
     if (tables.empty()) return {};
     auto definition = Sql("SHOW CREATE TABLE " + Quote(actual_db) + "." + Quote(actual_table), 2);
     Require(definition.size() == 1, "missing table definition");

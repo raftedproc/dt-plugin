@@ -10,6 +10,7 @@ import traceback
 
 ROOT = Path(tempfile.mkdtemp(prefix='cdc-plugin-', dir='/tmp'))
 PLUGIN = Path(os.environ.get('CDC_TEST_PLUGIN', Path(__file__).resolve().parents[2] / 'build' / 'ha_duckdb.so'))
+CDC_PLUGIN = Path(os.environ.get('CDC_TEST_CDC_PLUGIN', Path(__file__).resolve().parents[2] / 'build-cdc' / 'duckdb_cdc.so'))
 TLS = Path('/usr/share/mariadb/mariadb-test/std_data')
 PASSWORD = 'cdc_isolated_test_42'
 SERVERS = {}
@@ -172,6 +173,11 @@ def disable():
 def setup():
     print('Artifacts: ' + str(ROOT), flush=True)
     SUMMARY['plugin'] = {'mtime_ns': PLUGIN.stat().st_mtime_ns, 'size': PLUGIN.stat().st_size}
+    SUMMARY['cdc_plugin'] = {'mtime_ns': CDC_PLUGIN.stat().st_mtime_ns, 'size': CDC_PLUGIN.stat().st_size}
+    plugin_dir = ROOT / 'plugins'
+    plugin_dir.mkdir()
+    (plugin_dir / 'ha_duckdb.so').symlink_to(PLUGIN.resolve())
+    (plugin_dir / 'duckdb_cdc.so').symlink_to(CDC_PLUGIN.resolve())
     start('source', ['--log-bin=' + str(ROOT / 'source-bin'),
                      '--ssl-cert=' + str(TLS / 'server-cert.pem'),
                      '--ssl-key=' + str(TLS / 'server-key.pem'),
@@ -185,8 +191,9 @@ def setup():
     source_file, position = sql('source', 'SHOW MASTER STATUS')[0].split('\t')[:2]
     SUMMARY['initial_coordinates'] = {'file': source_file, 'position': int(position)}
     check('initial source binlog', source_file, 'source-bin.000001')
-    start('target', ['--plugin-dir=' + str(PLUGIN.parent), '--plugin-maturity=experimental',
-                     '--plugin-load-add=ha_duckdb.so', '--duckdb-memory-limit=536870912',
+    start('target', ['--plugin-dir=' + str(plugin_dir), '--plugin-maturity=gamma',
+                     '--plugin-load-add=ha_duckdb.so', '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
+                     '--duckdb-memory-limit=536870912',
                      '--duckdb-dml-in-batch=ON', '--duckdb-cdc-source-host=localhost',
                      '--duckdb-cdc-source-port=24491', '--duckdb-cdc-source-user=cdc',
                      '--duckdb-cdc-server-id=24493',

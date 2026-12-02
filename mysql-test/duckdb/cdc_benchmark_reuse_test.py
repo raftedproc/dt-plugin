@@ -26,13 +26,20 @@ class ReuseTest(unittest.TestCase):
         self.root = Path(self.temp.name) / 'new'
         self.oldroot.mkdir()
         self.root.mkdir()
-        self.a = SimpleNamespace(reuse=self.oldroot, batched_only=True, capture_only=False, capture_no_fsync=False,
+        self.plugin = Path(self.temp.name) / 'build' / 'ha_duckdb.so'
+        self.cdc_plugin = Path(self.temp.name) / 'build-cdc' / 'duckdb_cdc.so'
+        (self.oldroot / 'plugins').mkdir()
+        for module in (self.plugin, self.cdc_plugin):
+            module.parent.mkdir()
+            module.write_bytes(b'test module')
+            (self.oldroot / 'plugins' / module.name).symlink_to(module)
+        self.a = SimpleNamespace(plugin=str(self.plugin), cdc_plugin=str(self.cdc_plugin), reuse=self.oldroot, batched_only=True, capture_only=False, capture_no_fsync=False,
             rows=10, tables=2, threads=32, rate=2000, seconds=600, drain_seconds=180, table_filter=True,
             batch_timeout_ms=1000, spool_group_timeout_ms=1000, spool_group_bytes=4194304,
             source_server='/usr/sbin/mariadbd', target_server='/usr/sbin/mariadbd')
         self.metrics = {'duckdb_cdc_' + side + suffix: value for side in ('received', 'applied')
                         for suffix, value in (('', '100'), ('_file', 'source-bin.000003'), ('_position', '456'))}
-        self.old = {'status': 'pass', 'clean_shutdown': True, 'arguments': dict(vars(self.a), plugin='/build/ha_duckdb.so'),
+        self.old = {'status': 'pass', 'clean_shutdown': True, 'arguments': dict(vars(self.a)),
             'settings': {'targets': ['batched']}, 'versions': {'source': '13.2.2-log', 'batched': '13.2.2'},
             'snapshot_position': ['source-bin.000001', '123'], 'final_source_head': ['source-bin.000003', '456'],
             'final_metrics': {'batched': self.metrics},
@@ -47,12 +54,15 @@ class ReuseTest(unittest.TestCase):
                 cmd += ['--log-bin=' + str(self.oldroot / 'source-bin')]
             else:
                 (self.oldroot / 'batched-spool').mkdir()
-                cmd += ['--plugin-dir=/build', '--duckdb-cdc-spool-directory=' + str(self.oldroot / 'batched-spool'),
+                cmd += ['--plugin-dir=' + str(self.oldroot / 'plugins'), '--plugin-maturity=gamma',
+                        '--plugin-load-add=ha_duckdb.so', '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
+                        '--duckdb-cdc-spool-directory=' + str(self.oldroot / 'batched-spool'),
                         '--duckdb-cdc-source-file=source-bin.000001', '--duckdb-cdc-source-position=123']
             self.old['commands'].append(cmd)
-        self.ns = dict(globals(), a=self.a, root=self.root, plugin=Path('/build/ha_duckdb.so'),
+        self.ns = dict(globals(), a=self.a, root=self.root, plugin=self.plugin, cdc_plugin=self.cdc_plugin,
                        targets=['batched'], summary={}, servers={}, password='test')
         exec(compile(FUNCTIONS, str(Path(__file__).with_name('cdc_benchmark.py')), 'exec'), self.ns)
+        self.old.update(plugin=self.ns['module_info'](self.plugin), cdc_plugin=self.ns['module_info'](self.cdc_plugin))
 
     def saved(self):
         (self.oldroot / 'summary.json').write_text(json.dumps(self.old))
@@ -69,6 +79,37 @@ class ReuseTest(unittest.TestCase):
             self.assertTrue(all(str(self.root) in right for left, right in changed))
         self.assertEqual(self.ns['summary']['reuse']['baseline_checkpoints']['batched']['duckdb_cdc_applied'], '100')
 
+    def test_stage_separate_modules(self):
+        directory = self.ns['stage_plugins']()
+        self.assertEqual(directory, self.root / 'plugins')
+        for module in (self.plugin, self.cdc_plugin):
+            self.assertTrue((directory / module.name).is_symlink())
+            self.assertEqual((directory / module.name).resolve(), module)
+
+    def test_reject_legacy_fixture(self):
+        del self.old['arguments']['cdc_plugin']
+        del self.old['cdc_plugin']
+        with self.assertRaisesRegex(RuntimeError, 'legacy bundled fixtures'):
+            self.saved()
+
+    def test_reject_changed_modules(self):
+        for key in ('plugin', 'cdc_plugin'):
+            with self.subTest(key=key):
+                original = copy.deepcopy(self.old)
+                self.old[key]['size'] += 1
+                with self.assertRaisesRegex(RuntimeError, 'Reuse module differs'):
+                    self.saved()
+                self.old = copy.deepcopy(original)
+                self.old['arguments'][key] += '.different'
+                with self.assertRaisesRegex(RuntimeError, 'Reuse module differs'):
+                    self.saved()
+                self.old = original
+        staged = self.oldroot / 'plugins' / self.cdc_plugin.name
+        staged.unlink()
+        staged.symlink_to(self.plugin)
+        with self.assertRaisesRegex(RuntimeError, 'Reuse staged module differs'):
+            self.saved()
+
     def test_reject_profile_changes(self):
         for key in ('rows', 'tables', 'threads', 'rate', 'seconds', 'table_filter', 'batch_timeout_ms',
                     'spool_group_timeout_ms', 'spool_group_bytes'):
@@ -83,7 +124,9 @@ class ReuseTest(unittest.TestCase):
         original = copy.deepcopy(self.old)
         mutations = [lambda: self.old.update(status='fail'), lambda: self.old.update(clean_shutdown=False),
             lambda: self.old['commands'].append(self.old['commands'][0]),
-            lambda: self.old['commands'][1].remove('--plugin-dir=/build'),
+            lambda: self.old['commands'][1].remove('--plugin-dir=' + str(self.oldroot / 'plugins')),
+            lambda: self.old['commands'][1].remove('--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so'),
+            lambda: self.old['commands'][1].remove('--plugin-maturity=gamma'),
             lambda: self.old['hashes']['final']['1'].update(batched='b' * 64),
             lambda: self.old['final_metrics']['batched'].update(duckdb_cdc_received='101')]
         for mutation in mutations:

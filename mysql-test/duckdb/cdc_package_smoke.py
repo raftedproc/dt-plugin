@@ -18,8 +18,11 @@ GAMMA = set(('DUCKDB RUN_IN_DUCKDB QUACK_BRIDGE_TEST DUCKDB_LOAD_PARQUET '
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Smoke-test an extracted CDC-enabled package; retain all artifacts.')
-    parser.add_argument('prefix', type=Path, help='extracted installation prefix, not an archive')
+    parser = argparse.ArgumentParser(description='Smoke-test extracted engine/CDC packages; retain all artifacts.')
+    parser.add_argument('prefix', type=Path, help='extracted engine installation prefix, not an archive')
+    phases = parser.add_mutually_exclusive_group()
+    phases.add_argument('--cdc-prefix', type=Path, help='extracted CDC prefix; default: search engine prefix')
+    phases.add_argument('--engine-only', action='store_true', help='test only the engine baseline, without CDC')
     parser.add_argument('--server', default='/usr/sbin/mariadbd')
     parser.add_argument('--install-db', default='mariadb-install-db')
     parser.add_argument('--install-db-arg', action='append', default=[])
@@ -75,30 +78,56 @@ def main():
             check(name + ' count', len(matches), 1)
             found[name] = matches[0]
         plugin, config = found['ha_duckdb.so'], found['duckdb.cnf']
-        summary.update(plugin=str(plugin), config=str(config))
-        nm = shutil.which('nm')
-        if nm:
-            result = run([nm, '-D', '--defined-only', str(plugin)])
-            check('nm exitcode', result.returncode, 0)
-            exports = [line.split()[-1].split('@')[0] for line in result.stdout.splitlines() if line.split()]
-            check('Connector/C private exports', sorted(set(exports) & {'mysql_init', 'mariadb_rpl_fetch'}), [])
+        summary.update(plugin=str(plugin), config=str(config), engine_only=args.engine_only)
+        modules = [plugin]
+        if not args.engine_only:
+            cdc_prefix = (args.cdc_prefix or prefix).resolve()
+            check('CDC prefix is directory', cdc_prefix.is_dir())
+            matches = [p for p in cdc_prefix.rglob('duckdb_cdc.so') if p.is_file()]
+            check('duckdb_cdc.so count (use --engine-only to skip CDC)', len(matches), 1)
+            cdc_plugin = matches[0]
+            summary['cdc_plugin'] = str(cdc_plugin)
+            modules.append(cdc_plugin)
         else:
-            summary['checks'].append({'name': 'Connector/C private exports', 'status': 'SKIPPED', 'reason': 'nm unavailable'})
+            summary['checks'].append({'name': 'CDC phase', 'status': 'SKIPPED', 'reason': '--engine-only'})
+        plugin_dir = root / 'plugins'
+        plugin_dir.mkdir()
+        (plugin_dir / 'ha_duckdb.so').symlink_to(plugin.resolve())
+        nm, readelf = shutil.which('nm'), shutil.which('readelf')
+        for module in modules:
+            if nm:
+                result = run([nm, '-D', '--defined-only', str(module)])
+                check(module.name + ' nm exitcode', result.returncode, 0)
+                exports = [line.split()[-1].split('@')[0] for line in result.stdout.splitlines() if line.split()]
+                check(module.name + ' Connector/C private exports',
+                      sorted(set(exports) & {'mysql_init', 'mariadb_rpl_fetch'}), [])
+            else:
+                summary['checks'].append({'name': module.name + ' Connector/C private exports',
+                                          'status': 'SKIPPED', 'reason': 'nm unavailable'})
+            if readelf:
+                result = run([readelf, '-d', str(module)])
+                check(module.name + ' readelf exitcode', result.returncode, 0)
+                check(module.name + ' no libmariadb DT_NEEDED',
+                      bool(re.search(r'\(NEEDED\).*\[libmariadb[^]]*\]', result.stdout)), False)
+            else:
+                summary['checks'].append({'name': module.name + ' no libmariadb DT_NEEDED',
+                                          'status': 'SKIPPED', 'reason': 'readelf unavailable'})
         user = getpass.getuser()
         result = run([args.install_db, '--no-defaults', '--user=' + user, '--datadir=' + str(root / 'data'),
                       '--skip-test-db', '--auth-root-authentication-method=normal',
                       '--innodb-buffer-pool-size=64M'] + args.install_db_arg, 120)
         check('initialize datadir', result.returncode, 0)
         base = [args.server, '--defaults-file=' + str(config), '--user=' + user,
-                '--plugin-dir=' + str(plugin.parent), '--datadir=' + str(root / 'data'),
+                '--plugin-dir=' + str(plugin_dir), '--datadir=' + str(root / 'data'),
                 '--socket=' + str(root / 'server.sock'), '--pid-file=' + str(root / 'server.pid'),
                 '--tmpdir=' + str(root), '--skip-networking', '--skip-log-bin',
                 '--innodb-buffer-pool-size=64M', '--character-set-server=utf8mb4',
                 '--collation-server=utf8mb4_general_ci', '--duckdb-memory-limit=512M']
-        for phase in ('gamma', 'cdc'):
+        for phase in (('gamma',) if args.engine_only else ('gamma', 'cdc')):
             command = base + ['--log-error=' + str(root / (phase + '.err'))]
             if phase == 'cdc':
-                command += ['--plugin-load-add=DUCKDB_CDC=ha_duckdb.so']
+                (plugin_dir / 'duckdb_cdc.so').symlink_to(cdc_plugin.resolve())
+                command += ['--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so']
             summary['commands'].append({'argv': command, 'phase': phase})
             with (root / (phase + '-console.log')).open('w') as log:
                 proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=root, start_new_session=True)
@@ -115,7 +144,11 @@ def main():
             rows = sql("SELECT UPPER(PLUGIN_NAME),PLUGIN_STATUS,UPPER(PLUGIN_MATURITY) "
                        "FROM information_schema.PLUGINS WHERE PLUGIN_LIBRARY='ha_duckdb.so'").stdout.splitlines()
             descriptors = {fields[0]: fields[1:] for fields in (row.split('\t') for row in rows)}
-            check(phase + ' descriptors', sorted(descriptors), sorted(GAMMA | ({'DUCKDB_CDC'} if phase == 'cdc' else set())))
+            check(phase + ' engine descriptors', sorted(descriptors), sorted(GAMMA))
+            cdc_rows = sql("SELECT PLUGIN_LIBRARY,PLUGIN_STATUS,UPPER(PLUGIN_MATURITY) "
+                           "FROM information_schema.PLUGINS WHERE PLUGIN_NAME='DUCKDB_CDC'").stdout.splitlines()
+            check(phase + ' CDC descriptors', cdc_rows,
+                  ['duckdb_cdc.so\tACTIVE\tGAMMA'] if phase == 'cdc' else [])
             for name in sorted(GAMMA):
                 check(phase + ' ' + name, descriptors[name], ['ACTIVE', 'GAMMA'])
             check(phase + ' Quack disabled', sql('SELECT @@global.duckdb_quack_enabled').stdout.strip(), '0')
@@ -125,7 +158,6 @@ def main():
                 sql('CREATE DATABASE package_smoke; CREATE TABLE package_smoke.t (id INT PRIMARY KEY) ENGINE=DuckDB; '
                     'INSERT INTO package_smoke.t SELECT 7')
             else:
-                check('CDC descriptor', descriptors['DUCKDB_CDC'], ['ACTIVE', 'GAMMA'])
                 check('CDC disabled', sql('SELECT @@global.duckdb_cdc_enabled').stdout.strip(), '0')
                 for sample in range(10):
                     values = dict(line.split('\t', 1) for line in sql("SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'").stdout.splitlines())

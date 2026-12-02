@@ -1,6 +1,6 @@
 # Python-тесты CDC
 
-Описание файлов `mysql-test/duckdb/cdc*.py` для текущего bundled CDC: daemon `DUCKDB_CDC` находится в `ha_duckdb.so`. Выделение отдельного модуля/пакета описано в [плане разделения](cdc-plugin-separation-plan.md), но ещё не реализовано.
+Описание файлов `mysql-test/duckdb/cdc*.py` для отдельных модулей/пакетов engine `ha_duckdb.so` и daemon `DUCKDB_CDC` в `duckdb_cdc.so`. Оба используют общую версию `2.0.2` из `VERSIONS` и должны соответствовать target MariaDB SDK/server. Статус реализации и незавершённые release gates — в [плане разделения](cdc-plugin-separation-plan.md). Исторические baseline counts ниже не означают свежий pass split-версии.
 
 Набор разделён на unit/mock tests, функциональные integration tests, fault/recovery tests, package smoke и отдельный нагрузочный harness. Это не единый автоматический test runner; Python-файлы запускаются явно.
 
@@ -12,7 +12,7 @@
 |---|---|
 | [cdc_benchmark_stats.py](../mysql-test/duckdb/cdc_benchmark_stats.py) | Helper parser для stdout/stderr sysbench: transactions/TPS, query counters, retries и validation errors. MySQL counter mode учитывает перенос successful zero-affected DML в OTHER. Самостоятельного тестового прогона не содержит. |
 | [cdc_benchmark_stats_test.py](../mysql-test/duckdb/cdc_benchmark_stats_test.py) | Unit tests parser: conservation counters, zero-affected DML, retry prefixes, ошибки/неполные отчёты. В baseline — 19 tests. |
-| [cdc_benchmark_reuse_test.py](../mysql-test/duckdb/cdc_benchmark_reuse_test.py) | Unit/mock tests preflight `--reuse`: допустимый profile, hashes/checkpoint, корректировка команд и отсутствие bootstrap/load. Читает AST соседнего `cdc_benchmark.py`, не запускает sysbench/MariaDB. В baseline — 7 tests. |
+| [cdc_benchmark_reuse_test.py](../mysql-test/duckdb/cdc_benchmark_reuse_test.py) | Unit/mock tests preflight `--reuse`: допустимый profile, hashes/checkpoint, корректировка команд и отсутствие bootstrap/load. Читает AST соседнего `cdc_benchmark.py`, не запускает sysbench/MariaDB. Текущий набор — 10 tests, включая отказ от legacy bundled fixtures. |
 | [cdc_source_head_test.py](../mysql-test/duckdb/cdc_source_head_test.py) | Восемь mock-проверок `source_head`: bootstrap floor, rotation metadata, trimming только распознанного metadata-tail. Не допускает скрыть неизвестный или транзакционный event. Это собственный main, не unittest TestCase. |
 
 Импорт общего fixture может создать пустой `/tmp/cdc-plugin-*`; сам по себе он servers не запускает.
@@ -31,6 +31,7 @@
 | [cdc_batch_ready_integration.py](../mysql-test/duckdb/cdc_batch_ready_integration.py) | Regression serialized-size batch budget: полные batches применяются до длинного timer, хотя payload bytes ниже budget; partial tail продолжает ждать, остаётся durable и применяется ровно один раз после restart. | `batch-ready-summary.json` |
 | [cdc_active_shutdown_integration.py](../mysql-test/duckdb/cdc_active_shutdown_integration.py) | Пять SIGTERM/restart циклов при активном SQL applier и удерживаемом checkpoint lock. Проверяет чистый выход и exact source/target rows после resume. | `active-shutdown-summary.json` |
 | [cdc_shutdown_order_gdb.py](../mysql-test/duckdb/cdc_shutdown_order_gdb.py) | Детерминированная lifecycle-проверка. Non-stop GDB останавливает checkpoint worker перед UPDATE; SIGTERM не должен пропустить полный teardown до освобождения worker. Затем проверяются exit 0, restart, данные и checkpoint. | `shutdown-order-gdb-summary.json`, также `gdb-mi.log` |
+| [cdc_api_integration.py](../mysql-test/duckdb/cdc_api_integration.py) | Native C API readiness, bounded caller-owned buffers/sentinels, прежняя N/V snapshot serialization по golden bytes, exact/folded catalog lookup; missing engine, старый короткий info и bad ABI отклоняются до workers; восстановление согласованной пары с сохранёнными данными. Требует отдельно собранные test-only modules, см. ниже. | `api-summary.json` |
 | [cdc_fault_recovery_integration.py](../mysql-test/duckdb/cdc_fault_recovery_integration.py) | Filtered source SIGSTOP/SIGCONT/reconnect; два source SIGKILL с незакоммиченной mixed transaction и проверкой rollback; совместный crash source/target с durable backlog, target-first startup без source, recovery gate и последующий exact replay. | `fault-recovery-summary.json` |
 
 `drain` в общем fixture проверяет не только received=applied, но и source transaction head, отсутствие RAM buffered records и точное совпадение строк. Состояние ERROR может быть ожидаемым результатом negative scenario; такой test проходит только при сохранённых данных/checkpoint и нужной диагностике.
@@ -40,7 +41,7 @@
 | Файл | Назначение и отличие от integration suite |
 |---|---|
 | [cdc_binlog_gate.py](../mysql-test/duckdb/cdc_binlog_gate.py) | Низкоуровневый gate пути `BINLOG` → DuckDB, не end-to-end CDC reader/spool test. Сам читает source binlog file, формирует bundles и через persistent SQL session проверяет COMMIT/ROLLBACK данных вместе с test checkpoint, rejection обычного SQL и partial row images. Имеет собственные fixture/constants, не использует общий `CDC_TEST_*` override mechanism. |
-| [cdc_package_smoke.py](../mysql-test/duckdb/cdc_package_smoke.py) | Получает уже извлечённый installation prefix. Находит actual module/config, проверяет отсутствие приватных Connector/C exports при наличии nm, штатную GAMMA загрузку без CDC и явную загрузку CDC под той же GAMMA policy с runtime OFF, persistence строки и clean shutdown. Использует Unix socket, сеть выключена. |
+| [cdc_package_smoke.py](../mysql-test/duckdb/cdc_package_smoke.py) | Получает извлечённый engine prefix и `--engine-only` либо `--cdc-prefix` для отдельной пары. Находит actual modules/config, проверяет отсутствие приватных Connector/C exports при наличии nm и динамической libmariadb dependency при наличии readelf, штатную GAMMA загрузку без CDC и opt-in CDC с runtime OFF, persistence строки и clean shutdown. Использует Unix socket, сеть выключена. |
 | [cdc_benchmark.py](../mysql-test/duckdb/cdc_benchmark.py) | Отдельный actual-CDC sysbench harness: source и один batched target либо два target с разными batching profiles. Bootstrap, workload, samples lag/receive/apply, source fence, drain, полные ordered hashes, retries и clean shutdown. Это нагрузочный эксперимент, не часть обычного functional loop. |
 
 ## 2. Зависимости между файлами
@@ -69,7 +70,7 @@ Filtered DDL импортирует и общий fixture напрямую; faul
 Для server integration в текущем виде нужны:
 
 - Linux и запуск от root: scripts используют `mariadb-install-db --user=root`.
-- `mariadb`, `mariadb-install-db`, source/target `mariadbd`, модуль с `DUCKDB_CDC=ON`, собранный под target SDK/server.
+- `mariadb`, `mariadb-install-db`, source/target `mariadbd`, согласованная пара `ha_duckdb.so`/`duckdb_cdc.so`, собранная под target SDK/server. CDC собирается независимо: `cmake -S cdc -B build-cdc && cmake --build build-cdc -j 4`; прямой engine build его не подтягивает.
 - Installed MariaDB test TLS assets в `/usr/share/mariadb/mariadb-test/std_data`: `cacert.pem`, `untrusted-cacert.pem`, `server-cert.pem`, `server-key.pem`.
 - Для GDB test — `/usr/bin/gdb` с возможностью отладки собственного дочернего процесса. Если окружение запрещает ptrace, это blocker проверки, а не доказательство корректного shutdown; не ослабляйте системные ограничения автоматически.
 - Для benchmark дополнительно — sysbench с MySQL driver и `/usr/share/sysbench/oltp_read_write.lua`, `mariadb-dump`; parser assumptions проверялись на sysbench 1.0.20.
@@ -90,7 +91,7 @@ python3 -B mysql-test/duckdb/cdc_benchmark_reuse_test.py
 python3 -B mysql-test/duckdb/cdc_source_head_test.py
 ```
 
-Ожидаемый baseline — 19+7+8 checks/tests. Это проверки parser/preflight/head logic, не запуск CDC applier. Не заменяйте запуск source-head script одним unittest discovery: его проверки находятся в собственном main.
+Текущий состав — 19 stats + 10 reuse + 8 source-head checks/tests (исторический baseline reuse содержал 7). Это проверки parser/preflight/head logic, не запуск CDC applier. Не заменяйте запуск source-head script одним unittest discovery: его проверки находятся в собственном main.
 
 ## 5. Последовательный functional/fault прогон
 
@@ -100,9 +101,14 @@ python3 -B mysql-test/duckdb/cdc_source_head_test.py
 export CDC_TEST_SOURCE_BINARY=/usr/sbin/mariadbd
 export CDC_TEST_TARGET_BINARY=/usr/sbin/mariadbd
 export CDC_TEST_PLUGIN="$PWD/build/ha_duckdb.so"
+export CDC_TEST_CDC_PLUGIN="$PWD/build-cdc/duckdb_cdc.so"
+
+# Test-only root targets EXCLUDE_FROM_ALL: без явной сборки API test не запустится
+cmake --build build --target cdc_api_probe cdc_api_legacy_engine cdc_api_bad_engine -j 4
 
 (
 for test in \
+  cdc_api_integration \
   cdc_plugin_integration \
   cdc_batch_ready_integration \
   cdc_table_filter_integration \
@@ -120,7 +126,8 @@ done
 
 Подоболочка останавливается на первом failed script и сохраняет ненулевой exit code, не завершая интерактивную родительскую shell.
 
-- `CDC_TEST_PLUGIN` по умолчанию — `build/ha_duckdb.so` относительно checkout общего fixture; override полезен для проверки извлечённого package module.
+- `CDC_TEST_PLUGIN` по умолчанию — `build/ha_duckdb.so`, optional `CDC_TEST_CDC_PLUGIN` — `build-cdc/duckdb_cdc.so`, оба относительно checkout общего fixture. Overrides полезны для проверки извлечённых package modules. Fixture создаёт собственный `ROOT/plugins` с symlinks на оба модуля, не меняя системный plugin directory.
+- API test дополнительно принимает `CDC_TEST_API_PROBE`, `CDC_TEST_API_LEGACY_ENGINE`, `CDC_TEST_API_BAD_ENGINE`; defaults — соответственно `build/cdc_api_probe.so`, `build/cdc_api_legacy_engine.so`, `build/cdc_api_bad_engine.so` относительно checkout. Это test-only modules, не содержимое release packages.
 - `CDC_TEST_SOURCE_BINARY` default — `/usr/sbin/mariadbd`; target default — `/git/BuildOf_mdb-w-duckdb/sql/mariadbd`.
 - `CDC_TEST_SOURCE_CASE_MODE` / `CDC_TEST_TARGET_CASE_MODE` задают startup `lower_case_table_names`. Обычно не выставляйте их вручную: filtered suites сами создают нужные isolated scenarios.
 - Эти overrides не действуют на независимый `cdc_binlog_gate.py`, package smoke или CLI benchmark.
@@ -132,13 +139,18 @@ done
 Передайте prefix **извлечённого пакета**, а не архив и не установленную системную директорию:
 
 ```bash
-python3 -B mysql-test/duckdb/cdc_package_smoke.py /path/to/extracted-prefix \
-  --server /usr/sbin/mariadbd
+# Только engine
+python3 -B mysql-test/duckdb/cdc_package_smoke.py /path/to/engine-prefix \
+  --engine-only --server /usr/sbin/mariadbd
+
+# Согласованная пара отдельных пакетов
+python3 -B mysql-test/duckdb/cdc_package_smoke.py /path/to/engine-prefix \
+  --cdc-prefix /path/to/cdc-prefix --server /usr/sbin/mariadbd
 ```
 
-Опции: `--install-db`, повторяемый `--install-db-arg`, `--client`, `--server`. Они позволяют выбрать matching tools; автоматического исправления ABI mismatch нет. Baseline — 86 assertions. Если nm отсутствует, private-export check может быть SKIPPED — такой прогон не доказывает symbol isolation.
+Без `--engine-only` smoke ожидает отдельный `duckdb_cdc.so`; без `--cdc-prefix` он ищется внутри engine prefix (например, если оба пакета извлечены вместе). Это не проверка старого bundled module. Опции `--install-db`, повторяемый `--install-db-arg`, `--client`, `--server` выбирают matching tools; автоматического исправления ABI mismatch нет. Исторический bundled baseline — 86 assertions, не ожидаемый count split smoke. Если nm/readelf отсутствуют, соответствующие checks могут быть SKIPPED — такой прогон не доказывает symbol/dependency isolation.
 
-**Безопасность упаковки:** smoke ничего не упаковывает. Если предварительно вызываете CPack из cache с абсолютными install destinations, обязательно задайте `-D CPACK_SET_DESTDIR=ON`. На момент написания безопасный default не закреплён в CMake: запуск без этого флага может затронуть host `/etc` и не включить config в TGZ. Не повторяйте такую упаковку. Подробнее — [этап 0 плана](cdc-plugin-separation-plan.md#этап-0-воспроизводимый-baseline).
+**Безопасность упаковки:** smoke ничего не упаковывает. Оба текущих CMake entry points принудительно задают `CPACK_SET_DESTDIR=ON` до подключения SDK; безопасная staging-конфигурация теперь закреплена в source. Для ранее сгенерированных CPack configs с абсолютными destinations всё равно явно используйте `-D CPACK_SET_DESTDIR=ON` либо переконфигурируйте проект. Исторический инцидент с OFF в этапе 0 не описывает текущий default; не повторяйте его против старого cache. Подробнее — [этап 0 плана](cdc-plugin-separation-plan.md#этап-0-воспроизводимый-baseline).
 
 ## 7. Benchmark — отдельно и только по явному решению
 
@@ -146,7 +158,8 @@ python3 -B mysql-test/duckdb/cdc_package_smoke.py /path/to/extracted-prefix \
 out=$(mktemp -d /tmp/cdc-smoke.XXXXXX)
 python3 -B mysql-test/duckdb/cdc_benchmark.py "$out" \
   --source-server /usr/sbin/mariadbd --target-server /usr/sbin/mariadbd \
-  --plugin "$PWD/build/ha_duckdb.so" --batched-only --table-filter \
+  --plugin "$PWD/build/ha_duckdb.so" --cdc-plugin "$PWD/build-cdc/duckdb_cdc.so" \
+  --batched-only --table-filter \
   --rows 1000 --tables 2 --threads 4 --rate 100 --seconds 10
 ```
 
@@ -155,7 +168,7 @@ python3 -B mysql-test/duckdb/cdc_benchmark.py "$out" \
 - `--batched-only` запускает один target вместо dual-target сравнения.
 - `--table-filter` использует `cdc_bench.*`; иначе legacy database mode.
 - `--batch-timeout-ms`, `--spool-group-timeout-ms`, `--spool-group-bytes` задают соответствующие budgets/timers.
-- `--reuse <previous-artifacts>` повторно использует физические datadir/spool и **изменяет fixture**. Нужны исходный `status=pass`, clean shutdown, совпадающий profile/versions/module, hashes и согласованное состояние. Это не универсальный restore и не способ обойти failed summary. Не запускайте против сохранённого эталона без согласования.
+- `--reuse <previous-artifacts>` повторно использует физические datadir/spool и **изменяет fixture**. Нужны исходный `status=pass`, clean shutdown, совпадающий profile/versions/module, hashes и согласованное состояние. Legacy bundled fixtures явно отклоняются: переход на split требует отдельной maintenance-процедуры с полным drain, а не `--reuse` старого performance fixture. Это не универсальный restore и не способ обойти failed summary. Не запускайте против сохранённого эталона без согласования; split validation не требует автоматического performance rerun.
 - `--capture-only` / `--capture-no-fsync` предназначены для отдельно инструментированных экспериментов, не обычной проверки durability. Сами flags не переделывают production plugin в такой режим.
 
 Benchmark использует собственные CLI options, а не `CDC_TEST_*` variables. Его следует запускать явно, не включать автоматически в functional loop.

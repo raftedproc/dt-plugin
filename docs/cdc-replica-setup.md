@@ -4,9 +4,11 @@
 
 ## 1. Что должно быть установлено
 
-На target нужен пакет DuckDB, собранный с `DUCKDB_CDC=ON`, строго под версию его MariaDB plugin SDK/server. В этой ветке пакетная сборка включает CDC по умолчанию. Отключение runtime по умолчанию сохраняется.
+На target нужны два отдельных пакета: DuckDB engine (`ha_duckdb.so`) и CDC (`duckdb_cdc.so`), строго одной версии и под соответствующую версию MariaDB plugin SDK/server. Текущая общая версия — `2.0.2` из `VERSIONS`. Native DEB/RPM dependencies требуют точную engine-пару; для TGZ проверяйте установленный `duckdb-cdc-pair.txt` и соответствие server/SDK вручную.
 
-CDC пока находится в той же библиотеке `ha_duckdb.so`, что и DuckDB storage engine. Отдельного `duckdb_cdc.so` нет. Штатный пакетный `duckdb.cnf` сохраняет `plugin-maturity=gamma` и поимённо загружает движок и SQL-функции, но не экспериментальный daemon.
+Engine не содержит CDC descriptor и не зависит от Connector/C. `build.sh` по умолчанию независимо собирает оба проекта (`--cdc OFF` или `DUCKDB_CDC=OFF` — только engine). Прямой engine build не собирает CDC; root `-DDUCKDB_CDC=OFF` отключает только дополнительную CDC-упаковку через CPack. Отдельная сборка CDC: `cmake -S cdc -B build-cdc` и `cmake --build build-cdc -j 4`, без DuckDB backend dependencies.
+
+Штатный пакетный `duckdb.cnf` сохраняет `plugin-maturity=gamma` и поимённо загружает движок и SQL-функции, но не CDC. CDC-пакет устанавливает только неактивный `duckdb-cdc.cnf.example`: установка обоих пакетов не включает daemon или runtime. Для загрузки требуется отдельный защищённый operator config ниже.
 
 Для этого CDC не нужны `CHANGE MASTER` и `START SLAVE`. Нельзя одновременно запускать штатный replication applier и CDC на запись в одни и те же целевые таблицы.
 
@@ -93,7 +95,7 @@ Retention binlog должен покрывать время bootstrap и воз�
 ```ini
 [mariadbd]
 plugin-maturity=gamma
-plugin-load-add=DUCKDB_CDC=ha_duckdb.so
+plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
 
 duckdb-dml-in-batch=ON
 duckdb-cdc-enabled=OFF
@@ -281,7 +283,9 @@ SET GLOBAL duckdb_cdc_enabled=ON;
 
 После restart продолжение идёт по durable checkpoint/spool. Не меняйте исходные bootstrap file/position на текущий source head, не удаляйте spool и не очищайте checkpoint. С OFF в конфиге после restart потребуется снова включить CDC; автоматический ON на старте настраивайте только после успешной проверки bootstrap.
 
-Если state ERROR, сначала изучите error и server log. OFF/ON повторяет попытку, но не устраняет потерянный binlog, schema mismatch или неоднозначный DDL intent. Не очищайте journal для обхода ошибки. Перед выгрузкой DuckDB сначала остановите CDC и выгрузите его daemon plugin.
+Если state ERROR, сначала изучите error и server log. OFF/ON повторяет попытку, но не устраняет потерянный binlog, schema mismatch или неоднозначный DDL intent. Не очищайте journal для обхода ошибки.
+
+Замена/удаление модулей поддерживается только через maintenance с restart MariaDB, не горячий UNINSTALL. Для перехода со старого bundled CDC остановите записи source либо зафиксируйте transaction barrier, дождитесь полного drain до него, нулевых buffered/pending и пустого DDL journal. Сохраните config и checkpoint/source coordinates, остановите server, установите согласованную пару и замените старый named load `DUCKDB_CDC=ha_duckdb.so` на `DUCKDB_CDC=duckdb_cdc.so`. Проверьте старые persistent registrations в `mysql.plugin` штатной maintenance-процедурой, без ручного редактирования файлов таблиц. После restart проверьте продолжение без reset spool/checkpoint и без изменения bootstrap file/position. Пакеты не переписывают credentials/config; переход с backlog/journal не входит в эту процедуру.
 
 ## 8. Ограничения MVP
 

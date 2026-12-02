@@ -6,7 +6,7 @@
 #include "sql_plugin.h"
 #include "log.h"
 #undef UNKNOWN
-#include "duckdb_manager.h"
+#include "handler.h"
 #include "plugin.h"
 #include "reader.h"
 #include "spool.h"
@@ -100,6 +100,13 @@ static std::atomic<bool> terminating{false};
 static std::atomic<bool> requested{false};
 static std::atomic<uint64_t> generation{0};
 static plugin_ref engine= nullptr;
+static const duckdb_engine_api_v1 *engine_api= nullptr;
+static std::mutex shutdown_lock;
+
+const duckdb_engine_api_v1 *EngineApi()
+{
+  return engine_api;
+}
 
 static std::string Value(const char *s)
 {
@@ -145,7 +152,12 @@ static bool ServerReady()
   mysql_mutex_lock(&LOCK_server_started);
   bool ready= mysqld_server_started != 0;
   mysql_mutex_unlock(&LOCK_server_started);
-  return ready && DuckdbManager::IsInitialized();
+  if (!ready)
+    return false;
+  mysql_mutex_lock(&LOCK_plugin);
+  ready= engine && plugin_state(engine) == PLUGIN_IS_READY;
+  mysql_mutex_unlock(&LOCK_plugin);
+  return ready && engine_api && engine_api->is_ready();
 }
 
 static void PendingSnapshot(const PendingMetrics &pending)
@@ -650,10 +662,26 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
 
 int Init(void *)
 {
+  std::lock_guard<std::mutex> guard(shutdown_lock);
   LEX_CSTRING name= {"DUCKDB", 6};
   engine= plugin_lock_by_name(nullptr, &name, MYSQL_STORAGE_ENGINE_PLUGIN);
   if (!engine)
+  {
+    sql_print_error("DuckDB CDC: required DUCKDB engine plugin is unavailable");
     return 1;
+  }
+  auto *declaration= plugin_decl(engine);
+  auto *api= duckdb_engine_api_get(declaration->version_info,
+                                  PLUGIN_VERSION DUCKDB_PLUGIN_API_TAG,
+                                  declaration->info, MYSQL_HANDLERTON_INTERFACE_VERSION);
+  if (!api)
+  {
+    sql_print_error("DuckDB CDC: incompatible DUCKDB engine version, API tag or descriptor");
+    plugin_unlock(nullptr, engine);
+    engine= nullptr;
+    return 1;
+  }
+  engine_api= api;
   terminating.store(false);
   requested.store(enabled);
   generation.store(1);
@@ -664,6 +692,8 @@ int Init(void *)
   }
   catch (...)
   {
+    sql_print_error("DuckDB CDC: cannot start worker thread");
+    engine_api= nullptr;
     plugin_unlock(nullptr, engine);
     engine= nullptr;
     return 1;
@@ -672,6 +702,7 @@ int Init(void *)
 
 void Shutdown()
 {
+  std::lock_guard<std::mutex> guard(shutdown_lock);
   terminating.store(true);
   requested.store(false);
   wake.notify_all();
@@ -682,6 +713,7 @@ void Shutdown()
 int Deinit(void *)
 {
   Shutdown();
+  engine_api= nullptr;
   if (engine)
     plugin_unlock(nullptr, engine);
   engine= nullptr;
@@ -827,8 +859,6 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_spool_group_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_spool_group_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::batches>), SHOW_SIMPLE_FUNC},
     {nullptr, nullptr, SHOW_LONG}};
-
-st_mysql_daemon daemon= {MYSQL_DAEMON_INTERFACE_VERSION};
 
 }
 }
