@@ -58,6 +58,10 @@ static ulonglong spool_bytes= 1024ULL * 1024 * 1024;
 static ulonglong spool_group_bytes= 4 * 1024 * 1024;
 static ulonglong spool_group_timeout_ms= 1000;
 static ulonglong checkpoint_wal_bytes= 0;
+static unsigned int vacuum_every= 0;
+static my_bool vacuum_swap= false;
+static unsigned int vacuum_min_dead_percent= 10;
+static ulonglong vacuum_max_table_rows= 20000000;
 static unsigned int inject_workers= 1;
 static my_bool apply_pipeline= false;
 static ulonglong reader_max_tps= 0;
@@ -109,6 +113,10 @@ struct Statistics
   ulonglong flushed_batches= 0;
   ulonglong max_flush_batches= 0;
   ulonglong background_checkpoints= 0;
+  ulonglong vacuum_checkpoints= 0;
+  ulonglong vacuum_checkpoint_failures= 0;
+  ulonglong last_vacuum_checkpoint_us= 0;
+  ulonglong max_vacuum_checkpoint_us= 0;
   ulonglong background_checkpoint_failures= 0;
   ulonglong last_background_checkpoint_us= 0;
   ulonglong max_background_checkpoint_us= 0;
@@ -132,7 +140,8 @@ const duckdb_engine_api_v1 *EngineApi()
 
 static bool EngineComplete(const duckdb_engine_api_v1 *api)
 {
-  return api->checkpointer_start && api->checkpointer_stop && api->stage_set_worker &&
+  return api->checkpointer_start && api->checkpointer_stop && api->checkpointer_vacuum_due &&
+         api->checkpointer_run_vacuum && api->stage_set_worker &&
          api->stage_request_merge && api->stage_take_merge && api->stage_clear &&
          api->stage_clear_all && api->native_create && api->native_destroy && api->native_known &&
          api->native_describe && api->native_forget && api->native_prepare && api->native_inject;
@@ -197,6 +206,21 @@ static void PendingSnapshot(const PendingMetrics &pending)
   statistics.oldest_pending_timestamp= pending.Oldest();
 }
 
+static void ReportVacuum(void *, const duckdb_checkpoint_report *result)
+{
+  std::lock_guard<std::mutex> guard(lock);
+  ++statistics.vacuum_checkpoints;
+  statistics.last_vacuum_checkpoint_us= result->microseconds;
+  if (result->microseconds > statistics.max_vacuum_checkpoint_us)
+    statistics.max_vacuum_checkpoint_us= result->microseconds;
+  if (result->failed)
+  {
+    ++statistics.vacuum_checkpoint_failures;
+    sql_print_warning("DuckDB CDC: vacuum checkpoint failed: %s",
+                      result->error ? result->error : "");
+  }
+}
+
 static void ReportCheckpoint(void *, const duckdb_checkpoint_report *result)
 {
   std::lock_guard<std::mutex> guard(lock);
@@ -215,13 +239,17 @@ static void ReportCheckpoint(void *, const duckdb_checkpoint_report *result)
 class BackgroundCheckpointer
 {
 public:
-  explicit BackgroundCheckpointer(uint64_t wal_bytes)
-      : handle_(engine_api->checkpointer_start(wal_bytes, ReportCheckpoint, nullptr))
+  BackgroundCheckpointer(uint64_t wal_bytes, uint32_t vacuum_every, const std::string &swap_schema)
+      : handle_(engine_api->checkpointer_start(wal_bytes, ReportCheckpoint, vacuum_every, ReportVacuum,
+                                               swap_schema.c_str(), vacuum_min_dead_percent,
+                                               vacuum_max_table_rows, nullptr))
   {
     if (!handle_)
       throw std::runtime_error("CDC: cannot start the background checkpoint");
   }
   ~BackgroundCheckpointer() { engine_api->checkpointer_stop(handle_); }
+  bool VacuumDue() { return engine_api->checkpointer_vacuum_due(handle_) != 0; }
+  void RunVacuum() { engine_api->checkpointer_run_vacuum(handle_); }
   BackgroundCheckpointer(const BackgroundCheckpointer &)= delete;
   BackgroundCheckpointer &operator=(const BackgroundCheckpointer &)= delete;
 
@@ -243,6 +271,8 @@ static void Run()
   const bool filtered= include_tables != nullptr;
   if (filtered == !Value(database).empty())
     throw std::runtime_error("CDC: configure exactly one of database and include_tables");
+  if (filtered && vacuum_swap && vacuum_every && checkpoint_wal_bytes)
+    throw std::runtime_error("CDC: duckdb_cdc_vacuum_swap compacts the tables of duckdb_cdc_database and cannot be used with include_tables");
   if (!server_id)
     throw std::runtime_error("CDC: configure a unique nonzero server_id for this reader");
   std::unique_ptr<TableSelection> selection;
@@ -271,7 +301,8 @@ static void Run()
   }
   std::unique_ptr<BackgroundCheckpointer> background_checkpointer;
   if (checkpoint_wal_bytes)
-    background_checkpointer= std::make_unique<BackgroundCheckpointer>(checkpoint_wal_bytes);
+    background_checkpointer= std::make_unique<BackgroundCheckpointer>(
+        checkpoint_wal_bytes, vacuum_every, vacuum_swap ? Value(database) : std::string());
   PendingMetrics pending_metrics;
   uint64_t recovered_commit= 0;
   for (uint64_t sequence= checkpoint.sequence; sequence < last.sequence;)
@@ -582,6 +613,20 @@ static void Run()
       }
       if (!source_verified.load()) { Pause(20); continue; }
       if (apply_hold && recovery_ready) { Pause(20); continue; }
+      if (recovery_ready && background_checkpointer && background_checkpointer->VacuumDue())
+      {
+        {
+          std::lock_guard<std::mutex> guard(lock);
+          statistics.apply_stage= "VACUUM";
+        }
+        applier.Settle();
+        background_checkpointer->RunVacuum();
+        {
+          std::lock_guard<std::mutex> guard(lock);
+          statistics.apply_stage= "IDLE";
+        }
+        continue;
+      }
       if (!recovery_ready)
       {
         {
@@ -1016,6 +1061,20 @@ static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "DuckDB WAL size at which a background thread checkpoints while CDC runs; 0 leaves checkpoints to DuckDB",
     nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
+static MYSQL_SYSVAR_BOOL(vacuum_swap, vacuum_swap, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
+    "The vacuum step copies one table of the replicated database into a new table and swaps it in one transaction instead of running CHECKPOINT",
+    nullptr, nullptr, false);
+static MYSQL_SYSVAR_UINT(vacuum_every, vacuum_every, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "Every N-th background checkpoint is run by the applier between batches so that DuckDB drops deleted rows (or one table is compacted with duckdb_cdc_vacuum_swap); 0 never, 1 counts as 2 so ordinary checkpoints still run",
+    nullptr, nullptr, 0, 0, UINT_MAX, 0);
+static MYSQL_SYSVAR_UINT(vacuum_min_dead_percent, vacuum_min_dead_percent,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "With duckdb_cdc_vacuum_swap, compact only a table whose deleted rows are at least this percent of its stored rows; the table with the highest share goes first",
+    nullptr, nullptr, 10, 0, 100, 0);
+static MYSQL_SYSVAR_ULONGLONG(vacuum_max_table_rows, vacuum_max_table_rows,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "With duckdb_cdc_vacuum_swap, never compact a table with more stored rows than this (0 means no limit); a table is also skipped while the free disk space is below twice its estimated size",
+    nullptr, nullptr, 20000000, 0, ULONGLONG_MAX, 0);
 
 st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(apply_hold), MYSQL_SYSVAR(native_decode), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
@@ -1025,7 +1084,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_directory), MYSQL_SYSVAR(server_id), MYSQL_SYSVAR(batch_bytes),
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
-    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
+    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), nullptr};
 
 st_mysql_show_var status[]= {
@@ -1079,6 +1138,10 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_background_checkpoint_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoint_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_background_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_background_checkpoint_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_max_background_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::max_background_checkpoint_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_vacuum_checkpoints", reinterpret_cast<char *>(ShowCounter<&Statistics::vacuum_checkpoints>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_vacuum_checkpoint_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::vacuum_checkpoint_failures>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_vacuum_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_vacuum_checkpoint_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_max_vacuum_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::max_vacuum_checkpoint_us>), SHOW_SIMPLE_FUNC},
     {nullptr, nullptr, SHOW_LONG}};
 
 }

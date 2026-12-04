@@ -21,6 +21,7 @@ int main()
   duckdb_cdc_api_v1 cdc{23, DUCKDB_PLUGIN_API_VERSION, sizeof(cdc), Stop};
   int legacy = 17;
   Check(!duckdb_engine_api_get("2.0.1", version, &legacy, 17));
+  Check(!duckdb_engine_api_get("2.0.2;duckdb-api=2", version, &engine, 17));
   Check(!duckdb_engine_api_get(nullptr, version, &legacy, 17));
   Check(!duckdb_engine_api_get(version, nullptr, &engine, 17));
   Check(!duckdb_engine_api_get(version, version, nullptr, 17));
