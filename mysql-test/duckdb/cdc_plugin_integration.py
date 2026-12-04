@@ -16,6 +16,7 @@ PASSWORD = 'cdc_isolated_test_42'
 SERVERS = {}
 COMMANDS = {}
 HANDLES = []
+PORT_BASE = int(os.environ.get('CDC_TEST_PORT_BASE', '24491'))
 SUMMARY = {'artifacts': str(ROOT), 'status': 'running', 'checks': [], 'commands': [], 'states': []}
 
 
@@ -52,10 +53,10 @@ def start(node, extra=None):
                       '--auth-root-authentication-method=normal'])
         (ROOT / (node + '-bootstrap.log')).write_text(result.stdout + result.stderr)
         check(node + ' bootstrap', result.returncode, 0)
-        binary, port = ((os.environ.get('CDC_TEST_SOURCE_BINARY', '/usr/sbin/mariadbd'), 24491)
+        binary, port = ((os.environ.get('CDC_TEST_SOURCE_BINARY', '/usr/sbin/mariadbd'), PORT_BASE)
                         if node == 'source' else
                         (os.environ.get('CDC_TEST_TARGET_BINARY',
-                                        '/git/BuildOf_mdb-w-duckdb/sql/mariadbd'), 24492))
+                                        '/git/BuildOf_mdb-w-duckdb/sql/mariadbd'), PORT_BASE + 1))
         COMMANDS[node] = [binary, '--no-defaults', '--user=root',
                           '--datadir=' + str(ROOT / node),
                           '--socket=' + str(ROOT / (node + '.sock')),
@@ -195,8 +196,8 @@ def setup():
                      '--plugin-load-add=ha_duckdb.so', '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
                      '--duckdb-memory-limit=536870912',
                      '--duckdb-dml-in-batch=ON', '--duckdb-cdc-source-host=localhost',
-                     '--duckdb-cdc-source-port=24491', '--duckdb-cdc-source-user=cdc',
-                     '--duckdb-cdc-server-id=24493',
+                     '--duckdb-cdc-source-port=' + str(PORT_BASE), '--duckdb-cdc-source-user=cdc',
+                     '--duckdb-cdc-server-id=' + str(PORT_BASE + 2),
                      '--duckdb-cdc-source-password=' + PASSWORD,
                      '--duckdb-cdc-source-tls-ca=' + str(TLS / 'cacert.pem'),
                      '--duckdb-cdc-source-file=' + source_file,

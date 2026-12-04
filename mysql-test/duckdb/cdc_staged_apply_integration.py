@@ -50,11 +50,39 @@ EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-bat
          'window': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                     '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1024',
                     '--duckdb-cdc-batch-timeout-ms=1', '--duckdb-allow-run-in-duckdb=ON'],
+         'online': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
+                             '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
+                             '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
+                             '--max-allowed-packet=16777216'],
+         'onlinekill_copy': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
+                             '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
+                             '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
+                             '--max-allowed-packet=16777216'],
+         'onlinekill_catchup': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
+                             '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
+                             '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
+                             '--max-allowed-packet=16777216'],
+         'onlinekill_swap': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
+                             '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
+                             '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
+                             '--max-allowed-packet=16777216'],
          'race': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
          'compactkill': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
          'bound': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                    '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1024',
                    '--duckdb-cdc-batch-timeout-ms=1', '--duckdb-allow-run-in-duckdb=ON']}
+ONLINE_FLAGS = STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
+                         '--duckdb-cdc-vacuum-min-dead-percent=20', '--duckdb-cdc-vacuum-online=ON',
+                         '--duckdb-allow-run-in-duckdb=ON', '--max-allowed-packet=16777216']
+ONLINE_DDL_KINDS = ('truncate', 'deleteall', 'alter', 'recreate')
+ONLINE_DDL_PHASES = ('copy', 'catchup')
+ONLINE_NAMES = (['onlinelate_delete', 'onlinelocal_delete', 'onlinelocal_truncate', 'onlinecapbytes', 'onlineshape_wide',
+                 'onlineshape_textkey', 'onlineshape_empty', 'onlineshape_tiny', 'onlinechunk', 'onlinekill_chunk', 'onlinedata', 'onlinepick_rename', 'onlinepick_default', 'onlinefail_copy', 'onlinefail_swap',
+                 'onlinefail_drop', 'onlineleftover', 'onlinecap', 'onlinefast', 'onlinerace'] +
+                ['onlineddl_' + kind + '_' + phase for kind in ONLINE_DDL_KINDS for phase in ONLINE_DDL_PHASES])
+for online_name in ONLINE_NAMES:
+    EXTRA[online_name] = ONLINE_FLAGS + ['--duckdb-cdc-vacuum-every=' + ('1' if online_name in
+                                                                          ('onlinefast', 'onlinerace') else '2')]
 base_start = c.start
 
 
@@ -492,6 +520,487 @@ def compactkill():
     c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
 
 
+ONLINE_PAUSES = {'copy': 'DUCKDB_CDC_TEST_ONLINE_COPY_PAUSE', 'catchup': 'DUCKDB_CDC_TEST_ONLINE_CATCHUP_PAUSE',
+                 'swap': 'DUCKDB_CDC_TEST_ONLINE_SWAP_PAUSE', 'pick': 'DUCKDB_CDC_TEST_ONLINE_PICK_PAUSE',
+                 'finish': 'DUCKDB_CDC_TEST_ONLINE_FINISH_PAUSE'}
+ONLINE_FAILS = {'copy': 'DUCKDB_CDC_TEST_ONLINE_COPY_FAIL', 'swap': 'DUCKDB_CDC_TEST_ONLINE_SWAP_FAIL',
+                'drop': 'DUCKDB_CDC_TEST_ONLINE_DROP_FAIL'}
+ONLINE_TABLES = ('t', 'u', 'big')
+
+
+def online_setup(rows=70000):
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'CREATE TABLE cdc_test.big(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB')
+    c.sql('source', 'USE cdc_test; INSERT INTO big SELECT seq, seq FROM seq_1_to_' + str(rows))
+    c.drain('big table created', ONLINE_TABLES)
+
+
+def online_churn_until(condition, label, limit=120):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        c.sql('source', 'UPDATE cdc_test.big SET v=v+1 WHERE id<=5000')
+        time.sleep(0.3)
+    raise AssertionError(label + ' not reached: ' + repr(c.status()))
+
+
+def online_marker(path):
+    return Path(str(path) + '.reached')
+
+
+def online_leftover_copies():
+    text = '\n'.join(c.sql('target', "SELECT run_in_duckdb('SELECT ''copies='' || count(*) FROM duckdb_tables() "
+                                     "WHERE table_name LIKE ''%__cdc_compact''')"))
+    return int(re.search(r'copies=(\d+)', text).group(1))
+
+
+def online():
+    online_setup()
+    online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 2, 'two online compactions')
+    c.drain('after online compactions', ONLINE_TABLES)
+    values = c.status()
+    c.check('online compactions ran', int(values['duckdb_cdc_compactions']) >= 2)
+    c.check('no online compaction failed', values['duckdb_cdc_compaction_failures'], '0')
+    c.check('no copy left behind', online_leftover_copies(), 0)
+    c.check('plain CHECKPOINT succeeds', plain_checkpoint())
+
+
+def onlinekill(phase):
+    paths = {}
+    for name in ('copy', 'catchup') if phase == 'catchup' else (phase,):
+        paths[name] = c.ROOT / (name + '.pause')
+        paths[name].write_text('')
+        os.environ[ONLINE_PAUSES[name]] = str(paths[name])
+    online_setup()
+    first = paths['copy'] if phase == 'catchup' else paths[phase]
+    online_churn_until(lambda: online_marker(first).exists(), phase + ' pause')
+    if phase == 'catchup':
+        c.sql('source', 'UPDATE cdc_test.big SET v=v+1')
+        c.drain('all keys changed while the copy is paused', ONLINE_TABLES)
+        paths['copy'].unlink()
+        online_churn_until(lambda: online_marker(paths['catchup']).exists(), 'catch-up round pause')
+        c.check('compaction in the catch-up phase', c.status()['duckdb_cdc_compaction_phase'], '5')
+    process = c.SERVERS.pop('target')
+    process.kill()
+    process.wait(timeout=10)
+    c.check('target killed inside the ' + phase + ' phase', process.returncode, -signal.SIGKILL)
+    for path in paths.values():
+        if path.exists():
+            path.unlink()
+    c.start('target')
+    c.check('big table intact after recovery',
+            c.sql('target', 'SELECT COUNT(*), COUNT(DISTINCT id) FROM cdc_test.big'), ['70000\t70000'])
+    c.enable()
+    c.drain('CDC resumed after the kill', ONLINE_TABLES)
+    online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 1, 'compaction after recovery')
+    c.drain('after the compaction that followed recovery', ONLINE_TABLES)
+    c.check('no copy left behind', online_leftover_copies(), 0)
+    c.check('plain CHECKPOINT succeeds', plain_checkpoint())
+
+
+def online_hooks(pauses=(), fails=()):
+    paths = {}
+    for name in pauses:
+        paths[name] = c.ROOT / (name + '.pause')
+        paths[name].write_text('')
+        os.environ[ONLINE_PAUSES[name]] = str(paths[name])
+    for name in fails:
+        paths['fail_' + name] = c.ROOT / (name + '.fail')
+        paths['fail_' + name].write_text('')
+        os.environ[ONLINE_FAILS[name]] = str(paths['fail_' + name])
+    return paths
+
+
+def online_release(paths, *names):
+    for name in names:
+        if paths[name].exists():
+            paths[name].unlink()
+
+
+def online_wait(condition, label, limit=120):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        values = c.status()
+        if condition(values):
+            return values
+        time.sleep(0.2)
+    raise AssertionError(label + ' not reached: ' + repr(c.status()))
+
+
+def online_idle(values):
+    return values['duckdb_cdc_compaction_phase'] == '0'
+
+
+def duck_rows(query):
+    text = '\n'.join(c.sql('target', "SELECT run_in_duckdb('" + query.replace("'", "''") + "')"))
+    return [row for row in text.replace('\\t', '\t').replace('\\n', '\n').split('\n') if row]
+
+
+def duck_columns(table='big'):
+    return duck_rows("SELECT column_name || '=' || coalesce(column_default, '') FROM duckdb_columns() "
+                     "WHERE schema_name = 'cdc_test' AND table_name = '" + table + "' ORDER BY column_index")
+
+
+def online_copy_tables():
+    return [row for row in duck_rows("SELECT table_name FROM duckdb_tables() WHERE schema_name = 'cdc_test' "
+                                     "AND table_name LIKE '%__cdc_compact' ORDER BY table_name")
+            if row.endswith('__cdc_compact')]
+
+
+def online_step_to_pause(paths, name):
+    online_churn_until(lambda: online_marker(paths[name]).exists(), name + ' pause')
+
+
+def online_data():
+    paths = online_hooks(['copy', 'catchup'])
+    online_setup()
+    online_step_to_pause(paths, 'copy')
+    c.sql('source', 'USE cdc_test; UPDATE big SET id=id+1000000 WHERE id BETWEEN 100 AND 400; '
+          'DELETE FROM big WHERE id BETWEEN 1000 AND 1500; '
+          'INSERT INTO big SELECT seq, seq+7 FROM seq_1000_to_1500; '
+          'DELETE FROM big WHERE id BETWEEN 3000 AND 3100; UPDATE big SET v=v+1')
+    c.drain('key change, delete then reinsert and a full update during the copy', ONLINE_TABLES)
+    online_release(paths, 'copy')
+    online_step_to_pause(paths, 'catchup')
+    c.check('catch-up round pending', c.status()['duckdb_cdc_compaction_phase'], '5')
+    c.sql('source', 'USE cdc_test; UPDATE big SET id=id-1000000 WHERE id BETWEEN 1000100 AND 1000200; '
+          'UPDATE big SET id=id+2000000 WHERE id BETWEEN 1000300 AND 1000400; '
+          'DELETE FROM big WHERE id BETWEEN 2000 AND 2100; '
+          'INSERT INTO big SELECT seq, seq+11 FROM seq_2000_to_2100; '
+          'DELETE FROM big WHERE id BETWEEN 5000 AND 5050')
+    c.drain('keys changed again after the first replay', ONLINE_TABLES)
+    online_release(paths, 'catchup')
+    values = online_wait(lambda v: int(v['duckdb_cdc_compactions']) >= 1 and online_idle(v), 'compaction finished')
+    c.check('no online compaction failed', values['duckdb_cdc_compaction_failures'], '0')
+    c.check('a catch-up round ran', int(values['duckdb_cdc_compaction_rounds']) >= 1)
+    c.drain('after the compaction', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+    c.check('big table distinct keys',
+            c.sql('target', 'SELECT COUNT(*) = COUNT(DISTINCT id) FROM cdc_test.big'), ['1'])
+
+
+def online_chunk():
+    online_setup(400000)
+    c.sql('source', 'DELETE FROM cdc_test.big WHERE id % 4 = 0')
+    c.drain('a quarter of the rows deleted', ONLINE_TABLES)
+    online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 1, 'an online compaction')
+    online_wait(online_idle, 'compaction ended')
+    values = c.status()
+    c.check('no online compaction failed', values['duckdb_cdc_compaction_failures'], '0')
+    c.drain('after the chunked copy', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+    c.check('big table distinct keys',
+            c.sql('target', 'SELECT COUNT(*), COUNT(DISTINCT id) FROM cdc_test.big'), ['300000\t300000'])
+
+
+def online_chunk_kill():
+    paths = online_hooks(['copy'])
+    online_setup(400000)
+    c.sql('source', 'DELETE FROM cdc_test.big WHERE id % 4 = 0')
+    c.drain('a quarter of the rows deleted', ONLINE_TABLES)
+    online_step_to_pause(paths, 'copy')
+    committed = int(re.search(r'\d+', duck_rows('SELECT count(*) FROM cdc_test.big__cdc_compact')[-1]).group(0))
+    c.check('whole row groups of the copy are committed during the copy', committed >= 122880)
+    process = c.SERVERS.pop('target')
+    process.kill()
+    process.wait(timeout=10)
+    online_release(paths, 'copy')
+    c.start('target')
+    c.check('big table intact after recovery',
+            c.sql('target', 'SELECT COUNT(*), COUNT(DISTINCT id) FROM cdc_test.big'), ['300000\t300000'])
+    c.enable()
+    c.drain('CDC resumed after the kill', ONLINE_TABLES)
+    online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 1, 'compaction after recovery')
+    online_wait(online_idle, 'compaction ended')
+    c.drain('after the compaction that followed recovery', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
+DDL_STATEMENTS = {
+    'truncate': 'USE cdc_test; TRUNCATE TABLE big; INSERT INTO big SELECT seq, seq FROM seq_1_to_100',
+    'deleteall': 'USE cdc_test; DELETE FROM big; INSERT INTO big SELECT seq, seq FROM seq_1_to_100',
+    'alter': 'USE cdc_test; ALTER TABLE big ADD COLUMN w INT NULL; INSERT INTO big VALUES(900001, 1, 2)',
+    'recreate': 'USE cdc_test; DROP TABLE big; CREATE TABLE big(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB; '
+                'INSERT INTO big SELECT seq, seq FROM seq_1_to_100'}
+
+
+def online_ddl(kind, phase):
+    paths = online_hooks(['copy', 'catchup'])
+    online_setup()
+    online_step_to_pause(paths, 'copy')
+    if phase == 'catchup':
+        c.sql('source', 'UPDATE cdc_test.big SET v=v+1')
+        c.drain('all keys changed while the copy is paused', ONLINE_TABLES)
+        online_release(paths, 'copy')
+        online_step_to_pause(paths, 'catchup')
+    before = int(c.status()['duckdb_cdc_compaction_failures'])
+    c.sql('source', DDL_STATEMENTS[kind])
+    c.drain(kind + ' during the ' + phase + ' phase', ONLINE_TABLES)
+    online_release(paths, 'copy', 'catchup')
+    values = online_wait(online_idle, 'compaction ended')
+    if kind != 'deleteall':
+        c.check('the compaction was abandoned', int(values['duckdb_cdc_compaction_failures']) > before)
+    c.drain('after the compaction ended', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+    c.check('plain CHECKPOINT succeeds', plain_checkpoint())
+    count = c.sql('source', 'SELECT COUNT(*) FROM cdc_test.big')
+    c.check('row count of big equals the source', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.big'), count)
+
+
+def online_pick(kind):
+    paths = online_hooks(['pick'])
+    online_setup()
+    online_step_to_pause(paths, 'pick')
+    c.drain('settled before the column change', ONLINE_TABLES)
+    statement = {'rename': 'ALTER TABLE cdc_test.big CHANGE v w INT NOT NULL',
+                 'default': 'ALTER TABLE cdc_test.big ALTER v SET DEFAULT 5'}[kind]
+    c.sql('target', statement)
+    expected = duck_columns()
+    online_release(paths, 'pick')
+    online_wait(lambda v: int(v['duckdb_cdc_compaction_failures']) >= 1 and online_idle(v),
+                'compaction refused')
+    c.check('column definition of the live table unchanged', duck_columns(), expected)
+    c.check('row count of big unchanged', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.big'), ['70000'])
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
+def online_fail(what):
+    fails = ['copy', 'drop'] if what == 'drop' else [what]
+    paths = online_hooks(fails=fails)
+    online_setup()
+    needed = 2 if what == 'drop' else 1
+    online_churn_until(lambda: int(c.status()['duckdb_cdc_compaction_failures']) >= needed, 'a failed compaction', 180)
+    if what == 'drop':
+        c.check('the copy stays while it cannot be dropped', len(online_copy_tables()), 1)
+    c.drain('table intact after the failure', ONLINE_TABLES)
+    c.check('plain CHECKPOINT succeeds', plain_checkpoint())
+    for name in fails:
+        paths['fail_' + name].unlink()
+    online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 1, 'compaction after the failure',
+                       240)
+    online_wait(online_idle, 'compaction ended')
+    c.drain('after the compaction that followed the failure', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
+def online_leftover_user_table():
+    paths = online_hooks(['copy'])
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'CREATE TABLE cdc_test.keep__cdc_compact(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB; '
+          'INSERT INTO cdc_test.keep__cdc_compact VALUES(1,1),(2,2),(3,3)')
+    c.sql('source', 'CREATE TABLE cdc_test.big(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB')
+    c.sql('source', 'USE cdc_test; INSERT INTO big SELECT seq, seq FROM seq_1_to_70000')
+    tables = ONLINE_TABLES + ('keep__cdc_compact',)
+    c.drain('tables created', tables)
+    online_step_to_pause(paths, 'copy')
+    c.check('the compaction copy and the user table exist',
+            sorted(online_copy_tables()), ['big__cdc_compact', 'keep__cdc_compact'])
+    process = c.SERVERS.pop('target')
+    process.kill()
+    process.wait(timeout=10)
+    online_release(paths, 'copy')
+    c.start('target')
+    c.check('user table kept after the startup cleanup', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.keep__cdc_compact'),
+            ['3'])
+    c.enable()
+    c.drain('CDC resumed', tables)
+    online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 1, 'compaction after recovery')
+    online_wait(online_idle, 'compaction ended')
+    c.check('only the user table remains', online_copy_tables(), ['keep__cdc_compact'])
+
+
+def online_cap():
+    os.environ['DUCKDB_CDC_TEST_RETAIN_MAX_ROWS'] = '1000'
+    paths = online_hooks(['copy'])
+    online_setup()
+    online_step_to_pause(paths, 'copy')
+    before = int(c.status()['duckdb_cdc_compaction_failures'])
+    c.sql('source', 'UPDATE cdc_test.big SET v=v+1 WHERE id<=5000')
+    c.drain('more changed keys than the cap during the copy', ONLINE_TABLES)
+    online_release(paths, 'copy')
+    values = online_wait(online_idle, 'compaction ended')
+    c.check('the compaction was abandoned', int(values['duckdb_cdc_compaction_failures']) > before)
+    c.check('cap logged', 'more than 1000 changed keys' in (c.ROOT / 'target.err').read_text())
+    c.drain('after the abandoned compaction', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
+def online_fast():
+    online_setup()
+    online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 4, 'four online compactions', 240)
+    online_wait(online_idle, 'compaction ended')
+    values = c.status()
+    c.check('no online compaction failed', values['duckdb_cdc_compaction_failures'], '0')
+    c.drain('after the compactions', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+    c.check('plain CHECKPOINT succeeds', plain_checkpoint())
+
+
+def online_race():
+    paths = online_hooks(['finish'])
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    tables = ONLINE_TABLES + ('big2',)
+    for name in ('big', 'big2'):
+        c.sql('source', 'CREATE TABLE cdc_test.' + name + '(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB')
+        c.sql('source', 'USE cdc_test; INSERT INTO ' + name + ' SELECT seq, seq FROM seq_1_to_70000')
+    c.sql('target', 'CREATE TABLE cdc_test.pad(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=DuckDB')
+    c.drain('both tables created', tables)
+    deadline = time.monotonic() + 120
+    while not online_marker(paths['finish']).exists():
+        if time.monotonic() > deadline:
+            raise AssertionError('swap pause not reached: ' + repr(c.status()))
+        c.sql('source', 'UPDATE cdc_test.big SET v=v+1 WHERE id<=5000; UPDATE cdc_test.big2 SET v=v+1 WHERE id<=5000')
+        time.sleep(0.3)
+    start = int(c.status()['duckdb_cdc_background_checkpoints'])
+    deadline = time.monotonic() + 15
+    base = 0
+    while time.monotonic() < deadline and int(c.status()['duckdb_cdc_background_checkpoints']) < start + 5:
+        c.sql('target', 'USE cdc_test; INSERT INTO pad SELECT seq, seq FROM seq_' + str(base + 1) + '_to_' +
+              str(base + 20000))
+        base += 20000
+        time.sleep(0.3)
+    c.check('checkpoints finished while the swap started',
+            int(c.status()['duckdb_cdc_background_checkpoints']) >= start + 3)
+    online_release(paths, 'finish')
+    online_wait(online_idle, 'compaction ended')
+    values = c.status()
+    c.check('no online compaction failed', values['duckdb_cdc_compaction_failures'], '0')
+    c.drain('after the swap', tables)
+    c.check('no copy left behind', online_copy_tables(), [])
+    c.check('big2 keeps its rows', c.sql('target', 'SELECT COUNT(*), COUNT(DISTINCT id) FROM cdc_test.big2'),
+            ['70000\t70000'])
+    c.check('big keeps its rows', c.sql('target', 'SELECT COUNT(*), COUNT(DISTINCT id) FROM cdc_test.big'),
+            ['70000\t70000'])
+
+
+CHURN_KEY = [100000]
+
+
+def online_u_churn_until(condition, label, limit=240):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        if condition(c.status()):
+            return
+        c.sql('source', 'USE cdc_test; INSERT INTO t SELECT seq + ' + str(CHURN_KEY[0]) + ', 1 FROM seq_1_to_3000')
+        CHURN_KEY[0] += 3000
+        time.sleep(0.3)
+    raise AssertionError(label + ' not reached: ' + repr(c.status()))
+
+
+def online_late_delete():
+    paths = online_hooks(['pick', 'copy'])
+    online_setup()
+    online_step_to_pause(paths, 'pick')
+    c.drain('settled before the manual delete', ONLINE_TABLES)
+    session = Session()
+    try:
+        session.execute('BEGIN; DELETE FROM cdc_test.big')
+        online_release(paths, 'pick')
+        online_step_to_pause(paths, 'copy')
+        before = int(c.status()['duckdb_cdc_compaction_failures'])
+        session.execute('COMMIT')
+    finally:
+        session.close()
+    online_release(paths, 'copy')
+    values = online_u_churn_until(lambda v: online_idle(v) and int(v['duckdb_cdc_compaction_failures']) > before,
+                                  'compaction refused')
+    c.check('the deleted rows stay deleted', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.big'), ['0'])
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
+def online_local(kind):
+    paths = online_hooks(['copy'])
+    online_setup()
+    online_step_to_pause(paths, 'copy')
+    before = int(c.status()['duckdb_cdc_compaction_failures'])
+    c.sql('target', 'DELETE FROM cdc_test.big' if kind == 'delete' else 'TRUNCATE TABLE cdc_test.big')
+    c.check('the engine hook ran', 'DDL hook for cdc_test.big' in (c.ROOT / 'target.err').read_text())
+    online_release(paths, 'copy')
+    online_u_churn_until(lambda v: online_idle(v) and int(v['duckdb_cdc_compaction_failures']) > before,
+                         'compaction refused')
+    c.check('the table stays empty', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.big'), ['0'])
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
+def online_cap_bytes():
+    os.environ['DUCKDB_CDC_TEST_RETAIN_MAX_BYTES'] = '2000'
+    paths = online_hooks(['copy'])
+    online_setup()
+    online_step_to_pause(paths, 'copy')
+    before = int(c.status()['duckdb_cdc_compaction_failures'])
+    c.sql('source', 'UPDATE cdc_test.big SET v=v+1 WHERE id<=5000')
+    c.drain('keys above the byte cap changed during the copy', ONLINE_TABLES)
+    online_release(paths, 'copy')
+    values = online_wait(online_idle, 'compaction ended')
+    c.check('the compaction was abandoned', int(values['duckdb_cdc_compaction_failures']) > before)
+    c.check('byte cap logged', 'bytes of keys were kept' in (c.ROOT / 'target.err').read_text())
+    c.drain('after the abandoned compaction', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
+SHAPES = {
+    'wide': ('CREATE TABLE cdc_test.big(id INT PRIMARY KEY,v INT NOT NULL,w LONGTEXT) ENGINE=InnoDB',
+             ['USE cdc_test; INSERT INTO big SELECT seq, seq, REPEAT(MD5(seq), 2000) FROM seq_' + str(low) +
+              '_to_' + str(low + 19) for low in range(1, 3000, 20)],
+             ['DELETE FROM cdc_test.big WHERE id % 3 = 0 AND id BETWEEN ' + str(low) + ' AND ' + str(low + 59)
+              for low in range(1, 3000, 60)]),
+    'textkey': ('CREATE TABLE cdc_test.big(id VARCHAR(40) PRIMARY KEY,v INT NOT NULL,w VARCHAR(30) NULL,n INT NULL) '
+                'ENGINE=InnoDB',
+                ["USE cdc_test; INSERT INTO big SELECT CONCAT('k', LPAD(seq, 9, '0')), seq, "
+                 "IF(seq % 3 = 0, NULL, CONCAT('w', seq)), IF(seq % 5 = 0, NULL, seq) FROM seq_1_to_300000"],
+                ['DELETE FROM cdc_test.big WHERE v % 4 = 0']),
+    'empty': ('CREATE TABLE cdc_test.big(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB',
+              ['USE cdc_test; INSERT INTO big SELECT seq, seq FROM seq_1_to_1000'],
+              ['DELETE FROM cdc_test.big']),
+    'tiny': ('CREATE TABLE cdc_test.big(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB',
+             ['USE cdc_test; INSERT INTO big SELECT seq, seq FROM seq_1_to_50'],
+             ['DELETE FROM cdc_test.big WHERE id % 5 < 2'])}
+
+
+def online_shape(kind):
+    ddl, inserts, deletes = SHAPES[kind]
+    if kind == 'wide':
+        os.environ['DUCKDB_CDC_TEST_COPY_COMMIT_BYTES'] = '16777216'
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', ddl)
+    for statement in inserts:
+        c.sql('source', statement)
+    tables = ONLINE_TABLES if kind != 'wide' else ('t', 'u')
+    c.drain('shape table filled', tables)
+    start = int(c.status()['duckdb_cdc_background_checkpoints'])
+    online_u_churn_until(lambda v: int(v['duckdb_cdc_background_checkpoints']) >= start + 2, 'checkpoints after the load')
+    for statement in deletes:
+        c.sql('source', statement)
+    if kind == 'wide':
+        c.check('wide rows left', c.sql('source', 'SELECT COUNT(*) FROM cdc_test.big'), ['2000'])
+    c.drain('rows deleted', tables)
+    online_u_churn_until(lambda v: int(v['duckdb_cdc_compactions']) >= 1 or int(v['duckdb_cdc_compaction_failures']) >= 1,
+                         'a compaction attempt')
+    values = online_wait(online_idle, 'compaction ended')
+    c.check('the compaction finished', int(values['duckdb_cdc_compactions']) >= 1)
+    c.check('no online compaction failed', values['duckdb_cdc_compaction_failures'], '0')
+    if kind == 'wide':
+        log = (c.ROOT / 'target.err').read_text()
+        stats = re.findall(r'copy of big commits=(\d+) max_commit_bytes=(\d+)', log)
+        c.check('the copy logged its commits', len(stats) >= 1)
+        c.check('the copy was committed in several steps', int(stats[-1][0]) >= 6)
+        c.check('no commit held more than the byte limit plus one row', int(stats[-1][1]) <= 16777216 + 131072)
+        query = 'SELECT COUNT(*), SUM(LENGTH(w)), COUNT(DISTINCT MD5(w)), MIN(MD5(w)), MAX(MD5(w)) FROM cdc_test.big'
+        c.check('wide table content equals the source', c.sql('target', query), c.sql('source', query))
+    else:
+        c.drain('after the compaction', ONLINE_TABLES)
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
 def checkpoint_flushes(key, count):
     start = int(c.status()['duckdb_cdc_background_checkpoints'])
     deadline = time.monotonic() + 90
@@ -685,7 +1194,21 @@ def run(name):
          'leftover': leftover, 'snapshot': snapshot, 'snapshotdirect': snapshot,
          'bound': bound, 'race': race, 'compactkill': compactkill, 'holder': holder, 'holderreader': holderreader,
          'holderrace': holderrace, 'holderfail': holderfail,
-         'selftest': selftest, 'selftestfail': selftestfail, 'window': window, 'logfail': logfail}[name]()
+         'selftest': selftest, 'selftestfail': selftestfail, 'window': window, 'logfail': logfail,
+         'online': online, 'onlinekill_copy': lambda: onlinekill('copy'),
+         'onlinekill_catchup': lambda: onlinekill('catchup'),
+         'onlinekill_swap': lambda: onlinekill('swap'),
+         'onlinelate_delete': online_late_delete, 'onlinelocal_delete': lambda: online_local('delete'),
+         'onlinelocal_truncate': lambda: online_local('truncate'), 'onlinecapbytes': online_cap_bytes,
+         'onlineshape_wide': lambda: online_shape('wide'), 'onlineshape_textkey': lambda: online_shape('textkey'),
+         'onlineshape_empty': lambda: online_shape('empty'), 'onlineshape_tiny': lambda: online_shape('tiny'),
+         'onlinechunk': online_chunk, 'onlinekill_chunk': online_chunk_kill, 'onlinedata': online_data, 'onlinepick_rename': lambda: online_pick('rename'),
+         'onlinepick_default': lambda: online_pick('default'), 'onlinefail_copy': lambda: online_fail('copy'),
+         'onlinefail_swap': lambda: online_fail('swap'), 'onlinefail_drop': lambda: online_fail('drop'),
+         'onlineleftover': online_leftover_user_table, 'onlinecap': online_cap, 'onlinefast': online_fast,
+         'onlinerace': online_race,
+         **{'onlineddl_' + kind + '_' + phase: (lambda k=kind, p=phase: online_ddl(k, p))
+            for kind in ONLINE_DDL_KINDS for phase in ONLINE_DDL_PHASES}}[name]()
         c.SUMMARY['status'] = 'pass'
     except BaseException as error:
         c.SUMMARY['status'] = 'fail'
@@ -715,5 +1238,6 @@ if __name__ == '__main__':
         sys.exit(0 if run(SCENARIO) else 1)
     results = [subprocess.run([sys.executable, '-B', __file__, name]).returncode
                for name in ('rows', 'ddl', 'bypass', 'compact', 'plans', 'clash', 'backoff', 'filtered',
-                            'minimal', 'phase', 'leftover', 'snapshot', 'snapshotdirect', 'bound', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail')]
+                            'minimal', 'phase', 'leftover', 'snapshot', 'snapshotdirect', 'bound', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail', 'online',
+                            'onlinekill_copy', 'onlinekill_catchup', 'onlinekill_swap') + tuple(ONLINE_NAMES)]
     sys.exit(1 if any(results) else 0)
