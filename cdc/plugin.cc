@@ -79,6 +79,9 @@ struct Statistics
   ulonglong batches= 0;
   ulonglong native_batches= 0;
   ulonglong native_fallbacks= 0;
+  ulonglong position_compactions= 0;
+  ulonglong position_compaction_skips= 0;
+  ulonglong position_compaction_failures= 0;
   std::string received_file;
   std::string applied_file;
   std::string apply_stage= "STOPPED";
@@ -138,13 +141,25 @@ const duckdb_engine_api_v1 *EngineApi()
   return engine_api;
 }
 
+void WarnPositionCompaction(const char *error)
+{
+  static std::atomic<int64_t> last{0};
+  const int64_t now= std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count() + 1;
+  int64_t before= last.load();
+  if (before != 0 && now - before < 60) return;
+  if (!last.compare_exchange_strong(before, now)) return;
+  sql_print_warning("DuckDB CDC: compaction of the CDC position table failed: %s", error);
+}
+
 static bool EngineComplete(const duckdb_engine_api_v1 *api)
 {
   return api->checkpointer_start && api->checkpointer_stop && api->checkpointer_vacuum_due &&
          api->checkpointer_run_vacuum && api->stage_set_worker &&
          api->stage_request_merge && api->stage_take_merge && api->stage_clear &&
          api->stage_clear_all && api->native_create && api->native_destroy && api->native_known &&
-         api->native_describe && api->native_forget && api->native_prepare && api->native_inject;
+         api->native_describe && api->native_forget && api->native_prepare && api->native_inject &&
+         api->compact_alone;
 }
 
 static std::string Value(const char *s)
@@ -720,6 +735,9 @@ static void Run()
         ++statistics.apply_calls;
         statistics.native_batches= Applier::NativeBatches();
         statistics.native_fallbacks= Applier::NativeFallbacks();
+        statistics.position_compactions= Applier::PositionCompactions();
+        statistics.position_compaction_skips= Applier::PositionCompactionSkips();
+        statistics.position_compaction_failures= Applier::PositionCompactionFailures();
         statistics.apply_stage= stage;
       };
       size_t count;
@@ -1134,6 +1152,9 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_max_flush_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::max_flush_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_native_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::native_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_native_fallbacks", reinterpret_cast<char *>(ShowCounter<&Statistics::native_fallbacks>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_position_compactions", reinterpret_cast<char *>(ShowCounter<&Statistics::position_compactions>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_position_compaction_skips", reinterpret_cast<char *>(ShowCounter<&Statistics::position_compaction_skips>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_position_compaction_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::position_compaction_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_background_checkpoints", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoints>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_background_checkpoint_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoint_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_background_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_background_checkpoint_us>), SHOW_SIMPLE_FUNC},

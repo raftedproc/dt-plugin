@@ -59,6 +59,9 @@ public:
   static void SetNativeDecode(bool enabled);
   static uint64_t NativeBatches();
   static uint64_t NativeFallbacks();
+  static uint64_t PositionCompactions();
+  static uint64_t PositionCompactionSkips();
+  static uint64_t PositionCompactionFailures();
   size_t Apply(const std::vector<SpoolRecord> &records);
 
 private:

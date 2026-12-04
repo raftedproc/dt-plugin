@@ -31,7 +31,10 @@ EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-bat
          'minimal': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                      '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-timeout-ms=100'],
          'phase': STAGED,
-         'leftover': STAGED + ['--duckdb-allow-run-in-duckdb=ON']}
+         'leftover': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+         'bound': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                   '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1024',
+                   '--duckdb-cdc-batch-timeout-ms=1', '--duckdb-allow-run-in-duckdb=ON']}
 base_start = c.start
 
 
@@ -310,13 +313,68 @@ def leftover():
     c.check('stage tables dropped after an applier failure', stage_tables(), 0)
 
 
+def position_rows():
+    text = '\n'.join(c.sql('target', "SELECT run_in_duckdb('SELECT ''rows='' || coalesce(sum(\"count\"), 0) "
+                                      "FROM pragma_storage_info(''_duckdb_cdc.checkpoints'') "
+                                      "WHERE column_id = 0 AND segment_type <> ''VALIDITY''')"))
+    return int(re.search(r'rows=(\d+)', text).group(1))
+
+
+def flushes(first, count):
+    c.disable()
+    c.sql('source', '; '.join("INSERT INTO cdc_test.w VALUES(" + str(first + i) + ", REPEAT('x', 1200))"
+                              for i in range(count)))
+    c.enable()
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        values = c.status()
+        if values['duckdb_cdc_received'] == values['duckdb_cdc_applied'] and \
+                values.get('duckdb_cdc_buffered_records', '0') == '0' and int(values['duckdb_cdc_received']) > 0:
+            break
+        time.sleep(0.5)
+    c.drain('one flush per source transaction', ('t', 'u', 'w'))
+
+
+def bound():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'CREATE TABLE cdc_test.w(id INT PRIMARY KEY, pad VARCHAR(1500) NOT NULL) ENGINE=InnoDB')
+    c.drain('table created', ('t', 'u', 'w'))
+    flushes(1, 1300)
+    values = c.status()
+    c.check('one flush per source transaction', int(values['duckdb_cdc_flushes']) >= 1300)
+    c.check('position table compacted at start and after 1024 writes', int(values['duckdb_cdc_position_compactions']) >= 2)
+    c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
+    c.check('position table stays small', position_rows() <= 1100)
+    reader = Session()
+    try:
+        reader.execute('BEGIN; SELECT COUNT(*) FROM cdc_test.t')
+        held = c.status()
+        flushes(10000, 1100)
+        values = c.status()
+        c.check('no compaction while an older snapshot is open',
+                values['duckdb_cdc_position_compactions'], held['duckdb_cdc_position_compactions'])
+        c.check('compaction skipped while an older snapshot is open',
+                int(values['duckdb_cdc_position_compaction_skips']) > int(held['duckdb_cdc_position_compaction_skips']))
+        reader.execute('COMMIT')
+    finally:
+        reader.close()
+    flushes(20000, 20)
+    values = c.status()
+    c.check('compaction resumes once the snapshot is closed',
+            int(values['duckdb_cdc_position_compactions']) > int(held['duckdb_cdc_position_compactions']))
+    c.check('position table small again', position_rows() <= 64)
+    c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
+
+
 def run(name):
     global SCENARIO
     SCENARIO = name
     try:
         {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'compact': compact, 'plans': plans, 'clash': clash,
          'backoff': backoff, 'filtered': filtered, 'minimal': minimal, 'phase': phase,
-         'leftover': leftover}[name]()
+         'leftover': leftover, 'bound': bound}[name]()
         c.SUMMARY['status'] = 'pass'
     except BaseException as error:
         c.SUMMARY['status'] = 'fail'
@@ -346,5 +404,5 @@ if __name__ == '__main__':
         sys.exit(0 if run(SCENARIO) else 1)
     results = [subprocess.run([sys.executable, '-B', __file__, name]).returncode
                for name in ('rows', 'ddl', 'bypass', 'compact', 'plans', 'clash', 'backoff', 'filtered',
-                            'minimal', 'phase', 'leftover')]
+                            'minimal', 'phase', 'leftover', 'bound')]
     sys.exit(1 if any(results) else 0)

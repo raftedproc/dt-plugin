@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -92,6 +93,23 @@ void Cell(std::string &out, const std::string &value)
 
 static std::atomic<bool> native_decode{false};
 static std::atomic<uint64_t> native_batches{0}, native_fallbacks{0};
+static std::atomic<uint64_t> position_compactions{0}, position_compaction_skips{0}, position_compaction_failures{0};
+constexpr uint64_t kPositionCompactWrites = 1024;
+constexpr uint64_t kPositionCompactRetryWrites = 16;
+
+static uint64_t PositionCompactWrites()
+{
+#ifdef DUCKDB_CDC_TEST_HOOKS
+  static const uint64_t configured = [] {
+    const char *value = std::getenv("DUCKDB_CDC_TEST_COMPACT_WRITES");
+    const uint64_t parsed = value ? std::strtoull(value, nullptr, 10) : 0;
+    return parsed > kPositionCompactRetryWrites ? parsed : kPositionCompactWrites;
+  }();
+  return configured;
+#else
+  return kPositionCompactWrites;
+#endif
+}
 
 struct Link
 {
@@ -282,6 +300,7 @@ struct Applier::Impl : Link
   uint64_t generation = 0;
   uint64_t open_first = 0, open_batches = 0, open_bytes = 0;
   Checkpoint staged, pending_checkpoint, open_target;
+  std::atomic<uint64_t> position_writes{PositionCompactWrites() - 1};
   FlushCounters flushes;
   std::unique_ptr<Worker> committer;
   std::vector<std::unique_ptr<Worker>> workers;
@@ -397,6 +416,26 @@ struct Applier::Impl : Link
         Hex(database) + "," + std::to_string(at.sequence) + "," + Hex(at.file) + "," +
         std::to_string(at.position) + ")";
   }
+  static void CompactPosition(std::atomic<uint64_t> &writes)
+  {
+    if (writes.fetch_add(1) + 1 < PositionCompactWrites()) return;
+    char error[512] = {0};
+    const int result = EngineApi()->compact_alone("_duckdb_cdc", "checkpoints", error, sizeof(error));
+    if (result == DUCKDB_API_SKIPPED)
+    {
+      ++position_compaction_skips;
+      writes = PositionCompactWrites() - kPositionCompactRetryWrites;
+      return;
+    }
+    if (result == DUCKDB_API_OK)
+      ++position_compactions;
+    else
+    {
+      ++position_compaction_failures;
+      WarnPositionCompaction(error);
+    }
+    writes = 0;
+  }
   static void WritePosition(Link &link, const std::string &erase, const std::string &row)
   {
     link.Sql(erase);
@@ -488,6 +527,7 @@ struct Applier::Impl : Link
   void FinishDdl(const SpoolRecord &record)
   {
     Sql("BEGIN");
+    ++position_writes;
     Save(record);
     Sql(std::string("DELETE FROM ") + JOURNAL + predicate);
     Commit();
@@ -542,6 +582,7 @@ struct Applier::Impl : Link
     if (!plan.selected)
     {
       Sql("BEGIN");
+      ++position_writes;
       Save(record);
       Commit();
       checkpoint = {record.sequence, record.source_file, record.source_position};
@@ -601,7 +642,8 @@ struct Applier::Impl : Link
     const std::string erase = std::string("DELETE FROM ") + CP + predicate;
     const std::string row = PositionRow(open_target);
     const uint64_t batches = open_batches, target = open_target.sequence;
-    auto finish = [erase, row, first, last, batches, target](Link &link) {
+    auto *writes = &position_writes;
+    auto finish = [erase, row, first, last, batches, target, writes](Link &link) {
       struct PhaseReset
       {
         ~PhaseReset() { committer_phase = "IDLE"; }
@@ -609,6 +651,7 @@ struct Applier::Impl : Link
       committer_batches = batches;
       committer_target = target;
       committer_phase = "FLUSHING";
+      CompactPosition(*writes);
       link.Sql("BEGIN");
       EngineStage::RequestMerge(first, last);
       try
@@ -795,6 +838,7 @@ struct Applier::Impl : Link
       ApplyStaged(records, end, effects);
       return end;
     }
+    CompactPosition(position_writes);
     Binlog(effects.front().format);
     Sql("BEGIN");
     std::string chunk;
@@ -833,6 +877,9 @@ Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
 uint64_t Applier::NativeFallbacks() { return native_fallbacks.load(); }
+uint64_t Applier::PositionCompactions() { return position_compactions.load(); }
+uint64_t Applier::PositionCompactionSkips() { return position_compaction_skips.load(); }
+uint64_t Applier::PositionCompactionFailures() { return position_compaction_failures.load(); }
 Checkpoint Applier::Staged()
 {
   return impl_->inject_count > 1 || impl_->pipeline ? impl_->staged : impl_->checkpoint;
