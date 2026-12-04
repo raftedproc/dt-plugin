@@ -55,6 +55,7 @@ static ulonglong batch_timeout_ms= 100;
 static ulonglong spool_bytes= 1024ULL * 1024 * 1024;
 static ulonglong spool_group_bytes= 4 * 1024 * 1024;
 static ulonglong spool_group_timeout_ms= 1000;
+static ulonglong checkpoint_wal_bytes= 0;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
 struct Statistics
@@ -92,6 +93,10 @@ struct Statistics
   ulonglong last_spool_group_records= 0;
   ulonglong last_spool_group_bytes= 0;
   ulonglong last_spool_group_us= 0;
+  ulonglong background_checkpoints= 0;
+  ulonglong background_checkpoint_failures= 0;
+  ulonglong last_background_checkpoint_us= 0;
+  ulonglong max_background_checkpoint_us= 0;
 };
 
 static Statistics statistics;
@@ -108,6 +113,11 @@ static std::mutex shutdown_lock;
 const duckdb_engine_api_v1 *EngineApi()
 {
   return engine_api;
+}
+
+static bool EngineComplete(const duckdb_engine_api_v1 *api)
+{
+  return api->checkpointer_start && api->checkpointer_stop;
 }
 
 static std::string Value(const char *s)
@@ -169,6 +179,38 @@ static void PendingSnapshot(const PendingMetrics &pending)
   statistics.oldest_pending_timestamp= pending.Oldest();
 }
 
+static void ReportCheckpoint(void *, const duckdb_checkpoint_report *result)
+{
+  std::lock_guard<std::mutex> guard(lock);
+  ++statistics.background_checkpoints;
+  statistics.last_background_checkpoint_us= result->microseconds;
+  if (result->microseconds > statistics.max_background_checkpoint_us)
+    statistics.max_background_checkpoint_us= result->microseconds;
+  if (result->failed)
+  {
+    ++statistics.background_checkpoint_failures;
+    sql_print_warning("DuckDB CDC: background checkpoint failed: %s",
+                      result->error ? result->error : "");
+  }
+}
+
+class BackgroundCheckpointer
+{
+public:
+  explicit BackgroundCheckpointer(uint64_t wal_bytes)
+      : handle_(engine_api->checkpointer_start(wal_bytes, ReportCheckpoint, nullptr))
+  {
+    if (!handle_)
+      throw std::runtime_error("CDC: cannot start the background checkpoint");
+  }
+  ~BackgroundCheckpointer() { engine_api->checkpointer_stop(handle_); }
+  BackgroundCheckpointer(const BackgroundCheckpointer &)= delete;
+  BackgroundCheckpointer &operator=(const BackgroundCheckpointer &)= delete;
+
+private:
+  void *handle_;
+};
+
 static void Run()
 {
   {
@@ -207,6 +249,9 @@ static void Run()
     if (pending.empty() || pending.front().sequence != checkpoint.sequence + 1)
       throw std::runtime_error("CDC: gap between spool and checkpoint");
   }
+  std::unique_ptr<BackgroundCheckpointer> background_checkpointer;
+  if (checkpoint_wal_bytes)
+    background_checkpointer= std::make_unique<BackgroundCheckpointer>(checkpoint_wal_bytes);
   PendingMetrics pending_metrics;
   uint64_t recovered_commit= 0;
   for (uint64_t sequence= checkpoint.sequence; sequence < last.sequence;)
@@ -711,7 +756,7 @@ int Init(void *)
   auto *api= duckdb_engine_api_get(declaration->version_info,
                                   PLUGIN_VERSION DUCKDB_PLUGIN_API_TAG,
                                   declaration->info, MYSQL_HANDLERTON_INTERFACE_VERSION);
-  if (!api)
+  if (!api || !EngineComplete(api))
   {
     sql_print_error("DuckDB CDC: incompatible DUCKDB engine version, API tag or descriptor");
     plugin_unlock(nullptr, engine);
@@ -849,6 +894,10 @@ static MYSQL_SYSVAR_ULONGLONG(spool_group_bytes, spool_group_bytes,
 static MYSQL_SYSVAR_ULONGLONG(spool_group_timeout_ms, spool_group_timeout_ms,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, "CDC spool group accumulation timeout",
     nullptr, nullptr, 1000, 1, 60000, 0);
+static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "DuckDB WAL size at which a background thread checkpoints while CDC runs; 0 leaves checkpoints to DuckDB",
+    nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 
 st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
@@ -857,7 +906,8 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(source_position), MYSQL_SYSVAR(database), MYSQL_SYSVAR(include_tables), MYSQL_SYSVAR(stream),
     MYSQL_SYSVAR(spool_directory), MYSQL_SYSVAR(server_id), MYSQL_SYSVAR(batch_bytes),
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
-    MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms), nullptr};
+    MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
+    MYSQL_SYSVAR(checkpoint_wal_bytes), nullptr};
 
 st_mysql_show_var status[]= {
     {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
@@ -895,6 +945,10 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_spool_group_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::last_spool_group_bytes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_spool_group_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_spool_group_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_background_checkpoints", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoints>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_background_checkpoint_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoint_failures>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_background_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_background_checkpoint_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_max_background_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::max_background_checkpoint_us>), SHOW_SIMPLE_FUNC},
     {nullptr, nullptr, SHOW_LONG}};
 
 }
