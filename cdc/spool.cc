@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
@@ -32,6 +33,11 @@ struct Fd
   ~Fd() { if (value >= 0) close(value); }
   Fd(const Fd &) = delete;
   Fd &operator=(const Fd &) = delete;
+  void reset(int fd)
+  {
+    if (value >= 0) close(value);
+    value = fd;
+  }
 };
 
 void Put(std::string &out, uint64_t value, unsigned bytes = 8)
@@ -125,7 +131,7 @@ struct Spool::Impl
   Fd directory, lock, active;
   mutable std::mutex mutex;
   std::vector<SegmentInfo> segments;
-  std::vector<Entry> entries;
+  std::deque<Entry> entries;
   uint64_t bytes = 0, last = 0, limit = 0;
   bool failed = false;
 
@@ -147,7 +153,12 @@ struct Spool::Impl
   SpoolRecord Load(const Entry &entry)
   {
     Fd fd(openat(directory.value, entry.segment.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    uint64_t available = FileSize(fd.value), size;
+    return Load(entry, fd.value, FileSize(fd.value));
+  }
+  SpoolRecord Load(const Entry &entry, int fd_value, uint64_t available)
+  {
+    struct { int value; } fd{fd_value};
+    uint64_t size;
     Require(available >= entry.offset + entry.size, "record disappeared");
     auto record = Decode(fd.value, entry.offset, available - entry.offset, size);
     Require(size == entry.size && record.sequence == entry.sequence, "record changed");
@@ -258,9 +269,6 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
     bytes += size;
   }
   Require(records.size() <= s.entries.max_size() - s.entries.size(), "too many records");
-  if (s.entries.size() + records.size() > s.entries.capacity())
-    s.entries.reserve(std::max(s.entries.size() + records.size(),
-        s.entries.capacity() + std::min(s.entries.capacity(), s.entries.max_size() - s.entries.capacity())));
   auto segments = s.segments;
   std::vector<Impl::Entry> entries;
   entries.reserve(records.size());
@@ -309,6 +317,9 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
   std::vector<SpoolRecord> result;
   if (full) *full = false;
   uint64_t used = 0;
+  Fd segment;
+  uint64_t segment_size = 0;
+  const std::string *open_name = nullptr;
   for (const auto &entry : s.entries)
   {
     if (entry.sequence <= sequence) continue;
@@ -317,7 +328,13 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
       if (full) *full = !result.empty();
       break;
     }
-    result.push_back(s.Load(entry));
+    if (!open_name || *open_name != entry.segment)
+    {
+      segment.reset(openat(s.directory.value, entry.segment.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+      segment_size = FileSize(segment.value);
+      open_name = &entry.segment;
+    }
+    result.push_back(s.Load(entry, segment.value, segment_size));
     used += entry.size;
   }
   if (full && !result.empty() && used >= max_bytes) *full = true;
