@@ -47,17 +47,25 @@ std::string FormatKey(const std::string &format)
 std::string Base64(const std::string &bytes)
 {
   static const char alphabet[]= "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string result;
-  result.reserve((bytes.size() + 2) / 3 * 4);
-  for (size_t i= 0; i < bytes.size(); i+= 3)
+  const auto *in= reinterpret_cast<const unsigned char *>(bytes.data());
+  const size_t size= bytes.size();
+  std::string result((size + 2) / 3 * 4, '=');
+  char *out= result.data();
+  size_t i= 0;
+  for (; i + 3 <= size; i+= 3, out+= 4)
   {
-    const auto a= static_cast<unsigned char>(bytes[i]);
-    const auto b= i + 1 < bytes.size() ? static_cast<unsigned char>(bytes[i + 1]) : 0;
-    const auto c= i + 2 < bytes.size() ? static_cast<unsigned char>(bytes[i + 2]) : 0;
-    result+= alphabet[a >> 2];
-    result+= alphabet[(a & 3) << 4 | b >> 4];
-    result+= i + 1 < bytes.size() ? alphabet[(b & 15) << 2 | c >> 6] : '=';
-    result+= i + 2 < bytes.size() ? alphabet[c & 63] : '=';
+    const unsigned a= in[i], b= in[i + 1], c= in[i + 2];
+    out[0]= alphabet[a >> 2];
+    out[1]= alphabet[(a & 3) << 4 | b >> 4];
+    out[2]= alphabet[(b & 15) << 2 | c >> 6];
+    out[3]= alphabet[c & 63];
+  }
+  if (i < size)
+  {
+    const unsigned a= in[i], b= i + 1 < size ? in[i + 1] : 0;
+    out[0]= alphabet[a >> 2];
+    out[1]= alphabet[(a & 3) << 4 | b >> 4];
+    if (i + 1 < size) out[2]= alphabet[(b & 15) << 2];
   }
   return result;
 }
@@ -114,9 +122,16 @@ static uint64_t Packed(const std::string &event, size_t &offset, size_t end)
 static void Checksum(const std::string &event, bool format= false)
 {
   Require(event.size() >= 23, "truncated checksum");
-  auto bytes= event.substr(0, event.size() - 4);
-  if (format) bytes[17]&= ~1;
-  Require(Crc32(bytes) == EventLength(event.data() + event.size() - 4), "event checksum mismatch");
+  uint32_t crc;
+  if (format)
+  {
+    auto bytes= event.substr(0, event.size() - 4);
+    bytes[17]&= ~1;
+    crc= Crc32(bytes);
+  }
+  else
+    crc= Crc32(std::string_view(event).substr(0, event.size() - 4));
+  Require(crc == EventLength(event.data() + event.size() - 4), "event checksum mismatch");
 }
 
 static bool SelectedFormat(const std::string &event)
