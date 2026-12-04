@@ -391,15 +391,26 @@ struct Applier::Impl : Link
     CheckBinlog(bytes);
     SendBinlog(bytes);
   }
+  std::string PositionRow(const Checkpoint &at) const
+  {
+    return std::string("INSERT INTO ") + CP + " VALUES (" + Hex(stream) + "," + Hex(identity) + "," +
+        Hex(database) + "," + std::to_string(at.sequence) + "," + Hex(at.file) + "," +
+        std::to_string(at.position) + ")";
+  }
+  static void WritePosition(Link &link, const std::string &erase, const std::string &row)
+  {
+    link.Sql(erase);
+    Require(mysql_affected_rows(link.mysql) == 1, "checkpoint row changed or disappeared");
+    link.Sql(row);
+    Require(mysql_affected_rows(link.mysql) == 1, "checkpoint row not written");
+  }
   void Save(const SpoolRecord &record)
   {
     Duration duration{timings.checkpoint_us};
     Require(record.source_file.size() <= 4096 && record.source_position >= 4,
             "invalid checkpoint coordinates");
-    Sql(std::string("UPDATE ") + CP + " SET `sequence`=" + std::to_string(record.sequence) +
-        ",`file`=" + Hex(record.source_file) + ",`position`=" +
-        std::to_string(record.source_position) + predicate);
-    Require(mysql_affected_rows(mysql) == 1, "checkpoint row changed or disappeared");
+    WritePosition(*this, std::string("DELETE FROM ") + CP + predicate,
+                  PositionRow({record.sequence, record.source_file, record.source_position}));
   }
   std::string Snapshot(const std::string &db, const std::string &table)
   {
@@ -587,11 +598,10 @@ struct Applier::Impl : Link
   void Launch()
   {
     const uint64_t first = open_first, last = generation;
-    const std::string save = std::string("UPDATE ") + CP + " SET `sequence`=" +
-        std::to_string(open_target.sequence) + ",`file`=" + Hex(open_target.file) + ",`position`=" +
-        std::to_string(open_target.position) + predicate;
+    const std::string erase = std::string("DELETE FROM ") + CP + predicate;
+    const std::string row = PositionRow(open_target);
     const uint64_t batches = open_batches, target = open_target.sequence;
-    auto finish = [save, first, last, batches, target](Link &link) {
+    auto finish = [erase, row, first, last, batches, target](Link &link) {
       struct PhaseReset
       {
         ~PhaseReset() { committer_phase = "IDLE"; }
@@ -603,8 +613,7 @@ struct Applier::Impl : Link
       EngineStage::RequestMerge(first, last);
       try
       {
-        link.Sql(save);
-        Require(mysql_affected_rows(link.mysql) == 1, "checkpoint row changed or disappeared");
+        WritePosition(link, erase, row);
       }
       catch (...)
       {
