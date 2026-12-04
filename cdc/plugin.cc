@@ -36,6 +36,7 @@ namespace cdc
 {
 
 static my_bool enabled= false;
+static my_bool apply_hold= false;
 static char *source_host= nullptr;
 static char *source_user= nullptr;
 static char *source_password= nullptr;
@@ -87,6 +88,9 @@ struct Statistics
   ulonglong last_checkpoint_us= 0;
   ulonglong last_commit_us= 0;
   ulonglong last_ddl_us= 0;
+  ulonglong injection_us= 0;
+  ulonglong flush_us= 0;
+  ulonglong commit_us= 0;
   ulonglong buffered_records= 0;
   ulonglong buffered_bytes= 0;
   ulonglong spool_groups= 0;
@@ -529,6 +533,7 @@ static void Run()
           throw std::runtime_error(reader_error);
       }
       if (!source_verified.load()) { Pause(20); continue; }
+      if (apply_hold && recovery_ready) { Pause(20); continue; }
       if (!recovery_ready)
       {
         {
@@ -593,6 +598,9 @@ static void Run()
         statistics.last_checkpoint_us= stages.checkpoint_us;
         statistics.last_commit_us= stages.commit_us;
         statistics.last_ddl_us= stages.ddl_us;
+        statistics.injection_us+= stages.injection_us;
+        statistics.flush_us+= stages.checkpoint_us;
+        statistics.commit_us+= stages.commit_us;
         statistics.last_apply_us= us;
         statistics.apply_us+= us;
         ++statistics.apply_calls;
@@ -861,6 +869,9 @@ static int ShowCounter(MYSQL_THD, st_mysql_show_var *var, void *buf,
 
 static MYSQL_SYSVAR_BOOL(enabled, enabled, PLUGIN_VAR_OPCMDARG,
                          "Enable the DuckDB CDC worker", nullptr, UpdateEnabled, false);
+static MYSQL_SYSVAR_BOOL(apply_hold, apply_hold, PLUGIN_VAR_OPCMDARG,
+                         "Keep receiving into the spool but do not apply (for drain tests)",
+                         nullptr, nullptr, false);
 #define CDC_STRING(name, def) \
   static MYSQL_SYSVAR_STR(name, name, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, \
                           "CDC " #name, nullptr, nullptr, def)
@@ -900,7 +911,7 @@ static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 
 st_mysql_sys_var *variables[]= {
-    MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
+    MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(apply_hold), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
     MYSQL_SYSVAR(source_user), MYSQL_SYSVAR(source_password), MYSQL_SYSVAR(source_tls_ca),
     MYSQL_SYSVAR(source_tls_cert), MYSQL_SYSVAR(source_tls_key), MYSQL_SYSVAR(source_file),
     MYSQL_SYSVAR(source_position), MYSQL_SYSVAR(database), MYSQL_SYSVAR(include_tables), MYSQL_SYSVAR(stream),
@@ -932,6 +943,9 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_commit_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_commit_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_ddl_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_ddl_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_us", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_commit_us", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_calls>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_pending_age_seconds", reinterpret_cast<char *>(ShowAge<false>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lag_seconds", reinterpret_cast<char *>(ShowAge<true>), SHOW_SIMPLE_FUNC},
