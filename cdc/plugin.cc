@@ -59,6 +59,7 @@ static ulonglong spool_group_timeout_ms= 1000;
 static ulonglong checkpoint_wal_bytes= 0;
 static unsigned int inject_workers= 1;
 static my_bool apply_pipeline= false;
+static ulonglong reader_max_tps= 0;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
 struct Statistics
@@ -364,7 +365,39 @@ static void Run()
         static_cast<int64_t>(spool_group_timeout_ms))
       flush_group();
   };
+  auto throttle_start= std::chrono::steady_clock::now();
+  uint64_t throttled= 0;
+  ulonglong throttle_rate= 0;
+  auto throttle= [&] {
+    const ulonglong rate= reader_max_tps;
+    if (!rate)
+    {
+      throttle_rate= 0;
+      return;
+    }
+    auto now= std::chrono::steady_clock::now();
+    if (rate != throttle_rate)
+    {
+      throttle_rate= rate;
+      throttle_start= now;
+      throttled= 0;
+    }
+    ++throttled;
+    auto due= throttle_start + std::chrono::microseconds(throttled * 1000000 / rate);
+    if (now - due > std::chrono::seconds(1))
+    {
+      throttle_start= now;
+      throttled= 0;
+      return;
+    }
+    if (due - now > std::chrono::milliseconds(1))
+    {
+      flush_due();
+      std::this_thread::sleep_until(due);
+    }
+  };
   auto append= [&](const std::string &file, uint64_t position, std::string payload) {
+    throttle();
     uint64_t size= SPOOL_RECORD_HEADER_BYTES + file.size() + payload.size();
     if (!receive_group.empty() && size > spool_group_bytes - receive_group_bytes)
       flush_group();
@@ -925,6 +958,8 @@ static MYSQL_SYSVAR_UINT(inject_workers, inject_workers, PLUGIN_VAR_READONLY | P
     "CDC connections that stage a batch in parallel before one ordered flush (1 disables)", nullptr, nullptr, 1, 1, 64, 0);
 static MYSQL_SYSVAR_BOOL(apply_pipeline, apply_pipeline, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, false);
+static MYSQL_SYSVAR_ULONGLONG(reader_max_tps, reader_max_tps, PLUGIN_VAR_OPCMDARG,
+    "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "DuckDB WAL size at which a background thread checkpoints while CDC runs; 0 leaves checkpoints to DuckDB",
@@ -938,7 +973,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_directory), MYSQL_SYSVAR(server_id), MYSQL_SYSVAR(batch_bytes),
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
-    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), nullptr};
+    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps), nullptr};
 
 st_mysql_show_var status[]= {
     {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
