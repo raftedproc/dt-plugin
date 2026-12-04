@@ -1,4 +1,6 @@
 import json
+import os
+from pathlib import Path
 import re
 import queue
 import signal
@@ -32,6 +34,24 @@ EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-bat
                      '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-timeout-ms=100'],
          'phase': STAGED,
          'leftover': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+         'snapshot': STAGED + ['--binlog-format=MIXED', '--duckdb-cdc-checkpoint-wal-bytes=65536',
+                              '--duckdb-allow-run-in-duckdb=ON'],
+         'snapshotdirect': ['--duckdb-cdc-inject-workers=1', '--duckdb-cdc-apply-pipeline=ON',
+                            '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1048576',
+                            '--duckdb-cdc-batch-timeout-ms=300', '--duckdb-dml-in-batch=OFF',
+                            '--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
+         'holder': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
+         'holderreader': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
+         'holderrace': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
+         'holderfail': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
+         'logfail': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+         'selftest': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+         'selftestfail': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+         'window': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                    '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1024',
+                    '--duckdb-cdc-batch-timeout-ms=1', '--duckdb-allow-run-in-duckdb=ON'],
+         'race': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+         'compactkill': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
          'bound': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                    '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1024',
                    '--duckdb-cdc-batch-timeout-ms=1', '--duckdb-allow-run-in-duckdb=ON']}
@@ -66,12 +86,14 @@ class Session:
         marker = 'staged_lock_' + str(self.count)
         self.proc.stdin.write(sql + "; SELECT '" + marker + "';\n")
         self.proc.stdin.flush()
+        output = []
         while True:
             line = self.lines.get(timeout=15)
             if line is None or line.startswith('ERROR '):
                 raise RuntimeError('lock session failed: ' + repr(line))
             if line == marker:
-                return
+                return output
+            output.append(line)
 
     def close(self):
         if self.proc.poll() is None:
@@ -313,6 +335,47 @@ def leftover():
     c.check('stage tables dropped after an applier failure', stage_tables(), 0)
 
 
+def plain_checkpoint():
+    for _ in range(25):
+        result = c.run(c.client('target') + ['-e', "SELECT run_in_duckdb('CHECKPOINT')"])
+        if result.returncode == 0 and 'Error' not in result.stdout:
+            return True
+        c.SUMMARY['checkpoint_error'] = result.stdout + result.stderr
+        time.sleep(0.2)
+    return False
+
+
+def snapshot():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    reader = Session()
+    try:
+        seen = reader.execute('BEGIN; SELECT SUM(v), COUNT(*) FROM cdc_test.t')
+        before = c.status()
+        deadline = time.monotonic() + 240
+        key = 20000
+        while time.monotonic() < deadline and int(c.status()['duckdb_cdc_background_checkpoints']) < \
+                int(before['duckdb_cdc_background_checkpoints']) + 3:
+            for _ in range(3):
+                values = ','.join('(' + str(key + i) + ',' + str(i) + ')' for i in range(300))
+                c.sql('source', 'INSERT INTO cdc_test.t VALUES' + values)
+                c.sql('source', 'UPDATE cdc_test.t SET v=v+1 WHERE id>=' + str(key))
+                key += 300
+            c.drain('flushes while a snapshot is open')
+        c.check('plain CHECKPOINT succeeds while a snapshot is open', plain_checkpoint())
+        values = c.status()
+        c.check('background checkpoints ran while a snapshot was open',
+                int(values['duckdb_cdc_background_checkpoints']) >= int(before['duckdb_cdc_background_checkpoints']) + 3)
+        c.check('reader still sees its snapshot', reader.execute('SELECT SUM(v), COUNT(*) FROM cdc_test.t'), seen)
+        c.check('snapshot is older than the flushes', c.sql('target', 'SELECT SUM(v), COUNT(*) FROM cdc_test.t') != seen)
+        c.check('no background checkpoint failed while a snapshot was open',
+                values['duckdb_cdc_background_checkpoint_failures'], before['duckdb_cdc_background_checkpoint_failures'])
+        reader.execute('COMMIT')
+    finally:
+        reader.close()
+
+
 def position_rows():
     text = '\n'.join(c.sql('target', "SELECT run_in_duckdb('SELECT ''rows='' || coalesce(sum(\"count\"), 0) "
                                       "FROM pragma_storage_info(''_duckdb_cdc.checkpoints'') "
@@ -368,13 +431,261 @@ def bound():
     c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
 
 
+def pause_compaction():
+    path = c.ROOT / 'compact.pause'
+    path.write_text('')
+    os.environ['DUCKDB_CDC_TEST_COMPACT_PAUSE'] = str(path)
+    c.setup()
+    c.enable()
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(100,1)')
+    reached = Path(str(path) + '.reached')
+    deadline = time.monotonic() + 30
+    while not reached.exists():
+        if time.monotonic() > deadline:
+            raise AssertionError('position compaction did not start')
+        time.sleep(0.05)
+    return path
+
+
+def race():
+    path = pause_compaction()
+    reader = Session()
+    try:
+        reader.execute('BEGIN; SELECT COUNT(*) FROM cdc_test.t')
+        path.unlink()
+        c.drain('flush after the paused compaction')
+        c.sql('source', 'INSERT INTO cdc_test.t VALUES(101,1)')
+        c.drain('second flush publishes the counters')
+        values = c.status()
+        c.check('plain CHECKPOINT succeeds after the skipped compaction', plain_checkpoint())
+        c.check('compaction skipped when a reader started during it',
+                int(values['duckdb_cdc_position_compaction_skips']) >= 1)
+        c.check('compaction not committed', values['duckdb_cdc_position_compactions'], '0')
+        reader.execute('COMMIT')
+    finally:
+        reader.close()
+
+
+def compactkill():
+    path = pause_compaction()
+    query = 'SELECT sequence, file, position FROM _duckdb_cdc.checkpoints'
+    before = c.sql('target', query)
+    c.check('one position row before the kill', len(before), 1)
+    process = c.SERVERS.pop('target')
+    process.kill()
+    process.wait(timeout=10)
+    c.check('target killed inside the position compaction', process.returncode, -signal.SIGKILL)
+    path.unlink()
+    c.start('target')
+    c.check('position row unchanged after recovery', c.sql('target', query), before)
+    c.check('exactly one position row after recovery',
+            c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.checkpoints'), ['1'])
+    leftover = '\n'.join(c.sql('target', "SELECT run_in_duckdb('SELECT ''copies='' || count(*) FROM duckdb_tables() "
+                                         "WHERE table_name = ''checkpoints__cdc_compact''')"))
+    c.check('no compaction copy left behind', 'copies=0' in leftover)
+    c.enable()
+    c.drain('CDC resumed after the kill')
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(101,1)')
+    c.drain('second flush publishes the counters')
+    values = c.status()
+    c.check('position table compacted after recovery', int(values['duckdb_cdc_position_compactions']) >= 1)
+    c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
+
+
+def checkpoint_flushes(key, count):
+    start = int(c.status()['duckdb_cdc_background_checkpoints'])
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline and int(c.status()['duckdb_cdc_background_checkpoints']) < start + count:
+        values = ','.join('(' + str(key + i) + ',' + str(i) + ')' for i in range(300))
+        c.sql('source', 'INSERT INTO cdc_test.t VALUES' + values)
+        key += 300
+        c.drain('flush while the holder table is missing')
+    return key
+
+
+def holder_tables():
+    text = '\n'.join(c.sql('target', "SELECT run_in_duckdb('SELECT ''holders='' || count(*) FROM duckdb_tables() "
+                                      "WHERE table_name = ''cdc_checkpoint_holder''')"))
+    return int(re.search(r'holders=(\d+)', text).group(1))
+
+
+def holder():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('target', "SELECT run_in_duckdb('DROP TABLE main.cdc_checkpoint_holder')")
+    before = c.status()
+    checkpoint_flushes(40000, 2)
+    values = c.status()
+    c.check('background checkpoints ran after the holder table was dropped',
+            int(values['duckdb_cdc_background_checkpoints']) >= int(before['duckdb_cdc_background_checkpoints']) + 2)
+    c.check('no background checkpoint failed', values['duckdb_cdc_background_checkpoint_failures'],
+            before['duckdb_cdc_background_checkpoint_failures'])
+    c.check('holder table created again', holder_tables(), 1)
+
+
+def holderreader():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('target', "SELECT run_in_duckdb('DROP TABLE main.cdc_checkpoint_holder')")
+    reader = Session()
+    try:
+        reader.execute('BEGIN; SELECT COUNT(*) FROM cdc_test.t')
+        before = c.status()
+        key = checkpoint_flushes(40000, 2)
+        values = c.status()
+        c.check('background checkpoints ran with a reader and no holder table',
+                int(values['duckdb_cdc_background_checkpoints']) >= int(before['duckdb_cdc_background_checkpoints']) + 2)
+        c.check('no background checkpoint failed with a reader and no holder table',
+                values['duckdb_cdc_background_checkpoint_failures'], before['duckdb_cdc_background_checkpoint_failures'])
+        c.check('holder table not created while a reader is open', holder_tables(), 0)
+        reader.execute('COMMIT')
+    finally:
+        reader.close()
+    checkpoint_flushes(key, 2)
+    values = c.status()
+    c.check('holder table created once the reader is gone', holder_tables(), 1)
+    c.check('no background checkpoint failed afterwards',
+            values['duckdb_cdc_background_checkpoint_failures'], before['duckdb_cdc_background_checkpoint_failures'])
+
+
+def holderrace():
+    path = c.ROOT / 'holder.pause'
+    os.environ['DUCKDB_CDC_TEST_HOLDER_PAUSE'] = str(path)
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('target', "SELECT run_in_duckdb('DROP TABLE main.cdc_checkpoint_holder')")
+    path.write_text('')
+    reached = Path(str(path) + '.reached')
+    key = 40000
+    deadline = time.monotonic() + 90
+    while not reached.exists():
+        if time.monotonic() > deadline:
+            raise AssertionError('holder creation did not start')
+        values = ','.join('(' + str(key + i) + ',' + str(i) + ')' for i in range(300))
+        c.sql('source', 'INSERT INTO cdc_test.t VALUES' + values)
+        key += 300
+        c.drain('flush while the holder creation is paused')
+    reader = Session()
+    try:
+        reader.execute('BEGIN; SELECT COUNT(*) FROM cdc_test.t')
+        before = c.status()
+        path.unlink()
+        key = checkpoint_flushes(key, 2)
+        values = c.status()
+        c.check('background checkpoints ran after a reader started during the holder creation',
+                int(values['duckdb_cdc_background_checkpoints']) >= int(before['duckdb_cdc_background_checkpoints']) + 2)
+        c.check('no background checkpoint failed after a reader started during the holder creation',
+                values['duckdb_cdc_background_checkpoint_failures'], before['duckdb_cdc_background_checkpoint_failures'])
+        c.check('holder table not committed while the reader is open', holder_tables(), 0)
+        reader.execute('COMMIT')
+    finally:
+        reader.close()
+    checkpoint_flushes(key, 2)
+    values = c.status()
+    c.check('holder table created once the reader is gone', holder_tables(), 1)
+    c.check('no background checkpoint failed afterwards',
+            values['duckdb_cdc_background_checkpoint_failures'], before['duckdb_cdc_background_checkpoint_failures'])
+
+
+def wal_bytes():
+    return max([p.stat().st_size for p in (c.ROOT / 'target').rglob('*.wal')] or [0])
+
+
+def holderfail():
+    os.environ['DUCKDB_CDC_TEST_HOLDER_FAIL'] = '1'
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    before = c.status()
+    checkpoint_flushes(40000, 2)
+    values = c.status()
+    failures = int(values['duckdb_cdc_background_checkpoint_failures']) - int(before['duckdb_cdc_background_checkpoint_failures'])
+    c.check('holder failures counted', failures >= 2)
+    deadline = time.monotonic() + 30
+    while wal_bytes() >= 65536 and time.monotonic() < deadline:
+        time.sleep(0.5)
+    c.SUMMARY['wal_bytes_after'] = wal_bytes()
+    c.check('CHECKPOINT ran without the holder table', wal_bytes() < 65536)
+    log = (c.ROOT / 'target.err').read_text()
+    c.check('holder failure logged', 'injected holder failure' in log)
+
+
+def selftest():
+    c.setup()
+    c.enable()
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(100,1)')
+    c.drain('first flush tries the compaction')
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(101,1)')
+    c.drain('second flush publishes the counters')
+    values = c.status()
+    c.check('compaction ran', int(values['duckdb_cdc_position_compactions']) >= 1)
+    c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
+    c.check('no self-test failure logged', 'does not work' not in (c.ROOT / 'target.err').read_text())
+
+
+def selftestfail():
+    os.environ['DUCKDB_CDC_TEST_SELFTEST_FAIL'] = '1'
+    c.setup()
+    c.enable()
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(100,1)')
+    c.drain('first flush tries the compaction')
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(101,1)')
+    c.drain('second flush publishes the counters')
+    values = c.status()
+    c.check('compaction disabled', values['duckdb_cdc_position_compactions'], '0')
+    c.check('disabled compaction counted as failure', int(values['duckdb_cdc_position_compaction_failures']) >= 1)
+    log = (c.ROOT / 'target.err').read_text()
+    c.check('self-test failure logged', 'the compaction is disabled' in log)
+
+
+def window():
+    os.environ['DUCKDB_CDC_TEST_COMPACT_WRITES'] = '64'
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'CREATE TABLE cdc_test.w(id INT PRIMARY KEY, pad VARCHAR(1500) NOT NULL) ENGINE=InnoDB')
+    c.drain('table created', ('t', 'u', 'w'))
+    flushes(1, 1300)
+    values = c.status()
+    c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
+    log = (c.ROOT / 'target.err').read_text()
+    times = sorted(int(x) for x in re.findall(r'commit window (\d+) us', log))
+    c.SUMMARY['commit_window_us'] = times
+    c.check('compactions committed', len(times) >= 5)
+
+
+def logfail():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('target', "SELECT run_in_duckdb('CREATE TABLE _duckdb_cdc.checkpoints__cdc_compact(i INT)')")
+    for round in range(3):
+        c.disable()
+        c.enable()
+        c.sql('source', 'INSERT INTO cdc_test.t VALUES(' + str(500 + round) + ',1)')
+        c.drain('first flush of a new applier tries the compaction, round ' + str(round))
+        c.sql('source', 'INSERT INTO cdc_test.t VALUES(' + str(600 + round) + ',1)')
+        c.drain('second flush publishes the counters, round ' + str(round))
+    values = c.status()
+    c.check('compaction failures counted', int(values['duckdb_cdc_position_compaction_failures']) >= 3)
+    log = (c.ROOT / 'target.err').read_text()
+    logged = log.count('compaction of the CDC position table failed')
+    c.check('failure logged, at most once per round', 1 <= logged <= 3)
+
+
 def run(name):
     global SCENARIO
     SCENARIO = name
     try:
         {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'compact': compact, 'plans': plans, 'clash': clash,
          'backoff': backoff, 'filtered': filtered, 'minimal': minimal, 'phase': phase,
-         'leftover': leftover, 'bound': bound}[name]()
+         'leftover': leftover, 'snapshot': snapshot, 'snapshotdirect': snapshot,
+         'bound': bound, 'race': race, 'compactkill': compactkill, 'holder': holder, 'holderreader': holderreader,
+         'holderrace': holderrace, 'holderfail': holderfail,
+         'selftest': selftest, 'selftestfail': selftestfail, 'window': window, 'logfail': logfail}[name]()
         c.SUMMARY['status'] = 'pass'
     except BaseException as error:
         c.SUMMARY['status'] = 'fail'
@@ -404,5 +715,5 @@ if __name__ == '__main__':
         sys.exit(0 if run(SCENARIO) else 1)
     results = [subprocess.run([sys.executable, '-B', __file__, name]).returncode
                for name in ('rows', 'ddl', 'bypass', 'compact', 'plans', 'clash', 'backoff', 'filtered',
-                            'minimal', 'phase', 'leftover', 'bound')]
+                            'minimal', 'phase', 'leftover', 'snapshot', 'snapshotdirect', 'bound', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail')]
     sys.exit(1 if any(results) else 0)
