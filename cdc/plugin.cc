@@ -37,6 +37,7 @@ namespace cdc
 
 static my_bool enabled= false;
 static my_bool apply_hold= false;
+static my_bool native_decode= false;
 static char *source_host= nullptr;
 static char *source_user= nullptr;
 static char *source_password= nullptr;
@@ -72,6 +73,8 @@ struct Statistics
   ulonglong applied= 0;
   ulonglong retained= 0;
   ulonglong batches= 0;
+  ulonglong native_batches= 0;
+  ulonglong native_fallbacks= 0;
   std::string received_file;
   std::string applied_file;
   std::string apply_stage= "STOPPED";
@@ -131,7 +134,8 @@ static bool EngineComplete(const duckdb_engine_api_v1 *api)
 {
   return api->checkpointer_start && api->checkpointer_stop && api->stage_set_worker &&
          api->stage_request_merge && api->stage_take_merge && api->stage_clear &&
-         api->stage_clear_all;
+         api->stage_clear_all && api->native_create && api->native_destroy && api->native_known &&
+         api->native_describe && api->native_forget && api->native_prepare && api->native_inject;
 }
 
 static std::string Value(const char *s)
@@ -669,11 +673,14 @@ static void Run()
         statistics.last_apply_us= us;
         statistics.apply_us+= us;
         ++statistics.apply_calls;
+        statistics.native_batches= Applier::NativeBatches();
+        statistics.native_fallbacks= Applier::NativeFallbacks();
         statistics.apply_stage= stage;
       };
       size_t count;
       try
       {
+        Applier::SetNativeDecode(native_decode);
         count= applier.Apply(records);
       }
       catch (...)
@@ -955,6 +962,9 @@ static int ShowCounter(MYSQL_THD, st_mysql_show_var *var, void *buf,
 
 static MYSQL_SYSVAR_BOOL(enabled, enabled, PLUGIN_VAR_OPCMDARG,
                          "Enable the DuckDB CDC worker", nullptr, UpdateEnabled, false);
+static MYSQL_SYSVAR_BOOL(native_decode, native_decode, PLUGIN_VAR_OPCMDARG,
+                         "Decode row events in the plugin into the stage tables when every column type of the batch is supported (staged modes only)",
+                         nullptr, nullptr, false);
 static MYSQL_SYSVAR_BOOL(apply_hold, apply_hold, PLUGIN_VAR_OPCMDARG,
                          "Keep receiving into the spool but do not apply (for drain tests)",
                          nullptr, nullptr, false);
@@ -1008,7 +1018,7 @@ static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 
 st_mysql_sys_var *variables[]= {
-    MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(apply_hold), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
+    MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(apply_hold), MYSQL_SYSVAR(native_decode), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
     MYSQL_SYSVAR(source_user), MYSQL_SYSVAR(source_password), MYSQL_SYSVAR(source_tls_ca),
     MYSQL_SYSVAR(source_tls_cert), MYSQL_SYSVAR(source_tls_key), MYSQL_SYSVAR(source_file),
     MYSQL_SYSVAR(source_position), MYSQL_SYSVAR(database), MYSQL_SYSVAR(include_tables), MYSQL_SYSVAR(stream),
@@ -1063,6 +1073,8 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_flushes", reinterpret_cast<char *>(ShowCounter<&Statistics::flushes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_flushed_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::flushed_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_max_flush_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::max_flush_batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_native_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::native_batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_native_fallbacks", reinterpret_cast<char *>(ShowCounter<&Statistics::native_fallbacks>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_background_checkpoints", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoints>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_background_checkpoint_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoint_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_background_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_background_checkpoint_us>), SHOW_SIMPLE_FUNC},

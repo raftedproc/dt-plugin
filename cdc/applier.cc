@@ -6,6 +6,7 @@
 #include "plugin.h"
 #include "thd_memory.h"
 #include "engine_stage.h"
+#include "native_stage.h"
 
 #include <mysql/service_sql.h>
 
@@ -88,6 +89,9 @@ void Cell(std::string &out, const std::string &value)
   out += std::to_string(value.size()) + ":" + value;
 }
 }
+
+static std::atomic<bool> native_decode{false};
+static std::atomic<uint64_t> native_batches{0}, native_fallbacks{0};
 
 struct Link
 {
@@ -266,6 +270,7 @@ struct Applier::Impl : Link
   Checkpoint checkpoint;
   ApplyTimings timings;
   std::set<std::pair<std::string, std::string>> validated;
+  NativeBatch native;
   std::unique_ptr<TableSelection> selection;
   bool recovered = false;
   bool failed = false;
@@ -478,6 +483,7 @@ struct Applier::Impl : Link
     checkpoint = {record.sequence, record.source_file, record.source_position};
     staged = checkpoint;
     validated.clear();
+    native.Forget();
   }
   void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
@@ -541,6 +547,28 @@ struct Applier::Impl : Link
         std::to_string(record.source_position) + "," + Hex(plan.sql) + "," + Hex(before) +
         "," + Hex(before_new) + ",X'',X'',0)");
     ExecuteDdl(plan, record);
+  }
+  void DescribeNative(const std::string &db, const std::string &table)
+  {
+    NativeTableMeta meta;
+    meta.database = db;
+    meta.table = table;
+    auto filter = TableFilter(db, table);
+    auto keys = Sql("SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE " + filter +
+                    " AND INDEX_NAME='PRIMARY'", 1);
+    auto columns = Sql("SELECT COLUMN_NAME, COALESCE(CHARACTER_SET_NAME,''), COLUMN_TYPE "
+                       "FROM information_schema.COLUMNS WHERE " + filter + " ORDER BY ORDINAL_POSITION", 3);
+    for (const auto &row : columns)
+    {
+      NativeColumn column;
+      column.name = row[0];
+      column.charset = row[1];
+      column.is_unsigned = row[2].find("unsigned") != std::string::npos;
+      for (const auto &key : keys)
+        if (key[0] == column.name) column.primary = true;
+      meta.columns.push_back(std::move(column));
+    }
+    native.Describe(std::move(meta));
   }
   void ClearStage()
   {
@@ -639,10 +667,23 @@ struct Applier::Impl : Link
       }
     }
     if (first < effects.size()) slices.emplace_back(first, effects.size());
+    bool decode = false;
+    if (native_decode.load(std::memory_order_relaxed))
+    {
+      std::string reason;
+      decode = native.Prepare(effects, static_cast<unsigned char>(format[format.size() - 5]) == 1, reason);
+      ++(decode ? native_batches : native_fallbacks);
+    }
     {
       Duration duration{timings.injection_us};
       for (size_t w = 0; w < slices.size(); ++w)
-        workers[w]->Submit([&effects, &format, &slices, budget, batch, w](Link &link) {
+        workers[w]->Submit([this, decode, &effects, &format, &slices, budget, batch, w](Link &link) {
+          if (decode)
+          {
+            native.Inject(effects, slices[w].first, slices[w].second, static_cast<unsigned>(w),
+                          (uint64_t(w) + 1) << 40, batch);
+            return;
+          }
           struct StageScope
           {
             ~StageScope() { EngineStage::SetWorker(false, 0, 0, 0); }
@@ -734,6 +775,8 @@ struct Applier::Impl : Link
       {
         auto key = std::make_pair(table.database, table.table);
         if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
+        if (native_decode.load(std::memory_order_relaxed) && !native.Known(table.database, table.table))
+          DescribeNative(table.database, table.table);
       }
       effects.push_back(std::move(effect));
       next = record.sequence;
@@ -778,6 +821,9 @@ Applier::Applier(const std::string &database, const std::string &stream,
 }
 Applier::~Applier() = default;
 Checkpoint Applier::Current() { return impl_->checkpoint; }
+void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
+uint64_t Applier::NativeBatches() { return native_batches.load(); }
+uint64_t Applier::NativeFallbacks() { return native_fallbacks.load(); }
 Checkpoint Applier::Staged()
 {
   return impl_->inject_count > 1 || impl_->pipeline ? impl_->staged : impl_->checkpoint;

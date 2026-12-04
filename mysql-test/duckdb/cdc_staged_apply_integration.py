@@ -16,6 +16,10 @@ STAGED = ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
           '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1048576',
           '--duckdb-cdc-batch-timeout-ms=300']
 EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-batch=OFF'],
+         'plans': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                   '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-timeout-ms=100'],
+         'minimal': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                     '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-timeout-ms=100'],
          'phase': STAGED,
          'leftover': STAGED + ['--duckdb-allow-run-in-duckdb=ON']}
 base_start = c.start
@@ -126,6 +130,33 @@ def bypass():
         c.drain('staged apply with duckdb_dml_in_batch=OFF, round ' + str(round))
 
 
+def plans():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    for i in range(300):
+        c.sql('source', 'INSERT INTO cdc_test.t VALUES(' + str(5000 + i) + ',' + str(i) + '); FLUSH NO_WRITE_TO_BINLOG TABLES')
+    c.drain('native decode across 300 table ids')
+    values = c.status()
+    c.check('native decode used', int(values['duckdb_cdc_native_batches']) > 0)
+
+
+def minimal():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    before = c.status()
+    c.sql('source', 'SET SESSION binlog_row_image=MINIMAL; DELETE FROM cdc_test.t WHERE id=2; '
+          'DELETE FROM cdc_test.u WHERE id=3')
+    c.drain('minimal row image deletes')
+    values = c.status()
+    c.check('partial row image sent to the server path',
+            int(values['duckdb_cdc_native_fallbacks']) > int(before['duckdb_cdc_native_fallbacks']))
+    c.sql('source', 'SET SESSION binlog_row_image=MINIMAL; UPDATE cdc_test.t SET v=v+1 WHERE id=1')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('partial after-image of an UPDATE is rejected on the server path', values['duckdb_cdc_state'], 'ERROR')
+
+
 def phase():
     c.setup()
     c.enable()
@@ -161,7 +192,8 @@ def run(name):
     global SCENARIO
     SCENARIO = name
     try:
-        {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'phase': phase, 'leftover': leftover}[name]()
+        {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'plans': plans, 'minimal': minimal, 'phase': phase,
+         'leftover': leftover}[name]()
         c.SUMMARY['status'] = 'pass'
     except BaseException as error:
         c.SUMMARY['status'] = 'fail'
@@ -190,5 +222,5 @@ if __name__ == '__main__':
     if SCENARIO:
         sys.exit(0 if run(SCENARIO) else 1)
     results = [subprocess.run([sys.executable, '-B', __file__, name]).returncode
-               for name in ('rows', 'ddl', 'bypass', 'phase', 'leftover')]
+               for name in ('rows', 'ddl', 'bypass', 'plans', 'minimal', 'phase', 'leftover')]
     sys.exit(1 if any(results) else 0)

@@ -56,6 +56,9 @@ public:
   FlushCounters Flushes() const;
   ApplyTimings Timings() const;
   void Recover();
+  static void SetNativeDecode(bool enabled);
+  static uint64_t NativeBatches();
+  static uint64_t NativeFallbacks();
   size_t Apply(const std::vector<SpoolRecord> &records);
 
 private:
