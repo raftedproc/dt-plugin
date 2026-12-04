@@ -4,6 +4,7 @@
 #include "events.h"
 #include "table_filter.h"
 #include "plugin.h"
+#include "thd_memory.h"
 
 #include <mysql/service_sql.h>
 
@@ -100,8 +101,14 @@ struct Applier::Impl
       mysql_close(mysql);
     }
   }
+  struct StatementMemory
+  {
+    MYSQL *mysql;
+    ~StatementMemory() { ReleaseStatementMemory(mysql->thd); }
+  };
   Rows Sql(const std::string &sql, unsigned fields = 0)
   {
+    StatementMemory release{mysql};
     Require(sql.size() < packet && sql.size() <= std::numeric_limits<unsigned long>::max(),
             "statement exceeds target max_allowed_packet");
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))

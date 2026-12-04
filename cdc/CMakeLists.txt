@@ -19,7 +19,7 @@ IF(INSTALL_LAYOUT STREQUAL "STANDALONE" AND NOT DEFINED INSTALL_SYSCONF2DIR)
 ENDIF()
 SET(INSTALL_MYSQLTESTDIR "")
 
-MARIADB_ADD_PLUGIN(duckdb_cdc plugin.cc descriptor.cc applier.cc events.cc spool.cc ddl.cc table_filter.cc
+MARIADB_ADD_PLUGIN(duckdb_cdc plugin.cc descriptor.cc applier.cc thd_memory.cc server_build.cc events.cc spool.cc ddl.cc table_filter.cc
   MODULE_ONLY RECOMPILE_FOR_EMBEDDED
   COMPONENT duckdb-cdc
   AUTHOR "drrtuy,lfedorov"

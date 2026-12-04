@@ -14,8 +14,10 @@
 #include "applier.h"
 #include "metrics.h"
 #include "table_filter.h"
+#include "server_build.h"
 
 #include <openssl/sha.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -660,9 +662,44 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
   wake.notify_all();
 }
 
+static void *ServerSymbol(const char *name)
+{
+  return dlsym(RTLD_DEFAULT, name);
+}
+
+static const myduck::cdc::BuildFlavour plugin_build{
+#ifdef DBUG_OFF
+  false,
+#else
+  true,
+#endif
+#ifdef SAFE_MUTEX
+  true,
+#else
+  false,
+#endif
+#ifdef __SANITIZE_ADDRESS__
+  true,
+#else
+  false,
+#endif
+#if defined(HAVE_valgrind) && !__has_feature(memory_sanitizer)
+  true,
+#else
+  false,
+#endif
+};
+
 int Init(void *)
 {
   std::lock_guard<std::mutex> guard(shutdown_lock);
+  if (const char *mismatch= myduck::cdc::BuildMismatch(server_version, MYSQL_SERVER_VERSION, plugin_build,
+                                                      ServerSymbol))
+  {
+    sql_print_error("DuckDB CDC: built for MariaDB %s, refusing to run in %s (%s build differs)",
+                    MYSQL_SERVER_VERSION, server_version, mismatch);
+    return 1;
+  }
   LEX_CSTRING name= {"DUCKDB", 6};
   engine= plugin_lock_by_name(nullptr, &name, MYSQL_STORAGE_ENGINE_PLUGIN);
   if (!engine)
