@@ -901,6 +901,23 @@ static int ShowString(MYSQL_THD, st_mysql_show_var *var, void *buf,
   return ShowText(var, buf, value);
 }
 
+static int ShowCommitterPhase(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                              system_status_var *, enum_var_type)
+{
+  return ShowText(var, buf, CommitterNow().phase);
+}
+
+template <uint64_t CommitterState::*member>
+static int ShowCommitter(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                         system_status_var *, enum_var_type)
+{
+  ulonglong value= CommitterNow().*member;
+  std::memcpy(buf, &value, sizeof(value));
+  var->type= SHOW_LONGLONG;
+  var->value= static_cast<char *>(buf);
+  return 0;
+}
+
 template <bool lag>
 static int ShowAge(MYSQL_THD, st_mysql_show_var *var, void *buf,
                    system_status_var *, enum_var_type)
@@ -1040,6 +1057,9 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_spool_group_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::last_spool_group_bytes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_spool_group_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_spool_group_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_committer_phase", reinterpret_cast<char *>(ShowCommitterPhase), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_committer_batches", reinterpret_cast<char *>(ShowCommitter<&CommitterState::batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_committer_target", reinterpret_cast<char *>(ShowCommitter<&CommitterState::target>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_flushes", reinterpret_cast<char *>(ShowCounter<&Statistics::flushes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_flushed_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::flushed_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_max_flush_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::max_flush_batches>), SHOW_SIMPLE_FUNC},

@@ -32,6 +32,14 @@ struct FlushCounters
   uint64_t max_batches = 0;
 };
 
+struct CommitterState
+{
+  const char *phase = "IDLE";
+  uint64_t batches = 0;
+  uint64_t target = 0;
+};
+CommitterState CommitterNow();
+
 class Applier
 {
 public:

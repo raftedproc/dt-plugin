@@ -16,6 +16,7 @@ STAGED = ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
           '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1048576',
           '--duckdb-cdc-batch-timeout-ms=300']
 EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-batch=OFF'],
+         'phase': STAGED,
          'leftover': STAGED + ['--duckdb-allow-run-in-duckdb=ON']}
 base_start = c.start
 
@@ -125,6 +126,18 @@ def bypass():
         c.drain('staged apply with duckdb_dml_in_batch=OFF, round ' + str(round))
 
 
+def phase():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=ON')
+    c.sql('target', 'DELETE FROM _duckdb_cdc.checkpoints')
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(900,9)')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=OFF')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('committer phase is reset after a failed flush', values['duckdb_cdc_committer_phase'], 'IDLE')
+
+
 def stage_tables():
     text = '\n'.join(c.sql('target', "SELECT run_in_duckdb('SELECT ''stage='' || count(*) FROM duckdb_tables() "
                                       "WHERE database_name = ''cdc_stage''')"))
@@ -148,7 +161,7 @@ def run(name):
     global SCENARIO
     SCENARIO = name
     try:
-        {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'leftover': leftover}[name]()
+        {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'phase': phase, 'leftover': leftover}[name]()
         c.SUMMARY['status'] = 'pass'
     except BaseException as error:
         c.SUMMARY['status'] = 'fail'
@@ -177,5 +190,5 @@ if __name__ == '__main__':
     if SCENARIO:
         sys.exit(0 if run(SCENARIO) else 1)
     results = [subprocess.run([sys.executable, '-B', __file__, name]).returncode
-               for name in ('rows', 'ddl', 'bypass', 'leftover')]
+               for name in ('rows', 'ddl', 'bypass', 'phase', 'leftover')]
     sys.exit(1 if any(results) else 0)

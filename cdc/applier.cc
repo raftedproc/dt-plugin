@@ -10,6 +10,7 @@
 #include <mysql/service_sql.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -254,6 +255,10 @@ private:
   std::string error_;
   bool pending_ = false, stopping_ = false, idle_ = true;
 };
+
+std::atomic<const char *> committer_phase{"IDLE"};
+std::atomic<uint64_t> committer_batches{0};
+std::atomic<uint64_t> committer_target{0};
 
 struct Applier::Impl : Link
 {
@@ -557,7 +562,15 @@ struct Applier::Impl : Link
     const std::string save = std::string("UPDATE ") + CP + " SET `sequence`=" +
         std::to_string(open_target.sequence) + ",`file`=" + Hex(open_target.file) + ",`position`=" +
         std::to_string(open_target.position) + predicate;
-    auto finish = [save, first, last](Link &link) {
+    const uint64_t batches = open_batches, target = open_target.sequence;
+    auto finish = [save, first, last, batches, target](Link &link) {
+      struct PhaseReset
+      {
+        ~PhaseReset() { committer_phase = "IDLE"; }
+      } phase_reset;
+      committer_batches = batches;
+      committer_target = target;
+      committer_phase = "FLUSHING";
       link.Sql("BEGIN");
       EngineStage::RequestMerge(first, last);
       try
@@ -571,9 +584,12 @@ struct Applier::Impl : Link
         EngineStage::TakeMerge(ignored_first, ignored_last);
         throw;
       }
+      committer_phase = "COMMITTING";
       link.Sql("COMMIT");
+      committer_phase = "CLEARING";
       std::string error;
-      if (EngineStage::Clear(first, last, error))
+      bool failed = EngineStage::Clear(first, last, error);
+      if (failed)
         throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
     };
     ++flushes.flushes;
@@ -790,6 +806,10 @@ void Applier::Accumulate(bool enabled, uint64_t bytes)
   impl_->accumulate_bytes = bytes;
 }
 FlushCounters Applier::Flushes() const { return impl_->flushes; }
+CommitterState CommitterNow()
+{
+  return {committer_phase.load(), committer_batches.load(), committer_target.load()};
+}
 ApplyTimings Applier::Timings() const { return impl_->timings; }
 void Applier::Recover()
 {
