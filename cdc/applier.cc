@@ -197,6 +197,11 @@ public:
     finished_.wait(guard, [this] { return idle_; });
     return error_;
   }
+  bool Busy()
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return !idle_;
+  }
 
 private:
   void Main()
@@ -262,8 +267,12 @@ struct Applier::Impl : Link
   unsigned inject_count = 1;
   bool pipeline = false;
   bool commit_pending = false;
+  bool accumulate = false;
+  uint64_t accumulate_bytes = 0;
   uint64_t generation = 0;
-  Checkpoint staged, pending_checkpoint;
+  uint64_t open_first = 0, open_batches = 0, open_bytes = 0;
+  Checkpoint staged, pending_checkpoint, open_target;
+  FlushCounters flushes;
   std::unique_ptr<Worker> committer;
   std::vector<std::unique_ptr<Worker>> workers;
 
@@ -534,13 +543,60 @@ struct Applier::Impl : Link
     if (EngineStage::ClearAll(error))
       throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
   }
-  void Settle()
+  void Collect()
   {
     if (!commit_pending) return;
     auto failure = committer->Wait();
     commit_pending = false;
     if (!failure.empty()) throw std::runtime_error(failure);
     checkpoint = pending_checkpoint;
+  }
+  void Launch()
+  {
+    const uint64_t first = open_first, last = generation;
+    const std::string save = std::string("UPDATE ") + CP + " SET `sequence`=" +
+        std::to_string(open_target.sequence) + ",`file`=" + Hex(open_target.file) + ",`position`=" +
+        std::to_string(open_target.position) + predicate;
+    auto finish = [save, first, last](Link &link) {
+      link.Sql("BEGIN");
+      EngineStage::RequestMerge(first, last);
+      try
+      {
+        link.Sql(save);
+        Require(mysql_affected_rows(link.mysql) == 1, "checkpoint row changed or disappeared");
+      }
+      catch (...)
+      {
+        uint64_t ignored_first, ignored_last;
+        EngineStage::TakeMerge(ignored_first, ignored_last);
+        throw;
+      }
+      link.Sql("COMMIT");
+      std::string error;
+      if (EngineStage::Clear(first, last, error))
+        throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+    };
+    ++flushes.flushes;
+    flushes.batches += open_batches;
+    flushes.max_batches = std::max(flushes.max_batches, open_batches);
+    pending_checkpoint = open_target;
+    open_batches = 0;
+    open_bytes = 0;
+    commit_pending = true;
+    committer->Submit(finish);
+  }
+  void Poll()
+  {
+    if (!open_batches || (commit_pending && committer->Busy())) return;
+    Collect();
+    Launch();
+  }
+  void Settle()
+  {
+    Collect();
+    if (!open_batches) return;
+    Launch();
+    Collect();
   }
   void ApplyStaged(const std::vector<SpoolRecord> &records, size_t end,
                    const std::vector<Effects> &effects)
@@ -603,36 +659,19 @@ struct Applier::Impl : Link
     const SpoolRecord &last = records[end - 1];
     Require(last.source_file.size() <= 4096 && last.source_position >= 4,
             "invalid checkpoint coordinates");
-    const std::string save = std::string("UPDATE ") + CP + " SET `sequence`=" +
-        std::to_string(last.sequence) + ",`file`=" + Hex(last.source_file) + ",`position`=" +
-        std::to_string(last.source_position) + predicate;
-    auto finish = [save, batch](Link &link) {
-      link.Sql("BEGIN");
-      EngineStage::RequestMerge(batch);
-      try { link.Sql(save); }
-      catch (...)
-      {
-        uint64_t ignored;
-        EngineStage::TakeMerge(ignored);
-        throw;
-      }
-      Require(mysql_affected_rows(link.mysql) == 1, "checkpoint row changed or disappeared");
-      link.Sql("COMMIT");
-      std::string error;
-      if (EngineStage::Clear(batch, error))
-        throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
-    };
-    const Checkpoint target{last.sequence, last.source_file, last.source_position};
     if (!committer) committer = std::make_unique<Worker>();
-    Settle();
-    pending_checkpoint = target;
-    staged = target;
-    commit_pending = true;
-    committer->Submit(finish);
+    if (!open_batches) open_first = batch;
+    ++open_batches;
+    open_bytes += total;
+    open_target = {last.sequence, last.source_file, last.source_position};
+    staged = open_target;
+    if (accumulate && pipeline && commit_pending && committer->Busy() && open_bytes < accumulate_bytes) return;
+    Collect();
+    Launch();
     if (!pipeline)
     {
       Duration duration{timings.checkpoint_us};
-      Settle();
+      Collect();
     }
   }
   size_t Apply(const std::vector<SpoolRecord> &records)
@@ -736,6 +775,21 @@ void Applier::Settle()
     throw;
   }
 }
+void Applier::Poll()
+{
+  try { impl_->Poll(); }
+  catch (...)
+  {
+    impl_->failed = true;
+    throw;
+  }
+}
+void Applier::Accumulate(bool enabled, uint64_t bytes)
+{
+  impl_->accumulate = enabled;
+  impl_->accumulate_bytes = bytes;
+}
+FlushCounters Applier::Flushes() const { return impl_->flushes; }
 ApplyTimings Applier::Timings() const { return impl_->timings; }
 void Applier::Recover()
 {

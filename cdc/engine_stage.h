@@ -15,12 +15,18 @@ public:
   {
     EngineApi()->stage_set_worker(active ? 1 : 0, worker, base, generation);
   }
-  static void RequestMerge(uint64_t generation) { EngineApi()->stage_request_merge(generation); }
-  static bool TakeMerge(uint64_t &generation) { return EngineApi()->stage_take_merge(&generation) != 0; }
-  static bool Clear(uint64_t generation, std::string &error)
+  static void RequestMerge(uint64_t first, uint64_t last)
+  {
+    EngineApi()->stage_request_merge(first, last);
+  }
+  static bool TakeMerge(uint64_t &first, uint64_t &last)
+  {
+    return EngineApi()->stage_take_merge(&first, &last) != 0;
+  }
+  static bool Clear(uint64_t first, uint64_t last, std::string &error)
   {
     char buffer[1024] = {0};
-    if (!EngineApi()->stage_clear(generation, buffer, sizeof(buffer))) return false;
+    if (!EngineApi()->stage_clear(first, last, buffer, sizeof(buffer))) return false;
     error = buffer;
     return true;
   }

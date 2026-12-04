@@ -60,6 +60,8 @@ static ulonglong checkpoint_wal_bytes= 0;
 static unsigned int inject_workers= 1;
 static my_bool apply_pipeline= false;
 static ulonglong reader_max_tps= 0;
+static my_bool apply_accumulate= false;
+static ulonglong accumulate_bytes= 512ULL * 1024 * 1024;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
 struct Statistics
@@ -100,6 +102,9 @@ struct Statistics
   ulonglong last_spool_group_records= 0;
   ulonglong last_spool_group_bytes= 0;
   ulonglong last_spool_group_us= 0;
+  ulonglong flushes= 0;
+  ulonglong flushed_batches= 0;
+  ulonglong max_flush_batches= 0;
   ulonglong background_checkpoints= 0;
   ulonglong background_checkpoint_failures= 0;
   ulonglong last_background_checkpoint_us= 0;
@@ -245,6 +250,7 @@ static void Run()
   if (filtered) identity= "CDC_FILTER_V1:" + identity + ":" + FilterHash(*selection);
   Applier applier(Value(database), name, identity, Value(source_file), source_position, selection.get(),
                   inject_workers, apply_pipeline);
+  applier.Accumulate(apply_accumulate, accumulate_bytes);
   auto checkpoint= applier.Current();
   std::string directory= Value(spool_directory);
   if (directory.empty())
@@ -598,19 +604,27 @@ static void Run()
       size_t bytes= 0;
       for (const auto &record : records)
         bytes+= record.payload.size();
+      auto reclaim= [&] {
+        auto counters= applier.Flushes();
+        {
+          std::lock_guard<std::mutex> guard(lock);
+          statistics.flushes= counters.flushes;
+          statistics.flushed_batches= counters.batches;
+          statistics.max_flush_batches= counters.max_batches;
+        }
+        if (applier.Current().sequence == checkpoint.sequence) return;
+        checkpoint= applier.Current();
+        publish_applied();
+        spool.DiscardThrough(checkpoint.sequence);
+        std::lock_guard<std::mutex> publication(publication_lock);
+        auto retained= spool.Bytes();
+        std::lock_guard<std::mutex> guard(lock);
+        statistics.retained= retained;
+      };
       if (records.empty())
       {
         applier.Settle();
-        if (applier.Current().sequence != checkpoint.sequence)
-        {
-          checkpoint= applier.Current();
-          publish_applied();
-          spool.DiscardThrough(checkpoint.sequence);
-          std::lock_guard<std::mutex> publication(publication_lock);
-          auto retained= spool.Bytes();
-          std::lock_guard<std::mutex> guard(lock);
-          statistics.retained= retained;
-        }
+        reclaim();
         pending= false;
         Pause(20);
         continue;
@@ -624,6 +638,8 @@ static void Run()
       auto elapsed= std::chrono::duration_cast<std::chrono::milliseconds>(now - pending_since).count();
       if (!batch_full && uint64_t(elapsed) < batch_timeout_ms && reading.load())
       {
+        applier.Poll();
+        reclaim();
         {
           std::lock_guard<std::mutex> guard(lock);
           statistics.apply_stage= "BATCH_WAIT";
@@ -681,6 +697,10 @@ static void Run()
         statistics.retained= bytes;
         statistics.apply_stage= "IDLE";
         ++statistics.batches;
+        auto counters= applier.Flushes();
+        statistics.flushes= counters.flushes;
+        statistics.flushed_batches= counters.batches;
+        statistics.max_flush_batches= counters.max_batches;
       }
       wake.notify_all();
     }
@@ -958,6 +978,11 @@ static MYSQL_SYSVAR_UINT(inject_workers, inject_workers, PLUGIN_VAR_READONLY | P
     "CDC connections that stage a batch in parallel before one ordered flush (1 disables)", nullptr, nullptr, 1, 1, 64, 0);
 static MYSQL_SYSVAR_BOOL(apply_pipeline, apply_pipeline, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, false);
+static MYSQL_SYSVAR_BOOL(apply_accumulate, apply_accumulate, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
+    "CDC pipeline flushes every batch staged so far in one transaction when the previous flush ends", nullptr, nullptr, false);
+static MYSQL_SYSVAR_ULONGLONG(accumulate_bytes, accumulate_bytes, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "CDC staged statement bytes at which staging waits for the running flush", nullptr, nullptr,
+    512ULL * 1024 * 1024, 1024, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(reader_max_tps, reader_max_tps, PLUGIN_VAR_OPCMDARG,
     "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
@@ -973,7 +998,8 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_directory), MYSQL_SYSVAR(server_id), MYSQL_SYSVAR(batch_bytes),
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
-    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps), nullptr};
+    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
+    MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), nullptr};
 
 st_mysql_show_var status[]= {
     {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
@@ -1014,6 +1040,9 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_spool_group_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::last_spool_group_bytes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_spool_group_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_spool_group_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flushes", reinterpret_cast<char *>(ShowCounter<&Statistics::flushes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flushed_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::flushed_batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_max_flush_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::max_flush_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_background_checkpoints", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoints>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_background_checkpoint_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::background_checkpoint_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_background_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_background_checkpoint_us>), SHOW_SIMPLE_FUNC},

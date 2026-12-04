@@ -25,6 +25,13 @@ struct ApplyTimings
   uint64_t ddl_us = 0;
 };
 
+struct FlushCounters
+{
+  uint64_t flushes = 0;
+  uint64_t batches = 0;
+  uint64_t max_batches = 0;
+};
+
 class Applier
 {
 public:
@@ -36,6 +43,9 @@ public:
   Checkpoint Current();
   Checkpoint Staged();
   void Settle();
+  void Poll();
+  void Accumulate(bool enabled, uint64_t bytes);
+  FlushCounters Flushes() const;
   ApplyTimings Timings() const;
   void Recover();
   size_t Apply(const std::vector<SpoolRecord> &records);
