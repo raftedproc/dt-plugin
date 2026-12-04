@@ -62,6 +62,8 @@ static unsigned int vacuum_every= 0;
 static my_bool vacuum_swap= false;
 static unsigned int vacuum_min_dead_percent= 10;
 static ulonglong vacuum_max_table_rows= 20000000;
+static my_bool vacuum_online= false;
+static ulonglong vacuum_copy_rows_per_sec= 0;
 static unsigned int inject_workers= 1;
 static my_bool apply_pipeline= false;
 static ulonglong reader_max_tps= 0;
@@ -120,6 +122,14 @@ struct Statistics
   ulonglong vacuum_checkpoint_failures= 0;
   ulonglong last_vacuum_checkpoint_us= 0;
   ulonglong max_vacuum_checkpoint_us= 0;
+  ulonglong compaction_phase= 0;
+  ulonglong compactions= 0;
+  ulonglong compaction_failures= 0;
+  ulonglong compaction_rounds= 0;
+  ulonglong last_compaction_copy_us= 0;
+  ulonglong last_compaction_swap_us= 0;
+  ulonglong max_compaction_swap_us= 0;
+  ulonglong last_compaction_keys= 0;
   ulonglong background_checkpoint_failures= 0;
   ulonglong last_background_checkpoint_us= 0;
   ulonglong max_background_checkpoint_us= 0;
@@ -159,7 +169,7 @@ static bool EngineComplete(const duckdb_engine_api_v1 *api)
          api->stage_request_merge && api->stage_take_merge && api->stage_clear &&
          api->stage_clear_all && api->native_create && api->native_destroy && api->native_known &&
          api->native_describe && api->native_forget && api->native_prepare && api->native_inject &&
-         api->compact_alone;
+         api->compact_alone && api->checkpointer_start_online;
 }
 
 static std::string Value(const char *s)
@@ -251,13 +261,37 @@ static void ReportCheckpoint(void *, const duckdb_checkpoint_report *result)
   }
 }
 
+static void ReportCompaction(void *, const duckdb_compaction_report *result)
+{
+  std::lock_guard<std::mutex> guard(lock);
+  statistics.compaction_phase= result->phase;
+  if (!result->finished)
+    return;
+  statistics.last_compaction_copy_us= result->copy_us;
+  statistics.compaction_rounds+= result->rounds;
+  if (result->failed)
+  {
+    ++statistics.compaction_failures;
+    sql_print_warning("DuckDB CDC: online compaction failed: %s",
+                      result->error ? result->error : "");
+    return;
+  }
+  ++statistics.compactions;
+  statistics.last_compaction_swap_us= result->swap_us;
+  statistics.last_compaction_keys= result->keys;
+  if (result->swap_us > statistics.max_compaction_swap_us)
+    statistics.max_compaction_swap_us= result->swap_us;
+}
+
 class BackgroundCheckpointer
 {
 public:
-  BackgroundCheckpointer(uint64_t wal_bytes, uint32_t vacuum_every, const std::string &swap_schema)
-      : handle_(engine_api->checkpointer_start(wal_bytes, ReportCheckpoint, vacuum_every, ReportVacuum,
-                                               swap_schema.c_str(), vacuum_min_dead_percent,
-                                               vacuum_max_table_rows, nullptr))
+  BackgroundCheckpointer(uint64_t wal_bytes, uint32_t vacuum_every, const std::string &swap_schema,
+                         bool online)
+      : handle_(online ? Online(wal_bytes, vacuum_every, swap_schema)
+                       : engine_api->checkpointer_start(wal_bytes, ReportCheckpoint, vacuum_every, ReportVacuum,
+                                                        swap_schema.c_str(), vacuum_min_dead_percent,
+                                                        vacuum_max_table_rows, nullptr))
   {
     if (!handle_)
       throw std::runtime_error("CDC: cannot start the background checkpoint");
@@ -269,6 +303,15 @@ public:
   BackgroundCheckpointer &operator=(const BackgroundCheckpointer &)= delete;
 
 private:
+  static void *Online(uint64_t wal_bytes, uint32_t vacuum_every, const std::string &swap_schema)
+  {
+    if (!engine_api->checkpointer_start_online)
+      throw std::runtime_error("CDC: the DuckDB engine has no online compaction");
+    return engine_api->checkpointer_start_online(wal_bytes, ReportCheckpoint, vacuum_every, ReportVacuum,
+                                                 swap_schema.c_str(), vacuum_min_dead_percent,
+                                                 vacuum_max_table_rows, vacuum_copy_rows_per_sec,
+                                                 ReportCompaction, nullptr);
+  }
   void *handle_;
 };
 
@@ -316,8 +359,15 @@ static void Run()
   }
   std::unique_ptr<BackgroundCheckpointer> background_checkpointer;
   if (checkpoint_wal_bytes)
+  {
+    const bool online= vacuum_online && vacuum_swap && vacuum_every && !Value(database).empty() &&
+                       (inject_workers > 1 || apply_pipeline);
+    if (vacuum_online && !online)
+      sql_print_warning("DuckDB CDC: duckdb_cdc_vacuum_online needs duckdb_cdc_vacuum_swap, "
+                        "duckdb_cdc_vacuum_every, duckdb_cdc_database and staged apply; using copy-and-swap");
     background_checkpointer= std::make_unique<BackgroundCheckpointer>(
-        checkpoint_wal_bytes, vacuum_every, vacuum_swap ? Value(database) : std::string());
+        checkpoint_wal_bytes, vacuum_every, vacuum_swap ? Value(database) : std::string(), online);
+  }
   PendingMetrics pending_metrics;
   uint64_t recovered_commit= 0;
   for (uint64_t sequence= checkpoint.sequence; sequence < last.sequence;)
@@ -1093,6 +1143,13 @@ static MYSQL_SYSVAR_ULONGLONG(vacuum_max_table_rows, vacuum_max_table_rows,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "With duckdb_cdc_vacuum_swap, never compact a table with more stored rows than this (0 means no limit); a table is also skipped while the free disk space is below twice its estimated size",
     nullptr, nullptr, 20000000, 0, ULONGLONG_MAX, 0);
+static MYSQL_SYSVAR_BOOL(vacuum_online, vacuum_online, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
+    "With duckdb_cdc_vacuum_swap and staged apply, a background thread copies the table in a pinned snapshot and the applier only replays the keys changed since then before the swap; a copy starts after duckdb_cdc_vacuum_every ordinary background checkpoints since the last one",
+    nullptr, nullptr, false);
+static MYSQL_SYSVAR_ULONGLONG(vacuum_copy_rows_per_sec, vacuum_copy_rows_per_sec,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "With duckdb_cdc_vacuum_online, copy at most this many rows per second; 0 means no limit",
+    nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 
 st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(apply_hold), MYSQL_SYSVAR(native_decode), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
@@ -1102,7 +1159,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_directory), MYSQL_SYSVAR(server_id), MYSQL_SYSVAR(batch_bytes),
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
-    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
+    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(vacuum_online), MYSQL_SYSVAR(vacuum_copy_rows_per_sec), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), nullptr};
 
 st_mysql_show_var status[]= {
@@ -1163,6 +1220,14 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_vacuum_checkpoint_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::vacuum_checkpoint_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_vacuum_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_vacuum_checkpoint_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_max_vacuum_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::max_vacuum_checkpoint_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_compaction_phase", reinterpret_cast<char *>(ShowCounter<&Statistics::compaction_phase>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_compactions", reinterpret_cast<char *>(ShowCounter<&Statistics::compactions>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_compaction_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::compaction_failures>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_compaction_rounds", reinterpret_cast<char *>(ShowCounter<&Statistics::compaction_rounds>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_compaction_copy_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_compaction_copy_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_compaction_swap_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_compaction_swap_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_max_compaction_swap_us", reinterpret_cast<char *>(ShowCounter<&Statistics::max_compaction_swap_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_compaction_keys", reinterpret_cast<char *>(ShowCounter<&Statistics::last_compaction_keys>), SHOW_SIMPLE_FUNC},
     {nullptr, nullptr, SHOW_LONG}};
 
 }
