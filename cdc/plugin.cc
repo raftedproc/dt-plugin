@@ -57,6 +57,8 @@ static ulonglong spool_bytes= 1024ULL * 1024 * 1024;
 static ulonglong spool_group_bytes= 4 * 1024 * 1024;
 static ulonglong spool_group_timeout_ms= 1000;
 static ulonglong checkpoint_wal_bytes= 0;
+static unsigned int inject_workers= 1;
+static my_bool apply_pipeline= false;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
 struct Statistics
@@ -121,7 +123,9 @@ const duckdb_engine_api_v1 *EngineApi()
 
 static bool EngineComplete(const duckdb_engine_api_v1 *api)
 {
-  return api->checkpointer_start && api->checkpointer_stop;
+  return api->checkpointer_start && api->checkpointer_stop && api->stage_set_worker &&
+         api->stage_request_merge && api->stage_take_merge && api->stage_clear &&
+         api->stage_clear_all;
 }
 
 static std::string Value(const char *s)
@@ -238,7 +242,8 @@ static void Run()
                         Value(database) + "/" + Value(source_file) + ":" +
                         std::to_string(source_position);
   if (filtered) identity= "CDC_FILTER_V1:" + identity + ":" + FilterHash(*selection);
-  Applier applier(Value(database), name, identity, Value(source_file), source_position, selection.get());
+  Applier applier(Value(database), name, identity, Value(source_file), source_position, selection.get(),
+                  inject_workers, apply_pipeline);
   auto checkpoint= applier.Current();
   std::string directory= Value(spool_directory);
   if (directory.empty())
@@ -556,12 +561,23 @@ static void Run()
         wake.notify_all();
       }
       bool batch_full= false;
-      auto records= spool.ReadAfter(checkpoint.sequence, batch_bytes, &batch_full);
+      auto records= spool.ReadAfter(applier.Staged().sequence, batch_bytes, &batch_full);
       size_t bytes= 0;
       for (const auto &record : records)
         bytes+= record.payload.size();
       if (records.empty())
       {
+        applier.Settle();
+        if (applier.Current().sequence != checkpoint.sequence)
+        {
+          checkpoint= applier.Current();
+          publish_applied();
+          spool.DiscardThrough(checkpoint.sequence);
+          std::lock_guard<std::mutex> publication(publication_lock);
+          auto retained= spool.Bytes();
+          std::lock_guard<std::mutex> guard(lock);
+          statistics.retained= retained;
+        }
         pending= false;
         Pause(20);
         continue;
@@ -905,6 +921,10 @@ static MYSQL_SYSVAR_ULONGLONG(spool_group_bytes, spool_group_bytes,
 static MYSQL_SYSVAR_ULONGLONG(spool_group_timeout_ms, spool_group_timeout_ms,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, "CDC spool group accumulation timeout",
     nullptr, nullptr, 1000, 1, 60000, 0);
+static MYSQL_SYSVAR_UINT(inject_workers, inject_workers, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "CDC connections that stage a batch in parallel before one ordered flush (1 disables)", nullptr, nullptr, 1, 1, 64, 0);
+static MYSQL_SYSVAR_BOOL(apply_pipeline, apply_pipeline, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
+    "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, false);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "DuckDB WAL size at which a background thread checkpoints while CDC runs; 0 leaves checkpoints to DuckDB",
@@ -918,7 +938,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_directory), MYSQL_SYSVAR(server_id), MYSQL_SYSVAR(batch_bytes),
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
-    MYSQL_SYSVAR(checkpoint_wal_bytes), nullptr};
+    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), nullptr};
 
 st_mysql_show_var status[]= {
     {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},

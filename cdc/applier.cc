@@ -5,14 +5,22 @@
 #include "table_filter.h"
 #include "plugin.h"
 #include "thd_memory.h"
+#include "engine_stage.h"
 
 #include <mysql/service_sql.h>
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #ifndef MYSQL_DYNAMIC_PLUGIN
 #error CDC applier requires the dynamic plugin SQL service
@@ -80,26 +88,25 @@ void Cell(std::string &out, const std::string &value)
 }
 }
 
-struct Applier::Impl
+struct Link
 {
   MYSQL *mysql = nullptr;
   bool connected = false;
-  std::string database, stream, identity, predicate;
-  Checkpoint checkpoint;
-  ApplyTimings timings;
   uint64_t packet = std::numeric_limits<unsigned long>::max();
-  std::set<std::pair<std::string, std::string>> validated;
-  std::unique_ptr<TableSelection> selection;
-  bool recovered = false;
-  bool failed = false;
 
-  ~Impl()
+  Link() = default;
+  Link(const Link &) = delete;
+  Link &operator=(const Link &) = delete;
+  ~Link() { Close(); }
+  void Close()
   {
     if (mysql)
     {
       if (connected) mysql_real_query(mysql, "ROLLBACK", 8);
       mysql_close(mysql);
     }
+    mysql = nullptr;
+    connected = false;
   }
   struct StatementMemory
   {
@@ -137,6 +144,140 @@ struct Applier::Impl
     Require(!mysql_errno(mysql), "metadata fetch failed");
     return rows;
   }
+  void Open()
+  {
+    Close();
+    mysql = mysql_init(nullptr);
+    Require(mysql && mysql_real_connect_local(mysql), "cannot open local SQL service");
+    connected = true;
+    Sql("SET SESSION sql_log_bin=0");
+    Sql("SET SESSION autocommit=1");
+    Sql("SET SESSION lock_wait_timeout=2");
+    Sql("SET SESSION sql_quote_show_create=1");
+    Sql("SET SESSION sql_if_exists=0");
+    Sql("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
+    Require(mysql_set_character_set(mysql, "utf8mb4") == 0, "cannot set SQL character set");
+    auto rows = Sql("SELECT @@max_allowed_packet", 1);
+    Require(rows.size() == 1, "missing packet limit");
+    packet = Number(rows[0][0]);
+  }
+  void SendBinlog(const std::string &bytes)
+  {
+    Sql("BINLOG '" + Base64(bytes) + "'");
+  }
+};
+
+class Worker
+{
+public:
+  Worker() { thread_ = std::thread([this] { Main(); }); }
+  ~Worker()
+  {
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      stopping_ = true;
+    }
+    wake_.notify_all();
+    thread_.join();
+  }
+  void Submit(std::function<void(Link &)> work)
+  {
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      job_ = std::move(work);
+      pending_ = true;
+      idle_ = false;
+      error_.clear();
+    }
+    wake_.notify_all();
+  }
+  std::string Wait()
+  {
+    std::unique_lock<std::mutex> guard(mutex_);
+    finished_.wait(guard, [this] { return idle_; });
+    return error_;
+  }
+
+private:
+  void Main()
+  {
+    const bool ready = InitServerThread();
+    Link link;
+    bool opened = false;
+    for (;;)
+    {
+      std::function<void(Link &)> work;
+      {
+        std::unique_lock<std::mutex> guard(mutex_);
+        wake_.wait(guard, [this] { return pending_ || stopping_; });
+        if (!pending_) break;
+        work = std::move(job_);
+        pending_ = false;
+      }
+      std::string failure;
+      try
+      {
+        Require(ready, "cannot initialize worker thread");
+        if (!opened)
+        {
+          link.Open();
+          opened = true;
+        }
+        work(link);
+      }
+      catch (const std::exception &error) { failure = error.what(); }
+      catch (...) { failure = "unexpected worker failure"; }
+      if (!failure.empty() && opened)
+      {
+        try { link.Sql("ROLLBACK"); } catch (...) {}
+      }
+      {
+        std::lock_guard<std::mutex> guard(mutex_);
+        error_ = failure;
+        idle_ = true;
+      }
+      finished_.notify_all();
+    }
+    link.Close();
+    if (ready) EndServerThread();
+  }
+
+  std::thread thread_;
+  std::mutex mutex_;
+  std::condition_variable wake_, finished_;
+  std::function<void(Link &)> job_;
+  std::string error_;
+  bool pending_ = false, stopping_ = false, idle_ = true;
+};
+
+struct Applier::Impl : Link
+{
+  std::string database, stream, identity, predicate;
+  Checkpoint checkpoint;
+  ApplyTimings timings;
+  std::set<std::pair<std::string, std::string>> validated;
+  std::unique_ptr<TableSelection> selection;
+  bool recovered = false;
+  bool failed = false;
+  unsigned inject_count = 1;
+  bool pipeline = false;
+  bool commit_pending = false;
+  uint64_t generation = 0;
+  Checkpoint staged, pending_checkpoint;
+  std::unique_ptr<Worker> committer;
+  std::vector<std::unique_ptr<Worker>> workers;
+
+  ~Impl()
+  {
+    workers.clear();
+    committer.reset();
+    if (inject_count > 1 || pipeline)
+    {
+      std::string error;
+      EngineStage::ClearAll(error);
+    }
+  }
+
   std::string TableFilter(const std::string &db, const std::string &table)
   {
     return "TABLE_SCHEMA=" + Hex(db) + " AND TABLE_NAME=" + Hex(table);
@@ -153,7 +294,8 @@ struct Applier::Impl
     Require(rows.size() == 1 && Number(rows[0][0]) > 0, "target table requires a primary key");
   }
   void Init(const std::string &db, const std::string &name, const std::string &binding,
-            const std::string &file, uint64_t position, const TableSelection *filter)
+            const std::string &file, uint64_t position, const TableSelection *filter,
+            unsigned inject_requested, bool pipeline_requested)
   {
     if (filter)
     {
@@ -177,19 +319,7 @@ struct Applier::Impl
             file.size() <= 4096 && position >= 4, "invalid stream binding or position");
     database = db; stream = name; identity = binding;
     predicate = " WHERE `stream`=" + Hex(stream);
-    mysql = mysql_init(nullptr);
-    Require(mysql && mysql_real_connect_local(mysql), "cannot open local SQL service");
-    connected = true;
-    Sql("SET SESSION sql_log_bin=0");
-    Sql("SET SESSION autocommit=1");
-    Sql("SET SESSION lock_wait_timeout=2");
-    Sql("SET SESSION sql_quote_show_create=1");
-    Sql("SET SESSION sql_if_exists=0");
-    Sql("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
-    Require(mysql_set_character_set(mysql, "utf8mb4") == 0, "cannot set SQL character set");
-    auto rows = Sql("SELECT @@max_allowed_packet", 1);
-    Require(rows.size() == 1, "missing packet limit");
-    packet = Number(rows[0][0]);
+    Open();
     Sql("CREATE DATABASE IF NOT EXISTS `_duckdb_cdc`");
     Sql(std::string("CREATE TABLE IF NOT EXISTS ") + CP +
         " (`stream` VARBINARY(255) PRIMARY KEY, `identity` LONGBLOB NOT NULL,"
@@ -209,7 +339,7 @@ struct Applier::Impl
     Validate("_duckdb_cdc", "ddl_recovery");
     Require(Sql(std::string("SELECT `stream` FROM ") + INTENT + " LIMIT 1", 1).empty(),
             "unresolved DDL intent from legacy format; manual catalog reconciliation required");
-    rows = Sql(std::string("SELECT `identity`,`source_database`,`sequence`,`file`,`position` FROM ") +
+    auto rows = Sql(std::string("SELECT `identity`,`source_database`,`sequence`,`file`,`position` FROM ") +
                CP + predicate, 5);
     if (rows.empty())
     {
@@ -225,6 +355,10 @@ struct Applier::Impl
     }
     Require(checkpoint.file.size() <= 4096 && checkpoint.position >= 4,
             "invalid stored checkpoint coordinates");
+    inject_count = inject_requested;
+    pipeline = pipeline_requested;
+    staged = checkpoint;
+    if (inject_count > 1 || pipeline) ClearStage();
     if (!selection) { Recover(); recovered = true; }
   }
   void CheckBinlog(const std::string &bytes)
@@ -236,7 +370,7 @@ struct Applier::Impl
   {
     Duration duration{timings.injection_us};
     CheckBinlog(bytes);
-    Sql("BINLOG '" + Base64(bytes) + "'");
+    SendBinlog(bytes);
   }
   void Save(const SpoolRecord &record)
   {
@@ -328,6 +462,7 @@ struct Applier::Impl
     Sql(std::string("DELETE FROM ") + JOURNAL + predicate);
     Commit();
     checkpoint = {record.sequence, record.source_file, record.source_position};
+    staged = checkpoint;
     validated.clear();
   }
   void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record)
@@ -379,6 +514,7 @@ struct Applier::Impl
       Save(record);
       Commit();
       checkpoint = {record.sequence, record.source_file, record.source_position};
+      staged = checkpoint;
       return;
     }
     auto before = Snapshot(plan.database, plan.table);
@@ -392,14 +528,123 @@ struct Applier::Impl
         "," + Hex(before_new) + ",X'',X'',0)");
     ExecuteDdl(plan, record);
   }
+  void ClearStage()
+  {
+    std::string error;
+    if (EngineStage::ClearAll(error))
+      throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+  }
+  void Settle()
+  {
+    if (!commit_pending) return;
+    auto failure = committer->Wait();
+    commit_pending = false;
+    if (!failure.empty()) throw std::runtime_error(failure);
+    checkpoint = pending_checkpoint;
+  }
+  void ApplyStaged(const std::vector<SpoolRecord> &records, size_t end,
+                   const std::vector<Effects> &effects)
+  {
+    const std::string &format = effects.front().format;
+    const uint64_t budget = ((packet - 16) / 4) * 3;
+    const uint64_t batch = ++generation;
+    uint64_t total = 0;
+    for (const auto &effect : effects)
+      for (const auto &statement : effect.statements) total += statement.size();
+    while (workers.size() < inject_count) workers.push_back(std::make_unique<Worker>());
+    std::vector<std::pair<size_t, size_t>> slices;
+    const uint64_t share = total / inject_count + 1;
+    size_t first = 0;
+    uint64_t filled = 0;
+    for (size_t i = 0; i < effects.size(); ++i)
+    {
+      for (const auto &statement : effects[i].statements) filled += statement.size();
+      if (filled >= share && slices.size() + 1 < inject_count)
+      {
+        slices.emplace_back(first, i + 1);
+        first = i + 1;
+        filled = 0;
+      }
+    }
+    if (first < effects.size()) slices.emplace_back(first, effects.size());
+    {
+      Duration duration{timings.injection_us};
+      for (size_t w = 0; w < slices.size(); ++w)
+        workers[w]->Submit([&effects, &format, &slices, budget, batch, w](Link &link) {
+          struct StageScope
+          {
+            ~StageScope() { EngineStage::SetWorker(false, 0, 0, 0); }
+          } scope;
+          EngineStage::SetWorker(true, static_cast<unsigned>(w), (uint64_t(w) + 1) << 40, batch);
+          link.SendBinlog(format);
+          link.Sql("BEGIN");
+          std::string chunk;
+          for (size_t i = slices[w].first; i < slices[w].second; ++i)
+            for (const auto &statement : effects[i].statements)
+            {
+              if (statement.size() > budget - chunk.size())
+              {
+                link.SendBinlog(chunk);
+                chunk.clear();
+              }
+              chunk += statement;
+            }
+          if (!chunk.empty()) link.SendBinlog(chunk);
+          link.Sql("COMMIT");
+        });
+      std::string failure;
+      for (size_t w = 0; w < slices.size(); ++w)
+      {
+        auto error = workers[w]->Wait();
+        if (failure.empty()) failure = error;
+      }
+      if (!failure.empty()) throw std::runtime_error(failure);
+    }
+    const SpoolRecord &last = records[end - 1];
+    Require(last.source_file.size() <= 4096 && last.source_position >= 4,
+            "invalid checkpoint coordinates");
+    const std::string save = std::string("UPDATE ") + CP + " SET `sequence`=" +
+        std::to_string(last.sequence) + ",`file`=" + Hex(last.source_file) + ",`position`=" +
+        std::to_string(last.source_position) + predicate;
+    auto finish = [save, batch](Link &link) {
+      link.Sql("BEGIN");
+      EngineStage::RequestMerge(batch);
+      try { link.Sql(save); }
+      catch (...)
+      {
+        uint64_t ignored;
+        EngineStage::TakeMerge(ignored);
+        throw;
+      }
+      Require(mysql_affected_rows(link.mysql) == 1, "checkpoint row changed or disappeared");
+      link.Sql("COMMIT");
+      std::string error;
+      if (EngineStage::Clear(batch, error))
+        throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+    };
+    const Checkpoint target{last.sequence, last.source_file, last.source_position};
+    if (!committer) committer = std::make_unique<Worker>();
+    Settle();
+    pending_checkpoint = target;
+    staged = target;
+    commit_pending = true;
+    committer->Submit(finish);
+    if (!pipeline)
+    {
+      Duration duration{timings.checkpoint_us};
+      Settle();
+    }
+  }
   size_t Apply(const std::vector<SpoolRecord> &records)
   {
     Require(!failed, "applier failed; reopen and reconcile any DDL intent");
     Require(recovered, "applier recovery has not completed");
+    const bool staging = inject_count > 1 || pipeline;
+    const uint64_t done = staging ? staged.sequence : checkpoint.sequence;
     size_t begin = 0;
-    while (begin < records.size() && records[begin].sequence <= checkpoint.sequence) ++begin;
+    while (begin < records.size() && records[begin].sequence <= done) ++begin;
     if (begin == records.size()) return begin;
-    uint64_t next = checkpoint.sequence;
+    uint64_t next = done;
     std::vector<Effects> effects;
     std::string format;
     size_t end = begin;
@@ -419,8 +664,10 @@ struct Applier::Impl
       {
         if (end != begin) break;
         Require(!effect.rollback, "DDL with rollback is unsupported");
+        Settle();
         Ddl(record, effect);
         checkpoint = {record.sequence, record.source_file, record.source_position};
+        staged = checkpoint;
         return end + 1;
       }
       auto key = FormatKey(effect.format);
@@ -435,6 +682,11 @@ struct Applier::Impl
       }
       effects.push_back(std::move(effect));
       next = record.sequence;
+    }
+    if (inject_count > 1 || pipeline)
+    {
+      ApplyStaged(records, end, effects);
+      return end;
     }
     Binlog(effects.front().format);
     Sql("BEGIN");
@@ -463,12 +715,27 @@ struct Applier::Impl
 
 Applier::Applier(const std::string &database, const std::string &stream,
                  const std::string &identity, const std::string &initial_file,
-                 uint64_t initial_position, const TableSelection *selection) : impl_(std::make_unique<Impl>())
+                 uint64_t initial_position, const TableSelection *selection,
+                 unsigned inject_workers, bool pipeline) : impl_(std::make_unique<Impl>())
 {
-  impl_->Init(database, stream, identity, initial_file, initial_position, selection);
+  impl_->Init(database, stream, identity, initial_file, initial_position, selection,
+              inject_workers ? inject_workers : 1, pipeline);
 }
 Applier::~Applier() = default;
 Checkpoint Applier::Current() { return impl_->checkpoint; }
+Checkpoint Applier::Staged()
+{
+  return impl_->inject_count > 1 || impl_->pipeline ? impl_->staged : impl_->checkpoint;
+}
+void Applier::Settle()
+{
+  try { impl_->Settle(); }
+  catch (...)
+  {
+    impl_->failed = true;
+    throw;
+  }
+}
 ApplyTimings Applier::Timings() const { return impl_->timings; }
 void Applier::Recover()
 {

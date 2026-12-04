@@ -9,6 +9,16 @@
 namespace myduck::cdc
 {
 
+bool InitServerThread()
+{
+  return my_thread_init() == 0;
+}
+
+void EndServerThread()
+{
+  my_thread_end();
+}
+
 void ReleaseStatementMemory(void *local_connection)
 {
   if (!local_connection) return;

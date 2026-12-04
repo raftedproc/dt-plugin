@@ -30,9 +30,12 @@ class Applier
 public:
   Applier(const std::string &database, const std::string &stream,
           const std::string &identity, const std::string &initial_file,
-          uint64_t initial_position, const TableSelection *selection = nullptr);
+          uint64_t initial_position, const TableSelection *selection = nullptr,
+          unsigned inject_workers = 1, bool pipeline = false);
   ~Applier();
   Checkpoint Current();
+  Checkpoint Staged();
+  void Settle();
   ApplyTimings Timings() const;
   void Recover();
   size_t Apply(const std::vector<SpoolRecord> &records);
