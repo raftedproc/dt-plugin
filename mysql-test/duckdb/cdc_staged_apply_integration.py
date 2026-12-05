@@ -70,6 +70,18 @@ EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-bat
                         '--duckdb-cdc-apply-accumulate=ON', '--duckdb-cdc-accumulate-bytes=65536',
                         '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=4096',
                         '--duckdb-cdc-batch-timeout-ms=1'],
+         'mixed': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                   '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-bytes=1048576',
+                   '--duckdb-cdc-batch-timeout-ms=300'],
+         'rowsnopipeline': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-native-decode=ON',
+                            '--duckdb-cdc-batch-timeout-ms=300'],
+         'flip': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                  '--duckdb-cdc-apply-accumulate=ON', '--duckdb-cdc-accumulate-bytes=1048576',
+                  '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-bytes=2048',
+                  '--duckdb-cdc-batch-timeout-ms=1'],
+         'workerfail': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                        '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-timeout-ms=300',
+                        '--duckdb-allow-run-in-duckdb=ON'],
          'race': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
          'compactkill': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
          'bound': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
@@ -248,6 +260,93 @@ def plans():
     c.drain('native decode across 300 table ids')
     values = c.status()
     c.check('native decode used', int(values['duckdb_cdc_native_batches']) > 0)
+
+
+def mixed():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'CREATE TABLE cdc_test.a(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB; '
+          'CREATE TABLE cdc_test.b(id INT PRIMARY KEY,amount DECIMAL(10,2) NOT NULL) ENGINE=InnoDB; '
+          'CREATE TABLE cdc_test.d(id INT PRIMARY KEY,at DATETIME NOT NULL) ENGINE=InnoDB; '
+          'CREATE TABLE cdc_test.e(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB')
+    tables = ('t', 'u', 'a', 'b', 'd', 'e')
+    c.drain('tables created', tables)
+    before = c.status()
+    for low in range(1, 301, 30):
+        c.sql('source', 'INSERT INTO cdc_test.u VALUES' +
+              ','.join('(' + str(10000 + i) + ',' + str(i) + ')' for i in range(low, low + 30)))
+    c.drain('native only batches', tables)
+    values = c.status()
+    c.check('native batches without fallback', int(values['duckdb_cdc_native_batches']) >
+            int(before['duckdb_cdc_native_batches']))
+    held = int(values['duckdb_cdc_native_fallbacks'])
+    for low in range(1, 301, 30):
+        c.sql('source', 'INSERT INTO cdc_test.a VALUES' +
+              ','.join('(' + str(i) + ',' + str(i) + ')' for i in range(low, low + 30)) + '; '
+              'INSERT INTO cdc_test.b VALUES' +
+              ','.join('(' + str(i) + ',' + str(i) + '.25)' for i in range(low, low + 30)) + '; '
+              'INSERT INTO cdc_test.e VALUES' +
+              ','.join('(' + str(i) + ',' + str(i) + ')' for i in range(low, low + 30)) + '; '
+              'INSERT INTO cdc_test.d VALUES' +
+              ','.join('(' + str(i) + ",'2026-01-01 00:00:00')" for i in range(low, low + 30)) + '; '
+              'INSERT INTO cdc_test.u VALUES' +
+              ','.join('(' + str(20000 + i) + ',' + str(i) + ')' for i in range(low, low + 30)))
+    c.drain('unsupported types next to a native table', tables)
+    c.sql('source', 'START TRANSACTION; UPDATE cdc_test.a JOIN cdc_test.b ON a.id=b.id SET a.v=a.v+1, b.amount=b.amount+1 '
+          'WHERE a.id<=150; UPDATE cdc_test.a JOIN cdc_test.e ON a.id=e.id SET a.v=a.v+1, e.v=e.v+7 '
+          'WHERE a.id>100 AND a.id<=200; COMMIT; UPDATE cdc_test.a SET v=v+1 WHERE id>250; UPDATE cdc_test.d SET at=\'2027-01-01 00:00:00\' '
+          'WHERE id>100; DELETE FROM cdc_test.b WHERE id>200; UPDATE cdc_test.u SET v=v+1 WHERE id>=20000')
+    c.drain('a statement spanning a supported and an unsupported table, updates and deletes', tables)
+    values = c.status()
+    c.check('fallback used for the unsupported tables', int(values['duckdb_cdc_native_fallbacks']) > held)
+
+
+def workerfail():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    before = c.status()
+    c.sql('target', "SELECT run_in_duckdb('ALTER TABLE cdc_test.t DROP COLUMN v')")
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES (9101, 1), (9102, 2)')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('the checkpoint did not advance', values['duckdb_cdc_applied'], before['duckdb_cdc_applied'])
+    c.check('the failure came from the injecting worker, not from the merge',
+            'Too many appends for chunk' in c.log_text() and 'merging staged rows failed' not in c.log_text(), True)
+
+
+def flip():
+    os.environ['DUCKDB_CDC_TEST_MATERIALIZE_LOG'] = '1'
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'CREATE TABLE cdc_test.a(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB; '
+          'CREATE TABLE cdc_test.b(id INT PRIMARY KEY,amount DECIMAL(10,2) NOT NULL) ENGINE=InnoDB')
+    tables = ('t', 'u', 'a', 'b')
+    c.drain('tables created', tables)
+    for round in range(4):
+        c.disable()
+        low = round * 50
+        statements = []
+        for i in range(25):
+            key = low + i
+            statements.append('INSERT INTO cdc_test.a VALUES(%d, %d)' % (key, i))
+            statements.append('INSERT INTO cdc_test.b VALUES(%d, %d.5)' % (key, i))
+            statements.append('UPDATE cdc_test.a SET v=v+1 WHERE id=%d' % key)
+            if i % 5 == 0:
+                statements.append('UPDATE cdc_test.a JOIN cdc_test.b ON a.id=b.id SET a.v=a.v+10, b.amount=b.amount+1 '
+                                  'WHERE a.id=%d' % key)
+            if i % 7 == 0:
+                statements.append('DELETE FROM cdc_test.a WHERE id=%d' % key)
+                statements.append('INSERT INTO cdc_test.a VALUES(%d, 99)' % key)
+        c.sql('source', '; '.join(statements))
+        c.enable()
+        c.drain('a table that is native in some batches of a flush and BINLOG in others, round ' + str(round), tables)
+    values = c.status()
+    c.check('both paths were used', int(values['duckdb_cdc_native_batches']) > 0 and
+            int(values['duckdb_cdc_native_fallbacks']) > 0, True)
+    c.check('in-memory rows of a table were copied into a stage table to merge them with BINLOG rows',
+            'in-memory rows of cdc_test.a materialised' in c.log_text(), True)
 
 
 def clash():
@@ -1213,7 +1312,7 @@ def run(name):
     global SCENARIO
     SCENARIO = name
     try:
-        {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'compact': compact, 'plans': plans, 'clash': clash,
+        {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'compact': compact, 'plans': plans, 'mixed': mixed, 'flip': flip, 'workerfail': workerfail, 'rowsnopipeline': rows, 'clash': clash,
          'backoff': backoff, 'filtered': filtered, 'minimal': minimal, 'phase': phase,
          'leftover': leftover, 'snapshot': snapshot, 'snapshotdirect': snapshot,
          'bound': bound, 'accumulate': accumulate, 'race': race, 'compactkill': compactkill, 'holder': holder, 'holderreader': holderreader,
@@ -1262,6 +1361,6 @@ if __name__ == '__main__':
         sys.exit(0 if run(SCENARIO) else 1)
     results = [subprocess.run([sys.executable, '-B', __file__, name]).returncode
                for name in ('rows', 'ddl', 'bypass', 'compact', 'plans', 'clash', 'backoff', 'filtered',
-                            'minimal', 'phase', 'leftover', 'snapshot', 'snapshotdirect', 'bound', 'accumulate', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail', 'online',
+                            'minimal', 'phase', 'leftover', 'mixed', 'flip', 'workerfail', 'rowsnopipeline', 'snapshot', 'snapshotdirect', 'bound', 'accumulate', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail', 'online',
                             'onlinekill_copy', 'onlinekill_catchup', 'onlinekill_swap') + tuple(ONLINE_NAMES)]
     sys.exit(1 if any(results) else 0)

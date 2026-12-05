@@ -69,23 +69,27 @@ void NativeBatch::Forget()
   EngineApi()->native_forget(handle_);
 }
 
-bool NativeBatch::Prepare(const std::vector<Effects> &effects, bool checksum, std::string &reason)
+bool NativeBatch::Prepare(const std::vector<Effects> &effects, bool checksum, std::vector<unsigned char> &native,
+                          std::string &reason)
 {
   EffectViews views(effects, 0, effects.size());
+  native.assign(views.statements.size(), 0);
   char buffer[1024] = {0};
   int status = EngineApi()->native_prepare(handle_, views.effects.data(), views.effects.size(),
-                                           checksum ? 1 : 0, buffer, sizeof(buffer));
+                                           checksum ? 1 : 0, native.data(), native.size(), buffer,
+                                           sizeof(buffer));
   if (status < 0) throw std::runtime_error(buffer);
   if (!status) reason = buffer;
   return status > 0;
 }
 
-void NativeBatch::Inject(const std::vector<Effects> &effects, size_t first, size_t last, unsigned worker,
-                         uint64_t base, uint64_t generation) const
+void NativeBatch::Inject(const std::vector<Effects> &effects, size_t first, size_t last,
+                         const unsigned char *native, unsigned worker, uint64_t base,
+                         uint64_t generation) const
 {
   EffectViews views(effects, first, last);
   char buffer[1024] = {0};
-  if (EngineApi()->native_inject(handle_, views.effects.data(), 0, views.effects.size(), worker, base,
+  if (EngineApi()->native_inject(handle_, views.effects.data(), 0, views.effects.size(), native, worker, base,
                                  generation, buffer, sizeof(buffer)))
     throw std::runtime_error(buffer);
 }

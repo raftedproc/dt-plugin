@@ -33,9 +33,10 @@ public:
   bool Known(const std::string &database, const std::string &table) const;
   void Describe(NativeTableMeta meta);
   void Forget();
-  bool Prepare(const std::vector<Effects> &effects, bool checksum, std::string &reason);
-  void Inject(const std::vector<Effects> &effects, size_t first, size_t last, unsigned worker,
-              uint64_t base, uint64_t generation) const;
+  bool Prepare(const std::vector<Effects> &effects, bool checksum, std::vector<unsigned char> &native,
+               std::string &reason);
+  void Inject(const std::vector<Effects> &effects, size_t first, size_t last,
+              const unsigned char *native, unsigned worker, uint64_t base, uint64_t generation) const;
 
 private:
   void *handle_;

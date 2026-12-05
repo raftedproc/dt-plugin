@@ -307,6 +307,8 @@ struct Applier::Impl : Link
   bool inject_pending = false;
   std::vector<Effects> inflight_effects;
   std::vector<std::pair<size_t, size_t>> inflight_slices;
+  std::vector<unsigned char> inflight_native;
+  std::vector<size_t> inflight_offsets;
   uint64_t inflight_batch = 0, inflight_total = 0;
   Checkpoint inflight_target;
   std::chrono::steady_clock::time_point inflight_submitted;
@@ -774,12 +776,15 @@ struct Applier::Impl : Link
       }
     }
     if (first < effects.size()) slices.emplace_back(first, effects.size());
-    bool decode = false;
+    inflight_offsets.assign(1, 0);
+    for (const auto &effect : effects) inflight_offsets.push_back(inflight_offsets.back() + effect.statements.size());
+    inflight_native.assign(inflight_offsets.back(), 0);
     if (native_decode.load(std::memory_order_relaxed))
     {
       std::string reason;
-      decode = native.Prepare(effects, static_cast<unsigned char>(format[format.size() - 5]) == 1, reason);
-      ++(decode ? native_batches : native_fallbacks);
+      const bool all = native.Prepare(effects, static_cast<unsigned char>(format[format.size() - 5]) == 1,
+                                      inflight_native, reason);
+      ++(all ? native_batches : native_fallbacks);
     }
     const SpoolRecord &last = records[end - 1];
     Require(last.source_file.size() <= 4096 && last.source_position >= 4,
@@ -791,13 +796,15 @@ struct Applier::Impl : Link
     inflight_submitted = std::chrono::steady_clock::now();
     {
       for (size_t w = 0; w < slices.size(); ++w)
-        workers[w]->Submit([this, decode, &effects, &format, &slices, budget, batch, w](Link &link) {
-          if (decode)
-          {
-            native.Inject(effects, slices[w].first, slices[w].second, static_cast<unsigned>(w),
+        workers[w]->Submit([this, &effects, &format, &slices, budget, batch, w](Link &link) {
+          const unsigned char *native_flags = inflight_native.data() + inflight_offsets[slices[w].first];
+          bool any_native = false, any_fallback = false;
+          for (size_t i = 0; i < inflight_offsets[slices[w].second] - inflight_offsets[slices[w].first]; ++i)
+            (native_flags[i] ? any_native : any_fallback) = true;
+          if (any_native)
+            native.Inject(effects, slices[w].first, slices[w].second, native_flags, static_cast<unsigned>(w),
                           (uint64_t(w) + 1) << 40, batch);
-            return;
-          }
+          if (!any_fallback) return;
           struct StageScope
           {
             ~StageScope() { EngineStage::SetWorker(false, 0, 0, 0); }
@@ -806,9 +813,11 @@ struct Applier::Impl : Link
           link.SendBinlog(format);
           link.Sql("BEGIN");
           std::string chunk;
+          size_t index = 0;
           for (size_t i = slices[w].first; i < slices[w].second; ++i)
             for (const auto &statement : effects[i].statements)
             {
+              if (native_flags[index++]) continue;
               if (statement.size() > budget - chunk.size())
               {
                 link.SendBinlog(chunk);
