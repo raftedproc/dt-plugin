@@ -341,6 +341,30 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
   return result;
 }
 
+uint64_t Spool::PendingBytes(uint64_t sequence, uint64_t max_bytes, bool *full) const
+{
+  auto &s = *impl_;
+  std::lock_guard<std::mutex> guard(s.mutex);
+  Require(!s.failed, "previous I/O failure requires restart");
+  if (full) *full = false;
+  uint64_t used = 0;
+  bool any = false;
+  auto first = std::partition_point(s.entries.begin(), s.entries.end(),
+      [&](const Impl::Entry &entry) { return entry.sequence <= sequence; });
+  for (; first != s.entries.end(); ++first)
+  {
+    if (max_bytes == 0 || (any && first->size > max_bytes - std::min(used, max_bytes)))
+    {
+      if (full) *full = any;
+      return used;
+    }
+    used += first->size;
+    any = true;
+  }
+  if (full && any && used >= max_bytes) *full = true;
+  return used;
+}
+
 void Spool::DiscardThrough(uint64_t sequence)
 {
   auto &s = *impl_;

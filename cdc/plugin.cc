@@ -620,7 +620,6 @@ static void Run()
                 if (statistics.state == "CONNECTING" || statistics.state == "BACKPRESSURE")
                   statistics.state= "RUNNING";
               }
-              wake.notify_all();
               if (backpressure())
                 break;
             }
@@ -714,10 +713,7 @@ static void Run()
         wake.notify_all();
       }
       bool batch_full= false;
-      auto records= spool.ReadAfter(applier.Staged().sequence, batch_bytes, &batch_full);
-      size_t bytes= 0;
-      for (const auto &record : records)
-        bytes+= record.payload.size();
+      auto pending_bytes= spool.PendingBytes(applier.Staged().sequence, batch_bytes, &batch_full);
       auto reclaim= [&] {
         auto counters= applier.Flushes();
         {
@@ -735,7 +731,7 @@ static void Run()
         std::lock_guard<std::mutex> guard(lock);
         statistics.retained= retained;
       };
-      if (records.empty())
+      if (!pending_bytes)
       {
         applier.Settle();
         reclaim();
@@ -761,6 +757,10 @@ static void Run()
         Pause(10);
         continue;
       }
+      auto records= spool.ReadAfter(applier.Staged().sequence, batch_bytes);
+      size_t bytes= 0;
+      for (const auto &record : records)
+        bytes+= record.payload.size();
       {
         std::lock_guard<std::mutex> guard(lock);
         statistics.batch_records= records.size();

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 
 using myduck::cdc::Spool;
+using myduck::cdc::SpoolRecord;
 
 namespace
 {
@@ -159,6 +161,87 @@ void ReadBudgets()
   Check(reopened.ReadAfter(0, total_size + 1, &full).size() == 2 && !full);
 }
 
+std::string Slurp(const std::string &path)
+{
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void Layouts()
+{
+  std::vector<SpoolRecord> records;
+  for (int i = 0; i < 24; ++i)
+    records.push_back({0, i % 5 ? "bin.001" : "archive/source-long-file.000002", uint64_t(100 + i),
+                       std::string(i % 3 ? 900 : (3ULL << 20) + i * 7, char('a' + i))});
+  Temp single, batch;
+  {
+    Spool one(single.path, "source", 1, LIMIT);
+    for (const auto &record : records) one.Append(record.source_file, record.source_position, record.payload);
+  }
+  {
+    Spool all(batch.path, "source", 1, LIMIT);
+    Check(all.AppendBatch(records) == records.size());
+  }
+  auto a = single.Segments(), b = batch.Segments();
+  Check(a.size() == b.size() && a.size() > 1);
+  for (size_t i = 0; i < a.size(); ++i)
+  {
+    Check(a[i].substr(a[i].rfind('/')) == b[i].substr(b[i].rfind('/')));
+    Check(Slurp(a[i]) == Slurp(b[i]));
+  }
+  for (const Temp *dir : {&single, &batch})
+  {
+    Spool spool(dir->path, "source", 1, LIMIT);
+    auto whole = spool.ReadAfter(0, LIMIT);
+    Check(whole.size() == records.size());
+    for (size_t i = 0; i < whole.size(); ++i)
+      Check(whole[i].sequence == i + 1 && whole[i].source_file == records[i].source_file &&
+            whole[i].source_position == records[i].source_position && whole[i].payload == records[i].payload);
+    uint64_t sequence = 0;
+    for (size_t i = 0; i < records.size(); ++i)
+    {
+      auto one = spool.ReadAfter(sequence, 1);
+      Check(one.size() == 1 && one[0].sequence == i + 1 && one[0].payload == records[i].payload);
+      sequence = one[0].sequence;
+    }
+    auto tail = spool.ReadAfter(10, 5ULL << 20);
+    Check(!tail.empty() && tail.front().sequence == 11);
+  }
+}
+
+void PendingBytes()
+{
+  Temp temp;
+  const std::string file = "bin.001", payload(900, 'x');
+  Spool spool(temp.path, "source", 1, LIMIT);
+  bool full = true;
+  Check(spool.PendingBytes(0, 1024, &full) == 0 && !full);
+  spool.Append(file, 10, payload);
+  const uint64_t first_size = myduck::cdc::SPOOL_RECORD_HEADER_BYTES + file.size() + payload.size();
+  Check(spool.PendingBytes(0, 1024, &full) == first_size && !full);
+  Check(spool.PendingBytes(0, first_size, &full) == first_size && full);
+  Check(spool.PendingBytes(0, 1, &full) == first_size && full);
+  spool.Append("archive/source-long-file.000002", 20, std::string(100, 'y'));
+  const uint64_t total_size = spool.Bytes();
+  Check(spool.PendingBytes(0, 1024, &full) == first_size && full);
+  Check(spool.PendingBytes(0, total_size - 1, &full) == first_size && full);
+  Check(spool.PendingBytes(0, total_size, &full) == total_size && full);
+  Check(spool.PendingBytes(0, total_size + 1, &full) == total_size && !full);
+  Check(spool.PendingBytes(1, 1024, &full) == total_size - first_size && !full);
+  full = true;
+  Check(spool.PendingBytes(2, 1024, &full) == 0 && !full);
+  full = true;
+  Check(spool.PendingBytes(0, 0, &full) == 0 && !full);
+  for (uint64_t limit : std::vector<uint64_t>{1, 500, first_size, total_size - 1, total_size, total_size + 1})
+    for (uint64_t after : std::vector<uint64_t>{0, 1, 2})
+    {
+      bool read_full = false, pending_full = false;
+      auto records = spool.ReadAfter(after, limit, &read_full);
+      uint64_t pending = spool.PendingBytes(after, limit, &pending_full);
+      Check(read_full == pending_full && records.empty() == (pending == 0));
+    }
+}
+
 void Capacity()
 {
   Temp temp;
@@ -303,6 +386,14 @@ void Security()
   Check(Size(file) == 56);
 }
 
+uint64_t DiskBytes(const Temp &temp)
+{
+  uint64_t total = 0;
+  for (const auto &segment : temp.Segments()) total += Size(segment);
+  return total;
+}
+
+
 void Concurrent()
 {
   Temp temp;
@@ -333,7 +424,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
+    Normal(); ReadBudgets(); PendingBytes(); Layouts(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }
