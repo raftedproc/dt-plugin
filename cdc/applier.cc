@@ -304,6 +304,12 @@ struct Applier::Impl : Link
   FlushCounters flushes;
   std::unique_ptr<Worker> committer;
   std::vector<std::unique_ptr<Worker>> workers;
+  bool inject_pending = false;
+  std::vector<Effects> inflight_effects;
+  std::vector<std::pair<size_t, size_t>> inflight_slices;
+  uint64_t inflight_batch = 0, inflight_total = 0;
+  Checkpoint inflight_target;
+  std::chrono::steady_clock::time_point inflight_submitted;
 
   ~Impl()
   {
@@ -683,20 +689,68 @@ struct Applier::Impl : Link
   }
   void Poll()
   {
+    if (inject_pending && !InjectBusy()) JoinInject();
+    if (inject_pending) return;
     if (!open_batches || (commit_pending && committer->Busy())) return;
     Collect();
     Launch();
+    if (!pipeline) Collect();
   }
   void Settle()
   {
+    FinishInject();
     Collect();
     if (!open_batches) return;
     Launch();
     Collect();
   }
-  void ApplyStaged(const std::vector<SpoolRecord> &records, size_t end,
-                   const std::vector<Effects> &effects)
+  bool InjectBusy()
   {
+    for (size_t w = 0; w < inflight_slices.size(); ++w)
+      if (workers[w]->Busy()) return true;
+    return false;
+  }
+  void JoinInject()
+  {
+    inject_pending = false;
+    timings.injection_us += std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - inflight_submitted).count();
+    {
+      std::string failure;
+      for (size_t w = 0; w < inflight_slices.size(); ++w)
+      {
+        auto error = workers[w]->Wait();
+        if (failure.empty()) failure = error;
+      }
+      if (!failure.empty()) throw std::runtime_error(failure);
+    }
+    if (!committer) committer = std::make_unique<Worker>();
+    if (!open_batches) open_first = inflight_batch;
+    ++open_batches;
+    open_bytes += inflight_total;
+    open_target = inflight_target;
+    inflight_effects.clear();
+    inflight_slices.clear();
+  }
+  void FinishInject()
+  {
+    if (inject_pending) JoinInject();
+    if (!open_batches) return;
+    if (accumulate && pipeline && commit_pending && committer->Busy() && open_bytes < accumulate_bytes) return;
+    Collect();
+    Launch();
+    if (!pipeline)
+    {
+      Duration duration{timings.checkpoint_us};
+      Collect();
+    }
+  }
+  void ApplyStaged(const std::vector<SpoolRecord> &records, size_t end,
+                   std::vector<Effects> &&batch_effects)
+  {
+    FinishInject();
+    inflight_effects = std::move(batch_effects);
+    const auto &effects = inflight_effects;
     const std::string &format = effects.front().format;
     const uint64_t budget = ((packet - 16) / 4) * 3;
     const uint64_t batch = ++generation;
@@ -704,7 +758,8 @@ struct Applier::Impl : Link
     for (const auto &effect : effects)
       for (const auto &statement : effect.statements) total += statement.size();
     while (workers.size() < inject_count) workers.push_back(std::make_unique<Worker>());
-    std::vector<std::pair<size_t, size_t>> slices;
+    auto &slices = inflight_slices;
+    slices.clear();
     const uint64_t share = total / inject_count + 1;
     size_t first = 0;
     uint64_t filled = 0;
@@ -726,8 +781,15 @@ struct Applier::Impl : Link
       decode = native.Prepare(effects, static_cast<unsigned char>(format[format.size() - 5]) == 1, reason);
       ++(decode ? native_batches : native_fallbacks);
     }
+    const SpoolRecord &last = records[end - 1];
+    Require(last.source_file.size() <= 4096 && last.source_position >= 4,
+            "invalid checkpoint coordinates");
+    inflight_batch = batch;
+    inflight_total = total;
+    inflight_target = {last.sequence, last.source_file, last.source_position};
+    inject_pending = true;
+    inflight_submitted = std::chrono::steady_clock::now();
     {
-      Duration duration{timings.injection_us};
       for (size_t w = 0; w < slices.size(); ++w)
         workers[w]->Submit([this, decode, &effects, &format, &slices, budget, batch, w](Link &link) {
           if (decode)
@@ -757,31 +819,8 @@ struct Applier::Impl : Link
           if (!chunk.empty()) link.SendBinlog(chunk);
           link.Sql("COMMIT");
         });
-      std::string failure;
-      for (size_t w = 0; w < slices.size(); ++w)
-      {
-        auto error = workers[w]->Wait();
-        if (failure.empty()) failure = error;
-      }
-      if (!failure.empty()) throw std::runtime_error(failure);
     }
-    const SpoolRecord &last = records[end - 1];
-    Require(last.source_file.size() <= 4096 && last.source_position >= 4,
-            "invalid checkpoint coordinates");
-    if (!committer) committer = std::make_unique<Worker>();
-    if (!open_batches) open_first = batch;
-    ++open_batches;
-    open_bytes += total;
-    open_target = {last.sequence, last.source_file, last.source_position};
-    staged = open_target;
-    if (accumulate && pipeline && commit_pending && committer->Busy() && open_bytes < accumulate_bytes) return;
-    Collect();
-    Launch();
-    if (!pipeline)
-    {
-      Duration duration{timings.checkpoint_us};
-      Collect();
-    }
+    staged = inflight_target;
   }
   size_t Apply(const std::vector<SpoolRecord> &records)
   {
@@ -835,7 +874,7 @@ struct Applier::Impl : Link
     }
     if (inject_count > 1 || pipeline)
     {
-      ApplyStaged(records, end, effects);
+      ApplyStaged(records, end, std::move(effects));
       return end;
     }
     CompactPosition(position_writes);
@@ -912,7 +951,12 @@ CommitterState CommitterNow()
 {
   return {committer_phase.load(), committer_batches.load(), committer_target.load()};
 }
-ApplyTimings Applier::Timings() const { return impl_->timings; }
+ApplyTimings Applier::Timings()
+{
+  auto timings = impl_->timings;
+  impl_->timings = {};
+  return timings;
+}
 void Applier::Recover()
 {
   Require(!impl_->failed, "applier failed; reopen and reconcile any DDL intent");
@@ -931,7 +975,6 @@ void Applier::Recover()
 }
 size_t Applier::Apply(const std::vector<SpoolRecord> &records)
 {
-  impl_->timings = {};
   try { return impl_->Apply(records); }
   catch (...)
   {

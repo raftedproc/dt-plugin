@@ -66,6 +66,10 @@ EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-bat
                              '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
                              '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
                              '--max-allowed-packet=16777216'],
+         'accumulate': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                        '--duckdb-cdc-apply-accumulate=ON', '--duckdb-cdc-accumulate-bytes=65536',
+                        '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=4096',
+                        '--duckdb-cdc-batch-timeout-ms=1'],
          'race': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
          'compactkill': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
          'bound': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
@@ -424,6 +428,26 @@ def flushes(first, count):
             break
         time.sleep(0.5)
     c.drain('one flush per source transaction', ('t', 'u', 'w'))
+
+
+def accumulate():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    for round in range(6):
+        statements = []
+        for i in range(300):
+            key = 2000 + (i * 7 + round) % 40
+            statements.append('INSERT INTO cdc_test.t VALUES(' + str(key) + ',' + str(i) +
+                              ') ON DUPLICATE KEY UPDATE v=v+1')
+            statements.append('REPLACE INTO cdc_test.u VALUES(' + str(key) + ',' + str(i) + ')')
+            if i % 3 == 0:
+                statements.append('DELETE FROM cdc_test.u WHERE id=' + str(key))
+        c.sql('source', '; '.join(statements))
+        c.drain('accumulated flushes while the reader is live, round ' + str(round))
+    values = c.status()
+    c.check('batches were accumulated into fewer flushes',
+            int(values['duckdb_cdc_flushed_batches']) > int(values['duckdb_cdc_flushes']))
 
 
 def bound():
@@ -1192,7 +1216,7 @@ def run(name):
         {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'compact': compact, 'plans': plans, 'clash': clash,
          'backoff': backoff, 'filtered': filtered, 'minimal': minimal, 'phase': phase,
          'leftover': leftover, 'snapshot': snapshot, 'snapshotdirect': snapshot,
-         'bound': bound, 'race': race, 'compactkill': compactkill, 'holder': holder, 'holderreader': holderreader,
+         'bound': bound, 'accumulate': accumulate, 'race': race, 'compactkill': compactkill, 'holder': holder, 'holderreader': holderreader,
          'holderrace': holderrace, 'holderfail': holderfail,
          'selftest': selftest, 'selftestfail': selftestfail, 'window': window, 'logfail': logfail,
          'online': online, 'onlinekill_copy': lambda: onlinekill('copy'),
@@ -1238,6 +1262,6 @@ if __name__ == '__main__':
         sys.exit(0 if run(SCENARIO) else 1)
     results = [subprocess.run([sys.executable, '-B', __file__, name]).returncode
                for name in ('rows', 'ddl', 'bypass', 'compact', 'plans', 'clash', 'backoff', 'filtered',
-                            'minimal', 'phase', 'leftover', 'snapshot', 'snapshotdirect', 'bound', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail', 'online',
+                            'minimal', 'phase', 'leftover', 'snapshot', 'snapshotdirect', 'bound', 'accumulate', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail', 'online',
                             'onlinekill_copy', 'onlinekill_catchup', 'onlinekill_swap') + tuple(ONLINE_NAMES)]
     sys.exit(1 if any(results) else 0)

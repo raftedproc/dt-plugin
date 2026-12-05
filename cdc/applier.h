@@ -54,7 +54,7 @@ public:
   void Poll();
   void Accumulate(bool enabled, uint64_t bytes);
   FlushCounters Flushes() const;
-  ApplyTimings Timings() const;
+  ApplyTimings Timings();
   void Recover();
   static void SetNativeDecode(bool enabled);
   static uint64_t NativeBatches();
