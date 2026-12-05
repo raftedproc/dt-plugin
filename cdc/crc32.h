@@ -4,11 +4,14 @@
 #include <cstdint>
 #include <cstring>
 #include <string_view>
+#include <zlib.h>
 
 namespace myduck::cdc
 {
 
-inline uint32_t Crc32(std::string_view data)
+constexpr size_t SMALL_CRC_BYTES = 256;
+
+inline uint32_t Crc32Small(std::string_view data)
 {
   using Tables = std::array<std::array<uint32_t, 256>, 8>;
   static const Tables tables = [] {
@@ -42,6 +45,22 @@ inline uint32_t Crc32(std::string_view data)
 #endif
   while (n--) crc = tables[0][(crc ^ *p++) & 255] ^ (crc >> 8);
   return ~crc;
+}
+
+inline uint32_t Crc32(std::string_view data)
+{
+  if (data.size() < SMALL_CRC_BYTES) return Crc32Small(data);
+  uLong crc = ::crc32(0L, Z_NULL, 0);
+  const auto *p = reinterpret_cast<const Bytef *>(data.data());
+  size_t n = data.size();
+  while (n)
+  {
+    const uInt chunk = n > (1U << 30) ? (1U << 30) : static_cast<uInt>(n);
+    crc = ::crc32(crc, p, chunk);
+    p += chunk;
+    n -= chunk;
+  }
+  return static_cast<uint32_t>(crc);
 }
 
 }
