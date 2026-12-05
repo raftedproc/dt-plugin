@@ -73,8 +73,18 @@ EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-bat
          'mixed': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                    '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-bytes=1048576',
                    '--duckdb-cdc-batch-timeout-ms=300'],
+         'nativekeys': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                        '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-bytes=1048576',
+                        '--duckdb-cdc-batch-timeout-ms=300', '--max-allowed-packet=16777216'],
+         'mergefail': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                       '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-timeout-ms=300',
+                       '--duckdb-allow-run-in-duckdb=ON'],
          'rowsnopipeline': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-native-decode=ON',
                             '--duckdb-cdc-batch-timeout-ms=300'],
+         'accumulatenative': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                              '--duckdb-cdc-apply-accumulate=ON', '--duckdb-cdc-accumulate-bytes=65536',
+                              '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-bytes=4096',
+                              '--duckdb-cdc-batch-timeout-ms=1'],
          'flip': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                   '--duckdb-cdc-apply-accumulate=ON', '--duckdb-cdc-accumulate-bytes=1048576',
                   '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-bytes=2048',
@@ -96,6 +106,12 @@ ONLINE_NAMES = (['onlinelate_delete', 'onlinelocal_delete', 'onlinelocal_truncat
                  'onlineshape_textkey', 'onlineshape_empty', 'onlineshape_tiny', 'onlinechunk', 'onlinekill_chunk', 'onlinedata', 'onlinepick_rename', 'onlinepick_default', 'onlinefail_copy', 'onlinefail_swap',
                  'onlinefail_drop', 'onlineleftover', 'onlinecap', 'onlinefast', 'onlinerace'] +
                 ['onlineddl_' + kind + '_' + phase for kind in ONLINE_DDL_KINDS for phase in ONLINE_DDL_PHASES])
+EXTRA['memory'] = ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
+                   '--duckdb-cdc-apply-accumulate=ON', '--duckdb-cdc-accumulate-bytes=65536',
+                   '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-bytes=4096',
+                   '--duckdb-cdc-batch-timeout-ms=1']
+EXTRA['onlinebig'] = ONLINE_FLAGS + ['--duckdb-cdc-vacuum-every=1', '--duckdb-cdc-native-decode=ON',
+                                        '--max-allowed-packet=67108864']
 for online_name in ONLINE_NAMES:
     EXTRA[online_name] = ONLINE_FLAGS + ['--duckdb-cdc-vacuum-every=' + ('1' if online_name in
                                                                           ('onlinefast', 'onlinerace') else '2')]
@@ -300,6 +316,76 @@ def mixed():
     c.drain('a statement spanning a supported and an unsupported table, updates and deletes', tables)
     values = c.status()
     c.check('fallback used for the unsupported tables', int(values['duckdb_cdc_native_fallbacks']) > held)
+
+
+def nativekeys():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'CREATE TABLE cdc_test.k1(name VARCHAR(40) NOT NULL PRIMARY KEY, v INT NULL, note VARCHAR(300) NULL) '
+          'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin; '
+          'CREATE TABLE cdc_test.k2(a INT NOT NULL, b VARCHAR(20) NOT NULL, v BIGINT UNSIGNED NULL, PRIMARY KEY(a, b)) '
+          'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin; '
+          'CREATE TABLE cdc_test.k3(d DOUBLE NOT NULL PRIMARY KEY, v INT NULL) ENGINE=InnoDB; '
+          'CREATE TABLE cdc_test.k4(name VARCHAR(20) NOT NULL PRIMARY KEY, v INT NULL) ENGINE=InnoDB '
+          'DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci; '
+          'CREATE TABLE cdc_test.k5(name VARCHAR(20) NOT NULL PRIMARY KEY, v INT NULL) ENGINE=InnoDB '
+          'DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_spanish_ci')
+    tables = ('t', 'u', 'k1', 'k2', 'k3', 'k4', 'k5')
+    c.drain('tables created', tables)
+    c.sql('source', "USE cdc_test; SET NAMES utf8mb4; INSERT INTO k5 VALUES ('n', 1), ('ñ', 2)")
+    c.drain('keys that differ in MariaDB but are equal for a case and accent insensitive collation', tables)
+    for round in range(3):
+        c.disable()
+        base = round * 100
+        names = ["'key-%d'" % (base + i) for i in range(30)] + ["''" if round == 0 else "'empty-%d'" % round, "'ключ-%d'" % round, "'trailing %d '" % round]
+        k1 = ','.join("(%s, %d, %s)" % (n, i, 'NULL' if i % 3 == 0 else "REPEAT('n', 290)") for i, n in enumerate(names))
+        k2 = ','.join("(%d, 'b%d', %s)" % (i % 4, base + i, 'NULL' if i % 2 else str(i)) for i in range(40))
+        k3 = ','.join("(%s, %d)" % (d, i) for i, d in
+                      enumerate([base + 0.5, base - 1.25, base + 3e10, 0, -base - 7.75, 1e-9 * (round + 1)]))
+        c.sql('source', 'USE cdc_test; SET NAMES utf8mb4; INSERT INTO k1 VALUES ' + k1 + '; '
+              "UPDATE k1 SET name=CONCAT(name, '-moved') WHERE v % 4 = 1; DELETE FROM k1 WHERE v % 5 = 2; "
+              "INSERT INTO k1 VALUES ('key-" + str(base + 5) + "', 7, NULL) ON DUPLICATE KEY UPDATE v=v+1; "
+              'INSERT INTO k2 VALUES ' + k2 + '; '
+              "UPDATE k2 SET b=CONCAT(b, 'x') WHERE a = 1; DELETE FROM k2 WHERE a = 2 AND v > 20; "
+              'INSERT INTO k3 VALUES ' + k3 + '; UPDATE k3 SET d=d+1 WHERE v % 2 = 0; DELETE FROM k3 WHERE v = 1; '
+              "INSERT INTO k4 VALUES ('abc" + str(round) + "', 1), ('def" + str(round) + "', 2), ('ghi" + str(round) + "', 3); "
+              "UPDATE k4 SET name=UPPER(name) WHERE name LIKE 'abc%'; UPDATE k4 SET name=UPPER(name) WHERE name LIKE 'def%'; "
+              "UPDATE k4 SET name=LOWER(name) WHERE name LIKE 'def%'; "
+              "UPDATE k5 SET v=v+10 WHERE name='n'")
+        c.enable()
+        c.drain('text, composite and floating point keys, moves and deletes, round ' + str(round), tables)
+        c.disable()
+        c.sql('source', 'UPDATE cdc_test.k1 SET v=v+100 WHERE v % 2 = 0; DELETE FROM cdc_test.k2 WHERE a = 3; '
+              'DELETE FROM cdc_test.k3 WHERE v = 3')
+        c.enable()
+        c.drain('keys of an earlier flush changed later, round ' + str(round), tables)
+    values = c.status()
+    c.check('native decode used', int(values['duckdb_cdc_native_batches']) > 0)
+    c.check('no batch fell back to BINLOG', values['duckdb_cdc_native_fallbacks'], '0')
+    c.disable()
+    c.sql('source', "USE cdc_test; SET NAMES utf8mb4; UPDATE k5 SET v=3 WHERE name='n'")
+    c.enable()
+    c.drain('an update of one of two collation-equal keys keeps the other row', tables)
+
+
+def mergefail():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    before = c.status()
+    c.sql('target', "SELECT run_in_duckdb('CREATE UNIQUE INDEX u_v_unique ON cdc_test.u(v)')")
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES (9001, 5); INSERT INTO cdc_test.u VALUES (9001, 5), (9002, 5)')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('the merge failed on the second table', 'merging staged rows failed: inserts' in c.log_text(), True)
+    written = [line for line in c.log_text().splitlines() if 'inserting winners of cdc_test.' in line]
+    c.check('the first table was written before the second one failed',
+            [line.split('inserting winners of ')[1] for line in written], ['cdc_test.t', 'cdc_test.u'])
+    c.check('the row written to the first table before the failure is not kept',
+            '\n'.join(c.sql('target', 'SELECT COUNT(*), MAX(v) FROM cdc_test.t WHERE id=9001')), '0\tNULL')
+    c.check('the rows of the failing table are not kept',
+            '\n'.join(c.sql('target', 'SELECT COUNT(*), MAX(v) FROM cdc_test.u WHERE id>=9001')), '0\tNULL')
+    c.check('the checkpoint did not advance', values['duckdb_cdc_applied'], before['duckdb_cdc_applied'])
 
 
 def workerfail():
@@ -689,6 +775,88 @@ def online():
     c.check('no online compaction failed', values['duckdb_cdc_compaction_failures'], '0')
     c.check('no copy left behind', online_leftover_copies(), 0)
     c.check('plain CHECKPOINT succeeds', plain_checkpoint())
+
+
+def rss_mb():
+    text = Path('/proc/' + str(c.SERVERS['target'].pid) + '/status').read_text()
+    return int(re.search(r'VmRSS:\s+(\d+) kB', text).group(1)) // 1024
+
+
+def memory():
+    tables = 20
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    for round in range(3):
+        if round == 0:
+            for t in range(1, tables + 1):
+                c.sql('source', 'CREATE TABLE cdc_test.m' + str(t) +
+                      '(id INT PRIMARY KEY, v INT NOT NULL, pad VARCHAR(100) NOT NULL) ENGINE=InnoDB')
+            for t in range(1, tables + 1):
+                c.sql('source', "INSERT INTO cdc_test.m" + str(t) + " VALUES " +
+                      ','.join('(' + str(i) + ',' + str(i) + ",'x')" for i in range(1, 501)))
+            c.drain('twenty tables created', tuple('m' + str(t) for t in range(1, tables + 1)))
+        low = 1 + round * 100
+        for t in range(1, tables + 1):
+            c.sql('source', 'UPDATE cdc_test.m' + str(t) + ' SET v=v+1 WHERE id>=' + str(low) +
+                  ' AND id<' + str(low + 200) + '; DELETE FROM cdc_test.m' + str(t) +
+                  ' WHERE id>=' + str(low + 150) + ' AND id<' + str(low + 200))
+        peak = [rss_mb()]
+        deadline = time.monotonic() + 60
+        started = int(c.status()['duckdb_cdc_received'])
+        while time.monotonic() < deadline:
+            peak.append(rss_mb())
+            values = c.status()
+            if int(values['duckdb_cdc_applied']) >= started and values.get('duckdb_cdc_buffered_records', '0') == '0':
+                break
+            time.sleep(0.1)
+        c.drain('twenty tables changed, round ' + str(round), tuple('m' + str(t) for t in range(1, tables + 1)))
+        peak.append(rss_mb())
+        c.SUMMARY.setdefault('rss_peak_mb', []).append(max(peak))
+    peaks = c.SUMMARY['rss_peak_mb']
+    c.check('the peak memory does not grow from round to round', peaks[-1] <= peaks[0] + 64, True)
+    c.check('the peak memory stays below 400 MB', peaks[-1] < 400, True)
+
+
+def onlinebig():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'CREATE TABLE cdc_test.big(id INT PRIMARY KEY, v INT NOT NULL, pad VARCHAR(180) NOT NULL) '
+          'ENGINE=InnoDB')
+    for low in range(1, 5000001, 100000):
+        c.sql('source', "USE cdc_test; INSERT INTO big SELECT seq + " + str(low - 1) + ", seq, REPEAT('x', 180) "
+                        "FROM seq_1_to_100000")
+    c.drain('five million rows created', ONLINE_TABLES)
+    rows = c.sql('target', 'SELECT COUNT(*), COUNT(DISTINCT id) FROM cdc_test.big')
+    c.check('the replicated table has every row', rows, ['5000000\t5000000'])
+    reader = Session()
+    try:
+        reader.execute('BEGIN; SELECT COUNT(*) FROM cdc_test.big')
+        started = time.monotonic()
+        online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 1,
+                           'the first online compaction of a large table', limit=300)
+        first = time.monotonic() - started
+        c.check('the table was compacted while a reader held a snapshot', int(
+            c.status().get('duckdb_cdc_compactions', '0')) >= 1)
+        c.check('the reader still sees every row', reader.execute('SELECT COUNT(*) FROM cdc_test.big'), ['5000000'])
+        reader.execute('COMMIT')
+        started = time.monotonic()
+        online_churn_until(lambda: int(c.status().get('duckdb_cdc_compactions', '0')) >= 2,
+                           'the second online compaction of a large table', limit=300)
+        second = time.monotonic() - started
+    finally:
+        reader.close()
+    c.drain('after two online compactions of a large table', ONLINE_TABLES)
+    values = c.status()
+    c.check('online compactions ran twice', int(values['duckdb_cdc_compactions']) >= 2)
+    c.check('no online compaction failed', values['duckdb_cdc_compaction_failures'], '0')
+    c.check('no copy left behind', online_leftover_copies(), 0)
+    c.check('plain CHECKPOINT succeeds', plain_checkpoint())
+    c.check('the row count and the keys survived', c.sql(
+        'target', 'SELECT COUNT(*), COUNT(DISTINCT id), SUM(v) FROM cdc_test.big'),
+        c.sql('source', 'SELECT COUNT(*), COUNT(DISTINCT id), SUM(v) FROM cdc_test.big'))
+    print('onlinebig: first compaction reached in %.1f s, second in %.1f s' % (first, second), flush=True)
 
 
 def onlinekill(phase):
@@ -1312,13 +1480,13 @@ def run(name):
     global SCENARIO
     SCENARIO = name
     try:
-        {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'compact': compact, 'plans': plans, 'mixed': mixed, 'flip': flip, 'workerfail': workerfail, 'rowsnopipeline': rows, 'clash': clash,
+        {'rows': rows, 'ddl': ddl, 'bypass': bypass, 'compact': compact, 'plans': plans, 'mixed': mixed, 'flip': flip, 'workerfail': workerfail, 'rowsnopipeline': rows, 'accumulatenative': accumulate, 'nativekeys': nativekeys, 'mergefail': mergefail, 'clash': clash,
          'backoff': backoff, 'filtered': filtered, 'minimal': minimal, 'phase': phase,
          'leftover': leftover, 'snapshot': snapshot, 'snapshotdirect': snapshot,
-         'bound': bound, 'accumulate': accumulate, 'race': race, 'compactkill': compactkill, 'holder': holder, 'holderreader': holderreader,
+         'bound': bound, 'accumulate': accumulate, 'memory': memory, 'onlinebig': onlinebig, 'race': race, 'compactkill': compactkill, 'holder': holder, 'holderreader': holderreader,
          'holderrace': holderrace, 'holderfail': holderfail,
          'selftest': selftest, 'selftestfail': selftestfail, 'window': window, 'logfail': logfail,
-         'online': online, 'onlinekill_copy': lambda: onlinekill('copy'),
+         'online': online, 'onlinebig': onlinebig, 'onlinekill_copy': lambda: onlinekill('copy'),
          'onlinekill_catchup': lambda: onlinekill('catchup'),
          'onlinekill_swap': lambda: onlinekill('swap'),
          'onlinelate_delete': online_late_delete, 'onlinelocal_delete': lambda: online_local('delete'),
@@ -1361,6 +1529,6 @@ if __name__ == '__main__':
         sys.exit(0 if run(SCENARIO) else 1)
     results = [subprocess.run([sys.executable, '-B', __file__, name]).returncode
                for name in ('rows', 'ddl', 'bypass', 'compact', 'plans', 'clash', 'backoff', 'filtered',
-                            'minimal', 'phase', 'leftover', 'mixed', 'flip', 'workerfail', 'rowsnopipeline', 'snapshot', 'snapshotdirect', 'bound', 'accumulate', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail', 'online',
+                            'minimal', 'phase', 'leftover', 'mixed', 'flip', 'workerfail', 'rowsnopipeline', 'accumulatenative', 'nativekeys', 'mergefail', 'snapshot', 'snapshotdirect', 'bound', 'accumulate', 'race', 'compactkill', 'holder', 'holderreader', 'holderrace', 'holderfail', 'selftest', 'selftestfail', 'window', 'logfail', 'online',
                             'onlinekill_copy', 'onlinekill_catchup', 'onlinekill_swap') + tuple(ONLINE_NAMES)]
     sys.exit(1 if any(results) else 0)

@@ -118,9 +118,16 @@ def wait_state(expected, allow_error=False):
     raise TimeoutError('waiting for CDC ' + expected + ': ' + repr(values))
 
 
+ORDER_BY = {'k1': 'name', 'k2': 'a, b', 'k3': 'd', 'k4': 'name', 'k5': 'HEX(name), v'}
+
+
 def snapshot(node, tables=('t', 'u')):
-    return {table: sql(node, 'SELECT * FROM cdc_test.`' + table + '` ORDER BY id')
+    return {table: sql(node, 'SELECT * FROM cdc_test.`' + table + '` ORDER BY ' + ORDER_BY.get(table, 'id'))
             for table in tables}
+
+
+def log_text():
+    return (ROOT / 'target.err').read_text(errors='replace')
 
 
 def source_head():
