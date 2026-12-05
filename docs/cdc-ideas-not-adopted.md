@@ -1,8 +1,12 @@
-# Idea: delete replaced rows by DuckDB row id instead of scanning the table
+# Ideas that were measured and not adopted
 
-Status: abandoned prototype, recorded as an idea. Not on any shared branch.
+Two optimisations were implemented far enough to be measured and then left out of the branch. Each section keeps the measurements, the reasons and what would bring it back.
 
-## 1. Summary
+## Delete replaced rows by DuckDB row id instead of scanning the table
+
+Status: abandoned prototype. Not on any shared branch.
+
+### 1. Summary
 
 The replica applies MariaDB changes into DuckDB tables. Each flush first deletes the old version of every changed key, then inserts the new version. The delete is a SQL semi-join that scans the whole table. The idea: keep a map from key to DuckDB row id inside the plugin and delete those rows through DuckDB's storage API, so no scan happens.
 
@@ -13,7 +17,7 @@ It was tried because the flush is the serial step that limits the replica, and t
 - The prototype is unfinished. A test written to reproduce open review findings fails on the last commit, and a rewrite of the map code was in progress when work stopped.
 - The reason the gain is small is measured: on these tables the delete is only about a third of the DuckDB part of a flush, and the commit is the largest part.
 
-## 2. The problem
+### 2. The problem
 
 The replicated tables have no index. Each flush runs, per table, a statement of this shape:
 
@@ -33,7 +37,7 @@ Numbers and their conditions:
 
 So the delete scan is a plausible limiter by CPU. The prototype was built to find out whether removing it raises the sustained rate.
 
-## 3. The idea and the options
+### 3. The idea and the options
 
 Delete through the storage API: the plugin knows which row id holds each key, calls DuckDB's table delete with a sorted list of row ids, and never scans.
 
@@ -58,9 +62,9 @@ Options considered:
 
 Why (a): it is the only option that removes the scan. (b) makes insert dearer and does not help the delete. (c) saves too little.
 
-## 4. Design in detail
+### 4. Design in detail
 
-### 4.1 The map
+#### 4.1 The map
 
 - One map per replicated table. Key type: one integer primary key. Other tables use the SQL path.
 - The map is a cache, never the source of truth. It can be dropped at any time and rebuilt.
@@ -68,7 +72,7 @@ Why (a): it is the only option that removes the scan. (b) makes insert dearer an
 - Toggle: a dynamic variable with three values. 0 uses the SQL delete (default). 1 deletes by row id. 2 deletes by row id and checks every row against its key before deleting (test mode).
 - Status counters: rows deleted by row id, fallbacks to SQL, map rebuilds, total rebuild time in microseconds, number of keys in the maps.
 
-### 4.2 When the map is built or dropped
+#### 4.2 When the map is built or dropped
 
 - Built by a scan `SELECT key, rowid FROM t` at the first flush of a table after the toggle is turned on.
 - Dropped and rebuilt after a compaction swap (explicit invalidation, because the swap replaces the table's storage).
@@ -77,14 +81,14 @@ Why (a): it is the only option that removes the scan. (b) makes insert dearer an
 - Lost on restart; the map lives in memory only and is rebuilt at the first flush.
 - Changing the toggle drops all maps.
 
-### 4.3 How row ids move, and why they are stable during a flush
+#### 4.3 How row ids move, and why they are stable during a flush
 
 - New rows are appended at the table's next row id. A delete leaves a gap and does not renumber anything.
 - Row ids move only when a checkpoint vacuums deleted rows, that is when it merges row groups.
 - Argument, taken from reading DuckDB's source (not tested by a fault injection): a vacuuming checkpoint needs the exclusive vacuum lock of the table, and every transaction that inserts or deletes holds that lock shared until it ends (in `DuckTransaction::SetModifications`). The flush therefore first runs `DELETE FROM t WHERE false`. That statement modifies nothing but takes the shared lock, so from then on a vacuum cannot run until the flush transaction ends. Checks made after this point stay true until the commit.
 - A second reading, related to compaction: a vacuum also needs that no older snapshot is alive, otherwise the checkpoint silently becomes the non-vacuuming kind. That only reduces vacuums, it does not make them unsafe.
 
-### 4.4 Checks before the map is used
+#### 4.4 Checks before the map is used
 
 At each flush, after the lock step:
 
@@ -95,7 +99,7 @@ At each flush, after the lock step:
 
 Any failure: nothing is deleted by row id, the SQL delete runs for that table, the map is dropped and the fallback counter goes up.
 
-### 4.5 The delete itself
+#### 4.5 The delete itself
 
 - The keys to remove are read from the stage table (`SELECT DISTINCT ... FROM stage`).
 - Row ids found in the map are sorted ascending and passed in chunks of one vector (2048 ids) to the table delete call with a delete state.
@@ -103,21 +107,21 @@ Any failure: nothing is deleted by row id, the SQL delete runs for that table, t
 - If the delete reports fewer rows than asked, the flush fails and the map is dropped.
 - The deleted keys are removed from the map. The insert that follows is the normal SQL insert.
 
-### 4.6 After the commit
+#### 4.6 After the commit
 
 - First version: the rows the flush inserted were read back with `WHERE rowid >= previous next row id` under the shared lock in a separate transaction. The number of rows read must equal what the insert reported and the totals must match, otherwise the map is dropped. The new keys then enter the map.
 - This read-back cost about 55 ms per flush for 8 tables in the direct C++ test.
 - The later (unfinished) version drops the read-back and catches up at the start of the next flush instead (section 6).
 
-### 4.7 Memory and limits
+#### 4.7 Memory and limits
 
 - Memory: see section 3. In the replica test the maps held 80.0M keys at the end.
 - Rebuild by a full scan: 6.5-6.8 s for 8 tables of 12.6M rows with a standard unordered map in the C++ test. In the replica test 53 rebuilds (first flush and after compactions) took 53.6 s in total, about 1 s each, on the committer path.
 - Limits: one integer primary key per table. Only the applier may write the replicated tables. An append by another writer is caught by the row count check, but an in-place change or an outside delete is not. DDL on the key column is not handled; the map is dropped only if the table object itself changes.
 
-## 5. What was measured
+### 5. What was measured
 
-### 5.1 Component benchmark, SQL only
+#### 5.1 Component benchmark, SQL only
 
 Condition: standalone DuckDB 2.0.1 (the same version as the vendored one) on a build host, 8 tables of 10M rows shaped like sysbench tables, about 2.6M dead rows per table, a flush of 61k transactions (about 22.9k keys per table, the size of a flush at the replica's ceiling), 8 threads. Mean of 4 flushes after one warm-up.
 
@@ -128,7 +132,7 @@ Condition: standalone DuckDB 2.0.1 (the same version as the vendored one) on a b
 
 The delete is about a third of the DuckDB part (109 of 324 ms). The commit is the largest part.
 
-### 5.2 Direct delete in C++
+#### 5.2 Direct delete in C++
 
 Condition: a small program linked against the plugin's DuckDB, same 8-table database and flush shape, mean of 4 flushes after a warm-up, milliseconds per flush over 8 tables. The build host was shared with another compile (load about 27), so commit times swung between 160 and 290 ms for the same variant.
 
@@ -147,7 +151,7 @@ Findings:
 - The per-row visibility check cost about as much as the delete itself (50 ms), so mode 1 skips it and only mode 2 keeps it.
 - Expected effect on the replica from this benchmark: none, or slightly negative.
 
-### 5.3 Replica test
+#### 5.3 Replica test
 
 Condition: paced replay of a backlog, not live load and not a drain. The source wrote without a rate limit for the whole run (24 x 32 threads, 79.7M transactions at 53.2k per second over 1500 s, first 200 s as a head start). The replica reader was limited by a rate variable that was changed in place. The toggle was switched in place, 0 first and then 1. A step counts as "holds" if the reader got at least 95 % of the rate and the pending count (received minus applied) had a slope of at most 3 % of the rate over the last 25 s of a 30 s step. One-second samples. Mode 2 was not measured. One run only.
 
@@ -163,7 +167,7 @@ Reading:
 - Correctness gate: after the run and the drain, the full-table hashes of all 8 tables matched the source, and the row count equalled the distinct key count (10M per table). A gate taken just before the run reported a difference on all 8 tables with equal row counts. That was after other sessions' interrupted runs had restarted the replica. The same tables matched afterwards, so the first gate was most likely taken while data was still moving. This is not determined.
 - Not done on the replica: a kill -9 test with the row id path, a key type matrix, a TRUNCATE test, the review fixes.
 
-### 5.4 Why the gain is bounded
+#### 5.4 Why the gain is bounded
 
 - The commit is the largest part of the flush (149-151 ms against 109 ms for the delete in 5.1), and the row id path does not change it.
 - The delete is about a third of the DuckDB part. Removing all of it would shorten the DuckDB part by at most a third.
@@ -174,9 +178,9 @@ Reading:
 
 Conclusion: the full-table scan does not limit the flush on these tables. Removing it did not raise the sustained rate.
 
-## 6. Why it was dropped and what is unfinished
+### 6. Why it was dropped and what is unfinished
 
-### 6.1 Open review findings
+#### 6.1 Open review findings
 
 A test program (`duckdb_cdc_rowid_test`) was written to reproduce the review findings against the map code. Its commit says it fails on that commit. The test code and map code could not be rebuilt and run when this document was written, so the pairing below is from reading the test cases and the committed map code. It is not from a fresh run. Each item is a case the test exercises:
 
@@ -191,11 +195,11 @@ A test program (`duckdb_cdc_rowid_test`) was written to reproduce the review fin
 9. Random workload with vacuum. 60 flushes of random puts, removes, sweeps of ranges and forced checkpoints on tables with small row groups (2048 rows), compared against an in-memory model after each flush. It checks that the total row count and next row id are enough to detect a moved row id. The later code added a snapshot of the row group layout to the check, which suggests the two counters alone were not enough. That is an inference from the diff, not a reproduced failure.
 10. Mode change in the middle of a run, and maps that must be dropped when the toggle changes.
 
-### 6.2 The bug fixed in the first build
+#### 6.2 The bug fixed in the first build
 
 The first build used the row count as the base for rows a flush inserts. New rows are appended at the next row id, which is larger than the row count once a checkpoint has left gaps behind vacuumed rows. So row ids of new keys were wrong after a vacuum. The fix tracks the next row id and checks it together with the row count.
 
-### 6.3 What the uncommitted edits were trying to do
+#### 6.3 What the uncommitted edits were trying to do
 
 The working tree held a rewrite of the map module, not finished and not confirmed to pass the test. In plain words:
 
@@ -211,7 +215,7 @@ The working tree held a rewrite of the map module, not finished and not confirme
 
 Whether this version passes the whole test is not known.
 
-## 7. If someone picks it up
+### 7. If someone picks it up
 
 Preconditions that would make it worth trying:
 
@@ -242,7 +246,7 @@ Risks:
 - Another writer on the tables, or any outside change, silently invalidates the map unless a check catches it.
 - Compaction swaps and restarts force rebuilds on the committer path, which is a stop of the applier.
 
-## 8. Pointers
+### 8. Pointers
 
 These are local only and may be deleted. The algorithm above is meant to be enough to rebuild without them.
 
@@ -257,3 +261,57 @@ These are local only and may be deleted. The algorithm above is meant to be enou
 - Uncommitted on top of the last commit: the rewrite in 6.3, in the map module, its header, the test, and a two-line removal in the delta appender.
 - Hooks in the flush: before the first table, take the map's mutex and let it drop stale maps (`BeginFlush`); per table, ask the map to delete (`Delete`, which returns whether it handled the table) and run the SQL delete if it did not; after the commit, call the post-commit hook (`AfterCommit`); on a compaction swap or table drop call `Forget`.
 - Build host copies of the standalone benchmark programs and the raw replica data may no longer exist. The tables above are the record.
+
+## Combine DuckDB write-ahead log delete records
+
+Status: measured on a prototype, not adopted. A local DuckDB patch is not wanted. The patch and its programs are kept for a possible upstream pull request.
+
+### 1. Summary
+
+The replica commits one DuckDB transaction per flush. When the flush deletes keys from a large table, DuckDB 2.0.1 writes one write-ahead log record for every 2,048-row vector that holds a deleted row. Each record builds its own serializer, memory stream and checksum. A patch that collects the row ids of consecutive delete entries of the same table into one record of up to 2,048 ids cut the commit of a scattered delete by about a third and the log bytes by more than half. The log format does not change.
+
+### 2. The problem
+
+Where the cost is, in `DuckTransactionManager::CommitTransaction` and `WALWriteState::WriteDelete` (`src/transaction/wal_write_state.cpp`):
+
+- The commit holds the per-database log lock while it writes the log, so the flush of one database cannot overlap another commit.
+- A delete creates one `DeleteInfo` per touched vector. `WriteDelete` turns each into one `DELETE_TUPLE` record through `WriteAheadLog::WriteDelete`.
+- 23,000 scattered keys of a 10 million row table touch thousands of vectors, so thousands of records of about 75 bytes each are written one by one.
+
+### 3. The change
+
+`WALWriteState` keeps a chunk of pending row ids. `WriteDelete` appends the ids of its `DeleteInfo` to the chunk and the chunk is written as one record:
+
+- when it would exceed 2,048 ids;
+- when the table changes (before the new SET_TABLE record);
+- when an entry of any other kind follows (catalog, insert, update, sequence value);
+- at the end of `UndoBuffer::WriteToWAL`, through a new `WALWriteState::Flush()`.
+
+The patch is `mysql-test/duckdb/speed-bench/wal-combine-delete-records.patch` (three files, about 30 lines). Replay already deletes every row id of a chunk (`ReplayDelete` calls `DataTable::Delete`, which splits ids by row group and vector), so an unpatched DuckDB reads a patched log and the other way round.
+
+### 4. What was measured
+
+Standalone DuckDB 2.0.1, `walbench.cc`: a table of 10 million rows with a primary key, eight transactions that each delete 23,000 scattered keys, the commit timed alone, three runs of each build.
+
+| | Commit (median of the last six) | Log bytes of one commit |
+|---|---|---|
+| Unpatched | 34.3 to 35.9 ms | 408.8 KB |
+| Patched | 22.0 to 22.9 ms | 181.6 KB |
+
+That is 0.64 of the commit time and 0.44 of the log bytes. One of three patched runs was noisy (24 to 48 ms) because the machine was shared.
+
+`walreplay.cc` writes a transaction, kills the process before a checkpoint and reads the database again. The row count and the sums were equal for all four combinations of patched and unpatched writer and reader, on a 3 million row table with deletes, updates and inserts in one transaction and on two more tables with interleaved deletes, a temporary table and exact multiples of 2,048 ids.
+
+In the CDC replica the backlog drain onto fresh 200,000-row tables did not change (214,103 transactions per second unpatched, 215,106 patched, median of five, equal table hashes in all ten runs). Those tables have only about a hundred vectors each, so there is little to combine.
+
+### 5. Why it was not adopted
+
+- It is a local patch to a pinned third-party source tree. The build then has to apply it to the submodule (the project builds DuckDB without local patches), and the submodule shows as modified.
+- The gain appears only on large tables with scattered deletes. It was not shown on the replica itself.
+- The first estimate in `docs/cdc-speed-research.md` (P1) said two thirds of the commit; the measurement shows about a third.
+
+### 6. How to revive it
+
+1. Send the patch to DuckDB as a pull request and take it with a DuckDB version bump. No project change is needed then.
+2. Or apply it at build time through a cmake step (`patch --forward`, idempotent, with an option to turn it off). This was built and tested on this branch and then removed; the patch step must run again when the submodule is reset, and build directories with the option on and off must not share a submodule.
+3. Before either, measure the effect on a replica with tables of 10 million rows or more and a live load, not on a drain of small fresh tables.

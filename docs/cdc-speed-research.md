@@ -10,14 +10,17 @@ Every statement carries one of these labels:
 
 - **[code]** read in the source; the file and function are named.
 - **[measured here]** measured in this session. Conditions are in section 3. These are component measurements on a shared machine, **not** measurements of the replica.
-- **[measured, branch docs]** a number from `docs/cdc-apply-speed-changes.md` or `docs/cdc-idea-delete-by-rowid.md` on the branch.
+- **[measured, branch docs]** a number from `docs/cdc-apply-speed-changes.md` or `docs/cdc-ideas-not-adopted.md` on the branch.
 - **[source]** a statement from an external document found by an agent; links are in section 13.
 - **[estimate]** arithmetic from the facts above.
 - **[hypothesis]** an expectation that an experiment must confirm.
 
 The plugin itself was not built or run. No change was made to any source file.
 
-Scripts for every number labelled [measured here] are in `mysql-test/duckdb/speed-bench/`. They use paths under `/tmp/opencode/bench`.
+This file is the research as it was written. What was implemented from it, and the measurements made afterwards, are in `docs/cdc-speed-plan.md`; where the two differ, the plan is newer.
+
+The one-off scripts of the research experiments were not kept. What is kept in `mysql-test/duckdb/speed-bench/` is `front.cc` (the receive and apply-front code of section 3.8), `drain.py` (replica backlog and live runs), and `walbench.cc` and `walreplay.cc` with the patch of idea P1.
+
 
 ### The short version
 
