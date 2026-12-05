@@ -408,6 +408,48 @@ void LargeRecord()
   Check(records.size() == 3 && records[1].payload == payload && records[2].payload == "tail");
 }
 
+void ConcurrentDiscard()
+{
+  Temp temp;
+  Spool spool(temp.path, "source", 1, LIMIT);
+  const std::string payload(1ULL << 20, 'd');
+  constexpr int RECORDS = 60;
+  std::atomic<bool> done{false};
+  std::atomic<uint64_t> read{0};
+  std::thread writer([&] {
+    for (int i = 0; i < RECORDS; i += 3)
+    {
+      std::vector<SpoolRecord> batch(3, SpoolRecord{0, "bin.001", uint64_t(i), payload});
+      spool.AppendBatch(batch);
+    }
+    done = true;
+  });
+  std::thread second([&] {
+    while (!done) spool.Append("bin.002", 1, "x");
+  });
+  uint64_t sequence = 0;
+  auto drain = [&](bool wait) {
+    for (;;)
+    {
+      auto records = spool.ReadAfter(sequence, 6ULL << 20);
+      if (records.empty())
+      {
+        if (!wait || done.load()) return;
+        std::this_thread::yield();
+        continue;
+      }
+      sequence = records.back().sequence;
+      read += records.size();
+      spool.DiscardThrough(sequence);
+    }
+  };
+  drain(true);
+  writer.join();
+  second.join();
+  drain(false);
+  Check(read == spool.LastSequence() && sequence == spool.LastSequence());
+  Check(spool.Bytes() == DiskBytes(temp));
+}
 
 void Concurrent()
 {
@@ -439,7 +481,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); PendingBytes(); Layouts(); LargeRecord(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
+    Normal(); ReadBudgets(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }

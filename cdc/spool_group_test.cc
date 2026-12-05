@@ -264,24 +264,27 @@ void Visibility(bool fail)
   });
   bool entered = hooks.Wait();
   auto reader = std::async(std::launch::async, [&] {
-    try { return spool.ReadAfter(0, LIMIT).size() == 4; }
+    try { return spool.ReadAfter(0, LIMIT).size() == 1; }
     catch (const std::runtime_error &) { return false; }
   });
   auto last = std::async(std::launch::async, [&] {
-    try { return spool.Last().sequence == 4; }
+    try { return spool.Last().sequence == 1; }
     catch (const std::runtime_error &) { return false; }
   });
   auto sequence = std::async(std::launch::async, [&] { return spool.LastSequence(); });
   auto size = std::async(std::launch::async, [&] { return spool.Bytes(); });
-  bool blocked = reader.wait_for(50ms) == std::future_status::timeout &&
-                 last.wait_for(50ms) == std::future_status::timeout &&
-                 sequence.wait_for(50ms) == std::future_status::timeout &&
-                 size.wait_for(50ms) == std::future_status::timeout;
+  bool unblocked = reader.wait_for(5s) == std::future_status::ready &&
+                   last.wait_for(5s) == std::future_status::ready &&
+                   sequence.wait_for(5s) == std::future_status::ready &&
+                   size.wait_for(5s) == std::future_status::ready;
+  if (!unblocked) hooks.Release();
+  Check(unblocked);
+  Check(reader.get() && last.get() && sequence.get() == 1 && size.get() == bytes);
   hooks.Release();
-  bool written = writer.get(), read = reader.get(), got_last = last.get();
-  uint64_t published = sequence.get(), published_bytes = size.get();
-  Check(entered && blocked && written == !fail && read == !fail && got_last == !fail);
-  Check(published == (fail ? 1 : 4) && (fail ? published_bytes == bytes : published_bytes > bytes));
+  bool written = writer.get();
+  Check(entered && written == !fail);
+  Check(spool.LastSequence() == (fail ? 1 : 4));
+  Check(fail || (spool.Bytes() > bytes && spool.ReadAfter(0, LIMIT).size() == 4 && spool.Last().sequence == 4));
   if (fail)
   {
     Check(temp.Bytes() > bytes);

@@ -139,6 +139,7 @@ struct Spool::Impl
   struct Entry { uint64_t sequence, offset, size; std::string segment; };
   Fd directory, lock, active;
   mutable std::mutex mutex;
+  std::mutex append_mutex;
   std::vector<SegmentInfo> segments;
   std::deque<Entry> entries;
   uint64_t bytes = 0, last = 0, limit = 0;
@@ -287,11 +288,21 @@ uint64_t Spool::Append(const std::string &file, uint64_t pos, const std::string 
 uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
 {
   auto &s = *impl_;
-  std::lock_guard<std::mutex> guard(s.mutex);
-  Require(!s.failed, "previous I/O failure requires restart");
-  if (records.empty()) return s.last;
-  Require(records.size() <= UINT64_MAX - s.last, "sequence exhausted");
-  uint64_t bytes = s.bytes;
+  std::lock_guard<std::mutex> appender(s.append_mutex);
+  uint64_t bytes, last;
+  std::vector<Impl::SegmentInfo> segments;
+  {
+    std::lock_guard<std::mutex> guard(s.mutex);
+    Require(!s.failed, "previous I/O failure requires restart");
+    if (records.empty()) return s.last;
+    Require(records.size() <= UINT64_MAX - s.last, "sequence exhausted");
+    Require(records.size() <= s.entries.max_size() - s.entries.size(), "too many records");
+    bytes = s.bytes;
+    last = s.last;
+    if (!s.segments.empty()) segments.push_back(s.segments.back());
+  }
+  const bool had_segment = !segments.empty();
+  const uint64_t start_bytes = bytes;
   for (const auto &record : records)
   {
     Require(record.source_file.size() <= MAX_RECORD - HEADER &&
@@ -300,11 +311,9 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
     Require(bytes <= s.limit && size <= s.limit - bytes, "capacity exceeded");
     bytes += size;
   }
-  Require(records.size() <= s.entries.max_size() - s.entries.size(), "too many records");
-  auto segments = s.segments;
   std::vector<Impl::Entry> entries;
   entries.reserve(records.size());
-  uint64_t sequence = s.last;
+  uint64_t sequence = last;
   std::string buffer;
   try
   {
@@ -344,34 +353,47 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
     }
     flush();
     Sync(s.active.value);
-    for (auto &entry : entries) s.entries.push_back(std::move(entry));
-    s.segments.swap(segments);
-    s.bytes = bytes;
-    s.last = sequence;
+    {
+      std::lock_guard<std::mutex> guard(s.mutex);
+      for (auto &entry : entries) s.entries.push_back(std::move(entry));
+      size_t first_new = 0;
+      if (had_segment) { s.segments.back() = segments.front(); first_new = 1; }
+      for (size_t i = first_new; i < segments.size(); ++i) s.segments.push_back(std::move(segments[i]));
+      s.bytes += bytes - start_bytes;
+      s.last = sequence;
+    }
     return sequence;
   }
-  catch (...) { s.failed = true; throw; }
+  catch (...)
+  {
+    std::lock_guard<std::mutex> guard(s.mutex);
+    s.failed = true;
+    throw;
+  }
 }
 
 std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes, bool *full)
 {
   auto &s = *impl_;
-  std::lock_guard<std::mutex> guard(s.mutex);
-  Require(!s.failed, "previous I/O failure requires restart");
   std::vector<SpoolRecord> result;
   if (full) *full = false;
   uint64_t used = 0;
-  std::vector<const Impl::Entry *> selected;
-  for (const auto &entry : s.entries)
+  std::vector<Impl::Entry> selected;
   {
-    if (entry.sequence <= sequence) continue;
-    if (max_bytes == 0 || (!selected.empty() && entry.size > max_bytes - std::min(used, max_bytes)))
+    std::lock_guard<std::mutex> guard(s.mutex);
+    Require(!s.failed, "previous I/O failure requires restart");
+    auto entry = std::partition_point(s.entries.begin(), s.entries.end(),
+        [&](const Impl::Entry &candidate) { return candidate.sequence <= sequence; });
+    for (; entry != s.entries.end(); ++entry)
     {
-      if (full) *full = !selected.empty();
-      break;
+      if (max_bytes == 0 || (!selected.empty() && entry->size > max_bytes - std::min(used, max_bytes)))
+      {
+        if (full) *full = !selected.empty();
+        break;
+      }
+      selected.push_back(*entry);
+      used += entry->size;
     }
-    selected.push_back(&entry);
-    used += entry.size;
   }
   if (full && !selected.empty() && used >= max_bytes) *full = true;
   result.reserve(selected.size());
@@ -381,7 +403,7 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
   std::string range;
   for (size_t i = 0; i < selected.size();)
   {
-    const auto &first = *selected[i];
+    const auto &first = selected[i];
     if (!open_name || *open_name != first.segment)
     {
       segment.reset(openat(s.directory.value, first.segment.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
@@ -390,14 +412,14 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
     }
     size_t end = i + 1;
     uint64_t length = first.size;
-    while (end < selected.size() && selected[end]->segment == first.segment &&
-           selected[end]->offset == first.offset + length && length + selected[end]->size <= READ_RANGE)
-      length += selected[end++]->size;
+    while (end < selected.size() && selected[end].segment == first.segment &&
+           selected[end].offset == first.offset + length && length + selected[end].size <= READ_RANGE)
+      length += selected[end++].size;
     Require(segment_size >= first.offset + length, "record disappeared");
     range = Read(segment.value, first.offset, static_cast<size_t>(length));
     for (; i < end; ++i)
     {
-      const auto &entry = *selected[i];
+      const auto &entry = selected[i];
       uint64_t size;
       auto record = s.DecodeMemory(range.data() + (entry.offset - first.offset), length - (entry.offset - first.offset), size);
       Require(size == entry.size && record.sequence == entry.sequence, "record changed");
@@ -434,22 +456,35 @@ uint64_t Spool::PendingBytes(uint64_t sequence, uint64_t max_bytes, bool *full) 
 void Spool::DiscardThrough(uint64_t sequence)
 {
   auto &s = *impl_;
-  std::lock_guard<std::mutex> guard(s.mutex);
-  Require(!s.failed, "previous I/O failure requires restart");
-  try
+  std::vector<Impl::SegmentInfo> dropped;
   {
+    std::lock_guard<std::mutex> guard(s.mutex);
+    Require(!s.failed, "previous I/O failure requires restart");
     while (s.segments.size() > 1 && s.segments.front().last <= sequence)
     {
       const auto segment = s.segments.front();
-      Require(unlinkat(s.directory.value, segment.name.c_str(), 0) == 0, "segment deletion failed");
-      Sync(s.directory.value);
       s.bytes -= segment.bytes;
       s.entries.erase(s.entries.begin(), std::find_if(s.entries.begin(), s.entries.end(),
           [&](const Impl::Entry &entry) { return entry.segment != segment.name; }));
       s.segments.erase(s.segments.begin());
+      dropped.push_back(segment);
     }
   }
-  catch (...) { s.failed = true; throw; }
+  if (dropped.empty()) return;
+  try
+  {
+    for (const auto &segment : dropped)
+    {
+      Require(unlinkat(s.directory.value, segment.name.c_str(), 0) == 0, "segment deletion failed");
+      Sync(s.directory.value);
+    }
+  }
+  catch (...)
+  {
+    std::lock_guard<std::mutex> guard(s.mutex);
+    s.failed = true;
+    throw;
+  }
 }
 
 uint64_t Spool::Bytes() const
@@ -464,9 +499,14 @@ uint64_t Spool::LastSequence() const
 }
 SpoolRecord Spool::Last() const
 {
-  std::lock_guard<std::mutex> guard(impl_->mutex);
-  Require(!impl_->failed, "previous I/O failure requires restart");
-  return impl_->entries.empty() ? SpoolRecord{} : impl_->Load(impl_->entries.back());
+  Impl::Entry entry;
+  {
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    Require(!impl_->failed, "previous I/O failure requires restart");
+    if (impl_->entries.empty()) return {};
+    entry = impl_->entries.back();
+  }
+  return impl_->Load(entry);
 }
 
 }
