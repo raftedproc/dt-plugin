@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,7 +21,7 @@ namespace myduck::cdc
 {
 namespace
 {
-constexpr uint64_t HEADER = SPOOL_RECORD_HEADER_BYTES, SEGMENT = 16ULL << 20, MAX_RECORD = 256ULL << 20;
+constexpr uint64_t HEADER = SPOOL_RECORD_HEADER_BYTES, SEGMENT = 16ULL << 20, MAX_RECORD = 256ULL << 20, READ_RANGE = 4ULL << 20;
 
 void Require(bool ok, const char *message)
 {
@@ -46,6 +48,13 @@ void Put(std::string &out, uint64_t value, unsigned bytes = 8)
 }
 
 uint64_t Get(const std::string &in, size_t offset, unsigned bytes = 8)
+{
+  uint64_t value = 0;
+  for (unsigned i = 0; i < bytes; ++i) value |= uint64_t(static_cast<unsigned char>(in[offset + i])) << (i * 8);
+  return value;
+}
+
+uint64_t GetAt(const char *in, size_t offset, unsigned bytes = 8)
 {
   uint64_t value = 0;
   for (unsigned i = 0; i < bytes; ++i) value |= uint64_t(static_cast<unsigned char>(in[offset + i])) << (i * 8);
@@ -135,19 +144,42 @@ struct Spool::Impl
   uint64_t bytes = 0, last = 0, limit = 0;
   bool failed = false;
 
-  SpoolRecord Decode(int fd, uint64_t offset, uint64_t available, uint64_t &size)
+  struct Parsed { uint64_t sequence, position, file, payload; uint32_t body_crc; };
+
+  static bool ParseHeader(const char *h, uint64_t available, Parsed &parsed, uint64_t &size)
   {
     size = 0;
-    if (available < HEADER) return {};
-    std::string h = Read(fd, offset, HEADER);
-    Require(h.substr(0, 8) == "CDCS0001" && Get(h, 40, 4) == Crc32(h.substr(0, 40)), "corrupt record header");
-    uint64_t file = Get(h, 24), payload = Get(h, 32);
-    Require(file <= MAX_RECORD - HEADER && payload <= MAX_RECORD - HEADER - file, "record too large");
-    if (HEADER + file + payload > available) return {};
-    size = HEADER + file + payload;
-    std::string body = Read(fd, offset + HEADER, static_cast<size_t>(file + payload));
-    Require(Get(h, 44, 4) == Crc32(body), "record checksum mismatch");
-    return {Get(h, 8), body.substr(0, file), Get(h, 16), body.substr(file)};
+    if (available < HEADER) return false;
+    std::string_view view(h, HEADER);
+    Require(view.substr(0, 8) == "CDCS0001" && GetAt(h, 40, 4) == Crc32(view.substr(0, 40)), "corrupt record header");
+    parsed = {GetAt(h, 8), GetAt(h, 16), GetAt(h, 24), GetAt(h, 32), static_cast<uint32_t>(GetAt(h, 44, 4))};
+    Require(parsed.file <= MAX_RECORD - HEADER && parsed.payload <= MAX_RECORD - HEADER - parsed.file, "record too large");
+    if (HEADER + parsed.file + parsed.payload > available) return false;
+    size = HEADER + parsed.file + parsed.payload;
+    return true;
+  }
+
+  static SpoolRecord Build(const Parsed &parsed, const char *body)
+  {
+    Require(parsed.body_crc == Crc32(std::string_view(body, parsed.file + parsed.payload)), "record checksum mismatch");
+    return {parsed.sequence, std::string(body, parsed.file), parsed.position,
+            std::string(body + parsed.file, parsed.payload)};
+  }
+
+  SpoolRecord Decode(int fd, uint64_t offset, uint64_t available, uint64_t &size)
+  {
+    std::string h = Read(fd, offset, available < HEADER ? 0 : HEADER);
+    Parsed parsed;
+    if (!ParseHeader(h.data(), available, parsed, size)) return {};
+    std::string body = Read(fd, offset + HEADER, static_cast<size_t>(parsed.file + parsed.payload));
+    return Build(parsed, body.data());
+  }
+
+  SpoolRecord DecodeMemory(const char *data, uint64_t available, uint64_t &size)
+  {
+    Parsed parsed;
+    if (!ParseHeader(data, available, parsed, size)) return {};
+    return Build(parsed, data + HEADER);
   }
 
   SpoolRecord Load(const Entry &entry)
@@ -273,19 +305,21 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
   std::vector<Impl::Entry> entries;
   entries.reserve(records.size());
   uint64_t sequence = s.last;
+  std::string buffer;
   try
   {
+    auto flush = [&] {
+      if (buffer.empty()) return;
+      Write(s.active.value, buffer);
+      buffer.clear();
+    };
     for (const auto &record : records)
     {
       ++sequence;
       uint64_t size = HEADER + record.source_file.size() + record.payload.size();
-      std::string body = record.source_file + record.payload, header = "CDCS0001";
-      Put(header, sequence); Put(header, record.source_position);
-      Put(header, record.source_file.size()); Put(header, record.payload.size());
-      Put(header, Crc32(header), 4); Put(header, Crc32(body), 4);
       if (segments.empty() || (segments.back().bytes && segments.back().bytes + size > SEGMENT))
       {
-        if (s.active.value >= 0) Sync(s.active.value);
+        if (s.active.value >= 0) { flush(); Sync(s.active.value); }
         std::string name = SegmentName(sequence);
         Fd fd(openat(s.directory.value, name.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
         FileSize(fd.value);
@@ -295,10 +329,20 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
         s.active.value = fd.value; fd.value = -1;
       }
       auto &segment = segments.back();
-      Write(s.active.value, header); Write(s.active.value, body);
+      size_t start = buffer.size();
+      buffer.resize(start + HEADER);
+      buffer += record.source_file;
+      buffer += record.payload;
+      std::string header = "CDCS0001";
+      Put(header, sequence); Put(header, record.source_position);
+      Put(header, record.source_file.size()); Put(header, record.payload.size());
+      Put(header, Crc32(header), 4);
+      Put(header, Crc32(std::string_view(buffer).substr(start + HEADER)), 4);
+      std::memcpy(&buffer[start], header.data(), HEADER);
       entries.push_back({sequence, segment.bytes, size, segment.name});
       segment.bytes += size; segment.last = sequence;
     }
+    flush();
     Sync(s.active.value);
     for (auto &entry : entries) s.entries.push_back(std::move(entry));
     s.segments.swap(segments);
@@ -317,27 +361,49 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
   std::vector<SpoolRecord> result;
   if (full) *full = false;
   uint64_t used = 0;
-  Fd segment;
-  uint64_t segment_size = 0;
-  const std::string *open_name = nullptr;
+  std::vector<const Impl::Entry *> selected;
   for (const auto &entry : s.entries)
   {
     if (entry.sequence <= sequence) continue;
-    if (max_bytes == 0 || (!result.empty() && entry.size > max_bytes - std::min(used, max_bytes)))
+    if (max_bytes == 0 || (!selected.empty() && entry.size > max_bytes - std::min(used, max_bytes)))
     {
-      if (full) *full = !result.empty();
+      if (full) *full = !selected.empty();
       break;
     }
-    if (!open_name || *open_name != entry.segment)
-    {
-      segment.reset(openat(s.directory.value, entry.segment.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-      segment_size = FileSize(segment.value);
-      open_name = &entry.segment;
-    }
-    result.push_back(s.Load(entry, segment.value, segment_size));
+    selected.push_back(&entry);
     used += entry.size;
   }
-  if (full && !result.empty() && used >= max_bytes) *full = true;
+  if (full && !selected.empty() && used >= max_bytes) *full = true;
+  result.reserve(selected.size());
+  Fd segment;
+  uint64_t segment_size = 0;
+  const std::string *open_name = nullptr;
+  std::string range;
+  for (size_t i = 0; i < selected.size();)
+  {
+    const auto &first = *selected[i];
+    if (!open_name || *open_name != first.segment)
+    {
+      segment.reset(openat(s.directory.value, first.segment.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+      segment_size = FileSize(segment.value);
+      open_name = &first.segment;
+    }
+    size_t end = i + 1;
+    uint64_t length = first.size;
+    while (end < selected.size() && selected[end]->segment == first.segment &&
+           selected[end]->offset == first.offset + length && length + selected[end]->size <= READ_RANGE)
+      length += selected[end++]->size;
+    Require(segment_size >= first.offset + length, "record disappeared");
+    range = Read(segment.value, first.offset, static_cast<size_t>(length));
+    for (; i < end; ++i)
+    {
+      const auto &entry = *selected[i];
+      uint64_t size;
+      auto record = s.DecodeMemory(range.data() + (entry.offset - first.offset), length - (entry.offset - first.offset), size);
+      Require(size == entry.size && record.sequence == entry.sequence, "record changed");
+      result.push_back(std::move(record));
+    }
+  }
   return result;
 }
 

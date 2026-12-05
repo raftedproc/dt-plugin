@@ -393,6 +393,21 @@ uint64_t DiskBytes(const Temp &temp)
   return total;
 }
 
+void LargeRecord()
+{
+  Temp temp;
+  const std::string payload((5ULL << 20) + 13, 'q');
+  {
+    Spool spool(temp.path, "source", 1, LIMIT);
+    spool.Append("bin.001", 10, "small");
+    spool.Append("bin.001", 20, payload);
+    spool.Append("bin.001", 30, "tail");
+  }
+  Spool reopened(temp.path, "source", 1, LIMIT);
+  auto records = reopened.ReadAfter(0, LIMIT);
+  Check(records.size() == 3 && records[1].payload == payload && records[2].payload == "tail");
+}
+
 
 void Concurrent()
 {
@@ -424,7 +439,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); PendingBytes(); Layouts(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
+    Normal(); ReadBudgets(); PendingBytes(); Layouts(); LargeRecord(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }
