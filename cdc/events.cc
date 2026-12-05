@@ -2,9 +2,8 @@
 #include "crc32.h"
 
 #include <cctype>
-#include <map>
-#include <set>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace myduck
@@ -34,6 +33,49 @@ std::vector<std::string> Events(const std::string &payload)
     offset+= size;
   }
   return result;
+}
+
+namespace
+{
+class EventRange
+{
+public:
+  explicit EventRange(const std::string &payload) : payload_(payload)
+  {
+    size_t offset= 0;
+    while (offset < payload.size())
+    {
+      if (payload.size() - offset < 19)
+        throw std::runtime_error("CDC: truncated event header");
+      auto size= EventLength(payload.data() + offset + 9);
+      if (size < 19 || size > payload.size() - offset)
+        throw std::runtime_error("CDC: invalid event size");
+      offset+= size;
+    }
+  }
+  class Iterator
+  {
+  public:
+    Iterator(const std::string &payload, size_t offset) : payload_(payload), offset_(offset) {}
+    std::string_view operator*() const
+    {
+      return std::string_view(payload_.data() + offset_, EventLength(payload_.data() + offset_ + 9));
+    }
+    Iterator &operator++()
+    {
+      offset_+= EventLength(payload_.data() + offset_ + 9);
+      return *this;
+    }
+    bool operator!=(const Iterator &other) const { return offset_ != other.offset_; }
+  private:
+    const std::string &payload_;
+    size_t offset_;
+  };
+  Iterator begin() const { return Iterator(payload_, 0); }
+  Iterator end() const { return Iterator(payload_, payload_.size()); }
+private:
+  const std::string &payload_;
+};
 }
 
 std::string FormatKey(const std::string &format)
@@ -102,7 +144,7 @@ static void Require(bool ok, const char *message)
   if (!ok) throw std::runtime_error(std::string("CDC: ") + message);
 }
 
-static uint64_t Number(const std::string &event, size_t &offset, size_t end, unsigned length)
+static uint64_t Number(std::string_view event, size_t &offset, size_t end, unsigned length)
 {
   Require(offset <= end && length <= end - offset, "truncated event data");
   uint64_t value= 0;
@@ -111,7 +153,7 @@ static uint64_t Number(const std::string &event, size_t &offset, size_t end, uns
   return value;
 }
 
-static uint64_t Packed(const std::string &event, size_t &offset, size_t end)
+static uint64_t Packed(std::string_view event, size_t &offset, size_t end)
 {
   auto first= Number(event, offset, end, 1);
   if (first < 251) return first;
@@ -119,27 +161,27 @@ static uint64_t Packed(const std::string &event, size_t &offset, size_t end)
   return Number(event, offset, end, first == 252 ? 2 : first == 253 ? 3 : 8);
 }
 
-static void Checksum(const std::string &event, bool format= false)
+static void Checksum(std::string_view event, bool format= false)
 {
   Require(event.size() >= 23, "truncated checksum");
   uint32_t crc;
   if (format)
   {
-    auto bytes= event.substr(0, event.size() - 4);
+    std::string bytes(event.substr(0, event.size() - 4));
     bytes[17]&= ~1;
     crc= Crc32(bytes);
   }
   else
-    crc= Crc32(std::string_view(event).substr(0, event.size() - 4));
+    crc= Crc32(event.substr(0, event.size() - 4));
   Require(crc == EventLength(event.data() + event.size() - 4), "event checksum mismatch");
 }
 
-static bool SelectedFormat(const std::string &event)
+static bool ParseSelectedFormat(std::string_view event)
 {
   Require(event.size() >= 76 && static_cast<unsigned char>(event[19]) == 4 &&
           event[20] == 0 && static_cast<unsigned char>(event[75]) == 19,
           "unsupported format description");
-  auto version= event.substr(21, 50);
+  std::string version(event.substr(21, 50));
   auto zero= version.find('\0');
   Require(zero != std::string::npos && zero != 0, "invalid server version");
   version.resize(zero);
@@ -178,7 +220,7 @@ static bool SelectedFormat(const std::string &event)
   return checksum;
 }
 
-static QueryEvent ReadQuery(const std::string &event, size_t end)
+static QueryEvent ReadQuery(std::string_view event, size_t end)
 {
   Require(end >= 32, "truncated query event");
   size_t length= static_cast<unsigned char>(event[27]);
@@ -187,7 +229,8 @@ static QueryEvent ReadQuery(const std::string &event, size_t end)
   size_t offset= 32 + status;
   Require(offset < end && length < end - offset && event.find('\0', offset) == offset + length,
           "invalid query database");
-  return {event.substr(offset, length), event.substr(offset + length + 1, end - offset - length - 1)};
+  return {std::string(event.substr(offset, length)),
+          std::string(event.substr(offset + length + 1, end - offset - length - 1))};
 }
 
 struct SelectedMap
@@ -198,14 +241,14 @@ struct SelectedMap
   bool selected;
 };
 
-static SelectedMap ReadMap(const std::string &event, size_t &offset, size_t end,
+static SelectedMap ReadMap(std::string_view event, size_t &offset, size_t end,
                            const TableSelection &selection)
 {
   SelectedMap map;
   auto name= [&]() {
     auto length= Number(event, offset, end, 1);
     Require(length && length < end - offset, "invalid table-map name");
-    auto result= event.substr(offset, length);
+    std::string result(event.substr(offset, length));
     offset+= length;
     Require(Number(event, offset, end, 1) == 0 && result.find('\0') == std::string::npos,
             "invalid table-map name");
@@ -229,12 +272,23 @@ static SelectedMap ReadMap(const std::string &event, size_t &offset, size_t end,
     Require(length <= end - offset, "invalid optional table-map metadata");
     offset+= length;
   }
-  map.body= event.substr(19, end - 19);
+  map.body= std::string(event.substr(19, end - 19));
   map.selected= selection.Matches(map.table);
   return map;
 }
 
-static void CheckRow(const std::string &event, unsigned type, size_t end, uint64_t columns, bool full)
+static bool SelectedFormat(std::string_view event)
+{
+  thread_local std::string last_event;
+  thread_local bool last_checksum= false;
+  if (!last_event.empty() && last_event == event) return last_checksum;
+  bool checksum= ParseSelectedFormat(event);
+  last_event.assign(event);
+  last_checksum= checksum;
+  return checksum;
+}
+
+static void CheckRow(std::string_view event, unsigned type, size_t end, uint64_t columns, bool full)
 {
   size_t offset= 27;
   if (type >= 30)
@@ -261,22 +315,30 @@ static void CheckRow(const std::string &event, unsigned type, size_t end, uint64
   Require(minimum <= end - offset, "truncated row image");
 }
 
+using SelectedMaps= std::vector<std::pair<uint64_t, SelectedMap>>;
+
+static SelectedMaps::iterator FindMap(SelectedMaps &maps, uint64_t id)
+{
+  auto found= maps.begin();
+  while (found != maps.end() && found->first != id) ++found;
+  return found;
+}
+
 static Effects DecodeSelected(const std::string &payload, const TableSelection &selection)
 {
   Effects result;
   bool checksum= false, begun= false, activity= false, gtid= false, ddl_gtid= false, standalone= false;
-  std::map<uint64_t, SelectedMap> maps;
-  std::set<std::pair<std::string, std::string>> tables;
+  std::vector<std::pair<uint64_t, SelectedMap>> maps;
   std::string statement;
   size_t last_row= 0, last_row_end= 0;
-  for (const auto &event : Events(payload))
+  for (auto event : EventRange(payload))
   {
     unsigned type= static_cast<unsigned char>(event[4]);
     if (type == 15)
     {
       Require(result.format.empty(), "duplicate format context");
       checksum= SelectedFormat(event);
-      result.format= event;
+      result.format= std::string(event);
       continue;
     }
     Require(!result.format.empty() && !result.transaction_end, "invalid transaction boundary");
@@ -347,13 +409,13 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
       if (type == 19)
       {
         auto map= ReadMap(event, offset, end, selection);
-        auto found= maps.find(id);
+        auto found= FindMap(maps, id);
         Require(found == maps.end() || found->second.body == map.body, "ambiguous table ID rebind");
         if (map.selected) statement+= event;
-        maps.emplace(id, std::move(map));
+        if (found == maps.end()) maps.emplace_back(id, std::move(map));
         continue;
       }
-      auto found= maps.find(id);
+      auto found= FindMap(maps, id);
       Require(found != maps.end(), "row event without corresponding table map");
       const auto &map= found->second;
       Require(static_cast<unsigned char>(result.format[76 + type - 1]) == (type < 30 ? 8 : 10),
@@ -364,7 +426,10 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
         last_row= statement.size();
         statement+= event;
         last_row_end= statement.size();
-        if (tables.emplace(map.table.database, map.table.table).second) result.tables.push_back(map.table);
+        bool known= false;
+        for (const auto &table : result.tables)
+          if (table.database == map.table.database && table.table == map.table.table) { known= true; break; }
+        if (!known) result.tables.push_back(map.table);
       }
       if (static_cast<unsigned char>(event[25]) & 1)
       {
@@ -410,14 +475,14 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
   std::string statement;
   bool checksum= false;
   bool map_seen= false;
-  for (const auto &event : Events(payload))
+  for (auto event : EventRange(payload))
   {
     unsigned type= static_cast<unsigned char>(event[4]);
     if (type == 15)
     {
       if (!result.format.empty() || event.size() < 24)
         throw std::runtime_error("CDC: invalid format context");
-      result.format= event;
+      result.format= std::string(event);
       checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
       continue;
     }
@@ -446,8 +511,8 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
       if (db_offset > end || db_length + 1 > end - db_offset ||
           event[db_offset + db_length] != 0)
         throw std::runtime_error("CDC: invalid query database");
-      QueryEvent query{event.substr(db_offset, db_length),
-                       event.substr(db_offset + db_length + 1, end - db_offset - db_length - 1)};
+      QueryEvent query{std::string(event.substr(db_offset, db_length)),
+                       std::string(event.substr(db_offset + db_length + 1, end - db_offset - db_length - 1))};
       auto upper= NormalizeQuery(query);
       if (upper == "BEGIN")
         continue;
@@ -481,7 +546,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
       if (table_offset + table_length + 2 > end || table_length == 0 ||
           event[table_offset + table_length + 1] != 0)
         throw std::runtime_error("CDC: invalid table name");
-      result.tables.push_back({database, event.substr(table_offset + 1, table_length)});
+      result.tables.push_back({database, std::string(event.substr(table_offset + 1, table_length))});
       statement+= event;
       map_seen= true;
       continue;

@@ -313,4 +313,31 @@ int main()
   Reject([&] { decode(format + Event(162, ddl_gtid) + Query(create)); });
   ddl_gtid[12]= 1;
   Reject([&] { decode(format + Event(162, ddl_gtid) + Query(create)); });
+  auto warm= format + selected + Row(1, true);
+  Need(decode(warm).statements.size() == 1);
+  Need(decode(warm).statements.size() == 1);
+  Need(decode(off + Map(1, "db", "t", false) + Row(1, true, 23, false)).statements.size() == 1);
+  Need(decode(warm).statements.size() == 1);
+  auto broken= format;
+  broken[19]= 3;
+  broken= Seal(broken);
+  Reject([&] { decode(broken + selected + Row(1, true)); });
+  Need(decode(warm).statements.size() == 1);
+  auto message= [&](const std::string &payload, bool range) {
+    try
+    {
+      if (range) decode(payload);
+      else Events(payload);
+    }
+    catch (const std::runtime_error &error) { return std::string(error.what()); }
+    return std::string();
+  };
+  auto truncated= format + std::string(10, 'x');
+  Need(!message(truncated, false).empty() && message(truncated, false) == message(truncated, true));
+  auto oversized= format + Event(2, "x");
+  Put(oversized, format.size() + 9, 1 << 20, 4);
+  Need(!message(oversized, false).empty() && message(oversized, false) == message(oversized, true));
+  auto undersized= format + Event(2, "x");
+  Put(undersized, format.size() + 9, 5, 4);
+  Need(!message(undersized, false).empty() && message(undersized, false) == message(undersized, true));
 }
