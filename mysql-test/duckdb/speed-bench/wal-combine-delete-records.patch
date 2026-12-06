@@ -1,0 +1,99 @@
+diff --git a/src/include/duckdb/transaction/wal_write_state.hpp b/src/include/duckdb/transaction/wal_write_state.hpp
+index a718b536..72ae9da5 100644
+--- a/src/include/duckdb/transaction/wal_write_state.hpp
++++ b/src/include/duckdb/transaction/wal_write_state.hpp
+@@ -29,12 +29,14 @@ public:
+ 
+ public:
+ 	void CommitEntry(UndoFlags type, data_ptr_t data);
++	void Flush();
+ 
+ private:
+ 	void SwitchTable(DuckTableEntry &table_entry, UndoFlags new_op);
+ 
+ 	void WriteCatalogEntry(CatalogEntry &entry, data_ptr_t extra_data);
+ 	void WriteDelete(DeleteInfo &info);
++	void FlushDeletes();
+ 	void WriteUpdate(UpdateInfo &info);
+ 
+ private:
+@@ -45,6 +47,7 @@ private:
+ 	optional_ptr<DuckTableEntry> current_table_entry;
+ 
+ 	unique_ptr<DataChunk> delete_chunk;
++	idx_t pending_deletes = 0;
+ 	unique_ptr<DataChunk> update_chunk;
+ };
+ 
+diff --git a/src/transaction/undo_buffer.cpp b/src/transaction/undo_buffer.cpp
+index 441f5666..ed46f86b 100644
+--- a/src/transaction/undo_buffer.cpp
++++ b/src/transaction/undo_buffer.cpp
+@@ -188,6 +188,7 @@ void UndoBuffer::WriteToWAL(WriteAheadLog &wal, optional_ptr<StorageCommitState>
+ 	WALWriteState state(transaction, wal, commit_state);
+ 	UndoBuffer::IteratorState iterator_state;
+ 	IterateEntries(iterator_state, [&](UndoFlags type, data_ptr_t data) { state.CommitEntry(type, data); });
++	state.Flush();
+ }
+ 
+ void UndoBuffer::Commit(UndoBuffer::IteratorState &iterator_state, CommitInfo &info) {
+diff --git a/src/transaction/wal_write_state.cpp b/src/transaction/wal_write_state.cpp
+index f1bbe9a1..cf7bc713 100644
+--- a/src/transaction/wal_write_state.cpp
++++ b/src/transaction/wal_write_state.cpp
+@@ -186,7 +186,23 @@ void WALWriteState::WriteCatalogEntry(CatalogEntry &entry, data_ptr_t dataptr) {
+ 	}
+ }
+ 
++void WALWriteState::FlushDeletes() {
++	if (pending_deletes == 0) {
++		return;
++	}
++	delete_chunk->SetChildCardinality(pending_deletes);
++	log.WriteDelete(*delete_chunk);
++	pending_deletes = 0;
++}
++
++void WALWriteState::Flush() {
++	FlushDeletes();
++}
++
+ void WALWriteState::WriteDelete(DeleteInfo &info) {
++	if (current_table_entry.get() != info.table) {
++		FlushDeletes();
++	}
+ 	// switch to the current table, if necessary
+ 	SwitchTable(*info.table, UndoFlags::DELETE_TUPLE);
+ 
+@@ -195,7 +211,10 @@ void WALWriteState::WriteDelete(DeleteInfo &info) {
+ 		vector<LogicalType> delete_types = {LogicalType::ROW_TYPE};
+ 		delete_chunk->Initialize(Allocator::DefaultAllocator(), delete_types);
+ 	}
+-	auto rows = FlatVector::GetDataMutable<row_t>(delete_chunk->data[0]);
++	if (pending_deletes + info.count > STANDARD_VECTOR_SIZE) {
++		FlushDeletes();
++	}
++	auto rows = FlatVector::GetDataMutable<row_t>(delete_chunk->data[0]) + pending_deletes;
+ 	if (info.is_consecutive) {
+ 		for (idx_t i = 0; i < info.count; i++) {
+ 			rows[i] = UnsafeNumericCast<int64_t>(info.base_row + i);
+@@ -206,8 +225,7 @@ void WALWriteState::WriteDelete(DeleteInfo &info) {
+ 			rows[i] = UnsafeNumericCast<int64_t>(info.base_row) + delete_rows[i];
+ 		}
+ 	}
+-	delete_chunk->SetChildCardinality(info.count);
+-	log.WriteDelete(*delete_chunk);
++	pending_deletes += info.count;
+ }
+ 
+ void WALWriteState::WriteUpdate(UpdateInfo &info) {
+@@ -264,6 +282,9 @@ void WALWriteState::WriteUpdate(UpdateInfo &info) {
+ }
+ 
+ void WALWriteState::CommitEntry(UndoFlags type, data_ptr_t data) {
++	if (type != UndoFlags::DELETE_TUPLE) {
++		FlushDeletes();
++	}
+ 	switch (type) {
+ 	case UndoFlags::CATALOG_ENTRY: {
+ 		// set the commit timestamp of the catalog entry to the given id
