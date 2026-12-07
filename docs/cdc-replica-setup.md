@@ -1,6 +1,6 @@
 # Включение CDC на MariaDB-реплике с DuckDB
 
-Инструкция для текущей реализации в ветке `repl`. CDC — экспериментальный MVP, не штатный MariaDB replication applier.
+Инструкция для текущей реализации отдельных engine/CDC версии `2.0.2`. Оба descriptors имеют maturity STABLE; это не отменяет перечисленных ниже ограничений и не означает полную release/SDK-приёмку. CDC не является штатным MariaDB replication applier.
 
 ## 1. Что должно быть установлено
 
@@ -8,7 +8,7 @@
 
 Engine не содержит CDC descriptor и не зависит от Connector/C. `build.sh` по умолчанию независимо собирает оба проекта (`--cdc OFF` или `DUCKDB_CDC=OFF` — только engine). Прямой engine build не собирает CDC; root `-DDUCKDB_CDC=OFF` отключает только дополнительную CDC-упаковку через CPack. Отдельная сборка CDC: `cmake -S cdc -B build-cdc` и `cmake --build build-cdc -j 4`, без DuckDB backend dependencies.
 
-Штатный пакетный `duckdb.cnf` сохраняет `plugin-maturity=gamma` и поимённо загружает движок и SQL-функции, но не CDC. CDC-пакет устанавливает только неактивный `duckdb-cdc.cnf.example`: установка обоих пакетов не включает daemon или runtime. Для загрузки требуется отдельный защищённый operator config ниже.
+Штатный пакетный `duckdb.cnf` поимённо загружает движок и SQL-функции, но не CDC; `run_in_duckdb()` остаётся OFF. Файл не задаёт `plugin-maturity` и не ослабляет server policy. Engine и CDC объявлены `stable`; operator config ниже явно использует policy `stable`. CDC-пакет устанавливает только неактивный `duckdb-cdc.cnf.example`: установка обоих пакетов не включает daemon или runtime. Для загрузки требуется отдельный защищённый operator config ниже.
 
 Для этого CDC не нужны `CHANGE MASTER` и `START SLAVE`. Нельзя одновременно запускать штатный replication applier и CDC на запись в одни и те же целевые таблицы.
 
@@ -68,7 +68,7 @@ Retention binlog должен покрывать время bootstrap и воз�
 
 ## 3. Подготовить начальный snapshot — обязательно до включения
 
-Автоматическая начальная загрузка snapshot пока не реализована. Внешняя bootstrap-процедура должна предоставить:
+Встроенной initial load внутри CDC daemon нет. Внешний `cdc/bootstrap.py` выполняет согласованный mydumper dump и data-only myloader restore; инструкция и ограничения для sysbench — в [initial snapshot runbook](cdc-sysbench-bootstrap.md). Он не перезапускает server, не включает CDC и не сбрасывает старый stream. Ручной workflow без Python для произвольной поддерживаемой базы/набора таблиц — в [mydumper snapshot runbook](cdc-mydumper-snapshot.md). Bootstrap-процедура должна предоставить:
 
 1. Согласованную исходную схему и строки на target.
 2. Пользовательские таблицы target с `ENGINE=DuckDB` и PRIMARY KEY.
@@ -94,7 +94,7 @@ Retention binlog должен покрывать время bootstrap и воз�
 
 ```ini
 [mariadbd]
-plugin-maturity=gamma
+plugin-maturity=stable
 plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
 
 duckdb-dml-in-batch=ON
@@ -122,7 +122,7 @@ duckdb-cdc-batch-timeout-ms=1000
 duckdb-cdc-batch-bytes=4194304
 ```
 
-В текущей ветке descriptor CDC уже помечен `gamma`, поэтому для его загрузки не требуется ослаблять штатную policy до `experimental`. Это не подтверждение production readiness MVP. `plugin-maturity` — общая server policy, а не исключение только для одного плагина.
+В текущей ветке descriptors engine и CDC помечены `stable`, поэтому для их загрузки не требуется ослаблять policy до `gamma` или `experimental`. Это не заменяет функциональную и release-проверку. `plugin-maturity` — общая server policy, а не исключение только для одного плагина.
 
 Второй раз добавлять named load `DUCKDB=ha_duckdb.so` не нужно: движок уже загружается штатным конфигом. Для CDC используется отдельный named load, а не повторная автозагрузка всех descriptors библиотеки.
 
@@ -232,9 +232,9 @@ SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_error';
 
 Ожидается:
 
-- server policy `gamma`;
-- DUCKDB — ACTIVE storage engine;
-- DUCKDB_CDC — ACTIVE daemon с maturity gamma в текущей ветке;
+- server policy `stable` из приведённого operator config;
+- DUCKDB — ACTIVE storage engine с maturity Stable;
+- DUCKDB_CDC — ACTIVE daemon с maturity Stable;
 - `duckdb_cdc_enabled=0`, state STOPPED, пустой error.
 
 ACTIVE в information_schema.PLUGINS означает загрузку плагина, не работающую репликацию. До первого включения `_duckdb_cdc.checkpoints` может ещё не существовать.

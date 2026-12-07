@@ -1,12 +1,14 @@
-# План первой реализации batched CDC как MariaDB daemon plugin
+# История первой реализации batched CDC как MariaDB daemon plugin
 
 ## Статус и цель
 
 Первый функциональный MVP был реализован в `cdc/` и зарегистрирован как `DUCKDB_CDC` в `ha_duckdb.so`. **Начиная с версии 2.0.2 CDC вынесен в отдельные `duckdb_cdc.so` и пакет.** Актуальная архитектура, build/package commands, C API/lifecycle и результаты проверки — в [плане разделения](cdc-plugin-separation-plan.md); актуальный named load — в [настройке реплики](cdc-replica-setup.md). Разделы ниже сохраняют историю MVP: упоминания bundled descriptor, прежних команд загрузки и отложенного lifecycle split не являются инструкцией для новой пары. Это не утверждение production readiness или прохождения полной performance/SDK-матрицы.
 
+Текущее состояние: engine/CDC package version `2.0.2`, межмодульный ABI 5 (`;duckdb-api=5`), STABLE descriptors и отсутствие maturity override в пакетном `duckdb.cnf`. Доступны [ручной mydumper/myloader snapshot](cdc-mydumper-snapshot.md) и [helper-based sysbench bootstrap](cdc-sysbench-bootstrap.md); initial load не встроен в daemon. Staged/pipeline/native apply и background/online compaction описаны в [обзоре speed changes](cdc-apply-speed-changes.md). Текущие commands/tests — в [CDC Python tests](cdc-python-tests.md), а не в исторических build snippets ниже.
+
 ### Реализованный объём MVP до разделения библиотек
 
-- В этой ветке фоновый daemon plugin включён в сборку по умолчанию (`DUCKDB_CDC=ON`, отключение сборки — явным OFF), но runtime enablement по-прежнему OFF; reader и один applier работают отдельными потоками внутри `mariadbd`. Штатный пакетный `duckdb.cnf` сохраняет `plugin-maturity=gamma` и загружает engine и существующие функции по именам, без автозагрузки экспериментального CDC. Для загрузки CDC оператор явно задаёт `plugin-load-add=DUCKDB_CDC=ha_duckdb.so`. В текущем descriptor maturity уже gamma (изменение a4f837a4717), поэтому ослабление server policy до experimental не требуется; production readiness этим не установлена. Доставка CDC в библиотеке не означает включение репликации.
+- На этапе bundled MVP фоновый daemon plugin был включён в сборку по умолчанию (`DUCKDB_CDC=ON`, отключение сборки — явным OFF), но runtime enablement по-прежнему OFF; reader и один applier работают отдельными потоками внутри `mariadbd`. Штатный пакетный `duckdb.cnf` сохраняет `plugin-maturity=gamma` и загружает engine и существующие функции по именам, без автозагрузки экспериментального CDC. Для загрузки CDC оператор явно задаёт `plugin-load-add=DUCKDB_CDC=ha_duckdb.so`. В descriptor того baseline maturity уже была gamma (изменение a4f837a4717), поэтому ослабление server policy до experimental не требуется; production readiness этим не установлена. Доставка CDC в библиотеке не означает включение репликации.
 - Connector/C связан приватным PIC static archive с локально скрытыми символами. `dlmopen` не используется: он оказался небезопасен при повторном создании потоков с отдельной libc.
 - Reader требует TLS с проверкой сертификата, `mysql_native_password`, ROW/FULL/CRC32. Чтение восстанавливается по file/position, а MariaDB GTID используется для распознавания исходных транзакционных границ. Автоматическое GTID-переключение источника не реализовано.
 - Сегментированный spool с CRC32, групповым fsync, exclusive lock, проверкой identity, восстановлением незавершённого хвоста и удалением целиком применённых старых сегментов. `Run`/`flush_group` в `cdc/plugin.cc` накапливают только завершённые source transactions; `Spool::AppendBatch` в `cdc/spool.cc` публикует index/sequence после sync всех затронутых сегментов. Reader reconnect cursor может опережать durable received только в пределах живого RAM-буфера, не сохраняя это опережение как checkpoint.
@@ -350,7 +352,9 @@ CDC_TEST_SOURCE_BINARY=/usr/sbin/mariadbd CDC_TEST_TARGET_BINARY=/usr/sbin/maria
   python3 -B mysql-test/duckdb/cdc_fault_recovery_integration.py
 ```
 
-### Отложенное разделение lifecycle DuckDB и CDC
+### История отложенного разделения lifecycle DuckDB и CDC
+
+Этот проектный раздел закрыт split-реализацией `2.0.2`: текущий early stop выполняется через plugin-manager pin и versioned StopAndJoin (`duckdb_stop_cdc()` в `duckdb_plugin_api.cc`), а не прямую bundled-связь или регистрацию необязательного callback. Ниже сохранено обсуждение до реализации, не текущий план работ.
 
 По решению пользователя текущий deinit и ранний shutdown пока оставлены без изменений. `duckdb_deinit_func` в `ha_duckdb.cc` вызывает `cdc::Shutdown()`, `quack_stop()` и `DuckdbManager::Cleanup()`; собственный `cdc::Deinit` в `cdc/plugin.cc` также останавливает worker и освобождает plugin reference на DuckDB. Ранний вызов CDC из `quack_pre_shutdown` в `ha_duckdb_quack.cc` сохраняется, чтобы не вернуть воспроизведённую shutdown race.
 
@@ -360,7 +364,9 @@ DuckDB и CDC планируются к раздельной поставке. �
 
 Вызов такого callback только из позднего DuckDB deinit не заменяет раннюю остановку: к plugin deinit MariaDB уже освобождает часть общей SQL-инфраструктуры. При последующем разделении нужно сохранить ранний stop/join CDC, идемпотентный собственный CDC deinit и корректное время жизни callback/ссылки на engine. Окончательный механизм раннего уведомления и выделение отдельного `.so` в этом шаге не реализуются; патч сервера также не согласован.
 
-### Начальная конфигурация
+### Историческая начальная конфигурация bundled MVP — не применять к split
+
+Этот пример с `ha_duckdb.so` сохранён как часть baseline до разделения. Для текущего `duckdb_cdc.so`, STABLE maturity и snapshot workflows используйте [настройку реплики](cdc-replica-setup.md) и [manual snapshot](cdc-mydumper-snapshot.md).
 
 Параметры подключения и spool задаются при старте сервера. Пароль не публикуется как SQL system variable; хранить его следует в защищённом конфигурационном файле, а не в командной строке. Пример — дополнительный защищённый конфиг, читаемый после штатного пакетного `duckdb.cnf`, который уже загружает DuckDB engine и функции. Он содержит только placeholders и явное согласие оператора на экспериментальный CDC:
 

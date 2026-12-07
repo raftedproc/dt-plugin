@@ -6,7 +6,7 @@ This page is a short overview for people. Details are in the commit messages, th
 
 ## Result
 
-Measured on AWS with sysbench (8 tables of 10M rows). Most numbers are single runs.
+Historical AWS measurements recorded for the speed-up commits, with sysbench (8 tables of 10M rows). Most numbers are single runs, not fresh validation of every subsequent source/API/package change. The separate local full-OLTP measurement below has a different workload and scale.
 
 | | before (upstream plugin) | after (this branch) |
 |---|---|---|
@@ -16,7 +16,7 @@ Measured on AWS with sysbench (8 tables of 10M rows). Most numbers are single ru
 | Apply capacity on a stored backlog (8-core replica, fast disk) | ~6k-10.6k tx/s | ~120k tx/s on fresh tables; ~52-63k when releasing an old backlog at a fixed rate |
 | Longest apply pause on a slow disk (125 MB/s) | ~30 s per table compaction | ~3 s with online compaction (one comparison) |
 
-Where the limit is now: the source (it could not hold more than ~41k tx/s live), and on the replica the single ordered flush, slowed by deleted rows still stored in the tables.
+In those AWS runs, the source could not hold more than ~41k tx/s live. On the replica the single ordered flush was slowed by deleted rows still stored in the tables. These are observations for that workload and hardware, not universal current capacity limits.
 
 ## What changed, by effect on speed
 
@@ -49,6 +49,18 @@ The order is approximate: some gains were measured live, others on a stored back
 12. **A long query on the replica no longer blocks checkpoints.** The stream position was saved with UPDATE. In DuckDB an UPDATE keeps a lock while any older snapshot is open, so with one long reader every checkpoint failed and the log grew to gigabytes. The position is now saved as DELETE plus INSERT, which needs no such lock. The small position table collects one deleted row per commit, so it is compacted from time to time. The table the checkpointer needs is created at start-up, because creating it under an open reader blocked checkpoints the same way.
 
 13. **Tools.** `duckdb_cdc_apply_hold` receives without applying, to time a stored backlog. `duckdb_cdc_reader_max_tps` releases a backlog at a fixed rate. Status counters for the flush phase and for compaction.
+
+## Local full-OLTP observation, 2026-12-06
+
+A separate isolated run on MariaDB 13.2.2 / Intel i7-13700H used a real mydumper/myloader snapshot of 8 × 100,000 rows, then standard `oltp_read_write` with SELECTs, 32 clients, 20 s warm-up and 120 s measurement. Requested input was 4000 TPS; achieved sysbench throughput was **3825.45 TPS**, not a validated sustained 4000-TPS result. This is not directly comparable to the historical AWS/backlog numbers above.
+
+With explicit user approval the source used `sync_binlog=0`, `innodb_flush_log_at_trx_commit=1` and 2 GiB redo. Source-only controls with `sync_binlog=1` also fell behind; enlarging redo alone did not resolve that limitation. Do not treat the relaxed source binlog durability as the same configuration or as power-loss validation.
+
+At the achieved load, 1200 control transactions had source-confirmation-to-replica-observation latency p50 **483 ms**, p95 **711 ms**, p99 **789 ms**, max **1332 ms**. Confirmation was completion of autocommit INSERT plus a CLI marker SELECT, not an internal COMMIT timestamp; observation polled every 20 ms. Source-call-to-observation p99 was **802 ms**. The integer-second plugin age metric was often UNKNOWN and was not used for these percentiles.
+
+Drain wait after fixing P1 was **0.305 s**. Full ordered hashes of eight workload tables plus the probe table matched, as did the durable checkpoint. One background checkpoint completed without error; table compaction did not run in this short window. There were 9282 handled source retry errors 1020 in the measured window, with explicit ROLLBACK. A DuckDB shutdown warning, `Internal memory accounting error of -12115888 bytes`, remains undiagnosed; the servers exited 0. Results: `/tmp/cdc-plugin-x2b1ev0j/analysis.json` and `performance-summary.json`, status `source_limited_data_verified`.
+
+This used a retained temporary runner, not a change to `cdc_benchmark.py` or its 2000-TPS safety cap. Source and target shared a host; this is neither an 80M-row gate nor proof of maximum replica throughput.
 
 ### What the new work on this branch changes
 
@@ -92,9 +104,17 @@ duckdb_disabled_compression_methods = dict_fsst,fsst
 duckdb_cdc_vacuum_online = ON                    # on slow disks; measured less on fast ones
 ```
 
+This is a database-mode tuning profile, not the plugin defaults or an initial-load profile. Set exactly one of `duckdb_cdc_database` and `duckdb_cdc_include_tables`. The active combination of `include_tables` with background checkpoint + `vacuum_swap`/`vacuum_every` is rejected; do not copy this profile unchanged into a filtered stream. Online compaction requires database mode, background checkpoints, swap/every settings, and staged apply (`inject_workers > 1` or pipeline); otherwise it falls back to copy-and-swap.
+
+The background checkpoint should only be used together with compaction: without it a long run gets slower and the file grows. The source must send ROW events with `binlog_row_image=FULL`. `apply_hold` is a backlog measurement control, not a safe bootstrap barrier: use the [manual](cdc-mydumper-snapshot.md) or [helper](cdc-sysbench-bootstrap.md) workflow with CDC OFF throughout initial loading.
+
 `duckdb_max_threads`: with the default 0 DuckDB starts one thread per core, and a colleague saw replication fall from about 100k to 50k tx/s when the cores were overloaded and had to limit DuckDB to 7 threads. A backlog drain on fresh tables did not show this. Rates and CPU per transaction were the same, within the noise, with 0, 15, 14, 12 and 8 threads on 16 cores and with 0, 8, 7, 6 and 4 threads when the server was pinned to 8 cores (median 228k to 258k tx/s, 6.6 to 7.4 microseconds of CPU per transaction; experiment 11 of `docs/cdc-speed-research.md`). A 10 million row aggregation was then run next to live replication at 15,000 tx/s, with the thread count varied: at cores minus one and cores minus two the aggregation took 1.02 to 1.06 times its time at all threads, and the age of replication stayed at 1 s (p99 3 to 7 s on a machine whose load average reached 22). Half the threads cost the aggregation 7 %, a quarter 1.9 times. The experiment ran the drain alone for the thread count itself. It did not put an analytical query on the same server next to the replication, and it did not run a live mixed load, so the colleague's case is neither confirmed nor ruled out. What was tried with busy cores was a live run of 15,000 tx/s with eight busy processes on the eight cores the target was pinned to: age stayed at 1 s and CPU per transaction at about 28 to 30 microseconds, the same as without them. A large aggregation next to the live replication, with `duckdb_max_threads` at 0, cores minus one and cores minus two, is still to be measured. Until it is tested, leave one or two cores free as a precaution where other work shares the machine: set the thread count to the cores minus the cores to leave free, as a number of threads, not a share of the cores.
 
-The background checkpoint should only be used together with compaction: without it a long run gets slower and the file grows. The source must send ROW events with `binlog_row_image=FULL`.
+`duckdb_max_threads`: with the default 0 DuckDB starts one thread per core, and a colleague saw replication fall from about 100k to 50k tx/s when the cores were overloaded and had to limit DuckDB to 7 threads. A backlog drain on fresh tables did not show this. Rates and CPU per transaction were the same, within the noise, with 0, 15, 14, 12 and 8 threads on 16 cores and with 0, 8, 7, 6 and 4 threads when the server was pinned to 8 cores (median 228k to 258k tx/s, 6.6 to 7.4 microseconds of CPU per transaction; experiment 11 of `docs/cdc-speed-research.md`). A 10 million row aggregation was then run next to live replication at 15,000 tx/s, with the thread count varied: at cores minus one and cores minus two the aggregation took 1.02 to 1.06 times its time at all threads, and the age of replication stayed at 1 s (p99 3 to 7 s on a machine whose load average reached 22). Half the threads cost the aggregation 7 %, a quarter 1.9 times. The experiment ran the drain alone for the thread count itself. It did not put an analytical query on the same server next to the replication, and it did not run a live mixed load, so the colleague's case is neither confirmed nor ruled out. What was tried with busy cores was a live run of 15,000 tx/s with eight busy processes on the eight cores the target was pinned to: age stayed at 1 s and CPU per transaction at about 28 to 30 microseconds, the same as without them. A large aggregation next to the live replication, with `duckdb_max_threads` at 0, cores minus one and cores minus two, is still to be measured. Until it is tested, leave one or two cores free as a precaution where other work shares the machine: set the thread count to the cores minus the cores to leave free, as a number of threads, not a share of the cores.
+
+This is a database-mode tuning profile, not the plugin defaults or an initial-load profile. Set exactly one of `duckdb_cdc_database` and `duckdb_cdc_include_tables`. The active combination of `include_tables` with background checkpoint + `vacuum_swap`/`vacuum_every` is rejected; do not copy this profile unchanged into a filtered stream. Online compaction requires database mode, background checkpoints, swap/every settings, and staged apply (`inject_workers > 1` or pipeline); otherwise it falls back to copy-and-swap.
+
+The background checkpoint should only be used together with compaction: without it a long run gets slower and the file grows. The source must send ROW events with `binlog_row_image=FULL`. `apply_hold` is a backlog measurement control, not a safe bootstrap barrier: use the [manual](cdc-mydumper-snapshot.md) or [helper](cdc-sysbench-bootstrap.md) workflow with CDC OFF throughout initial loading.
 
 ## Known limits and open questions
 
@@ -111,7 +131,7 @@ The background checkpoint should only be used together with compaction: without 
 
 - The flush of all batches and the position write are one DuckDB transaction.
 - The position is never written with UPDATE.
-- Engine and CDC plugin check each other's API version and refuse a mismatch.
+- Engine and CDC plugin check each other's API version and refuse a mismatch. Current ABI/tag is 5 (`duckdb_plugin_api.h`), despite the legacy `*_v1` struct names.
 - Test hooks (`DUCKDB_CDC_TEST_HOOKS`) are off in product builds.
 - No compactions back to back: ordinary checkpoints must run between them.
 

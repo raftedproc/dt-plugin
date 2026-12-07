@@ -10,11 +10,11 @@ import tempfile
 import time
 
 
-GAMMA = set(('DUCKDB RUN_IN_DUCKDB QUACK_BRIDGE_TEST DUCKDB_LOAD_PARQUET '
-             'DUCKDB_LOAD_CSV DUCKDB_LOAD_JSON DUCKDB_EXPORT_PARQUET '
-             'DUCKDB_EXPORT_CSV DUCKDB_EXPORT_JSON DUCKDB_EXPORT_DATABASE '
-             'DUCKDB_CHECKPOINT DUCKDB_ANALYZE DUCKDB_FILE_SIZE DUCKDB_SETTING '
-             'DUCKDB_LOADED_EXTENSIONS').split())
+ENGINE_PLUGINS = set(('DUCKDB RUN_IN_DUCKDB QUACK_BRIDGE_TEST DUCKDB_LOAD_PARQUET '
+                      'DUCKDB_LOAD_CSV DUCKDB_LOAD_JSON DUCKDB_EXPORT_PARQUET '
+                      'DUCKDB_EXPORT_CSV DUCKDB_EXPORT_JSON DUCKDB_EXPORT_DATABASE '
+                      'DUCKDB_CHECKPOINT DUCKDB_ANALYZE DUCKDB_FILE_SIZE DUCKDB_SETTING '
+                      'DUCKDB_LOADED_EXTENSIONS').split())
 
 
 def main():
@@ -122,8 +122,8 @@ def main():
                 '--socket=' + str(root / 'server.sock'), '--pid-file=' + str(root / 'server.pid'),
                 '--tmpdir=' + str(root), '--skip-networking', '--skip-log-bin',
                 '--innodb-buffer-pool-size=64M', '--character-set-server=utf8mb4',
-                '--collation-server=utf8mb4_general_ci', '--duckdb-memory-limit=512M']
-        for phase in (('gamma',) if args.engine_only else ('gamma', 'cdc')):
+                '--collation-server=utf8mb4_general_ci', '--duckdb-memory-limit=512M', '--plugin-maturity=stable']
+        for phase in (('engine',) if args.engine_only else ('engine', 'cdc')):
             command = base + ['--log-error=' + str(root / (phase + '.err'))]
             if phase == 'cdc':
                 (plugin_dir / 'duckdb_cdc.so').symlink_to(cdc_plugin.resolve())
@@ -140,21 +140,21 @@ def main():
                 time.sleep(0.2)
             else:
                 raise TimeoutError(phase + ' startup')
-            check(phase + ' maturity', sql('SELECT @@plugin_maturity').stdout.strip().lower(), 'gamma')
+            check(phase + ' maturity', sql('SELECT @@plugin_maturity').stdout.strip().lower(), 'stable')
             rows = sql("SELECT UPPER(PLUGIN_NAME),PLUGIN_STATUS,UPPER(PLUGIN_MATURITY) "
                        "FROM information_schema.PLUGINS WHERE PLUGIN_LIBRARY='ha_duckdb.so'").stdout.splitlines()
             descriptors = {fields[0]: fields[1:] for fields in (row.split('\t') for row in rows)}
-            check(phase + ' engine descriptors', sorted(descriptors), sorted(GAMMA))
+            check(phase + ' engine descriptors', sorted(descriptors), sorted(ENGINE_PLUGINS))
             cdc_rows = sql("SELECT PLUGIN_LIBRARY,PLUGIN_STATUS,UPPER(PLUGIN_MATURITY) "
                            "FROM information_schema.PLUGINS WHERE PLUGIN_NAME='DUCKDB_CDC'").stdout.splitlines()
             check(phase + ' CDC descriptors', cdc_rows,
-                  ['duckdb_cdc.so\tACTIVE\tGAMMA'] if phase == 'cdc' else [])
-            for name in sorted(GAMMA):
-                check(phase + ' ' + name, descriptors[name], ['ACTIVE', 'GAMMA'])
+                  ['duckdb_cdc.so\tACTIVE\tSTABLE'] if phase == 'cdc' else [])
+            for name in sorted(ENGINE_PLUGINS):
+                check(phase + ' ' + name, descriptors[name], ['ACTIVE', 'STABLE'])
             check(phase + ' Quack disabled', sql('SELECT @@global.duckdb_quack_enabled').stdout.strip(), '0')
             quack = sql("SHOW GLOBAL STATUS LIKE 'Duckdb_quack_running'").stdout.strip().split('\t')
             check(phase + ' Quack stopped', len(quack) == 2 and quack[1] in ('OFF', '0'))
-            if phase == 'gamma':
+            if phase == 'engine':
                 sql('CREATE DATABASE package_smoke; CREATE TABLE package_smoke.t (id INT PRIMARY KEY) ENGINE=DuckDB; '
                     'INSERT INTO package_smoke.t SELECT 7')
             else:
