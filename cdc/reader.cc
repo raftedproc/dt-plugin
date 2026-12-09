@@ -195,13 +195,14 @@ void Reader::Open(const std::string &file, uint64_t pos) {
     throw std::runtime_error("CDC reader: connection allocation failed");
   }
   try {
-    const unsigned timeout = 1;
+    const unsigned connect_timeout = 10;
+    const unsigned io_timeout = 5;
     const unsigned protocol = MYSQL_PROTOCOL_TCP;
     const my_bool yes = 1;
     const my_bool no = 0;
-    state.Option(MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
-    state.Option(MYSQL_OPT_READ_TIMEOUT, &timeout);
-    state.Option(MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    state.Option(MYSQL_OPT_CONNECT_TIMEOUT, &connect_timeout);
+    state.Option(MYSQL_OPT_READ_TIMEOUT, &io_timeout);
+    state.Option(MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
     state.Option(MYSQL_OPT_PROTOCOL, &protocol);
     state.Option(MYSQL_OPT_RECONNECT, &no);
     const size_t packet_limit = 64ULL * 1024 * 1024;
@@ -253,6 +254,9 @@ void Reader::Open(const std::string &file, uint64_t pos) {
     if (api.query(state.mysql, "SET @master_binlog_checksum=@@global.binlog_checksum")) {
       Fail("checksum negotiation failed", api.error_number(state.mysql));
     }
+    if (api.query(state.mysql, "SET @master_heartbeat_period=100000000")) {
+      Fail("heartbeat negotiation failed", api.error_number(state.mysql));
+    }
     state.rpl = api.rpl_init(state.mysql, MARIADB_RPL_VERSION);
     if (!state.rpl) {
       throw std::runtime_error("CDC reader: replication allocation failed");
@@ -261,8 +265,7 @@ void Reader::Open(const std::string &file, uint64_t pos) {
                          const_cast<char *>(file.c_str()), file.size()) ||
         api.rpl_options(state.rpl, MARIADB_RPL_START, static_cast<unsigned long>(pos)) ||
         api.rpl_options(state.rpl, MARIADB_RPL_SERVER_ID, config.server_id) ||
-        api.rpl_options(state.rpl, MARIADB_RPL_FLAGS,
-                         static_cast<unsigned>(MARIADB_RPL_BINLOG_DUMP_NON_BLOCK)) ||
+        api.rpl_options(state.rpl, MARIADB_RPL_FLAGS, 0U) ||
         api.rpl_options(state.rpl, MARIADB_RPL_VERIFY_CHECKSUM, uint32_t(1)) ||
         api.rpl_options(state.rpl, MARIADB_RPL_UNCOMPRESS, uint32_t(0)) ||
         api.rpl_open(state.rpl)) {
@@ -289,9 +292,11 @@ bool Reader::Next(RawEvent &event) {
     const unsigned rpl_error = api.rpl_errno(state.rpl);
     const unsigned connection_error = api.error_number(state.mysql);
     Close();
-    if ((!rpl_error && !connection_error) ||
-        (!rpl_error && connection_error == CR_SERVER_LOST && fetch_errno == ETIMEDOUT)) {
+    if (!rpl_error && !connection_error) {
       return false;
+    }
+    if (!rpl_error && connection_error == CR_SERVER_LOST && fetch_errno == ETIMEDOUT) {
+      Fail("replication read timed out", connection_error);
     }
     Fail("replication read failed", rpl_error ? rpl_error : connection_error);
   }
