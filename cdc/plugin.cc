@@ -58,6 +58,7 @@ static ulonglong spool_bytes= 1024ULL * 1024 * 1024;
 static ulonglong spool_group_bytes= 4 * 1024 * 1024;
 static ulonglong spool_group_timeout_ms= 1000;
 static ulonglong checkpoint_wal_bytes= 0;
+static ulonglong checkpoint_max_interval_ms= 0;
 static unsigned int vacuum_every= 0;
 static my_bool vacuum_swap= false;
 static unsigned int vacuum_min_dead_percent= 10;
@@ -291,7 +292,7 @@ public:
       : handle_(online ? Online(wal_bytes, vacuum_every, swap_schema)
                        : engine_api->checkpointer_start(wal_bytes, ReportCheckpoint, vacuum_every, ReportVacuum,
                                                         swap_schema.c_str(), vacuum_min_dead_percent,
-                                                        vacuum_max_table_rows, nullptr))
+                                                        vacuum_max_table_rows, checkpoint_max_interval_ms, nullptr))
   {
     if (!handle_)
       throw std::runtime_error("CDC: cannot start the background checkpoint");
@@ -310,7 +311,7 @@ private:
     return engine_api->checkpointer_start_online(wal_bytes, ReportCheckpoint, vacuum_every, ReportVacuum,
                                                  swap_schema.c_str(), vacuum_min_dead_percent,
                                                  vacuum_max_table_rows, vacuum_copy_rows_per_sec,
-                                                 ReportCompaction, nullptr);
+                                                 ReportCompaction, checkpoint_max_interval_ms, nullptr);
   }
   void *handle_;
 };
@@ -1129,6 +1130,10 @@ static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "DuckDB WAL size at which a background thread checkpoints while CDC runs; 0 leaves checkpoints to DuckDB",
     nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
+static MYSQL_SYSVAR_ULONGLONG(checkpoint_max_interval_ms, checkpoint_max_interval_ms,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "Background checkpoint also runs when this many milliseconds passed since the last one and the WAL is not empty, so that commits bypassing the WAL do not stretch the time between checkpoints and compactions; 0 checks only the WAL size",
+    nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_BOOL(vacuum_swap, vacuum_swap, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "The vacuum step copies one table of the replicated database into a new table and swaps it in one transaction instead of running CHECKPOINT",
     nullptr, nullptr, false);
@@ -1159,7 +1164,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_directory), MYSQL_SYSVAR(server_id), MYSQL_SYSVAR(batch_bytes),
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
-    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(vacuum_online), MYSQL_SYSVAR(vacuum_copy_rows_per_sec), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
+    MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(checkpoint_max_interval_ms), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(vacuum_online), MYSQL_SYSVAR(vacuum_copy_rows_per_sec), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), nullptr};
 
 st_mysql_show_var status[]= {
