@@ -189,6 +189,7 @@ Same drain on the standard fixture with the build of step 10b, 5 runs per settin
 | 8 | 4 | 257,660 | 6.6 |
 
 The runs inside one setting vary from 138k to 258k tx/s, so no setting differs from another.
+
 ### Threads and analytics, local (relative numbers)
 
 An analytical query was run next to replication and on its own, with DuckDB's thread count varied relative to the 16 hardware threads of this machine. All numbers are ratios to `duckdb_max_threads = 0` (one thread per hardware thread) in the same session and the same order; the machine was shared, load average 2 to 22.
@@ -206,7 +207,7 @@ The query: `GROUP BY` over a 10 million row table crossed with `range(40)` (400 
 
 Reading: leaving one or two hardware threads free costs analytics 1 to 6 % and does not move the age of replication (p99 3 to 7 s on a machine whose load average reached 22). Halving the thread count costs analytics 7 %; a quarter costs it 1.9 times. The rule therefore stays a number of threads, not a share of the cores: `duckdb_max_threads = cores - 1` below about 50k tx/s and `cores - 2` near 100k, never below half the cores. What this cannot show: the drop from 100k to 50k tx/s seen on a saturated host, because the source here delivers about 15 to 20k tx/s; that needs AWS.
 
- The drain is limited by the apply thread, not by DuckDB's threads. The colleague's drop was not reproduced. Not tested: an analytical query on the same server during replication, and a live mixed load; the column below is a drain with the target pinned, not a busy server.
+The drain table above measures backlog replay alone, including a pinned-target series; it does not by itself establish behavior under an analytical query. The separate "Threads and analytics" table records the subsequent analytics-only and live-replication experiments, also marked done in "Rule 7" below. Those local runs did not reproduce the colleague's 100k-to-50k saturation case: the source delivered only about 15 to 20k tx/s. The high-rate overloaded AWS scenario remains untested here; the 50k/100k thread-reservation thresholds remain precautionary estimates.
 
 ## Environment of all measurements
 

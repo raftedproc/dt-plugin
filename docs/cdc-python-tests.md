@@ -13,6 +13,7 @@
 | [cdc_benchmark_stats.py](../mysql-test/duckdb/cdc_benchmark_stats.py) | Helper parser для stdout/stderr sysbench: transactions/TPS, query counters, retries и validation errors. MySQL counter mode учитывает перенос successful zero-affected DML в OTHER. Самостоятельного тестового прогона не содержит. |
 | [cdc_benchmark_stats_test.py](../mysql-test/duckdb/cdc_benchmark_stats_test.py) | Unit tests parser: conservation counters, zero-affected DML, retry prefixes, ошибки/неполные отчёты. В baseline — 19 tests. |
 | [cdc_benchmark_reuse_test.py](../mysql-test/duckdb/cdc_benchmark_reuse_test.py) | Unit/mock tests preflight `--reuse`: допустимый profile, hashes/checkpoint, корректировка команд и отсутствие bootstrap/load. Читает AST соседнего `cdc_benchmark.py`, не запускает sysbench/MariaDB. Текущий набор — 10 tests, включая отказ от legacy bundled fixtures. |
+| [cdc_shutdown_order_gdb_test.py](../mysql-test/duckdb/cdc_shutdown_order_gdb_test.py) | Семь unit tests точного checkpoint DELETE predicate, timeout diagnostics и обработки GDB events/EOF. Читает класс Gdb через AST, не импортирует запускаемый integration script и не требует GDB/server. Включён в быстрый CI unit step. |
 | [cdc_source_head_test.py](../mysql-test/duckdb/cdc_source_head_test.py) | Восемь mock-проверок `source_head`: bootstrap floor, rotation metadata, trimming только распознанного metadata-tail. Не допускает скрыть неизвестный или транзакционный event. Это собственный main, не unittest TestCase. |
 
 [cdc_bootstrap_test.py](../mysql-test/duckdb/cdc_bootstrap_test.py) проверяет внешний `cdc/bootstrap.py`: metadata P0, повторные `[config]` закреплённого release, отказ при неоднозначных coordinates, безопасную замену ENGINE, защищённые configs, явный TCP/socket transport, PK, SHA256 data chunks и failure/rerun states. Запуск: `python3 -B mysql-test/duckdb/cdc_bootstrap_test.py`; 29 tests без servers.
@@ -33,7 +34,7 @@
 | [cdc_spool_group_integration.py](../mysql-test/duckdb/cdc_spool_group_integration.py) | RAM-группа до fsync не видна applier/checkpoint; SIGKILL до flush и повтор из durable cursor; byte/timer triggers, oversized whole transaction, flush завершённой группы при OFF и replay при ON. | `spool-group-summary.json` |
 | [cdc_batch_ready_integration.py](../mysql-test/duckdb/cdc_batch_ready_integration.py) | Regression serialized-size batch budget: полные batches применяются до длинного timer, хотя payload bytes ниже budget; partial tail продолжает ждать, остаётся durable и применяется ровно один раз после restart. | `batch-ready-summary.json` |
 | [cdc_active_shutdown_integration.py](../mysql-test/duckdb/cdc_active_shutdown_integration.py) | Пять SIGTERM/restart циклов при активном SQL applier и удерживаемом checkpoint lock. Проверяет чистый выход и exact source/target rows после resume. | `active-shutdown-summary.json` |
-| [cdc_shutdown_order_gdb.py](../mysql-test/duckdb/cdc_shutdown_order_gdb.py) | Детерминированная lifecycle-проверка. Non-stop GDB останавливает checkpoint worker перед UPDATE; SIGTERM не должен пропустить полный teardown до освобождения worker. Затем проверяются exit 0, restart, данные и checkpoint. | `shutdown-order-gdb-summary.json`, также `gdb-mi.log` |
+| [cdc_shutdown_order_gdb.py](../mysql-test/duckdb/cdc_shutdown_order_gdb.py) | Детерминированная lifecycle-проверка. Non-stop GDB останавливает `Link::Sql` перед точным DELETE checkpoint-таблицы внутри незавершённой транзакции; фактический SQL дополнительно проверяется. SIGTERM не должен пропустить полный teardown до освобождения worker. Затем проверяются exit 0, restart, данные и checkpoint. | `shutdown-order-gdb-summary.json`, также `gdb-mi.log` |
 | [cdc_api_integration.py](../mysql-test/duckdb/cdc_api_integration.py) | Native C API readiness, bounded caller-owned buffers/sentinels, прежняя N/V snapshot serialization по golden bytes, exact/folded catalog lookup; missing engine, старый короткий info и bad ABI отклоняются до workers; восстановление согласованной пары с сохранёнными данными. Требует отдельно собранные test-only modules, см. ниже. | `api-summary.json` |
 | [cdc_fault_recovery_integration.py](../mysql-test/duckdb/cdc_fault_recovery_integration.py) | Filtered source SIGSTOP/SIGCONT/reconnect; два source SIGKILL с незакоммиченной mixed transaction и проверкой rollback; совместный crash source/target с durable backlog, target-first startup без source, recovery gate и последующий exact replay. | `fault-recovery-summary.json` |
 
@@ -94,10 +95,11 @@ Integration scripts создают собственные datadir/spool под `
 python3 -B mysql-test/duckdb/cdc_benchmark_stats_test.py
 python3 -B mysql-test/duckdb/cdc_benchmark_reuse_test.py
 python3 -B mysql-test/duckdb/cdc_source_head_test.py
+python3 -B mysql-test/duckdb/cdc_shutdown_order_gdb_test.py
 python3 -B mysql-test/duckdb/cdc_bootstrap_test.py
 ```
 
-Текущий состав — 19 stats + 10 reuse + 8 source-head + 29 bootstrap checks/tests (исторический baseline reuse содержал 7). Это проверки parser/preflight/head logic, не запуск CDC applier. Не заменяйте запуск source-head script одним unittest discovery: его проверки находятся в собственном main.
+Текущий состав — 19 stats + 10 reuse + 8 source-head + 7 GDB-helper + 29 bootstrap checks/tests (исторический baseline reuse содержал 7). Это проверки parser/preflight/head logic, не запуск CDC applier. Не заменяйте запуск source-head script одним unittest discovery: его проверки находятся в собственном main.
 
 ## 5. Последовательный functional/fault прогон
 
@@ -151,11 +153,13 @@ python3 -B mysql-test/duckdb/cdc_staged_apply_integration.py compact
 
 ## 6. Package smoke
 
-Текущий `cdc_package_smoke.py` ещё жёстко ожидает server policy `gamma` и maturity `GAMMA` у engine/CDC descriptors (`:143–153` в script). Это устарело относительно нынешних STABLE descriptors и отсутствия maturity override в `duckdb.cnf`. Нужна отдельная адаптация test assertions; обновление этой документации её не выполняет. Не меняйте descriptors или server policy ради старого ожидания и не называйте исторические pass counts свежим STABLE-package gate.
+`cdc_package_smoke.py` явно запускает обе фазы (`engine`, `cdc`) под server policy `stable` и проверяет STABLE maturity всех engine/function/CDC descriptors. Пакетный `duckdb.cnf` не задаёт maturity override; проверка не зависит от неявной default policy сервера. CDC загружается только во второй фазе и остаётся runtime OFF.
 
-Дополнительно `duckdb-cdc-pair.txt` пока генерируется с legacy `api=1` в `cdc/CMakeLists.txt`; runtime ABI/tag сейчас 5. Manifest полезен для package/server versions, но его поле `api` пока не является достоверным источником runtime ABI.
+`cdc/CMakeLists.txt` извлекает ABI для `duckdb-cdc-pair.txt` из `DUCKDB_PLUGIN_API_VERSION` общего header; текущее значение — `api=8`. Header включён в configure dependencies, поэтому его изменение перегенерирует manifest. После смены ABI необходимо пересобрать согласованную пару модулей: старые build/package artifacts не становятся актуальными от исправления документации.
 
-Интерфейс smoke-команды сохранён ниже для использования после исправления assertions. Передайте prefix **извлечённого пакета**, а не архив и не установленную системную директорию:
+Исторические package-pass counts относятся к указанным там версиям. Факт исправления smoke/manifest не означает свежую package/SDK-приёмку ABI 8.
+
+Передайте prefix **извлечённого пакета**, а не архив и не установленную системную директорию:
 
 ```bash
 # Только engine

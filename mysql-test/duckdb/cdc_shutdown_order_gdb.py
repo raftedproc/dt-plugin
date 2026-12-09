@@ -12,6 +12,9 @@ from pathlib import Path
 import cdc_plugin_integration as c
 
 
+CHECKPOINT_SQL_PREFIX = 'DELETE FROM `_duckdb_cdc`.`checkpoints` WHERE '
+
+
 class Gdb:
     def __init__(self):
         self.lines = queue.Queue()
@@ -35,8 +38,18 @@ class Gdb:
             self.lines.put(line.rstrip('\n'))
         self.lines.put(None)
 
+    def break_checkpoint(self):
+        condition = ' && '.join('sql._M_dataplus._M_p[' + str(index) + ']==' + str(ord(char))
+                                for index, char in enumerate(CHECKPOINT_SQL_PREFIX))
+        result = self.command('-break-insert -f -c ' + json.dumps(condition) +
+                              ' ' + json.dumps('myduck::cdc::Link::Sql'))
+        self.breakpoint = re.search(r'number="(\d+)"', result)[1]
+
     def receive(self, timeout):
-        line = self.lines.get(timeout=timeout)
+        try:
+            line = self.lines.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError('GDB output timed out; see ' + str(c.ROOT / 'gdb-mi.log')) from None
         if line is None:
             raise RuntimeError('GDB ended unexpectedly')
         if line.startswith('=thread-group-started,'):
@@ -61,7 +74,7 @@ class Gdb:
                 if line.startswith(token + '^error'):
                     raise RuntimeError(line)
                 return line
-        raise TimeoutError(command)
+        raise TimeoutError(command + '; see ' + str(c.ROOT / 'gdb-mi.log'))
 
     def event(self, predicate, timeout):
         deadline = time.monotonic() + timeout
@@ -70,7 +83,7 @@ class Gdb:
                 if predicate(line):
                     return line
             if time.monotonic() >= deadline:
-                raise TimeoutError('GDB event; see gdb-mi.log')
+                raise TimeoutError('GDB event timed out; see ' + str(c.ROOT / 'gdb-mi.log'))
             self.receive(max(0.01, deadline - time.monotonic()))
 
     def resume(self):
@@ -118,9 +131,7 @@ def main():
         g.command(command)
     for name in ('SIGTERM', 'SIGSEGV', 'SIGABRT'):
         g.command('-interpreter-exec console ' + json.dumps('handle ' + name + ' nostop noprint pass'))
-    result = g.command('-break-insert -f -c ' + json.dumps("sql._M_dataplus._M_p[0]=='U'") +
-                       ' ' + json.dumps('myduck::cdc::Applier::Impl::Sql'))
-    g.breakpoint = re.search(r'number="(\d+)"', result)[1]
+    g.break_checkpoint()
     g.command('-exec-run')
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -142,6 +153,7 @@ def main():
     c.check('other inferior threads running', 'state="running"' in threads)
     c.SUMMARY['paused_sql'] = g.command('-data-evaluate-expression --thread ' + g.thread +
                                       ' --frame 0 "sql._M_dataplus._M_p"')
+    c.check('paused at checkpoint DELETE', CHECKPOINT_SQL_PREFIX in c.SUMMARY['paused_sql'])
     error_log = c.ROOT / 'target.err'
     offset = error_log.stat().st_size
     os.kill(g.pid, signal.SIGTERM)
