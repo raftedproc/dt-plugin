@@ -1,8 +1,10 @@
 # CDC apply speed: work plan
 
-This is the plan to execute. The reasons, measurements and references are in `docs/cdc-speed-research.md`; idea names like P2 refer to its section 6. Read that file's sections 0, 1 and 6 before starting.
+Retained historical work plan and measurement record for the local speed-up work. Current results, later AWS/DBTrail benchmarks, bottlenecks and tuning are in [CDC apply speed changes](cdc-apply-speed-changes.md); rejected ideas are in [Ideas not adopted](cdc-ideas-not-adopted.md). Current startup and snapshot procedures are in [replica setup](cdc-replica-setup.md). Historical results below are not fresh validation of the current ABI 9/STABLE pair, and old pending-work lists may be superseded by the later benchmark record.
 
-If you are told "work by the plan": do the steps in order, one commit per step, and stop at the points marked **STOP**.
+The original plan referred to `docs/cdc-speed-research.md` (now consolidated into the pages above); idea names like P2 refer to that historical research's section 6. The branch, commit and execution rules below describe that work, not instructions to switch the current integration checkout or rerun completed steps.
+
+If explicitly asked to resume an unfinished step, confirm its current status first; the original sequence was one commit per step, with stops at the points marked **STOP**.
 
 ## Rules for the whole plan
 
@@ -243,7 +245,7 @@ Reading: step 1 lowers the live CPU by 23 % and has no effect on a drain; steps 
 - Changes without a measurable effect and with a risk are not in the branch: `duckdb_cdc_skip_insert_deletes` (step 9) and the asynchronous stage drop (the first part of step 10) were implemented, measured and dropped before the branch was finished.
 - Step 2 (zlib CRC32) and step 4 (spool mutex out of fsync and reads) show no effect here but stay for now: the effect may depend on the machine (a slower disk, more cores). They must be measured on AWS, and if there is no effect there either they are removed, without a further decision: same code, no gain, only risk. How to measure: build the commit before and after each step ("perf(cdc): compute CRC32 with zlib for inputs of 256 bytes or more" and the commit before it; "perf(cdc): keep the spool mutex out of fsync and file reads" and the commit before it), run `drain.py drain` on the standard fixture and `drain.py live` at 15,000 tx/s, at least 5 runs each in interleaved order, and compare drain tx/s and CPU microseconds per transaction; the step is kept only if it beats the noise of the same code (about 10 % here).
 - Winners are chosen in memory with the public DuckDB Appender; no DuckDB internal interface is used.
-- Test hooks stay off in product builds; the engine and the CDC module check each other's API version (now 8).
+- Test hooks stay off in product builds; the engine and the CDC module check each other's API version (currently 9, including checkpoint timer integration; see `duckdb_plugin_api.h`).
 
 ## Waiting for a decision
 
