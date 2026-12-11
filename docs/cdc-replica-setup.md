@@ -289,6 +289,8 @@ SET GLOBAL duckdb_cdc_enabled=ON;
 
 ## 8. Ограничения MVP
 
+Скорость применения, измеренные узкие места и идеи ускорения: `docs/cdc-apply-speed-changes.md`, раздел Bottlenecks and leads.
+
 - Один source и один ordered applier. Legacy-режим ограничен одной базой и блокирует события вне неё; allowlist поддерживает DML и whitelist DDL выбранных таблиц нескольких баз. Нераспознанное DDL не пропускается по одному имени исключённой таблицы.
 - ROW/FULL/CRC32; MINIMAL, NOBLOB и FULL_NODUP не являются поддержанным режимом этого MVP.
 - Исходная транзакция ограничена 64 MiB; oversized transaction нельзя обойти увеличением размера apply batch.

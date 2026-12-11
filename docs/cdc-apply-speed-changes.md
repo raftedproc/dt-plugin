@@ -6,8 +6,6 @@ This page is a short overview for people. Details are in the commit messages, th
 
 ## Result
 
-Historical AWS measurements recorded for the speed-up commits, with sysbench (8 tables of 10M rows). Most numbers are single runs, not fresh validation of every subsequent source/API/package change. The separate local full-OLTP measurement below has a different workload and scale.
-
 Terms used on this page:
 
 - **Spool**: the replica's local, fsynced copy of the binlog events it received. The applier reads from it.
@@ -27,15 +25,13 @@ Measured on AWS in us-east-1 with the 4-row-change mix on 8 tables of 10M rows. 
 | | before (upstream plugin) | after (this branch) |
 |---|---|---|
 | Live load the replica keeps up with | ~5.6k tx/s with documented settings, ~10k tuned | ~80k tx/s, the most the 96 vCPU source could deliver (applied 79.7k while the source delivered 80.1k, no queries, 150 s) |
-| Data age under live load | grows without bound above those rates | mean 0.4-1.3 s, max 2-4 s; up to 25 s max when 4 query streams saturate an 8 vCPU replica |
+| Data age under live load | grows without bound above those rates | mean 0.4-1.3 s, max 2-4 s without queries; with 4 heavy query streams on an 8 vCPU replica from seconds to minutes (Bottlenecks and leads, item 4) |
 | Memory | grows ~6-8 KB per transaction until the server is killed | no leak; DuckDB's block cache grows up to `duckdb_memory_limit`, plus the rows of the flush in progress (see Known limits) |
 | Apply capacity on a stored backlog (8-core replica, fast disk) | ~6.1k tx/s with documented settings, ~10.6k tuned | ~120k tx/s (3M-transaction backlog, fresh tables, no queries); ~52-63k in paced replay on tables full of deleted rows |
 
-In the earlier AWS runs the source could not hold more than ~41k tx/s live; the larger-source runs below reached higher rates. These are observations for those workloads and hardware, not universal current capacity limits.
-
 On the slow disk (125 MB/s) a compaction by plain copy and swap (item 6) stops the applier for 15-30 s per 10M-row table. Online compaction (item 8) cuts the longest pause to ~3 s; one 15 s pause was seen in the first 24 online compactions and none in the 97 after them (see Known limits).
 
-The bottlenecks in these runs were the source (~80k tx/s of the 4-row-change mix on 96 vCPU, ~130k of single-update transactions), and on the replica the applier's single ordered flush, slowed by deleted rows still stored in the tables.
+Where the limit is now: the source (~80k tx/s of the 4-row-change mix on 96 vCPU, ~130k of single-update transactions). On the replica, without queries, it is the applier's single ordered flush; with heavy queries it can be the queries' temporary files: when they get large the applier stops for minutes (likely cause; a cap on them helped in one series of 6 runs), see the section Bottlenecks and leads.
 
 ### Reading tx/s numbers
 
@@ -74,10 +70,10 @@ CH-benCHmark on the same machines (go-tpc, 100 warehouses; TPC-C on the source, 
 |---|---|---|---|---|---|
 | 16 TPC-C threads, 2 query streams on the replica | 45,671 | ~1,100 | n/a | ~70 % | all 22 ran; Q15 and Q18 failed, most took 0.1-2 s |
 | 16 TPC-C threads, 2 query streams on the source, no replica | 31,704 | - | - | - | only Q1-Q3 finished, 2-5 min each |
-| 64 TPC-C threads, 4 query streams on the replica | 57,198 | ~1,700 | 4.9 / 25 s (4 query streams saturate the 8 vCPU replica; caught up 13 s after the load) | ~85 % | all 22 ran; Q2, Q10, Q18, Q21 failed |
+| 64 TPC-C threads, 4 query streams on the replica | 57,198 | ~1,700 | 4.9 / 25 s with the default `duckdb_max_threads`, caught up 13 s after the load; the repeat on another cluster fell far behind, see Bottlenecks and leads, item 4 | ~85 % | all 22 ran; Q2, Q10, Q18, Q21 failed |
 | 64 TPC-C threads, no queries | 61,111 | ~2,000 | 0.8 / 3 s | ~16 % | - |
 
-With 4 query streams the 8 vCPU replica is CPU-bound: queries and applying share the cores and data age rises to seconds, then catches up when the queries stop. The CH-benCHmark Q15 runs `CREATE OR REPLACE VIEW`; when it ran on the source, the replica stopped (see Known limits).
+With 4 query streams the 8 vCPU replica kept up here at ~85 % CPU. The same load was repeated on two more clusters of the same size with the default thread setting: on the first the replica was 19-102 s behind on average in 5 runs, on the second 25-102 s behind in 4 of 8 runs and 4-9 s in the rest, because the applier stopped for a minute or more when the queries had spilled ~10 GiB or more of temporary files (Bottlenecks and leads, item 4). The CH-benCHmark Q15 runs `CREATE OR REPLACE VIEW`; when it ran on the source, the replica stopped (see Known limits).
 
 On a 96 vCPU source (m7i.24xlarge) and a 16 vCPU replica (r7a.4xlarge) the same `oltp_read_write` with selects on reached ~34k tx/s at the source's limit; the replica applied all of it with and without the reports (data age 1.0-1.3 s mean).
 
@@ -125,19 +121,7 @@ The order is approximate: some gains were measured live, others on a stored back
 
 14. **Tools.** `duckdb_cdc_apply_hold` receives without applying, to time a stored backlog. `duckdb_cdc_reader_max_tps` releases a backlog at a fixed rate (paced replay). Status counters for the flush phase and for compaction.
 
-## Local full-OLTP observation, 2026-12-06
-
-A separate isolated run on MariaDB 13.2.2 / Intel i7-13700H used a real mydumper/myloader snapshot of 8 × 100,000 rows, then standard `oltp_read_write` with SELECTs, 32 clients, 20 s warm-up and 120 s measurement. Requested input was 4000 TPS; achieved sysbench throughput was **3825.45 TPS**, not a validated sustained 4000-TPS result. This is not directly comparable to the historical AWS/backlog numbers above.
-
-With explicit user approval the source used `sync_binlog=0`, `innodb_flush_log_at_trx_commit=1` and 2 GiB redo. Source-only controls with `sync_binlog=1` also fell behind; enlarging redo alone did not resolve that limitation. Do not treat the relaxed source binlog durability as the same configuration or as power-loss validation.
-
-At the achieved load, 1200 control transactions had source-confirmation-to-replica-observation latency p50 **483 ms**, p95 **711 ms**, p99 **789 ms**, max **1332 ms**. Confirmation was completion of autocommit INSERT plus a CLI marker SELECT, not an internal COMMIT timestamp; observation polled every 20 ms. Source-call-to-observation p99 was **802 ms**. The integer-second plugin age metric was often UNKNOWN and was not used for these percentiles.
-
-Drain wait after fixing P1 was **0.305 s**. Full ordered hashes of eight workload tables plus the probe table matched, as did the durable checkpoint. One background checkpoint completed without error; table compaction did not run in this short window. There were 9282 handled source retry errors 1020 in the measured window, with explicit ROLLBACK. A DuckDB shutdown warning, `Internal memory accounting error of -12115888 bytes`, remains undiagnosed; the servers exited 0. Results: `/tmp/cdc-plugin-x2b1ev0j/analysis.json` and `performance-summary.json`, status `source_limited_data_verified`.
-
-This used a retained temporary runner, not a change to `cdc_benchmark.py` or its 2000-TPS safety cap. Source and target shared a host; this is neither an 80M-row gate nor proof of maximum replica throughput.
-
-## Spool, decode and merge changes, measured locally
+### Spool, decode and merge changes, measured locally
 
 A later round of work changed the spool, the event decoder and the merge:
 
@@ -197,18 +181,6 @@ duckdb_cdc_batch_timeout_ms = 200
 duckdb_disabled_compression_methods = dict_fsst,fsst
 ```
 
-This is a database-mode tuning profile, not the plugin defaults or an initial-load profile. Set exactly one of `duckdb_cdc_database` and `duckdb_cdc_include_tables`. The active combination of `include_tables` with background checkpoint + `vacuum_swap`/`vacuum_every` is rejected; do not copy this profile unchanged into a filtered stream. Online compaction requires database mode, background checkpoints, swap/every settings, and staged apply (`inject_workers > 1` or pipeline); otherwise it falls back to copy-and-swap.
-
-The background checkpoint should only be used together with compaction: without it a long run gets slower and the file grows. The source must send ROW events with `binlog_row_image=FULL`. `apply_hold` is a backlog measurement control, not a safe bootstrap barrier: use the [manual](cdc-mydumper-snapshot.md) or [helper](cdc-sysbench-bootstrap.md) workflow with CDC OFF throughout initial loading.
-
-`duckdb_max_threads`: default 0 uses the available hardware threads. A colleague reported replication falling from about 100k to 50k tx/s under overload and limited DuckDB to 7 threads. Recorded backlog drains did not reproduce this: settings 0, 15, 14, 12 and 8 on 16 logical CPUs, and 0, 8, 7, 6 and 4 with the target pinned to 8 logical CPUs, had no clear difference within noise (medians 228k to 258k tx/s, 6.6 to 7.4 CPU microseconds per transaction). See [experiment 11](cdc-speed-plan.md#experiment-11-duckdb-thread-limit).
-
-A separate recorded local experiment ran a 10 million row aggregation next to live replication at 15,000 tx/s. At all hardware threads minus one and minus two, query time was 1.02 to 1.06 times the all-threads baseline; replication age p50 stayed at 1 s, p99 was 3 to 7 s on a shared machine whose load average reached 22. Analytics-only runs with half the threads cost 7 %, and a quarter cost about 1.9 times. These are the results recorded in [Threads and analytics](cdc-speed-plan.md#threads-and-analytics-local-relative-numbers), not a new measurement made while reconciling this document.
-
-The earlier busy-process control was different from the analytical-query experiment: with live replication at 15,000 tx/s and eight busy processes on the eight logical CPUs assigned to the target, recorded age stayed at 1 s and CPU per transaction at about 28 to 30 microseconds, as without the busy processes.
-
-Neither local experiment reproduced the colleague's 100k-to-50k saturation case. The separate AWS measurements below show a benefit from limiting threads for their workload, but do not establish a universal reservation rule. Leaving one or two hardware threads free where other work shares the machine remains a precaution, not a validated capacity guarantee. Express the setting as a number of threads, not a percentage of cores.
-
 New variables on this branch, with their defaults:
 
 | Variable | Default | What it does |
@@ -230,7 +202,11 @@ New variables on this branch, with their defaults:
 | `duckdb_cdc_reader_max_tps` | 0 | release at most this many source transactions per second; 0 no limit |
 | `duckdb_disabled_compression_methods` | empty | DuckDB compression methods to disable for new row groups |
 
-In separate AWS measurements on the 8-core replica next to 4 aggregation streams, a backlog drained in 41 s instead of 56 s (27 % less time) with `duckdb_max_threads=4` instead of 0, and live at 80k tx/s of the 4-row-change mix 2 to 4 threads applied 73-77k tx/s against 59-64k with 0. These workload-specific observations do not change the default-0 hardware-thread semantics or the local results above.
+`duckdb_max_threads`: with the default 0 DuckDB starts one thread per core; where other work shares the machine, set it to a number of threads below the core count, not a share of the cores. A local backlog drain showed no difference between 0 and 4 to 15 threads. On the 8-core AWS replica next to 4 aggregation streams, a backlog drained in 41 s instead of 56 s (27 % less time) with 4 threads instead of 0, and live at 80k tx/s of the 4-row-change mix 2 to 4 threads applied 73-77k tx/s against 59-64k with 0. Under the CH-benCHmark HTAP load the effect was large but not consistent; the runs, the mechanism and the open questions are in Bottlenecks and leads, item 4. No value is recommended for this case yet; 0 is the default (one thread per core).
+
+`duckdb_max_temp_directory_size` (default 0, which means 90 % of the free disk space): a candidate remedy for heavy analytical queries next to the applier, not a recommended setting yet. On one 8 vCPU replica with 32 GiB memory and `duckdb_memory_limit` 16 GiB, 6 runs with a 6 GiB cap had no applier stop longer than 37 s, while 4 of 8 earlier runs without it stopped for 67-147 s. The runs were not interleaved and only 4 of the 6 reached the cap. Once the cap is reached any query that has to spill fails with "failed to offload data block" (9 queries in those 4 runs). It is not known whether the applier can fail the same way. See Bottlenecks and leads, item 4.
+
+The source must send ROW events with `binlog_row_image=FULL`.
 
 ## Where the time goes
 
@@ -240,6 +216,27 @@ The replica's flush is one DuckDB transaction for one or more batches: a DELETE 
 - **Deletes in the log.** A delete writes one log record per touched 2,048-row vector, each with its own serializer and checksum, so scattered deletes in a large table cost thousands of small records per commit.
 - **The DELETE.** With no index, the DELETE scans the key column of the whole table, deleted rows included. A vector's delete state is a constant, a bitmask or an array of 2,048 ids; a new delete in a masked vector expands it to the array.
 - **Checkpoints.** While a checkpoint writes a table it holds that table's lock, so a DELETE or commit-time append on it waits (removed on DuckDB `main` by PR #25988). Deleted rows are removed only by a full checkpoint with no older snapshot and no open writing transaction, which the checkpoint thread's own open transaction prevents by design; hence the compaction. An in-place UPDATE holds the database-wide checkpoint lock while an older snapshot needs it, which is why the position is never updated in place.
+
+## Bottlenecks and leads
+
+This is the one place where measured bottlenecks and ideas for the next speed-up are tracked. Each item has the symptom, the evidence, how sure the cause is, and what could be tried. Ideas that were tried and dropped are in `docs/cdc-ideas-not-adopted.md`. Raw runs of item 4 are on the benchmark host in `bench-artifacts/cdc-limits/threads_rerun/` (`RESULTS.md` there lists every run).
+
+1. **One ordered flush and commit.** Symptom: without queries the applier tops out at ~63k tx/s applied when 90k are offered, on a fast-disk 8-core replica, with 362 % of 800 % CPU used and no thread at 100 %. Cause: the commit holds the log lock to the end and the DELETE scans the whole key column (see Where the time goes). Status: open. Leads: row-id deletes, fewer log records per delete, group commit; see the ideas file for what was already priced.
+2. **Deleted rows and compaction.** Symptom: ~52-63k tx/s in paced replay on tables full of deleted rows against ~120k on fresh ones; one 15 s apply pause in the first 24 online compactions. Cause: deleted rows stay stored until a full checkpoint; one pause is unexplained. Status: mitigated by online compaction (Known limits).
+3. **Checkpoint interplay.** Symptom: background checkpoints fail with "other write transactions active" while queries run; the log grows meanwhile. Cause: a checkpoint cannot run beside an open writer or an old reader snapshot (Where the time goes, Known limits). Status: warnings seen in the 0-thread runs (none in the measured windows of the 4-thread runs); effect on speed not measured.
+4. **Heavy queries on the replica.**
+   - Symptom: under a mixed load (64 client threads writing TPC-C transactions to the source, 4 parallel streams of the 22 analytical CH-benCHmark queries on the replica: 8 vCPU, 32 GiB memory, disk limited to 125 MB/s) the applier sometimes stopped for up to ~2.5 minutes and the replica fell 1 to 3 minutes behind (maximum data age). Other runs of the same load kept up with seconds. "Stopped" here means the counter of applied transactions (`Duckdb_cdc_applied`) did not change for 60 s or more.
+   - Terms: when a query needs more memory than DuckDB may use (`duckdb_memory_limit`, 16 GiB here, shared with the cache of table blocks), DuckDB makes room by writing blocks of memory to temporary files ("spilling", the blocks are "evicted"); by default they go to `duckdb_tmp` in the data directory. The applier is the CDC apply loop; it hands its statements to its own worker threads, which run them in DuckDB. `duckdb_max_threads` 0 is the default, one thread per core. Data age is the lag in seconds, mean / max over a 300 s measured window. All runs below used the default thread setting unless said otherwise.
+   - Evidence from the second repeat cluster (14 runs, raw data in `bench-artifacts/cdc-limits/threads_rerun2/`):
+     - 8 runs with the temporary files on the data disk (A) or on a second, separate 125 MB/s disk (B), in the order A B B A with 2 runs per block and a server restart between blocks. 4 runs stopped for 67-147 s (data age 25-102 s mean, 102-203 s max) and 4 did not (4-9 s mean, 14-40 s max). It made no difference which disk held the temporary files: 2 of 4 stopped on each.
+     - What did separate the runs is how much was spilled (peak size of `duckdb_tmp` seen by a 5 s sampler, so a lower bound): the runs that stopped spilled 10.7, 10.8, 13.4 and 18.2 GiB, the others 0, 4.5, 6.4 and 6.4 GiB.
+     - Stack snapshots (gdb, 14 frames deep) were taken automatically when the counter had been still for 20 s: 21 in the 14 runs, 9 of them inside a measured window. In the 4 snapshots that caught a stopped run (both disk setups) the DuckDB scheduler threads and nearly all query threads were inside the eviction path (`BufferPool::EvictBlocks`, `TemporaryFileManager::WriteTemporaryBuffer`, `pwrite`) and the applier was waiting for its own worker, which was itself writing evicted blocks in 2 of the 4 and waiting for DuckDB's buffer-manager lock or its checkpoint lock in the other 2. In the 2 snapshots of the two last data-disk runs the applier instead waited for the lock that publishes the applied position (`publication_lock` in `cdc/plugin.cc`), held while the receiver writes the spool, which is on the data disk too. The same eviction pattern also appears in a run that did not stop (a 20 s pause) and in one capped run.
+     - 6 runs with `duckdb_max_temp_directory_size` capped at 6 GiB, temporary files on the data disk, run last, back to back, without a restart: none stopped. Longest still stretch 6-37 s, data age 6-16 s mean and 15-70 s max, temporary files at most 5.9 GiB, applied 1,793-1,861 tx/s, no CDC error. Only 4 of the 6 runs reached the cap (the other two spilled 0 and 0.35 GiB). In those 4 runs 9 analytical queries failed with "failed to offload data block ... max_temp_directory_size"; the 8 runs without the cap had none of these. The offered write load was probably 2-3 % lower in the capped runs (estimated from the catch-up).
+   - Evidence from the first repeat cluster (13 runs, `bench-artifacts/cdc-limits/threads_rerun/`; spill was sampled in 6 of them): data age with the temporary files on the data disk: 48 / 164, 99 / 222, 102 / 244, 85 / 223 and 19 / 64 s, and 84 / 199 with `duckdb_memory_limit` 24 GiB (spilled 27.5, 19.4 and 8.2 GiB in three of them). With `duckdb_max_threads` 4: 2.9 / 13, 4.5 / 25, 3.6 / 13 and 25 / 105 s (the last spilled 12.7 GiB). A run with the temporary files on an 8 GiB RAM disk spilled 6.9 GiB and kept up for 249 s, then the applier stopped with error 1030 (probably because the RAM disk was full; not checked).
+   - Cause: likely, not proven. The applier's statements and the analytical queries share DuckDB's memory limit and threads. Once the queries have spilled ~10 GiB or more, most DuckDB threads sit writing evicted blocks to the temporary files, and the applier waits behind them or behind the spool write. The cap result fits this (no stop in 6 runs against 4 of 8) but is not a controlled comparison: the capped runs came last without interleaving, only 4 reached the cap, and the cap also made queries fail, so less spill and less query load are mixed. On 4 of 8 against 0 of 6 a one-sided Fisher test gives p ≈ 0.07.
+   - Not determined: why an earlier default-thread run on another cluster (data age 4.9 / 25 s) did not stop; why the spilled volume varies from run to run (which queries overlap is a guess); whether the applier itself can fail at the cap (it uses the same memory); the effect of `duckdb_max_threads` on this (4 threads was clean in 3 of 4 runs only); why source tpmC fell with run order (58.3k to 55.6k over the six capped runs), so no effect of any setting on tpmC is shown.
+   - Leads, none proven: set `duckdb_max_temp_directory_size` (6 GiB here; not tuned, and any query that has to spill after the cap is reached fails, small ones too); do not hold `publication_lock` during spool writes; give the applier memory or threads the queries cannot take; reduce the memory each query needs; fewer analytical threads. A second disk did not help. Status: open, the cap is the first measured remedy.
+5. **Source capacity.** Not a replica limit: the source delivered ~80k tx/s of the 4-row-change mix on 96 vCPU and the replica applied it all.
 
 ## Known limits
 
@@ -251,6 +248,7 @@ The replica's flush is one DuckDB transaction for one or more batches: a DELETE 
 - One 15 s apply pause was seen in the first 24 online compactions on the slow disk and not in the 97 after them. The row group commits remove the one mechanism that was found for such pauses; whether that was the cause is not proven.
 - With a reader holding an old snapshot, the first compaction swap still makes later checkpoints fail until the reader ends. No data is lost; the DuckDB log grows meanwhile.
 - Online compaction was compared with the older copy-and-swap only on the slow disk, on an earlier version. With the in-memory merge it was checked on a 5M-row table, twice under churn (data equal to the source, no leftover copy), not on 10M rows or more under a live sysbench load.
+- Heavy analytical queries on the replica can stop the applier for 1 to 2.5 minutes once they have spilled ~10 GiB or more of temporary files (4 of 8 runs on one cluster). A 6 GiB cap on the temporary files had no such stop in 6 runs but makes queries fail at the cap; it is not a controlled comparison (Bottlenecks and leads, item 4).
 - Live rates above ~80k tx/s of the 4-row-change mix (~130k single-update tx/s) could not be tested: the source could not deliver them.
 - The spool, decode and merge changes were measured one by one only on the local desktop. The zlib CRC32 and the spool mutex change showed no effect there.
 - Not measured: a compaction cadence that does not depend on the checkpoint count.
@@ -261,7 +259,7 @@ The replica's flush is one DuckDB transaction for one or more batches: a DELETE 
 - The flush of all batches and the position write are one DuckDB transaction.
 - The position is never written with UPDATE.
 - A spool record is visible to the applier only after it is durable.
-- Engine and CDC plugin check each other's API version and refuse a mismatch; build them together. Current ABI/tag is 9 (`duckdb_plugin_api.h`), including the checkpoint timer integration, despite the legacy `*_v1` struct names.
+- Engine and CDC plugin check each other's API version and refuse a mismatch; build them together.
 - Test hooks (`DUCKDB_CDC_TEST_HOOKS`) are off in product builds.
 - No compactions back to back: ordinary checkpoints must run between them.
 

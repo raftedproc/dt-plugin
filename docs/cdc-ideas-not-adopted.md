@@ -1,6 +1,6 @@
 # Ideas that were measured and not adopted
 
-Ideas for the CDC replica's apply speed that were tried, measured or priced and then left out. Each entry keeps the measurement, the reason and what would bring it back. What the branch does adopt is in `docs/cdc-apply-speed-changes.md`.
+Ideas for the CDC replica's apply speed that were tried, measured or priced and then left out. Each entry keeps the measurement, the reason and what would bring it back. What the branch does adopt, and the list of measured bottlenecks, is in `docs/cdc-apply-speed-changes.md` (section Bottlenecks and leads).
 
 ## Delete replaced rows by DuckDB row id instead of scanning the table
 
@@ -17,7 +17,7 @@ Each flush first deletes the old version of every changed key, then inserts the 
 The replicated tables have no index. Each flush runs, per table, `DELETE FROM t WHERE pk IN (SELECT pk FROM stage)`. DuckDB answers it with a scan of the whole table, deleted rows included. Deleted rows are removed only by a full checkpoint (one that runs with no older snapshot and no other open write transaction) or by compaction (a copy of the table without them, swapped in), so between those the tables grow beyond their live size.
 
 - Row counts including deleted rows were 10.4M to 14.2M per table for 10M live rows (8 tables, no queries).
-- At the ceiling (r7a.2xlarge replica, a paced step that offered 90k tx/s, 62.9k applied) the server used about 362 % of 800 % CPU (mean of one-second samples over 60 s), no thread at 100 %, disk utilisation 18-19 %. So the limit is the ordered apply path, not total CPU.
+- Without queries, at the ceiling (r7a.2xlarge replica, fast disk, a paced step that offered 90k tx/s, 62.9k applied) the server used about 362 % of 800 % CPU (mean of one-second samples over 60 s), no thread at 100 %, disk utilisation 18-19 %. So the limit is the ordered apply path, not total CPU.
 - In the applier, flushing took about 40-50 % of the time and committing about 25-40 % (replay steps of 60k to 90k tx/s).
 - CPU per applied transaction was about 58 µs at the ceiling against about 31 µs in a drain onto fresh tables (same r7a.2xlarge replica, 8 tables of 10M rows).
 
