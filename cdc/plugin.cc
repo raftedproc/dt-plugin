@@ -1132,8 +1132,8 @@ static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_max_interval_ms, checkpoint_max_interval_ms,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
-    "Background checkpoint also runs when this many milliseconds passed since the last one and the WAL is not empty, so that commits bypassing the WAL do not stretch the time between checkpoints and compactions; 0 checks only the WAL size",
-    nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
+    "Background checkpoint also runs when this many milliseconds passed since the last one and the WAL is not empty, so that commits bypassing the WAL do not stretch the time between checkpoints and compactions; 0 checks only the WAL size; takes effect only when duckdb_cdc_checkpoint_wal_bytes is above 0",
+    nullptr, nullptr, 0, 0, 86400000ULL, 0);
 static MYSQL_SYSVAR_BOOL(vacuum_swap, vacuum_swap, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "The vacuum step copies one table of the replicated database into a new table and swaps it in one transaction instead of running CHECKPOINT",
     nullptr, nullptr, false);
