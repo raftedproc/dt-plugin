@@ -1,0 +1,43 @@
+{
+  "release": "2.0.1-2",
+  "abi": 9,
+  "input_refs": {
+    "foundry": "67bf88f31e878b13e69587e544b52b6bf51b041c",
+    "cdc-apply-speed": "d6ca34bdd77d8ddeebfb79864bfb7ed73a06b243",
+    "cdc-apply-speed-1": "e420ad2f510eb02ca2faabca30df76c727778f6e"
+  },
+  "integration_repository": "/git/duckdb-engine-integration-private",
+  "extraction_source_commit": "baee5c8662289d2aae4a8ffb4ad3829cc7a7d61d",
+  "integration_build_adapter_commit": "617594cbca7c788873ed2140fa64cd990fe6ed73",
+  "integration_final_commit": "eab2f45da068f797119ec015d59466eb3d7a55ec",
+  "public_engine_commits": [
+    "b7283be01ee240e037cba9f0d37b80eac15f73c6",
+    "1306b04a9aa8bab7ea755b3a63ecbdbbcfac1e6e",
+    "fbd836de939c8e03bf59150a7d138074c9f15e76"
+  ],
+  "filtered_baseline_commit": "1172e744db116e32b7e3f3cf1e1740b2c0386a7b",
+  "standalone_adapter_commit": "e55c14201289b2d66d634a803d4dd3f764cb9200",
+  "extraction_method": "Path-filtered git fast-export/import into an empty repository; no existing history rewritten",
+  "filtered_baseline_commit_count": 53,
+  "export_marks": "/git/duckdb-engine-integration-private/.git/cdc-export.marks",
+  "import_marks": "/git/duckdb-cdc/.git/import.marks",
+  "selected_paths": [
+    ".gitignore", "COPYING", "VERSIONS", "cdc/",
+    "cmake/duckdb_cdc_tests.cmake", "cmake/duckdb_target_setup.cmake",
+    "docs/cdc*", "mysql-test/duckdb/cdc*.py", "mysql-test/duckdb/speed-bench/"
+  ],
+  "speed_to_integration": {
+    "df74b30babb": "39e648bc048",
+    "3cf06bc17f6": "19f84ebb108",
+    "bcdc4fe6eb3": "96d291cfe08",
+    "20a3b5b7b54": "a5e87f49731",
+    "d9024b7b077": "d6f5ed7e207",
+    "04ca1c1706d": "19dca43256e",
+    "041310f0b60": "a26c30d5e12",
+    "d6ca34bdd77": "ffd2946c93d"
+  },
+  "excluded": {
+    "d476112d38f": "Textual CTE expansion of MariaDB views is deliberately excluded"
+  },
+  "public_transfer": "Engine-side tree changes transplanted onto foundry without private parent commits"
+}

@@ -16,7 +16,7 @@ void Stop() {}
 
 int main()
 {
-  const char *version = "2.0.2" DUCKDB_PLUGIN_API_TAG;
+  const char *version = PLUGIN_VERSION DUCKDB_PLUGIN_API_TAG;
   duckdb_engine_api_v1 engine{17, DUCKDB_PLUGIN_API_VERSION, sizeof(engine), Ready, Snapshot};
   duckdb_cdc_api_v1 cdc{23, DUCKDB_PLUGIN_API_VERSION, sizeof(cdc), Stop};
   int legacy = 17;

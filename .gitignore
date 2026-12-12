@@ -1,4 +1,7 @@
 /build/
+/build-rpm/
+/build-debug/
+/build-packaged-sdk/
 /build-cdc*/
 /compile_commands.json
 /cdc/compile_commands.json
