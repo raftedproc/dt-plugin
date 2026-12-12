@@ -1,0 +1,103 @@
+{
+  "release": "2.0.1-2",
+  "status": "local_split_complete_release_gates_open",
+  "abi": 9,
+  "server_sdk": "13.2.2",
+  "maturity": "STABLE",
+  "runtime_enabled_by_default": false,
+  "duckdb_pin": "8d78114e90a53823803660bf821f6073ac87da8c",
+  "engine": {
+    "repository": "/git/duckdb-engine",
+    "branch": "foundry",
+    "source_commit": "e9bfb1b8e8822a31e2445ba4e728423be6516481",
+    "module": "/git/duckdb-engine/build/ha_duckdb.so",
+    "sha256": "ac7f2d84ccc6b8d09dafd650d6ac5a9e917969d63868d7b6056a5bfe3b13f0e5"
+  },
+  "cdc": {
+    "repository": "/git/duckdb-cdc",
+    "branch": "main",
+    "source_commit": "6abb13f0417372572d40df297b37911af977dede",
+    "module": "/git/duckdb-cdc/build/duckdb_cdc.so",
+    "sha256": "d3ebf7bff4d0b828db2e04a631093ba4a22f3a761f1ceec90f19f9341a4ef410",
+    "remote": null
+  },
+  "packages": [
+    {
+      "path": "/git/duckdb-engine/build/packages/mariadb-plugin-duckdb-13.2.2-2.0.1-2+maria~ubu2404_amd64.deb",
+      "sha256": "0f63abf440e3e762d71fefb3c9cad9302a07d68aafd290562a50cf53f685636a"
+    },
+    {
+      "path": "/git/duckdb-engine/build/packages/mariadb-plugin-duckdb-13.2.2-2.0.1-2-linux-x86_64.tar.gz",
+      "sha256": "7f054b9fe88489c73444d4062082b98ceaf83a82c73f6b1ca49306dba3f650e2"
+    },
+    {
+      "path": "/git/duckdb-engine/build/packages/MariaDB-plugin-duckdb-13.2.2_2.0.1-2.x86_64.rpm",
+      "sha256": "cb026f0d292ab79667f4bd20924cb12c61f7a65f138ec25440ada92ae7020276"
+    },
+    {
+      "path": "/git/duckdb-cdc/build/packages/mariadb-plugin-duckdb-cdc-13.2.2-2.0.1-2+maria~ubu2404_amd64.deb",
+      "sha256": "c2c9626fa59f9b7314cabdade7fe182d64e095802d19d21de6bc6842e5de9dfb"
+    },
+    {
+      "path": "/git/duckdb-cdc/build/packages/mariadb-plugin-duckdb-cdc-13.2.2-2.0.1-2-linux-x86_64.tar.gz",
+      "sha256": "cd711ea464a9d67144ac4365c3358cf7da356561f23fd16464c9a14f93fe4580"
+    },
+    {
+      "path": "/git/duckdb-cdc/build-rpm/packages/MariaDB-plugin-duckdb-cdc-13.2.2_2.0.1-2.x86_64.rpm",
+      "sha256": "ce455418fc4dc1621c9852c7d1c0dac9cfe89efa9ccae8edb512b4bfc01e4aef"
+    }
+  ],
+  "verification": {
+    "mtr": {"status": "passed", "executed": 79, "skipped": 3, "disabled": 24, "check_testcases": true, "artifacts": "/git/duckdb-engine/build/mtr-split-accepted"},
+    "python_units": {"benchmark_stats": 19, "benchmark_reuse": 10, "shutdown_helper": 7, "bootstrap": 29, "package_sdk": 8, "release_adapter": 2, "source_head_checks": 8, "status": "passed"},
+    "engine_cpp_passed": ["ha_table_exists_compat_test", "quack_guard_test", "duckdb_plugin_api_test", "cdc_stage_name_test", "mariadb_dialect_test"],
+    "cdc_cpp_units": {"executables": 11, "status": "passed"},
+    "python_integration": {
+      "api": {"checks": 48, "status": "passed", "artifacts": "/tmp/cdc-plugin-znezo8oj"},
+      "legacy": {"checks": 72, "status": "passed", "artifacts": "/tmp/cdc-plugin-dt7jysmu"},
+      "batch_ready": {"checks": 37, "status": "passed", "artifacts": "/tmp/cdc-plugin-b53s5pxq"},
+      "filtered_dml": {"checks_including_children": 237, "status": "passed", "artifacts": "/tmp/cdc-plugin-o9_6x0ah"},
+      "filtered_ddl": {"checks_including_children": 341, "status": "passed", "artifacts": "/tmp/cdc-plugin-m8r66su0"},
+      "ddl_recovery": {"checks": 28, "status": "passed", "artifacts": "/tmp/cdc-plugin-tihtzkhk"},
+      "spool_group": {"checks": 33, "status": "passed", "artifacts": "/tmp/cdc-plugin-ax_bye2d"},
+      "active_shutdown": {"checks": 22, "status": "passed", "artifacts": "/tmp/cdc-plugin-_b4jcfnu"},
+      "gdb_shutdown": {"status": "passed", "artifacts": "/tmp/cdc-plugin-xa24ex5z", "cdc_build": "RelWithDebInfo", "cdc_sha256": "74462fa9209250de1caaf5a985dd3ab733f4cbd467ae052ff4110770f89b45af"},
+      "fault_recovery": {"checks": 83, "status": "passed", "artifacts": "/tmp/cdc-plugin-88xpg14l"},
+      "binlog_gate": {"checks": 17, "status": "passed", "artifacts": "/tmp/cdc-binlog-gate-l2ux_vib"},
+      "bootstrap": {"checks": 146, "status": "passed", "artifacts": "/tmp/cdc-plugin-ks9az3pb"}
+    },
+    "staged_apply": {
+      "status": "passed",
+      "scenarios": 64,
+      "test_hooks": true,
+      "engine_sha256": "28380bf997633eaa40c0bef100f49f48ac21ba1f37d6750bd01864d4852e4ba6",
+      "cdc_sha256": "ab4786bcf0f45096486ec7e627a43ee4461ee733fdfdd55daa6744c38ca54ae5",
+      "scope": "CDC runtime; hook snapshot precedes the view-only pushdown fallback patch",
+      "first_artifacts": "/tmp/cdc-plugin-1s8isbx6",
+      "last_artifacts": "/tmp/cdc-plugin-dx5hsccp"
+    },
+    "packages": {
+      "engine_only": {"status": "passed", "checks": 34, "artifacts": "/tmp/cdc-package-56kx1_94"},
+      "deb_pair": {"status": "passed", "checks": 95, "artifacts": "/tmp/cdc-package-qlo5afbp"},
+      "tgz_pair": {"status": "passed", "checks": 95, "artifacts": "/tmp/cdc-package-zjsogmms"},
+      "rpm_pair": {"status": "passed", "checks": 95, "artifacts": "/tmp/cdc-package-0svbashx"},
+      "exact_native_dependencies": "verified",
+      "rpm_server_requirement": "MariaDB-server = 13.2.2-1",
+      "rpm_engine_requirement": "MariaDB-plugin-duckdb = 13.2.2_2.0.1-2",
+      "native_rhel_runtime_certification": false
+    },
+    "packaged_sdk_build": {"status": "passed", "sdk": "/git/duckdb-engine/build/package-check/engine-deb/usr/share/cmake/duckdb-engine", "build": "/git/duckdb-cdc/build-packaged-sdk"},
+    "production_test_hooks": false,
+    "public_history_and_archive_audit": "passed",
+    "performance_smoke": {"status": "not_caught_up", "artifacts": "/tmp/cdcsplitbench.7usvLz", "tables": 2, "rows_per_table": 10000, "threads": 32, "requested_tps": 2000, "seconds": 10, "drain_seconds": 180, "received_transactions": 20166, "per_tx_applied_at_timeout": 10976, "batched_applied_at_timeout": 20166, "final_hash_verification": "source_and_batched_match; per_tx_not_caught_up"},
+    "batched_only_smoke": {"status": "passed", "artifacts": "/tmp/cdcsplitbatched.k4XoaR", "tables": 2, "rows_per_table": 10000, "threads": 32, "requested_tps": 2000, "seconds": 10, "applied_including_fence": 20059, "final_data_hashes": "source_and_target_match"},
+    "comparison_to_pre_split_performance": "not_run"
+  },
+  "known_issues": [
+    {"test": "fiber_context_test", "status": "pre_existing_failure", "checks_passed": 50, "checks_total": 51, "site": "runtime/fiber_context_test.cc:184", "reproduced_from": "67bf88f31e878b13e69587e544b52b6bf51b041c", "baseline_artifacts": "/git/duckdb-engine/build/fiber-baseline"},
+    {"test": "initial filtered DDL fixture bootstrap", "status": "not_reproduced_on_complete_rerun", "artifacts": "/tmp/cdc-plugin-5tqtbpoz", "error": "Aria temporary-file ENOENT before plugin loading", "root_cause": "not established; no process deleting the file was identified"}
+  ],
+  "not_run": ["GitHub jobs and hosted private repository setup", "SDK 11.4/12.3 and native RPM OS matrix", "fresh ASan/UBSan campaign", "original-scale performance gate", "upgrade from legacy bundled binaries and persistent mysql.plugin registrations"],
+  "host_install_or_restart": false,
+  "push_performed": false
+}

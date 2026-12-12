@@ -93,6 +93,7 @@ Source/target defaults — `/usr/sbin/mariadbd`. Для общего fixture я�
 cmake -S . -B build \
   -Dduckdb-engine_DIR=/git/duckdb-engine/build/sdk/share/cmake/duckdb-engine \
   -DCMAKE_PREFIX_PATH=/usr -DDEB=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   -DDUCKDB_CDC_CLIENT_ARCHIVE=/tmp/duckdb-cdc-sdk.Azz2kF/usr/lib/x86_64-linux-gnu/libmariadb.a \
   -DDUCKDB_CDC_CLIENT_INCLUDE_DIR=/tmp/duckdb-cdc-sdk.Azz2kF/usr/include/mariadb
 cmake --build build -j 4
@@ -105,6 +106,12 @@ for test in build/duckdb_cdc_*_test; do "$test" || exit "$?"; done
 ```
 
 Пути SDK и Connector/C выше — пример текущего окружения; замените их путями установленных SDK. Результат — `build/duckdb_cdc.so`. Ни установка на host, ни restart MariaDB для сборки/unit tests не нужны. `DUCKDB_CDC_TEST_HOOKS` по умолчанию OFF. Package metadata сохраняет полный release `2.0.1-2`, хотя MariaDB CMake SDK получает numeric `2.0.1`.
+
+Для clangd подключите сгенерированную базу команд к корню checkout:
+`ln -s build/compile_commands.json compile_commands.json` (один раз, если файла
+ещё нет). Эта база описывает и `cdc/`, и test-only API fixtures. Старую базу
+сборки движка использовать нельзя: пути SDK и определения daemon target другие.
+После смены базы перезапустите language server, если он сохранил старые diagnostics.
 
 GDB shutdown test требует debug information для собственного кода CDC, включая
 параметр `sql` в `myduck::cdc::Link::Sql`. Сборка без `CMAKE_BUILD_TYPE` получает
