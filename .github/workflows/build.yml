@@ -1,0 +1,73 @@
+name: Build DuckDB CDC plugin
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The engine SDK, the CDC plugin and the MariaDB server are an exact release
+# triple. The duckdb-engine package to install is pinned in engine-release.env.
+#
+# NOTE: the shared lefred/mariadb-plugin-ci reusable workflow builds the calling
+# repo with a fixed `cmake -S plugin-source` step and has no hook to install an
+# external engine release package or set duckdb-engine_DIR, so CDC cannot use it
+# directly. This job mirrors that workflow's MariaDB-SDK provisioning and adds
+# the engine-package install step before building CDC against the engine SDK.
+jobs:
+  build:
+    name: Build and test (MariaDB SDK from engine-release.env)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Load pinned engine release
+        run: grep -E '^[A-Z_]+=' engine-release.env >> "$GITHUB_ENV"
+
+      - name: Install MariaDB SDK
+        run: |
+          set -euo pipefail
+          V="$ENGINE_SERVER_VERSION"
+          # Same mirror/archive selection as lefred/mariadb-plugin-ci. An exact
+          # x.y.z pin (required by the engine version check) falls back to the
+          # archive when the mirror only keeps the latest release of a series.
+          if [[ "$V" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            base="https://mirror.mariadb.org/repo/$V/ubuntu"
+          else
+            base="https://mirror.mariadb.org/mariadb-$V/repo/ubuntu"
+            curl --fail --silent --location --retry 3 --output /dev/null "$base/dists/noble/Release" ||
+              base="https://archive.mariadb.org/mariadb-$V/repo/ubuntu"
+          fi
+          echo "MariaDB repository: $base"
+          cat <<EOF | sudo tee /etc/apt/sources.list.d/mariadb.sources >/dev/null
+          X-Repolib-Name: MariaDB
+          Types: deb
+          URIs: $base
+          Suites: noble
+          Components: main
+          Trusted: yes
+          EOF
+          sudo apt-get update
+          # Connector/C (PIC OpenSSL static archive), TLS and zlib for the CDC
+          # reader; build toolchain.
+          sudo apt-get install -y libmariadb-dev libssl-dev zlib1g-dev \
+            gcc g++ cmake make file lsb-release
+
+      - name: Fetch engine SDK from the pinned release
+        run: |
+          set -euo pipefail
+          case "$ENGINE_DEB_URL" in
+            *"<owner>"*)
+              echo "::error::Set the duckdb-engine repository owner in engine-release.env (ENGINE_DEB_URL still contains <owner>)"
+              exit 1 ;;
+          esac
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/duckdb-engine.deb" "$ENGINE_DEB_URL"
+          # The engine package carries the duckdb-sdk component (header + CMake
+          # package) under /usr. CDC links only the header-only engine SDK, so
+          # extract it rather than pulling the engine's runtime/server deps.
+          dpkg-deb -x "$RUNNER_TEMP/duckdb-engine.deb" "$RUNNER_TEMP/engine"
+          test -f "$RUNNER_TEMP/engine/usr/share/cmake/duckdb-engine/duckdb-engine-config.cmake"
+
+      - name: Build CDC plugin and run unit tests
+        run: ./build.sh --sdk "$RUNNER_TEMP/engine/usr" --mariadb-prefix /usr -t RelWithDebInfo --run-tests
