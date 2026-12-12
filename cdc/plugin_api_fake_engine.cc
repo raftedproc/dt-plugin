@@ -4,7 +4,7 @@
 #include "handler.h"
 #include <mysql/plugin.h>
 
-#include "../duckdb_plugin_api.h"
+#include "duckdb_plugin_api.h"
 
 namespace
 {

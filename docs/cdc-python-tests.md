@@ -1,6 +1,6 @@
 # Python-тесты CDC
 
-Описание файлов `mysql-test/duckdb/cdc*.py` для отдельных модулей/пакетов engine `ha_duckdb.so` и daemon `DUCKDB_CDC` в `duckdb_cdc.so`. Оба используют общую версию `2.0.2` из `VERSIONS` и должны соответствовать target MariaDB SDK/server. Статус реализации и незавершённые release gates — в [плане разделения](cdc-plugin-separation-plan.md). Исторические baseline counts ниже не означают свежий pass split-версии.
+Описание файлов `mysql-test/duckdb/cdc*.py` для отдельных модулей/пакетов engine `ha_duckdb.so` и daemon `DUCKDB_CDC` в `duckdb_cdc.so`. Оба используют точную версию `2.0.1-2` из `VERSIONS` и должны соответствовать target MariaDB SDK/server. Standalone checkout CDC использует установленный engine SDK через `find_package(duckdb-engine CONFIG REQUIRED)` и не требует исходников engine. Статус реализации и незавершённые release gates — в [плане разделения](cdc-plugin-separation-plan.md). Исторические baseline counts ниже не означают свежий pass split-версии.
 
 Набор разделён на unit/mock tests, функциональные integration tests, fault/recovery tests, package smoke и отдельный нагрузочный harness. Это не единый автоматический test runner; Python-файлы запускаются явно.
 
@@ -47,7 +47,7 @@
 | Файл | Назначение и отличие от integration suite |
 |---|---|
 | [cdc_binlog_gate.py](../mysql-test/duckdb/cdc_binlog_gate.py) | Низкоуровневый gate пути `BINLOG` → DuckDB, не end-to-end CDC reader/spool test. Сам читает source binlog file, формирует bundles и через persistent SQL session проверяет COMMIT/ROLLBACK данных вместе с test checkpoint, rejection обычного SQL и partial row images. Имеет собственные fixture/constants, не использует общий `CDC_TEST_*` override mechanism. |
-| [cdc_package_smoke.py](../mysql-test/duckdb/cdc_package_smoke.py) | Получает извлечённый engine prefix и `--engine-only` либо `--cdc-prefix` для отдельной пары. Находит actual modules/config, проверяет отсутствие приватных Connector/C exports при наличии nm и динамической libmariadb dependency при наличии readelf, engine-only и opt-in CDC startup, runtime OFF, persistence строки и clean shutdown. Maturity assertions пока жёстко ожидают GAMMA и не адаптированы к текущим STABLE descriptors; см. §6. Использует Unix socket, сеть выключена. |
+| [cdc_package_smoke.py](../mysql-test/duckdb/cdc_package_smoke.py) | Получает извлечённый engine prefix и `--engine-only` либо `--cdc-prefix` для отдельной пары. Находит actual modules/config, проверяет отсутствие приватных Connector/C exports при наличии nm и динамической libmariadb dependency при наличии readelf, engine-only и opt-in CDC startup, runtime OFF, persistence строки и clean shutdown. Проверяет STABLE descriptors; см. §6. Использует Unix socket, сеть выключена. |
 | [cdc_benchmark.py](../mysql-test/duckdb/cdc_benchmark.py) | Отдельный actual-CDC sysbench harness: source и один batched target либо два target с разными batching profiles. Bootstrap, workload, samples lag/receive/apply, source fence, drain, полные ordered hashes, retries и clean shutdown. Это нагрузочный эксперимент, не часть обычного functional loop. |
 
 ## 2. Зависимости между файлами
@@ -76,7 +76,7 @@ Filtered DDL импортирует и общий fixture напрямую; faul
 Для server integration в текущем виде нужны:
 
 - Linux и запуск от root: scripts используют `mariadb-install-db --user=root`.
-- `mariadb`, `mariadb-install-db`, source/target `mariadbd`, согласованная пара `ha_duckdb.so`/`duckdb_cdc.so`, собранная под target SDK/server. CDC собирается независимо: `cmake -S cdc -B build-cdc && cmake --build build-cdc -j 4`; прямой engine build его не подтягивает.
+- `mariadb`, `mariadb-install-db`, source/target `mariadbd`, согласованная пара `ha_duckdb.so`/`duckdb_cdc.so`, собранная под target SDK/server. CDC собирается независимо из корня checkout; прямой engine build его не подтягивает. Установленный engine SDK должен иметь точно такую же plugin version и `SERVER_VERSION`, как CDC и MariaDB SDK.
 - Installed MariaDB test TLS assets в `/usr/share/mariadb/mariadb-test/std_data`: `cacert.pem`, `untrusted-cacert.pem`, `server-cert.pem`, `server-key.pem`.
 - Для GDB test — `/usr/bin/gdb` с возможностью отладки собственного дочернего процесса. Если окружение запрещает ptrace, это blocker проверки, а не доказательство корректного shutdown; не ослабляйте системные ограничения автоматически.
 - Для benchmark дополнительно — sysbench с MySQL driver и `/usr/share/sysbench/oltp_read_write.lua`, `mariadb-dump`; parser assumptions проверялись на sysbench 1.0.20.
@@ -85,7 +85,26 @@ Filtered DDL импортирует и общий fixture напрямую; faul
 
 Integration scripts создают собственные datadir/spool под `/tmp/cdc-plugin-*`; binlog gate — `/tmp/cdc-binlog-gate-*`; package smoke — `/tmp/cdc-package-*`. Они сохраняют artifacts и останавливают собственные процессы. Fault tests намеренно используют SIGKILL/SIGSTOP и locks только на созданных ими fixtures. Не подставляйте production datadir/spool и не направляйте их на системную MariaDB.
 
-Есть намеренно устаревшие defaults target binary для отдельной локальной 11.4-сборки. Не считайте их автоматически совместимыми с installed SDK. Для общего fixture явно задавайте matching binaries и module.
+Source/target defaults — `/usr/sbin/mariadbd`. Для общего fixture явно задавайте matching binaries и engine module, если он не установлен в стандартном plugin directory.
+
+Автономная сборка с установленными MariaDB SDK и engine SDK (Connector/C должен быть PIC/OpenSSL static archive):
+
+```bash
+cmake -S . -B build \
+  -Dduckdb-engine_DIR=/git/duckdb-engine/build/sdk/share/cmake/duckdb-engine \
+  -DCMAKE_PREFIX_PATH=/usr -DDEB=1 \
+  -DDUCKDB_CDC_CLIENT_ARCHIVE=/tmp/duckdb-cdc-sdk.Azz2kF/usr/lib/x86_64-linux-gnu/libmariadb.a \
+  -DDUCKDB_CDC_CLIENT_INCLUDE_DIR=/tmp/duckdb-cdc-sdk.Azz2kF/usr/include/mariadb
+cmake --build build -j 4
+cmake --build build --target duckdb_cdc_spool_test duckdb_cdc_spool_group_test \
+  duckdb_cdc_crc32_test duckdb_cdc_ddl_test duckdb_cdc_events_test \
+  duckdb_cdc_filter_events_test duckdb_cdc_table_filter_test duckdb_cdc_ddl_recovery_test \
+  duckdb_cdc_metrics_test duckdb_cdc_plugin_api_test duckdb_cdc_server_build_test \
+  cdc_api_probe cdc_api_legacy_engine cdc_api_bad_engine -j 4
+for test in build/duckdb_cdc_*_test; do "$test" || exit "$?"; done
+```
+
+Пути SDK и Connector/C выше — пример текущего окружения; замените их путями установленных SDK. Результат — `build/duckdb_cdc.so`. Ни установка на host, ни restart MariaDB для сборки/unit tests не нужны. `DUCKDB_CDC_TEST_HOOKS` по умолчанию OFF. Package metadata сохраняет полный release `2.0.1-2`, хотя MariaDB CMake SDK получает numeric `2.0.1`.
 
 ## 4. Запуск unit/mock tests
 
@@ -97,9 +116,10 @@ python3 -B mysql-test/duckdb/cdc_benchmark_reuse_test.py
 python3 -B mysql-test/duckdb/cdc_source_head_test.py
 python3 -B mysql-test/duckdb/cdc_shutdown_order_gdb_test.py
 python3 -B mysql-test/duckdb/cdc_bootstrap_test.py
+python3 -B mysql-test/duckdb/cdc_package_smoke_test.py
 ```
 
-Текущий состав — 19 stats + 10 reuse + 8 source-head + 7 GDB-helper + 29 bootstrap checks/tests (исторический baseline reuse содержал 7). Это проверки parser/preflight/head logic, не запуск CDC applier. Не заменяйте запуск source-head script одним unittest discovery: его проверки находятся в собственном main.
+Текущий состав — 19 stats + 10 reuse + 8 source-head + 7 GDB-helper + 29 bootstrap + 8 package/SDK-mock checks/tests (исторический baseline reuse содержал 7). Это проверки parser/preflight/head logic, не запуск CDC applier. Не заменяйте запуск source-head script одним unittest discovery: его проверки находятся в собственном main.
 
 ## 5. Последовательный functional/fault прогон
 
@@ -108,11 +128,14 @@ python3 -B mysql-test/duckdb/cdc_bootstrap_test.py
 ```bash
 export CDC_TEST_SOURCE_BINARY=/usr/sbin/mariadbd
 export CDC_TEST_TARGET_BINARY=/usr/sbin/mariadbd
-export CDC_TEST_PLUGIN="$PWD/build/ha_duckdb.so"
-export CDC_TEST_CDC_PLUGIN="$PWD/build-cdc/duckdb_cdc.so"
+export CDC_TEST_PLUGIN=/path/to/matching/ha_duckdb.so
+export CDC_TEST_CDC_PLUGIN="$PWD/build/duckdb_cdc.so"
 
 # Test-only root targets EXCLUDE_FROM_ALL: без явной сборки API test не запустится
 cmake --build build --target cdc_api_probe cdc_api_legacy_engine cdc_api_bad_engine -j 4
+export CDC_TEST_API_PROBE="$PWD/build/cdc_api_probe.so"
+export CDC_TEST_API_LEGACY_ENGINE="$PWD/build/cdc_api_legacy_engine.so"
+export CDC_TEST_API_BAD_ENGINE="$PWD/build/cdc_api_bad_engine.so"
 
 (
 for test in \
@@ -143,11 +166,11 @@ python3 -B mysql-test/duckdb/cdc_staged_apply_integration.py compact
 
 Без аргумента staged script запускает все зарегистрированные scenarios, включая checkpoint-holder/fault/online-compaction случаи. Hook-based cases требуют engine и CDC, собранных с `DUCKDB_CDC_TEST_HOOKS=ON`; обычные production modules этого не обещают. Bootstrap integration не включён в общий цикл, поскольку требует дополнительно закреплённые инструменты; его точная команда — в [snapshot runbook](cdc-sysbench-bootstrap.md#10-repeat-the-isolated-tests).
 
-- `CDC_TEST_PLUGIN` по умолчанию — `build/ha_duckdb.so`, optional `CDC_TEST_CDC_PLUGIN` — `build-cdc/duckdb_cdc.so`, оба относительно checkout общего fixture. Overrides полезны для проверки извлечённых package modules. Fixture создаёт собственный `ROOT/plugins` с symlinks на оба модуля, не меняя системный plugin directory.
+- `CDC_TEST_PLUGIN` обязателен, если `ha_duckdb.so` не найден в стандартных installed plugin directories (`/usr/lib/mysql/plugin`, `/usr/lib64/mysql/plugin`, multiarch MariaDB/MySQL или `/usr/local/mysql/lib/plugin`). Optional `CDC_TEST_CDC_PLUGIN` по умолчанию — `build/duckdb_cdc.so` относительно checkout CDC. Overrides полезны для проверки извлечённых package modules. Fixture создаёт собственный `ROOT/plugins` с symlinks на оба модуля, не меняя системный plugin directory.
 - API test дополнительно принимает `CDC_TEST_API_PROBE`, `CDC_TEST_API_LEGACY_ENGINE`, `CDC_TEST_API_BAD_ENGINE`; defaults — соответственно `build/cdc_api_probe.so`, `build/cdc_api_legacy_engine.so`, `build/cdc_api_bad_engine.so` относительно checkout. Это test-only modules, не содержимое release packages.
-- `CDC_TEST_SOURCE_BINARY` default — `/usr/sbin/mariadbd`; target default — `/git/BuildOf_mdb-w-duckdb/sql/mariadbd`.
+- `CDC_TEST_SOURCE_BINARY` и `CDC_TEST_TARGET_BINARY` defaults — `/usr/sbin/mariadbd`.
 - `CDC_TEST_SOURCE_CASE_MODE` / `CDC_TEST_TARGET_CASE_MODE` задают startup `lower_case_table_names`. Обычно не выставляйте их вручную: filtered suites сами создают нужные isolated scenarios.
-- Эти overrides не действуют на независимый `cdc_binlog_gate.py`, package smoke или CLI benchmark.
+- `cdc_binlog_gate.py` использует только `CDC_TEST_PLUGIN` (default `/usr/lib/mysql/plugin/ha_duckdb.so`) и `CDC_TEST_TARGET_BINARY`; package smoke и CLI benchmark имеют собственные CLI options. Benchmark требует явный `--plugin`.
 
 На baseline до разделения получены: legacy 72, batch-ready 36, filtered DML 237 с дочерними fixtures, filtered DDL 341 с дочерними fixtures, legacy DDL recovery 28, group spool 33, active shutdown 22, GDB 23, combined/source fault 83 — суммарно **875 assertions**. Число assertions является результатом конкретного прогона, не версией публичного интерфейса tests.
 
@@ -155,9 +178,9 @@ python3 -B mysql-test/duckdb/cdc_staged_apply_integration.py compact
 
 `cdc_package_smoke.py` явно запускает обе фазы (`engine`, `cdc`) под server policy `stable` и проверяет STABLE maturity всех engine/function/CDC descriptors. Пакетный `duckdb.cnf` не задаёт maturity override; проверка не зависит от неявной default policy сервера. CDC загружается только во второй фазе и остаётся runtime OFF.
 
-`cdc/CMakeLists.txt` извлекает ABI для `duckdb-cdc-pair.txt` из `DUCKDB_PLUGIN_API_VERSION` общего header; текущее значение — `api=8`. Header включён в configure dependencies, поэтому его изменение перегенерирует manifest. После смены ABI необходимо пересобрать согласованную пару модулей: старые build/package artifacts не становятся актуальными от исправления документации.
+Корневой `CMakeLists.txt` извлекает ABI для `duckdb-cdc-pair.txt` из `DUCKDB_PLUGIN_API_VERSION` установленного SDK header `${DUCKDB_ENGINE_INCLUDE_DIR}/duckdb_plugin_api.h`. Header включён в configure dependencies, поэтому его изменение перегенерирует manifest. После смены ABI необходимо пересобрать согласованную пару модулей: старые build/package artifacts не становятся актуальными от исправления документации.
 
-Исторические package-pass counts относятся к указанным там версиям. Факт исправления smoke/manifest не означает свежую package/SDK-приёмку ABI 8.
+Исторические package-pass counts относятся к указанным там версиям. Факт исправления smoke/manifest не означает свежую package/server integration-приёмку текущего ABI.
 
 Передайте prefix **извлечённого пакета**, а не архив и не установленную системную директорию:
 
@@ -181,7 +204,7 @@ python3 -B mysql-test/duckdb/cdc_package_smoke.py /path/to/engine-prefix \
 out=$(mktemp -d /tmp/cdc-smoke.XXXXXX)
 python3 -B mysql-test/duckdb/cdc_benchmark.py "$out" \
   --source-server /usr/sbin/mariadbd --target-server /usr/sbin/mariadbd \
-  --plugin "$PWD/build/ha_duckdb.so" --cdc-plugin "$PWD/build-cdc/duckdb_cdc.so" \
+  --plugin /path/to/matching/ha_duckdb.so --cdc-plugin "$PWD/build/duckdb_cdc.so" \
   --batched-only --table-filter \
   --rows 1000 --tables 2 --threads 4 --rate 100 --seconds 10
 ```

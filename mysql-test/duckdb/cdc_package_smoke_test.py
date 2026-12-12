@@ -3,7 +3,6 @@ import importlib.util
 import io
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -15,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('cdc_package_smoke', Path(__file__).with_name('cdc_package_smoke.py'))
 smoke = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(smoke)
-PLUGINS = [line.split('=', 2)[1] for line in (ROOT / 'duckdb.cnf').read_text().splitlines()
-           if line.startswith('plugin-load-add=')]
+PLUGINS = sorted(smoke.ENGINE_PLUGINS)
+ENGINE_CONFIG = ''.join('plugin-load-add=' + name + '=ha_duckdb.so\n' for name in PLUGINS)
 
 
 class SmokeTest(unittest.TestCase):
@@ -27,7 +26,7 @@ class SmokeTest(unittest.TestCase):
             for path in (engine, cdc, artifacts):
                 path.mkdir()
             (engine / 'ha_duckdb.so').write_bytes(b'engine')
-            (engine / 'duckdb.cnf').write_text((ROOT / 'duckdb.cnf').read_text())
+            (engine / 'duckdb.cnf').write_text(ENGINE_CONFIG)
             (cdc / 'duckdb_cdc.so').write_bytes(b'cdc')
             state, commands = {}, []
 
@@ -115,16 +114,18 @@ class ManifestTest(unittest.TestCase):
         self.source = self.root / 'cdc'
         self.source.mkdir()
         self.build = self.root / 'build'
-        self.header = self.root / 'duckdb_plugin_api.h'
-        self.version = int(re.search(r'^#define DUCKDB_PLUGIN_API_VERSION\s+(\d+)',
-                                    (ROOT / 'duckdb_plugin_api.h').read_text(), re.M)[1])
+        self.sdk = self.root / 'sdk'
+        self.sdk.mkdir()
+        self.header = self.sdk / 'duckdb_plugin_api.h'
+        self.version = 42
         self.header.write_text('#define DUCKDB_PLUGIN_API_VERSION ' + str(self.version) + 'U\n')
-        cmake = (ROOT / 'cdc/CMakeLists.txt').read_text()
+        cmake = (ROOT / 'CMakeLists.txt').read_text()
         start = cmake.index('IF(CPACK_DEBIAN_PACKAGE_DEPENDS)')
         end = cmake.index('INSTALL(FILES "${CMAKE_CURRENT_BINARY_DIR}/duckdb-cdc-pair.txt"')
         (self.source / 'CMakeLists.txt').write_text(
             'cmake_minimum_required(VERSION 3.12)\nproject(pair_test NONE)\n'
-            'set(DUCKDB_PLUGIN_VERSION "test-version")\nset(SERVER_VERSION "test-server")\n' + cmake[start:end])
+            'set(DUCKDB_PLUGIN_VERSION "test-version")\nset(SERVER_VERSION "test-server")\n'
+            'set(DUCKDB_ENGINE_INCLUDE_DIR "' + self.sdk.as_posix() + '")\n' + cmake[start:end])
 
     def configure(self):
         return subprocess.run(['cmake', '-S', str(self.source), '-B', str(self.build)], capture_output=True, text=True)
@@ -137,6 +138,27 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.manifest()['api'], str(self.version))
         self.assertEqual(self.manifest()['version'], 'test-version')
+
+    def test_exact_sdk_compatibility(self):
+        cmake = (ROOT / 'CMakeLists.txt').read_text()
+        start = cmake.index('IF(NOT "${DUCKDB_ENGINE_PLUGIN_VERSION}"')
+        end = cmake.index('INCLUDE(CheckCXXCompilerFlag)')
+        script = self.root / 'sdk-check.cmake'
+        for plugin, server, valid in (('2.0.1-2', '13.2.2', True),
+                                      ('2.0.1-1', '13.2.2', False),
+                                      ('2.0.1-20', '13.2.2', False),
+                                      ('2.0.1-2', '13.2.3', False)):
+            with self.subTest(plugin=plugin, server=server):
+                script.write_text(
+                    'set(DUCKDB_PLUGIN_VERSION "2.0.1-2")\nset(SERVER_VERSION "13.2.2")\n'
+                    'set(DUCKDB_ENGINE_PLUGIN_VERSION "' + plugin + '")\n'
+                    'set(DUCKDB_ENGINE_SERVER_VERSION "' + server + '")\n' + cmake[start:end] +
+                    'if(NOT DUCKDB_PLUGIN_CMAKE_VERSION STREQUAL "2.0.1")\n'
+                    'message(FATAL_ERROR "Expected numeric CMake version")\nendif()\n')
+                result = subprocess.run(['cmake', '-P', str(script)], capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
+                if not valid:
+                    self.assertIn('SDK', result.stdout + result.stderr)
 
     def test_header_change_regenerates_manifest(self):
         result = self.configure()

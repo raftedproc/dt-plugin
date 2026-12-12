@@ -9,8 +9,12 @@ import traceback
 
 
 ROOT = Path(tempfile.mkdtemp(prefix='cdc-plugin-', dir='/tmp'))
-PLUGIN = Path(os.environ.get('CDC_TEST_PLUGIN', Path(__file__).resolve().parents[2] / 'build' / 'ha_duckdb.so'))
-CDC_PLUGIN = Path(os.environ.get('CDC_TEST_CDC_PLUGIN', Path(__file__).resolve().parents[2] / 'build-cdc' / 'duckdb_cdc.so'))
+PLUGIN = Path(os.environ['CDC_TEST_PLUGIN']) if os.environ.get('CDC_TEST_PLUGIN') else next(
+    (path for pattern in ('/usr/lib/mysql/plugin/ha_duckdb.so', '/usr/lib64/mysql/plugin/ha_duckdb.so',
+                          '/usr/lib/*/mysql/plugin/ha_duckdb.so', '/usr/lib/*/mariadb*/plugin/ha_duckdb.so',
+                          '/usr/local/mysql/lib/plugin/ha_duckdb.so')
+     for path in Path('/').glob(pattern.lstrip('/')) if path.is_file()), None)
+CDC_PLUGIN = Path(os.environ.get('CDC_TEST_CDC_PLUGIN', Path(__file__).resolve().parents[2] / 'build' / 'duckdb_cdc.so'))
 TLS = Path('/usr/share/mariadb/mariadb-test/std_data')
 PASSWORD = 'cdc_isolated_test_42'
 SERVERS = {}
@@ -56,7 +60,7 @@ def start(node, extra=None):
         binary, port = ((os.environ.get('CDC_TEST_SOURCE_BINARY', '/usr/sbin/mariadbd'), PORT_BASE)
                         if node == 'source' else
                         (os.environ.get('CDC_TEST_TARGET_BINARY',
-                                        '/git/BuildOf_mdb-w-duckdb/sql/mariadbd'), PORT_BASE + 1))
+                                        '/usr/sbin/mariadbd'), PORT_BASE + 1))
         COMMANDS[node] = [binary, '--no-defaults', '--user=root',
                           '--datadir=' + str(ROOT / node),
                           '--socket=' + str(ROOT / (node + '.sock')),
@@ -179,6 +183,8 @@ def disable():
 
 
 def setup():
+    if PLUGIN is None:
+        raise RuntimeError('CDC_TEST_PLUGIN is required when no installed ha_duckdb.so is found')
     print('Artifacts: ' + str(ROOT), flush=True)
     SUMMARY['plugin'] = {'mtime_ns': PLUGIN.stat().st_mtime_ns, 'size': PLUGIN.stat().st_size}
     SUMMARY['cdc_plugin'] = {'mtime_ns': CDC_PLUGIN.stat().st_mtime_ns, 'size': CDC_PLUGIN.stat().st_size}

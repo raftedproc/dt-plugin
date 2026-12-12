@@ -14,8 +14,8 @@ import traceback
 
 ROOT = Path(tempfile.mkdtemp(prefix='cdc-binlog-gate-', dir='/tmp'))
 SOURCE = '/usr/sbin/mariadbd'
-TARGET = '/git/BuildOf_mdb-w-duckdb/sql/mariadbd'
-PLUGIN = '/git/duckdb-engine/build/ha_duckdb.so'
+TARGET = os.environ.get('CDC_TEST_TARGET_BINARY', '/usr/sbin/mariadbd')
+PLUGIN = os.environ.get('CDC_TEST_PLUGIN', '/usr/lib/mysql/plugin/ha_duckdb.so')
 SERVERS = {}
 HANDLES = []
 SESSIONS = []
@@ -176,6 +176,8 @@ def inject(session, raw):
 
 
 def main():
+    if not Path(PLUGIN).is_file():
+        raise RuntimeError('CDC_TEST_PLUGIN must point to an existing ha_duckdb.so when no installed module is found')
     print('Artifacts: ' + str(ROOT), flush=True)
     boot('source', SOURCE, 24491)
     boot('target', TARGET, 24492)

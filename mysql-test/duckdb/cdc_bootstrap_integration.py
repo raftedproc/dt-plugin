@@ -179,6 +179,8 @@ def stop_workload(proc):
 
 
 def setup():
+    if c.PLUGIN is None:
+        raise RuntimeError('CDC_TEST_PLUGIN is required when no installed ha_duckdb.so is found')
     print('Artifacts: ' + str(c.ROOT), flush=True)
     c.check('CDC_TEST_MYDUMPER_DIR is configured', bool(os.environ.get('CDC_TEST_MYDUMPER_DIR')))
     c.ROOT.chmod(0o700)

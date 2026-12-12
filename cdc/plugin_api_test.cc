@@ -1,4 +1,4 @@
-#include "../duckdb_plugin_api.h"
+#include "duckdb_plugin_api.h"
 
 #include <iostream>
 #include <stdexcept>

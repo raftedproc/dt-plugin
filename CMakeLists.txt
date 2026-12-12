@@ -2,7 +2,18 @@ cmake_minimum_required(VERSION 3.12)
 project(duckdb_cdc LANGUAGES C CXX)
 SET(CPACK_SET_DESTDIR ON CACHE BOOL "Stage absolute install paths safely" FORCE)
 FIND_PACKAGE(mariadb-plugin REQUIRED)
-INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/../VERSIONS")
+INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/VERSIONS")
+FIND_PACKAGE(duckdb-engine CONFIG REQUIRED)
+IF(NOT "${DUCKDB_ENGINE_PLUGIN_VERSION}" STREQUAL "${DUCKDB_PLUGIN_VERSION}")
+  MESSAGE(FATAL_ERROR "DuckDB CDC ${DUCKDB_PLUGIN_VERSION} requires the exact engine SDK plugin version; found ${DUCKDB_ENGINE_PLUGIN_VERSION}")
+ENDIF()
+IF(NOT "${DUCKDB_ENGINE_SERVER_VERSION}" STREQUAL "${SERVER_VERSION}")
+  MESSAGE(FATAL_ERROR "DuckDB engine SDK server ${DUCKDB_ENGINE_SERVER_VERSION} does not match MariaDB SDK server ${SERVER_VERSION}")
+ENDIF()
+STRING(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" DUCKDB_PLUGIN_CMAKE_VERSION "${DUCKDB_PLUGIN_VERSION}")
+IF(NOT DUCKDB_PLUGIN_CMAKE_VERSION)
+  MESSAGE(FATAL_ERROR "Invalid DuckDB plugin version: ${DUCKDB_PLUGIN_VERSION}")
+ENDIF()
 INCLUDE(CheckCXXCompilerFlag)
 OPTION(DUCKDB_CDC_TEST_HOOKS "Compile test hooks into the CDC engine and plugin" OFF)
 IF(DUCKDB_CDC_TEST_HOOKS)
@@ -13,7 +24,7 @@ IF(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2")
   SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
 ENDIF()
-INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/duckdb_target_setup.cmake")
+INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/cmake/duckdb_target_setup.cmake")
 
 IF(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   MESSAGE(FATAL_ERROR "DuckDB CDC requires 64-bit Linux")
@@ -23,13 +34,13 @@ IF(INSTALL_LAYOUT STREQUAL "STANDALONE" AND NOT DEFINED INSTALL_SYSCONF2DIR)
 ENDIF()
 SET(INSTALL_MYSQLTESTDIR "")
 
-MARIADB_ADD_PLUGIN(duckdb_cdc plugin.cc descriptor.cc applier.cc thd_memory.cc server_build.cc native_stage.cc events.cc spool.cc ddl.cc table_filter.cc
+MARIADB_ADD_PLUGIN(duckdb_cdc cdc/plugin.cc cdc/descriptor.cc cdc/applier.cc cdc/thd_memory.cc cdc/server_build.cc cdc/native_stage.cc cdc/events.cc cdc/spool.cc cdc/ddl.cc cdc/table_filter.cc
   MODULE_ONLY RECOMPILE_FOR_EMBEDDED
   COMPONENT duckdb-cdc
   AUTHOR "drrtuy,lfedorov"
-  VERSION "${DUCKDB_PLUGIN_VERSION}"
+  VERSION "${DUCKDB_PLUGIN_CMAKE_VERSION}"
   DESCRIPTION "DuckDB CDC daemon for MariaDB"
-  CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/duckdb-cdc.cnf.example")
+  CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/cdc/duckdb-cdc.cnf.example")
 
 IF(TARGET duckdb_cdc)
   FIND_PACKAGE(OpenSSL REQUIRED)
@@ -62,19 +73,20 @@ IF(TARGET duckdb_cdc)
     MESSAGE(FATAL_ERROR "DuckDB CDC needs a compatible PIC OpenSSL-built Connector/C static archive; check DUCKDB_CDC_CLIENT_INCLUDE_DIR and DUCKDB_CDC_CLIENT_ARCHIVE (GnuTLS archives are not supported by this link configuration)")
   ENDIF()
   GET_FILENAME_COMPONENT(DUCKDB_CDC_CLIENT_ARCHIVE_NAME ${DUCKDB_CDC_CLIENT_ARCHIVE} NAME)
-  ADD_LIBRARY(duckdb_cdc_reader OBJECT reader.cc)
+  ADD_LIBRARY(duckdb_cdc_reader OBJECT cdc/reader.cc)
   TARGET_INCLUDE_DIRECTORIES(duckdb_cdc_reader PRIVATE ${DUCKDB_CDC_CLIENT_INCLUDE_DIR})
   duckdb_setup_target(duckdb_cdc_reader)
   TARGET_SOURCES(duckdb_cdc PRIVATE $<TARGET_OBJECTS:duckdb_cdc_reader>)
   TARGET_LINK_LIBRARIES(duckdb_cdc mariadb_private ${DUCKDB_CDC_CLIENT_ARCHIVE}
     OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB ${CMAKE_DL_LIBS} m pthread)
   SET_PROPERTY(TARGET duckdb_cdc APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--exclude-libs,${DUCKDB_CDC_CLIENT_ARCHIVE_NAME}")
-  TARGET_INCLUDE_DIRECTORIES(duckdb_cdc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+  TARGET_LINK_LIBRARIES(duckdb_cdc duckdb-engine::sdk)
   duckdb_setup_target(duckdb_cdc)
+  duckdb_apply_release_version(duckdb_cdc)
 ENDIF()
 
-INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/duckdb_cdc_tests.cmake")
-duckdb_add_cdc_tests(${CMAKE_CURRENT_SOURCE_DIR})
+INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/cmake/duckdb_cdc_tests.cmake")
+duckdb_add_cdc_tests(${CMAKE_CURRENT_SOURCE_DIR}/cdc)
 
 IF(CPACK_DEBIAN_PACKAGE_DEPENDS)
   STRING(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS ", ")
@@ -85,8 +97,8 @@ IF(CPACK_RPM_PACKAGE_REQUIRES)
 ENDIF()
 STRING(APPEND CPACK_RPM_PACKAGE_REQUIRES "MariaDB-plugin-duckdb = ${CPACK_RPM_PACKAGE_VERSION}-${CPACK_RPM_PACKAGE_RELEASE}")
 
-SET_PROPERTY(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../duckdb_plugin_api.h")
-FILE(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../duckdb_plugin_api.h" _DUCKDB_CDC_API_DEFINE
+SET_PROPERTY(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DUCKDB_ENGINE_INCLUDE_DIR}/duckdb_plugin_api.h")
+FILE(STRINGS "${DUCKDB_ENGINE_INCLUDE_DIR}/duckdb_plugin_api.h" _DUCKDB_CDC_API_DEFINE
   REGEX "^#define[ \t]+DUCKDB_PLUGIN_API_VERSION[ \t]+[0-9]+[Uu]?[ \t]*$")
 LIST(LENGTH _DUCKDB_CDC_API_DEFINE _DUCKDB_CDC_API_COUNT)
 IF(NOT _DUCKDB_CDC_API_COUNT EQUAL 1)

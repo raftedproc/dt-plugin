@@ -5,7 +5,7 @@
 #include <mysql/plugin.h>
 #include <mysql_com.h>
 
-#include "../duckdb_plugin_api.h"
+#include "duckdb_plugin_api.h"
 
 #include <algorithm>
 #include <cstring>
