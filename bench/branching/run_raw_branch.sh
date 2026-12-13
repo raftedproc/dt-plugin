@@ -305,7 +305,10 @@ server_version() {
 }
 
 client_version() {
-  "$1" --no-defaults --version 2>/dev/null | sed -n "s/.*Distrib \([0-9][0-9.]*\).*/\1/p" | head -n 1
+  # Distribution builds print "Distrib 13.2.1", tarballs print
+  # "from 13.2.1-MariaDB": accept either, otherwise a perfectly usable client
+  # is reported as missing and the whole preflight fails.
+  "$1" --no-defaults --version 2>/dev/null | sed -n 's/.*Distrib \([0-9][0-9.]*\).*/\1/p; s/.*from \([0-9][0-9.]*\).*/\1/p' | head -n 1
 }
 
 container_server_version() {
