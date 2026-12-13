@@ -2,8 +2,10 @@
 # Static and functional checks for the bench harness. No stand and no load.
 #
 # Covers: bash -n, Python syntax, --help/exit codes, --dry-run argument
-# handling, the summarizer on a deterministic fixture, and two hygiene rules
-# (no hard-coded IPv4 addresses, no inline database passwords).
+# handling, the summarizer on deterministic fixtures (current and legacy plugin
+# variable names, failed executions excluded), the SQL digest normalizer, the
+# stand lock and the label-directory guard, plus two hygiene rules (no
+# hard-coded IPv4 addresses, no inline database passwords).
 set -euo pipefail
 
 BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -11,6 +13,14 @@ FAILED=0
 
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; FAILED=$((FAILED + 1)); }
+
+expect_rc() { # expected actual what
+  if [ "$2" -eq "$1" ]; then
+    pass "$3"
+  else
+    fail "$3 (rc=$2, expected $1)"
+  fi
+}
 
 printf '== bash syntax\n'
 while IFS= read -r -d '' file; do
@@ -47,10 +57,18 @@ for script in run_cdc_apply.sh run_proxysql.sh run_queries.sh; do
   help_output=$(bash "$BENCH_DIR/$script" --help)
   case $help_output in
     *'Usage:'*)
-    pass "$script --help"
+      pass "$script --help"
       ;;
     *)
-    fail "$script --help"
+      fail "$script --help"
+      ;;
+  esac
+  case $help_output in
+    *'--force-label'*)
+      pass "$script documents --force-label"
+      ;;
+    *)
+      fail "$script --help does not document --force-label"
       ;;
   esac
   set +e
@@ -63,6 +81,10 @@ for script in run_cdc_apply.sh run_proxysql.sh run_queries.sh; do
     fail "$script unknown option returned $rc, expected 2"
   fi
 done
+case $(bash "$BENCH_DIR/run_cdc_apply.sh" --help) in
+  *'--force-fixture'*) pass 'run_cdc_apply.sh documents --force-fixture' ;;
+  *) fail 'run_cdc_apply.sh --help does not document --force-fixture' ;;
+esac
 
 printf '== dry-run argument handling\n'
 dry_output=$(bash "$BENCH_DIR/run_cdc_apply.sh" --scenario live --dry-run)
@@ -73,6 +95,10 @@ case $dry_output in
   *)
   fail 'run_cdc_apply.sh --scenario live --dry-run'
     ;;
+esac
+case $dry_output in
+  *'run-<n>'*) pass 'run_cdc_apply.sh single-scenario path is exact' ;;
+  *) fail 'run_cdc_apply.sh single-scenario path is not exact' ;;
 esac
 dry_output=$(bash "$BENCH_DIR/run_cdc_apply.sh" --scenario all --runs 3 --pace 50000 --dry-run)
 case $dry_output in
@@ -88,6 +114,11 @@ bash "$BENCH_DIR/run_cdc_apply.sh" --scenario bogus --dry-run >/dev/null 2>&1
 rc=$?
 set -e
 if [ "$rc" -eq 2 ]; then pass 'run_cdc_apply.sh rejects an unknown scenario'; else fail "unknown scenario returned $rc, expected 2"; fi
+set +e
+bash "$BENCH_DIR/run_cdc_apply.sh" --label '../escape' --dry-run >/dev/null 2>&1
+rc=$?
+set -e
+expect_rc 2 "$rc" 'run_cdc_apply.sh rejects a path-like --label'
 dry_output=$(bash "$BENCH_DIR/run_proxysql.sh" --scenario all --dry-run)
 case $dry_output in
   *'hostgroup 30'*)
@@ -124,11 +155,157 @@ for file in "$BENCH_DIR"/queries/*.sql; do
     fail "$file does not query an sbtest table"
   fi
 done
+if python3 - "$BENCH_DIR/queries/03_order_by_k.sql" <<'PY'
+import pathlib
+import sys
+lines = [line for line in pathlib.Path(sys.argv[1]).read_text(encoding='utf-8').splitlines()
+         if line.strip() and not line.strip().startswith('--')]
+raise SystemExit(0 if len(lines) == 1 else 1)
+PY
+then
+  pass '03_order_by_k.sql is one physical statement line (rule 1 matches raw text)'
+else
+  fail '03_order_by_k.sql spans several lines; ProxySQL rule 1 will not match it'
+fi
 
-printf '== summarizer fixture\n'
+printf '== sql digest normalizer\n'
+canonical=$(python3 "$BENCH_DIR/tools/sql_digest.py" --file "$BENCH_DIR/queries/01_group_by_bucket.sql")
+expected='SELECTk%?ASbucket,COUNT(*)ASn_rows,SUM(id)ASsum_idFROMsbtest1GROUPBYbucketORDERBYbucket'
+if [ "$canonical" = "$expected" ]; then
+  pass 'sql_digest.py canonicalizes a query file'
+else
+  fail "sql_digest.py canonical form is $canonical"
+fi
+matched=$(printf '30\t7\tSELECT id,k FROM sbtest1 ORDER BY k LIMIT ?\n10\t2\tSELECT c FROM sbtest4 WHERE id=?\n' \
+  | python3 "$BENCH_DIR/tools/sql_digest.py" --match --file "$BENCH_DIR/queries/03_order_by_k.sql")
+if [ "$matched" = '30	7' ]; then
+  pass 'sql_digest.py matches a digest row regardless of whitespace'
+else
+  fail "sql_digest.py match output: $matched"
+fi
+set +e
+printf '10\t2\tSELECT c FROM sbtest4 WHERE id=?\n' \
+  | python3 "$BENCH_DIR/tools/sql_digest.py" --match --file "$BENCH_DIR/queries/03_order_by_k.sql" >/dev/null
+rc=$?
+set -e
+expect_rc 1 "$rc" 'sql_digest.py exits 1 when no digest row matches'
+
+printf '== stand lock\n'
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/bench-smoke.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
+lock_rc=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_LOCK_DIR=$2
+BENCH_LABEL=smoke
+BENCH_COMMAND_LINE=smoke-check
+bench_lock_acquire 0
+( bench_lock_acquire 0 ) >/dev/null 2>&1
+echo $?
+bench_lock_release
+' bash "$BENCH_DIR" "$TMP/locks")
+expect_rc 75 "$lock_rc" 'a second run on the same stand is refused with exit 75'
+stale_rc=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_LOCK_DIR=$2
+lock=$(bench_lock_file)
+mkdir -p "$lock.d"
+printf "pid: 999999\nhost: %s\nstarted_at: 2026-01-01T00:00:00Z\nlabel: dead\n" "$(hostname)" >"$lock.d/owner"
+bench_lock_acquire 0
+echo $?
+bench_lock_release
+' bash "$BENCH_DIR" "$TMP/locks")
+expect_rc 0 "$stale_rc" 'a lock left by a dead process is taken over'
+
+printf '== label guard\n'
+mkdir -p "$TMP/artifacts/old"
+printf 'x\n' >"$TMP/artifacts/old/meta.env"
+refuse_rc=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_ARTIFACTS_ROOT=$2
+bench_prepare_base_dir "$2/old"
+' bash "$BENCH_DIR" "$TMP/artifacts" 2>/dev/null; echo $?)
+expect_rc 1 "$refuse_rc" 'a repeated --label without --force-label is refused'
+force_rc=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_ARTIFACTS_ROOT=$2
+BENCH_FORCE_LABEL=1
+bench_prepare_base_dir "$2/old"
+' bash "$BENCH_DIR" "$TMP/artifacts" 2>/dev/null; echo $?)
+expect_rc 0 "$force_rc" '--force-label replaces the artifact directory'
+if [ -d "$TMP/artifacts/old" ] && [ -z "$(ls -A "$TMP/artifacts/old")" ]; then
+  pass '--force-label left an empty artifact directory'
+else
+  fail '--force-label left content in the artifact directory'
+fi
+
+printf '== cdc metric fallbacks\n'
+picked=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_cdc_status() { printf "Duckdb_cdc_pending_records\t0\nDuckdb_cdc_received\t5\n"; }
+bench_cdc_pick Duckdb_cdc_backlog_records Duckdb_cdc_pending_records
+' bash "$BENCH_DIR")
+if [ "$picked" = 'Duckdb_cdc_pending_records' ]; then
+  pass 'the backlog falls back to Duckdb_cdc_pending_records'
+else
+  fail "backlog fallback picked: $picked"
+fi
+picked=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_cdc_status() { printf "Duckdb_cdc_backlog_records\t3\n"; }
+bench_cdc_pick Duckdb_cdc_backlog_records Duckdb_cdc_pending_records
+' bash "$BENCH_DIR")
+if [ "$picked" = 'Duckdb_cdc_backlog_records' ]; then
+  pass 'the backlog prefers Duckdb_cdc_backlog_records when present'
+else
+  fail "backlog primary picked: $picked"
+fi
+picked=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_cdc_status() { printf "Duckdb_cdc_backlog_records\t\nDuckdb_cdc_pending_records\t7\n"; }
+bench_cdc_pick_value Duckdb_cdc_backlog_records Duckdb_cdc_pending_records
+' bash "$BENCH_DIR")
+if [ "$picked" = 'Duckdb_cdc_pending_records' ]; then
+  pass 'an empty preferred backlog value falls back to Duckdb_cdc_pending_records'
+else
+  fail "empty-value fallback picked: $picked"
+fi
+required=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_cdc_status() { printf "Duckdb_cdc_applied\t1\nDuckdb_cdc_backlog_records\t\nDuckdb_cdc_pending_records\t7\nDuckdb_cdc_state\tRUNNING\n"; }
+bench_cdc_require_metrics >/dev/null 2>&1
+printf '%s' "$BENCH_CDC_BACKLOG_NAME"
+' bash "$BENCH_DIR")
+if [ "$required" = 'Duckdb_cdc_pending_records' ]; then
+  pass 'bench_cdc_require_metrics settles on a readable backlog variable'
+else
+  fail "bench_cdc_require_metrics chose: $required"
+fi
+empty_rc=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_cdc_status() { printf "Duckdb_cdc_backlog_records\t\n"; }
+bench_cdc_backlog >/dev/null
+' bash "$BENCH_DIR" 2>/dev/null; echo $?)
+expect_rc 1 "$empty_rc" 'an empty backlog value fails instead of reading as zero'
+missing_rc=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_cdc_status() { printf "Duckdb_cdc_state\tRUNNING\n"; }
+bench_cdc_backlog >/dev/null
+' bash "$BENCH_DIR" 2>/dev/null; echo $?)
+expect_rc 1 "$missing_rc" 'a missing backlog variable fails instead of reading as zero'
+
+printf '== summarizer fixture (current API names)\n'
 python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/run-1"
+python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/run-2" --status failed
 if python3 "$BENCH_DIR/summarize.py" "$TMP" >/dev/null; then
   pass 'summarize.py exits 0 on the fixture'
 else
@@ -154,19 +331,62 @@ run = json.loads((root / 'run-1' / 'summary.json').read_text(encoding='utf-8'))
 applied = run['cdc']['metrics']['measure']['applied_per_s']
 assert abs(applied['mean'] - 1000.0) < 1.0, applied
 assert abs(applied['p95'] - 1000.0) < 1.0, applied
+assert abs(run['cdc']['metrics']['measure']['apply_us_per_tx']['mean'] - 200.0) < 1.0
+assert abs(run['cdc']['metrics']['measure']['apply_cpu_us_per_tx']['mean'] - 100.0) < 1.0
 sysbench = run['sysbench']['measure']['final']
 assert abs(sysbench['tps'] - 999.5) < 0.01, sysbench
 queries = {(item['target'], item['query']): item for item in run['queries']}
 stats = queries[('replica-direct', '01_group_by_bucket')]['stats']
 assert stats['n'] == 2.0, stats
 assert 100.0 <= stats['median'] <= 110.0, stats
+failed = queries[('replica-direct', '04_join_small')]['stats']
+assert failed['attempts'] == 2.0, failed
+assert failed['errors'] == 1.0, failed
+assert failed['n'] == 1.0, failed
+assert abs(failed['median'] - 50.0) < 0.01, failed
 rollup = json.loads((root / 'summary.json').read_text(encoding='utf-8'))
 assert rollup['runs'], rollup
+assert rollup['excluded'] == [{'run': 'run-2', 'status': 'failed'}], rollup['excluded']
+assert len(rollup['rollup']) == 1, rollup['rollup']
 PY
 then
-  pass 'fixture numbers (applied rate, sysbench TPS, query stats)'
+  pass 'fixture numbers (applied rate, failed latency excluded, rollup filtered)'
 else
   fail 'fixture numbers'
+fi
+if grep -q 'Исключённые прогоны' "$TMP/summary.md" && grep -q 'status=failed' "$TMP/summary.md"; then
+  pass 'rollup summary names the excluded run'
+else
+  fail 'rollup summary does not mention the excluded run'
+fi
+
+printf '== summarizer fixture (legacy API names)\n'
+python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/legacy/run-1" --legacy
+if python3 "$BENCH_DIR/summarize.py" "$TMP/legacy/run-1" >/dev/null; then
+  pass 'summarize.py exits 0 on the legacy fixture'
+else
+  fail 'summarize.py on the legacy fixture'
+fi
+if python3 - "$TMP" <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+run = json.loads((root / 'legacy' / 'run-1' / 'summary.json').read_text(encoding='utf-8'))
+measure = run['cdc']['metrics']['measure']
+assert abs(measure['source_per_s']['mean'] - 1000.0) < 1.0, measure.get('source_per_s')
+assert 'backlog_records' in measure, measure
+assert abs(measure['apply_stage_us_per_tx']['mean'] - 200.0) < 1.0, measure.get('apply_stage_us_per_tx')
+assert 'apply_cpu_us_per_tx' not in measure, measure
+warnings = ' '.join(run['warnings'])
+assert 'duckdb_cdc_pending_records' in warnings, warnings
+assert 'duckdb_cdc_received' in warnings, warnings
+PY
+then
+  pass 'legacy names fall back to received/pending and the stage metric'
+else
+  fail 'legacy-name fallback'
 fi
 
 printf '== meta writer\n'

@@ -24,6 +24,7 @@ bench/
     sample_metrics.py     сэмплер SHOW GLOBAL STATUS раз в секунду
     run_queries.py        раннер SQL-файлов с warmup и CSV
   tools/write_meta.py     meta.env -> meta.json
+  tools/sql_digest.py     нормализация SQL под digest ProxySQL (литералы -> ?)
   queries/*.sql           8 аналитических запросов
   tests/smoke.sh          статические и функциональные проверки без нагрузки
   tests/make_fixture.py   детерминированный прогон для проверки summarize.py
@@ -46,6 +47,14 @@ bench/
 Ansible-ролью `cdc_plugin`. Фикстуру на source можно создать
 `--create-fixture` (sysbench prepare), если её ещё нет.
 
+Частичную фикстуру (например, 3 таблицы из 8) `--create-fixture` не
+достраивает: `sysbench prepare` в 1.0.20 не делает DROP и падает на первой
+существующей таблице. Харнесс отказывается и просит `--force-fixture`,
+который сначала удаляет таблицы через `sysbench cleanup`, затем создаёт их
+заново. В `meta.json` пишутся и запрошенный `--table-size`
+(`table_size_requested`), и фактический `SELECT COUNT(*)` по `sbtest1`
+(`table_size_measured`), а также оценка общего числа строк.
+
 ## Быстрый старт
 
 Все команды выполняются из корня репозитория; пути к артефактам
@@ -64,6 +73,33 @@ bash bench/run_proxysql.sh --scenario all --dry-run
 `--check` только читает состояние: контейнеры, фикстуру, плагин, настройки
 CDC, бэкенды и правила ProxySQL. `--dry-run` не трогает стенд вообще:
 печатает план и выходит.
+
+### Одновременные прогоны, метки и коды возврата
+
+Харнесс рассчитан на один прогон по стенду за раз: при старте он берёт
+блокировку в `${TMPDIR:-/tmp}/cdc-bench-harness/locks/` (PID, host, метка и
+команда владельца пишутся рядом). Второй запуск на том же стенде не трогает
+контейнеры и завершается с кодом 75 с сообщением, кто держит блокировку.
+Блокировку, оставшуюся от убитого процесса, харнесс снимает сам, если PID
+мёртв; `--force` нужен только когда владелец не проверяется (другой host или
+нечитаемый owner-файл). Живой прогон `--force` не прерывает.
+
+Повторное использование `--label` запрещено: каталог с прошлыми `run-*` не
+дополняется, потому что старые события и прогоны исказили бы окна и медианы.
+`--force-label` удаляет каталог метки и создаёт его заново.
+
+Коды возврата одинаковы у всех трёх раннеров:
+
+| код | `status` в meta.json | значение |
+| --- | --- | --- |
+| 0 | `ok` | все фазы отработали, все запросы успешны |
+| 3 | `partial` | артефакты пригодны, но часть обещаний прогона не выполнена: ошибки запросов, не дождались пустого бэклога/догона, hold не заморозил apply, `summarize.py` упал |
+| 1 | `failed` | прогон упал; числа неполные |
+| 2 | — | ошибка аргументов |
+| 75 | — | стенд занят другим прогоном |
+
+В rollup (`summary.md` каталога метки) попадают только прогоны со
+`status: ok`; упавшие и частичные перечисляются отдельным списком.
 
 ### Набор 1: CDC apply speed
 
@@ -133,13 +169,16 @@ bash bench/run_queries.sh --target proxysql --queries 01_group_by_bucket,03_orde
 `measure` начинается перед запуском sysbench и заканчивается сразу после
 него. После остановки нагрузки харнесс ждёт пустой бэклог и фиксирует
 `caught_up`; разница `load_end -> caught_up` — время догона. Метрики:
-применённые tx/s, tx/s источника, лаг видимости, бэклог, CPU на транзакцию.
+применённые tx/s, tx/s источника, лаг видимости, бэклог, время apply на
+запись (CPU-счётчика плагин не отдаёт; есть wall-clock стадии).
 
 **drain.** На реплике ставится `duckdb_cdc_apply_hold=ON`, поэтому приём
 binlog идёт, а применение стоит. sysbench на source создаёт бэклог
 (`--fill-rate 0` — на максимальной скорости). Затем hold снимается, и
-харнесс ждёт, пока `Duckdb_cdc_backlog_records` и
-`Duckdb_cdc_buffered_records` не станут нулевыми.
+харнесс ждёт, пока бэклог (`Duckdb_cdc_backlog_records`, в сборках без неё —
+`Duckdb_cdc_pending_records`, см. таблицу метрик) и
+`Duckdb_cdc_buffered_records` не станут нулевыми. Пустое значение любой из
+этих переменных — ошибка, а не ноль.
 Окно `drain` — от `release` до `cleared`; его длительность — это время
 разбора бэклога, а `Duckdb_cdc_applied` за окно — разобранные транзакции.
 Если apply всё же двигался во время заливки, прогон помечается
@@ -154,8 +193,9 @@ binlog идёт, а применение стоит. sysbench на source соз
 
 В drain и paced отдельной warmup-фазы нет: её роль выполняет заливка
 бэклога, которая не входит в окно `drain`. После заливки харнесс ждёт
-стабилизации `Duckdb_cdc_backlog_records` (`--settle-timeout`, по
-умолчанию 30 с), чтобы `release` не обогнал чтение binlog.
+стабилизации бэклога (`Duckdb_cdc_backlog_records` или
+`Duckdb_cdc_pending_records`; `--settle-timeout`, по умолчанию 30 с), чтобы
+`release` не обогнал чтение binlog.
 
 ### Метрики
 
@@ -168,15 +208,16 @@ binlog идёт, а применение стоит. sysbench на source соз
 | Метрика в отчёте | Источник | Как считается |
 | --- | --- | --- |
 | `applied_per_s` | `Duckdb_cdc_applied` | `delta(applied) / delta(t)` по окну; p50/p95/p99 — по секундным интервалам |
-| `source_per_s` | `Duckdb_cdc_src_transactions` | то же для прочитанных из binlog транзакций |
+| `source_per_s` | `Duckdb_cdc_src_transactions`, иначе `Duckdb_cdc_received` | то же для прочитанных из binlog записей |
 | `apply_lag_s` | `Duckdb_cdc_apply_lag_seconds` | значения gauge в окне: median/p50/p95/p99/max |
 | `commit_age_s` | `Duckdb_cdc_applied_commit_timestamp` | `epoch - commit_timestamp` (секунды; мкс/мс приводятся к секундам) |
-| `backlog_records` | `Duckdb_cdc_backlog_records` | gauge в окне |
+| `backlog_records` | `Duckdb_cdc_backlog_records`, иначе `Duckdb_cdc_pending_records` | gauge в окне; пустое значение — ошибка, не ноль |
 | `buffered_records` | `Duckdb_cdc_buffered_records` | gauge в окне |
 | `apply_us_per_tx` | `Duckdb_cdc_apply_us` | `delta(apply_us) / delta(applied)` |
-| `apply_cpu_us_per_tx` | `Duckdb_cdc_apply_thread_cpu_us` | `delta(cpu_us) / delta(applied)` |
+| `apply_cpu_us_per_tx` | `Duckdb_cdc_apply_thread_cpu_us` | `delta(cpu_us) / delta(applied)`; если счётчика нет — см. `apply_stage_us_per_tx` |
+| `apply_stage_us_per_tx` | `Duckdb_cdc_injection_us` + `Duckdb_cdc_flush_us` + `Duckdb_cdc_commit_us` | `delta(суммы стадий) / delta(applied)`, когда CPU-счётчика в сборке нет |
 | `batches_per_s` | `Duckdb_cdc_batches` | `delta(batches) / delta(t)` |
-| `batch_size` | `Duckdb_cdc_batch_records` / `Duckdb_cdc_batches` | записей на батч |
+| `batch_size` | `Duckdb_cdc_batch_records` | gauge: распределение размера последнего батча (mean/median/p95), а не «записей на батч по объёму» |
 | `state` | `Duckdb_cdc_state` | множество значений в окне; `ERROR` показывается отдельно |
 
 Дополнительно считаются длительности `catchup_s`, `drain_s`, `fill_s`,
@@ -185,6 +226,16 @@ binlog идёт, а применение стоит. sysbench на source соз
 считает `Duckdb_cdc_applied`; харнесс не пересчитывает её в записи, чтобы
 не смешивать семантику. Если в вашей сборке `applied` считает записи, это
 видно по `batch_size` и `source_per_s`, и трактовку нужно указать в отчёте.
+
+Имена переменных отличаются между сборками плагина: на стенде с 2.0.1-3
+есть `Duckdb_cdc_backlog_records` и `Duckdb_cdc_src_transactions` (проверено
+на живом стенде); в 2.0.1-2 бэклог называется `Duckdb_cdc_pending_records`,
+парный счётчик источника — `Duckdb_cdc_received`. CPU-счётчик
+`Duckdb_cdc_apply_thread_cpu_us` есть не во всех сборках: если его нет, а
+wall-clock стадии `injection_us`/`flush_us`/`commit_us` есть, считается
+`apply_stage_us_per_tx`. `summarize.py` выбирает доступное имя по заголовку
+`samples.csv`, пишет в warnings, какой фолбэк использован, и не роняет
+прогон из-за отсутствующей необязательной метрики.
 
 ### Набор 2: сценарии
 
@@ -205,12 +256,26 @@ binlog идёт, а применение стоит. sysbench на source соз
 `destination_hostgroup=30`, чтобы все восемь запросов ушли в DuckDB;
 после прогона правило удаляется, а исходные правила не меняются.
 
+Проверка маршрутизации сравнивает не сырой SQL с `digest_text`, а
+канонические формы: ProxySQL заменяет литералы на `?` и убирает пробелы после
+запятых, поэтому `tools/sql_digest.py` приводит и запрос из `queries/*.sql`,
+и строку digest к одной форме (комментарии и пробелы удалены, литералы ->
+`?`) и сравнивает их. Поиск `LIKE '% 100%'` по digest, который не мог совпасть
+ни разу, больше не используется. Перед пробой статистика digest очищается
+чтением `stats_mysql_query_digest_reset`: `DELETE` по этому view в ProxySQL
+ничего не удаляет, и в проверку попадали строки прошлых прогонов.
+
 Правило стенда (`rule_id=1`) матчит только часть запросов набора:
 `01_group_by_bucket`, `03_order_by_k`, `06_group_by_k1000`,
 `07_top_n_by_sum`. Поэтому сценарий C по умолчанию гоняет именно этот
 поднабор (`--c-queries`), а D отправляет в DuckDB все восемь запросов через
 временное правило. Так отчёт честно разделяет «что реально маршрутизирует
 стенд» и «что умеет DuckDB».
+
+Правило 1 матчит исходный текст запроса, поэтому `03_order_by_k.sql`
+записан одной строкой и без пробела после запятой (`SELECT id,k FROM ...`):
+перенос строки или пробел уводят запрос в hostgroup 10 (source), а не в
+DuckDB-реплику.
 
 Нагрузка в A/B/C идёт с `--rate 0` (максимум) по умолчанию; для сравнения
 с фиксированным темпом задайте `--rate`. Sysbench запускается с
@@ -226,7 +291,7 @@ binlog идёт, а применение стоит. sysbench на source соз
 | --- | --- | --- |
 | `01_group_by_bucket.sql` | GROUP BY по `k % 100`, COUNT/SUM | да |
 | `02_range_filter.sql` | диапазон по первичному ключу, агрегаты | нет |
-| `03_order_by_k.sql` | сортировка по неиндексированному `k`, LIMIT 20 | да |
+| `03_order_by_k.sql` | лёгкая сортировка по `k` (индекс `k_1`) с LIMIT 20 | да, одной строкой |
 | `04_join_small.sql` | join с 16-строчной derived-таблицей | нет |
 | `05_aggregate_columns.sql` | фильтр + агрегаты по текстовым колонкам | нет |
 | `06_group_by_k1000.sql` | 1000 групп, ORDER BY по агрегату | да |
@@ -262,11 +327,14 @@ binlog идёт, а применение стоит. sysbench на source соз
 ```text
 <label>/
   run-1/
-    meta.env, meta.json      параметры прогона, версии, git commit
+    meta.env, meta.json      параметры прогона, версии, git commit/dirty,
+                             sha256 файлов харнесса и queries/*.sql,
+                             образы контейнеров, sha256 .so, железо/лимиты,
+                             table_size_requested и table_size_measured
     events.jsonl             границы фаз (prepare, warmup, measure, release, cleared)
     samples.csv              метрики раз в секунду (широкая таблица)
     sampler.log              stderr сэмплера
-    settings-replica.txt     SHOW VARIABLES LIKE 'duckdb%' перед прогоном
+    settings-replica.txt     duckdb% + innodb/binlog/sql_mode перед прогоном
     status-prepare.txt       SHOW GLOBAL STATUS перед прогоном
     status-end.txt           SHOW GLOBAL STATUS после прогона
     sysbench-warmup.txt      вывод warmup
@@ -316,8 +384,9 @@ target'а для запросов; `stat` — `mean`, `median`, `p50`, `p95`, `p
   это может упереться в диск source, а не в CDC. Для сравнения сценариев
   фиксируйте `--rate` и `--threads`.
 * Набор 2 не выключает `query_digest` и не очищает историю ProxySQL
-  глобально: `stats_mysql_query_digest` очищается перед срезом, чтобы
-  маршрутная проверка относилась только к текущему прогону.
+  глобально: перед срезом читается `stats_mysql_query_digest_reset`, что
+  возвращает и обнуляет накопленные digest'ы, чтобы маршрутная проверка
+  относилась только к текущему прогону (`DELETE` по view ничего не удаляет).
 * Правило 1 стенда матчит не все запросы набора; сценарий C гоняет только
   совпадающий поднабор, D использует временное правило. Это отражено в
   отчёте и не считается ошибкой.
@@ -336,9 +405,15 @@ bash bench/tests/smoke.sh
 * `bash -n` для всех скриптов;
 * разбор Python через `ast` (без записи `__pycache__`);
 * `--help` и коды возврата 2 на неизвестные аргументы;
-* `--dry-run` для всех раннеров;
-* `summarize.py` на детерминированной фикстуре с проверкой чисел
-  (1000 tx/s, 200 мкс/транзакция, TPS 999.5, статистика запросов);
+* `--dry-run` для всех раннеров и отказ на путь в `--label`;
+* `summarize.py` на двух фикстурах: с именами 2.0.1-3 и с именами 2.0.1-2
+  (фолбэк `pending_records`/`received` и стадии вместо CPU); проверяются
+  1000 tx/s, 200 мкс/транзакция, TPS 999.5, исключение латентности ошибок и
+  фильтр rollup по `status: ok`;
+* `tools/sql_digest.py` на реальном digest-text ProxySQL (литералы -> `?`);
+* блокировка: второй прогон получает 75, lock мёртвого процесса
+  перехватывается; отказ повторного `--label` и работа `--force-label`;
+* фолбэк метрик бэклога: пустое/отсутствующее значение — ошибка, не ноль;
 * гигиена: нет IPv4-литералов в коде и нет `--mysql-password=` в argv.
 
 Дополнительно можно прогнать shellcheck, если он установлен:
@@ -356,17 +431,23 @@ shellcheck -S warning bench/*.sh bench/lib/*.sh bench/tests/*.sh
 | `replica: N DuckDB sbtest tables, need M` | снимок CDC ещё не создан; прогнать роль `cdc_plugin` |
 | `duckdb_cdc_apply_hold is not exposed` | сборка плагина без hold; сценарии drain/paced недоступны |
 | `another sysbench process is running` | в client-контейнере остался sysbench от прерванного прогона; дождаться или остановить |
-| `report probe went to hostgroup 10` | правило 1 неактивно или не матчит digest; `local/check-routing.sh` |
+| `report probe reached hostgroup 10` | правило 1 неактивно или не матчит исходный текст пробы; `local/check-routing.sh` |
 | `the backlog did not clear` | темп применения ниже `--pace`/нагрузки; смотреть `apply_us_per_tx` и `batches_per_s` |
 | `summarize.py: no meta.json` | указан каталог без `meta.json`; передайте `<label>` или `<label>/run-1` |
 
 ## Что осталось
 
-* CDC сейчас не включён: `--check` для набора 1 падает по делу, реальные
-  прогоны начнутся после установки пары `.so` и снимка.
-* Числа `Duckdb_cdc_*` ещё не сверены с живым API 10: имена и семантика
-  взяты из задачи и проверяются сэмплером динамически; при расхождении
-  `summarize.py` печатает предупреждение и оставляет сырые колонки в CSV.
+* На локальном стенде CDC-модуль не загружен (`duckdb_cdc.so` отсутствует):
+  `--check` для набора 1 падает по делу, реальные прогоны начнутся после
+  установки пары `.so` и снимка.
+* Имена `Duckdb_cdc_*` различаются между сборками плагина. Харнесс опирается
+  на фактический `SHOW GLOBAL STATUS`: `Duckdb_cdc_backlog_records`
+  (2.0.1-3) или `Duckdb_cdc_pending_records` (2.0.1-2),
+  `Duckdb_cdc_src_transactions` или `Duckdb_cdc_received`; отсутствие
+  необязательной переменной даёт предупреждение, а не падение. `--check`
+  печатает, какое имя выбрано.
+* Фикстура роли `bench` может быть больше запрошенного `--table-size`;
+  ориентируйтесь на `table_size_measured` в `meta.json`, а не на параметр.
 * Сравнение с AWS-прогонами требует одинаковых `duckdb_max_threads`,
   `vacuum_online` и размера фикстуры: харнесс пишет эти настройки в
   `settings-replica.txt` и `meta.json`, но не выравнивает их сам.

@@ -178,9 +178,16 @@ def main(argv: list[str] | None = None) -> int:
         record(phase, pass_no, name, started_epoch, latency_ms, rows, status, error)
 
     warmup_started = time.monotonic()
+    warmup_holder: list[pymysql.connections.Connection | None] = [None]
     for pass_no in range(max(0, args.warmup)):
         for name, statement in queries:
-            run_one([None], "warmup", pass_no, name, statement)
+            run_one(warmup_holder, "warmup", pass_no, name, statement)
+    if warmup_holder[0] is not None:
+        try:
+            warmup_holder[0].close()
+        except Exception:  # noqa: BLE001
+            pass
+        warmup_holder[0] = None
     if args.warmup:
         print(f"warmup: {args.warmup} pass(es) in {time.monotonic() - warmup_started:.1f}s",
               file=sys.stderr)
@@ -231,7 +238,17 @@ def main(argv: list[str] | None = None) -> int:
     errors = [row for row in measured_rows if row["status"] != "ok"]
     print(f"target={args.target} queries={len(queries)} executions={len(measured_rows)} "
           f"errors={len(errors)} elapsed={measured_seconds:.1f}s", file=sys.stderr)
-    return 0 if measured_rows and len(errors) < len(measured_rows) else 1
+    if errors:
+        failed = sorted({str(row["query"]) for row in errors})
+        print("failed queries: " + ", ".join(failed), file=sys.stderr)
+    # 0 = every execution succeeded, 3 = some executions failed (the run is
+    # usable, failed latencies must not be reported as measurements),
+    # 1 = nothing was measured.
+    if not measured_rows:
+        return 1
+    if errors:
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

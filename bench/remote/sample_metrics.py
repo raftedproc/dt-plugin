@@ -100,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
     connection = make_connection(args)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     header: list[str] | None = None
+    header_names: set[str] = set()
+    reported_late: set[str] = set()
     started = time.monotonic()
     next_tick = started
     samples = 0
@@ -111,11 +113,13 @@ def main(argv: list[str] | None = None) -> int:
             break
         if args.max_seconds and time.monotonic() - started >= args.max_seconds:
             break
-        tick = time.time()
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SHOW GLOBAL STATUS")
                 rows = cursor.fetchall()
+            # The timestamp is read after the query so it describes the moment
+            # the values were observed, not the moment the query was sent.
+            tick = time.time()
             values = kept_names(rows, prefixes, extras, prefixed)
             if header is None:
                 if args.require_prefix and not prefixed:
@@ -123,7 +127,15 @@ def main(argv: list[str] | None = None) -> int:
                           + ",".join(args.prefix or ["Duckdb_cdc"]), file=sys.stderr)
                     return 3
                 header = ["epoch", "iso_utc"] + sorted(values)
+                header_names = set(header[2:])
                 writer.writerow(header)
+            else:
+                late = set(values) - header_names - reported_late
+                for name in sorted(late):
+                    print("warning: status variable " + name
+                          + " appeared after the header and is not written to the CSV",
+                          file=sys.stderr)
+                    reported_late.add(name)
             writer.writerow([f"{tick:.6f}",
                              datetime.fromtimestamp(tick, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")]
                             + [values.get(name, "") for name in header[2:]])

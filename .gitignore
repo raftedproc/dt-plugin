@@ -30,3 +30,6 @@ runs/
 # Editor/OS
 .DS_Store
 *.swp
+# The local stand ships two static MariaDB configs; they are not secrets.
+!local/config/99-local-source.cnf
+!local/config/99-local-replica.cnf

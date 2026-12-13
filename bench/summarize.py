@@ -40,6 +40,22 @@ STATE = 'duckdb_cdc_state'
 BATCHES = 'duckdb_cdc_batches'
 BATCH_RECORDS = 'duckdb_cdc_batch_records'
 
+# The plugin API differs between builds: 2.0.1-2 exposes the backlog as
+# Duckdb_cdc_pending_records and the source counter as Duckdb_cdc_received,
+# while the build reviewed in 2026-12 (2.0.1-3) has Duckdb_cdc_backlog_records
+# and Duckdb_cdc_src_transactions. The summarizer accepts either spelling and
+# records which one it used instead of silently reporting nothing.
+SRC_TX_FALLBACK = 'duckdb_cdc_received'
+BACKLOG_FALLBACK = 'duckdb_cdc_pending_records'
+
+# There is no CPU counter in the plugin status array. When the build has the
+# wall-clock stage counters, the fallback metric is the stage time per applied
+# record (injection + flush + commit), which is labelled as such.
+INJECTION_US = 'duckdb_cdc_injection_us'
+FLUSH_US = 'duckdb_cdc_flush_us'
+COMMIT_US = 'duckdb_cdc_commit_us'
+STAGE_US = (INJECTION_US, FLUSH_US, COMMIT_US)
+
 UNITS = {
     'applied_per_s': 'tx/s',
     'source_per_s': 'tx/s',
@@ -47,6 +63,7 @@ UNITS = {
     'batch_size': 'records/batch',
     'apply_us_per_tx': 'us/tx',
     'apply_cpu_us_per_tx': 'us/tx',
+    'apply_stage_us_per_tx': 'us/record',
     'apply_lag_s': 's',
     'backlog_records': 'records',
     'buffered_records': 'records',
@@ -60,6 +77,7 @@ LABELS = {
     'batch_size': 'записей в батче',
     'apply_us_per_tx': 'время apply на транзакцию',
     'apply_cpu_us_per_tx': 'CPU apply-потока на транзакцию',
+    'apply_stage_us_per_tx': 'время стадий apply (injection+flush+commit) на запись',
     'apply_lag_s': 'лаг видимости',
     'backlog_records': 'бэклог CDC',
     'buffered_records': 'внутренний буфер CDC',
@@ -86,6 +104,7 @@ ROLLUP_KEYS = [
     ('cdc.measure.apply_lag_s', 'max', 'лаг видимости, max'),
     ('cdc.measure.apply_us_per_tx', 'mean', 'apply, мкс/транзакция'),
     ('cdc.measure.apply_cpu_us_per_tx', 'mean', 'CPU apply, мкс/транзакция'),
+    ('cdc.measure.apply_stage_us_per_tx', 'mean', 'стадии apply, мкс/запись'),
     ('cdc.measure.batch_size', 'mean', 'записей в батче'),
     ('cdc.drain.applied_per_s', 'mean', 'разбор бэклога, tx/s'),
     ('cdc.drain.apply_lag_s', 'p95', 'лаг при разборе, p95'),
@@ -133,7 +152,9 @@ def read_events(path: Path) -> list[dict]:
 
 
 def find_event(events: list[dict], name: str) -> float | None:
-    for event in events:
+    # Later occurrences win: an appended events.jsonl (a reused run directory)
+    # must not define the window with the previous run's timestamps.
+    for event in reversed(events):
         if event.get('event') == name:
             try:
                 return float(event['epoch'])
@@ -251,17 +272,18 @@ def counter_metrics(samples: list[dict[str, str]], key: str, start: float, end: 
     return result
 
 
-def ratio_metrics(samples: list[dict[str, str]], numerator: str, denominator: str,
-                  start: float, end: float) -> dict[str, float]:
+def ratio_metrics(samples: list[dict[str, str]], numerators: str | list[str],
+                  denominator: str, start: float, end: float) -> dict[str, float]:
+    keys = [numerators] if isinstance(numerators, str) else list(numerators)
     pairs: list[tuple[float, float, float]] = []
     for row in samples:
         epoch = as_float(row.get('epoch'))
-        top = as_float(row.get(numerator))
+        values = [as_float(row.get(key)) for key in keys]
         bottom = as_float(row.get(denominator))
-        if epoch is None or top is None or bottom is None:
+        if epoch is None or bottom is None or any(value is None for value in values):
             continue
         if start - 1.5 <= epoch <= end + 1.5:
-            pairs.append((epoch, top, bottom))
+            pairs.append((epoch, sum(values), bottom))
     pairs.sort()
     if len(pairs) < 2:
         return {}
@@ -321,6 +343,26 @@ def build_windows(events: list[dict], samples: list[dict[str, str]]) -> dict[str
     return windows
 
 
+def pick_column(columns: set[str], *names: str) -> str | None:
+    for name in names:
+        if name in columns:
+            return name
+    return None
+
+
+def non_numeric_count(samples: list[dict[str, str]], key: str | None) -> int:
+    if key is None:
+        return 0
+    count = 0
+    for row in samples:
+        raw = row.get(key)
+        if raw is None or str(raw).strip() == '':
+            continue
+        if as_float(raw) is None:
+            count += 1
+    return count
+
+
 def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
     warnings: list[str] = []
     metrics: dict[str, dict[str, dict[str, float]]] = {}
@@ -328,36 +370,93 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
     windows = build_windows(events, samples)
     if not samples:
         return {'windows': {}, 'metrics': {}, 'states': {}, 'timings': {}, 'warnings': warnings}
-    header = set(samples[0].keys())
-    for needed in (APPLIED, SRC_TX, LAG, BACKLOG, APPLY_US, BATCHES, BATCH_RECORDS):
-        if needed not in header:
-            warnings.append('samples.csv has no column ' + needed + '; some CDC metrics are skipped')
-            break
+    columns = set(samples[0].keys())
+    applied = pick_column(columns, APPLIED)
+    source = pick_column(columns, SRC_TX, SRC_TX_FALLBACK)
+    lag = pick_column(columns, LAG)
+    backlog = pick_column(columns, BACKLOG, BACKLOG_FALLBACK)
+    buffered = pick_column(columns, BUFFERED)
+    apply_us = pick_column(columns, APPLY_US)
+    cpu_us = pick_column(columns, CPU_US)
+    stage_keys = [key for key in STAGE_US if key in columns]
+    batches = pick_column(columns, BATCHES)
+    batch_records = pick_column(columns, BATCH_RECORDS)
+    commit_ts = pick_column(columns, COMMIT_TS)
+    for key, metric in ((applied, 'applied_per_s'), (lag, 'apply_lag_s'),
+                        (buffered, 'buffered_records'), (apply_us, 'apply_us_per_tx'),
+                        (batches, 'batches_per_s'), (batch_records, 'batch_size'),
+                        (commit_ts, 'commit_age_s')):
+        if key is None:
+            warnings.append('samples.csv has no input column for ' + metric + '; it is skipped')
+    if source is None:
+        warnings.append('samples.csv has neither ' + SRC_TX + ' nor ' + SRC_TX_FALLBACK
+                        + '; source_per_s is skipped')
+    elif source != SRC_TX:
+        warnings.append('samples.csv has ' + source + ' instead of ' + SRC_TX
+                        + '; source_per_s uses ' + source)
+    if backlog is None:
+        warnings.append('samples.csv has neither ' + BACKLOG + ' nor ' + BACKLOG_FALLBACK
+                        + '; backlog_records is skipped')
+    elif backlog != BACKLOG:
+        warnings.append('samples.csv has ' + backlog + ' instead of ' + BACKLOG
+                        + '; backlog_records uses ' + backlog)
+    if cpu_us is None:
+        if len(stage_keys) == len(STAGE_US):
+            warnings.append('samples.csv has no ' + CPU_US
+                            + ' (the plugin exposes no CPU counter); apply_stage_us_per_tx'
+                            + ' is computed from injection+flush+commit instead')
+        else:
+            warnings.append('samples.csv has no ' + CPU_US
+                            + ' and not all of ' + ', '.join(STAGE_US)
+                            + '; the CPU metric is skipped')
+    for key, metric in ((lag, 'apply_lag_s'), (backlog, 'backlog_records'),
+                        (buffered, 'buffered_records')):
+        bad = non_numeric_count(samples, key)
+        if bad:
+            warnings.append(str(bad) + ' sample(s) have a non-numeric ' + str(key)
+                            + ' (UNKNOWN); they are skipped in ' + metric)
     for window_name, (start, end) in windows.items():
         window_metrics: dict[str, dict[str, float]] = {}
-        for label, key in (('applied_per_s', APPLIED), ('source_per_s', SRC_TX), ('batches_per_s', BATCHES)):
+        for label, key in (('applied_per_s', applied), ('source_per_s', source),
+                           ('batches_per_s', batches)):
+            if key is None:
+                continue
             stats = counter_metrics(samples, key, start, end)
             if stats:
                 window_metrics[label] = stats
-        for label, key in (('apply_lag_s', LAG), ('backlog_records', BACKLOG), ('buffered_records', BUFFERED)):
+        for label, key in (('apply_lag_s', lag), ('backlog_records', backlog),
+                           ('buffered_records', buffered)):
+            if key is None:
+                continue
             stats = gauge_metrics(samples, key, start, end)
             if stats:
                 window_metrics[label] = stats
-        stats = ratio_metrics(samples, APPLY_US, APPLIED, start, end)
-        if stats:
-            window_metrics['apply_us_per_tx'] = stats
-        stats = ratio_metrics(samples, CPU_US, APPLIED, start, end)
-        if stats:
-            window_metrics['apply_cpu_us_per_tx'] = stats
-        stats = ratio_metrics(samples, BATCH_RECORDS, BATCHES, start, end)
-        if stats:
-            window_metrics['batch_size'] = stats
-        stats = commit_age_metrics(samples, start, end)
-        if stats:
-            window_metrics['commit_age_s'] = stats
-            if stats.get('median', 0.0) < -1.0:
-                warnings.append('commit_age_s is negative in window ' + window_name
-                                + ': the applied commit timestamp and the sampler clock disagree')
+        if apply_us is not None and applied is not None:
+            stats = ratio_metrics(samples, apply_us, applied, start, end)
+            if stats:
+                window_metrics['apply_us_per_tx'] = stats
+        if cpu_us is not None and applied is not None:
+            stats = ratio_metrics(samples, cpu_us, applied, start, end)
+            if stats:
+                window_metrics['apply_cpu_us_per_tx'] = stats
+        elif len(stage_keys) == len(STAGE_US) and applied is not None:
+            stats = ratio_metrics(samples, stage_keys, applied, start, end)
+            if stats:
+                window_metrics['apply_stage_us_per_tx'] = stats
+        if batch_records is not None:
+            # Duckdb_cdc_batch_records is the size of the last batch (a gauge),
+            # so its distribution is reported directly; dividing its delta by
+            # the delta of Duckdb_cdc_batches produced a random number.
+            stats = gauge_metrics(samples, batch_records, start, end)
+            if stats:
+                window_metrics['batch_size'] = stats
+        if commit_ts is not None:
+            stats = commit_age_metrics(samples, start, end)
+            if stats:
+                window_metrics['commit_age_s'] = stats
+                if stats.get('median', 0.0) < -1.0:
+                    warnings.append('commit_age_s is negative in window ' + window_name
+                                    + ': the applied commit timestamp and the sampler clock disagree')
         if window_metrics:
             metrics[window_name] = window_metrics
         window_states = sorted({str(row.get(STATE)).strip() for row in samples
@@ -385,7 +484,7 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
             epoch = as_float(row.get('epoch'))
             if epoch is None or epoch < timings['release'] - 1.5:
                 continue
-            backlog_at_release = as_float(row.get(BACKLOG))
+            backlog_at_release = as_float(row.get(backlog)) if backlog else None
             if backlog_at_release is not None:
                 break
         if backlog_at_release is not None:
@@ -480,19 +579,29 @@ def collect_queries(run_dir: Path) -> list[dict]:
                 target = (row.get('target') or path.stem).strip()
                 query = (row.get('query') or 'query').strip()
                 key = (target, query)
-                entry = groups.setdefault(key, {'latencies': [], 'errors': 0, 'rows': 0})
+                entry = groups.setdefault(key, {'latencies': [], 'errors': 0,
+                                                'attempts': 0, 'rows': 0})
+                entry['attempts'] = int(entry['attempts']) + 1
+                if (row.get('status') or 'ok').strip() != 'ok':
+                    # A failed execution has no latency to speak of: putting it
+                    # into the median made a missing table look like a fast
+                    # query. Errors are counted separately.
+                    entry['errors'] = int(entry['errors']) + 1
+                    continue
                 latency = as_float(row.get('latency_ms'))
                 if latency is not None:
                     entry['latencies'].append(latency)  # type: ignore[union-attr]
-                if (row.get('status') or 'ok').strip() != 'ok':
-                    entry['errors'] = int(entry['errors']) + 1
                 rows = as_float(row.get('rows'))
                 if rows is not None:
                     entry['rows'] = int(entry['rows']) + int(rows)
     result: list[dict] = []
     for (target, query), entry in sorted(groups.items()):
         stats = describe(entry['latencies'])  # type: ignore[arg-type]
+        attempts = int(entry['attempts'])
+        errors = int(entry['errors'])
+        stats['attempts'] = float(attempts)
         stats['errors'] = float(entry['errors'])
+        stats['error_rate'] = (errors / attempts) if attempts else 0.0
         stats['rows'] = float(entry['rows'])
         result.append({'target': target, 'query': query, 'stats': stats})
     return result
@@ -628,9 +737,16 @@ def render_run_markdown(summary: dict) -> str:
         ('начало', meta.get('started_at')),
         ('окончание', meta.get('finished_at')),
         ('статус', meta.get('status')),
+        ('харнесс', meta.get('bench_version')),
+        ('sha256 харнесса', meta.get('bench_files_sha256')),
+        ('sha256 запросов', meta.get('queries_sha256')),
         ('git', meta.get('git_commit')),
         ('source', meta.get('source_version')),
         ('replica', meta.get('replica_version')),
+        ('образ source', meta.get('source_image')),
+        ('образ replica', meta.get('replica_image')),
+        ('ha_duckdb.so', meta.get('duckdb_so_sha256')),
+        ('duckdb_cdc.so', meta.get('cdc_so_sha256')),
         ('sysbench', meta.get('client_sysbench')),
         ('proxysql', meta.get('proxysql_version')),
         ('потоки', meta.get('threads')),
@@ -640,6 +756,12 @@ def render_run_markdown(summary: dict) -> str:
         ('fill_rate', meta.get('fill_rate')),
         ('длительность', meta.get('duration')),
         ('таблиц', meta.get('tables')),
+        ('table_size запрошен', meta.get('table_size_requested')),
+        ('table_size измерен', meta.get('table_size_measured')),
+        ('строк всего (оценка)', meta.get('table_rows_estimate')),
+        ('сдвиг часов контроллер/client, с', meta.get('clock_offset_s')),
+        ('CDC был включён до прогона', meta.get('cdc_enabled_before')),
+        ('CDC включён харнессом', meta.get('cdc_enabled_by_harness')),
         ('route_ok', meta.get('route_ok')),
         ('route', meta.get('route_detail')),
         ('hold_effective', meta.get('hold_effective')),
@@ -651,6 +773,12 @@ def render_run_markdown(summary: dict) -> str:
         if value not in (None, ''):
             lines.append('| ' + name + ' | ' + str(value) + ' |')
     lines.append('')
+    status = str(meta.get('status') or '')
+    if status and status != 'ok':
+        lines.append('> **Внимание:** статус прогона — ' + status
+                     + '. Артефакты сохранены, но числа ниже могут быть неполными;'
+                     + ' такие прогоны не входят в медианы сводки.')
+        lines.append('')
     cdc = summary.get('cdc', {})
     windows = cdc.get('windows', {})
     if windows:
@@ -708,17 +836,27 @@ def render_run_markdown(summary: dict) -> str:
     if queries:
         lines.append('## Аналитические запросы')
         lines.append('')
+        failed = [(str(item['target']), str(item['query']), int(item['stats'].get('errors', 0)))
+                  for item in queries if int(item.get('stats', {}).get('errors', 0)) > 0]
+        if failed:
+            lines.append('**Внимание:** у части запросов были ошибки исполнения; их латентность'
+                         ' в статистику не включена (считаются только успешные исполнения):')
+            lines.append('')
+            for target, query, errors in failed:
+                lines.append('- ' + target + ' / ' + query + ': ошибок ' + str(errors))
+            lines.append('')
         targets: dict[str, list[dict]] = {}
         for item in queries:
             targets.setdefault(str(item['target']), []).append(item)
         for target in sorted(targets):
             lines.append('### ' + target)
             lines.append('')
-            lines.append('| запрос | n | median, ms | p95, ms | p99, ms | max, ms | ошибок |')
-            lines.append('|---|---:|---:|---:|---:|---:|---:|')
+            lines.append('| запрос | попыток | n (успешных) | median, ms | p95, ms | p99, ms | max, ms | ошибок |')
+            lines.append('|---|---:|---:|---:|---:|---:|---:|---:|')
             for item in targets[target]:
                 stats = item.get('stats', {})
-                lines.append('| ' + str(item['query']) + ' | ' + fmt(stats.get('n')) + ' | ' + fmt(stats.get('median'))
+                lines.append('| ' + str(item['query']) + ' | ' + fmt(stats.get('attempts'))
+                             + ' | ' + fmt(stats.get('n')) + ' | ' + fmt(stats.get('median'))
                              + ' | ' + fmt(stats.get('p95')) + ' | ' + fmt(stats.get('p99')) + ' | ' + fmt(stats.get('max'))
                              + ' | ' + fmt(stats.get('errors')) + ' |')
             lines.append('')
@@ -764,7 +902,9 @@ def summarize_run(run_dir: Path) -> dict:
     return summary
 
 
-def rollup(label_dir: Path, summaries: list[dict]) -> None:
+def rollup(label_dir: Path, summaries: list[dict],
+           excluded: list[tuple[str, str]] | None = None) -> None:
+    excluded = excluded or []
     flat = [flatten(summary) for summary in summaries]
     with open(label_dir / 'summary.csv', 'w', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=['label', 'scenario', 'run', 'scope', 'window',
@@ -781,12 +921,24 @@ def rollup(label_dir: Path, summaries: list[dict]) -> None:
         keyed.append(values)
     lines: list[str] = []
     meta = summaries[0].get('meta', {}) if summaries else {}
+    run_labels = ['run-' + str(summary.get('meta', {}).get('run') or index + 1)
+                  for index, summary in enumerate(summaries)]
     lines.append('# ' + str(meta.get('label', label_dir.name)) + ': сводка по прогонам')
     lines.append('')
-    lines.append('Прогонов: ' + str(len(summaries)))
+    lines.append('Прогонов всего: ' + str(len(summaries) + len(excluded))
+                 + '; включено в сводку: ' + str(len(summaries))
+                 + '; исключено (status != ok): ' + str(len(excluded)))
+    if excluded:
+        lines.append('')
+        lines.append('Исключённые прогоны (упавшие и частичные не входят в медианы):')
+        for name, status in excluded:
+            lines.append('- ' + name + ': status=' + status)
     lines.append('')
-    lines.append('| метрика | ' + ' | '.join('run-' + str(index + 1) for index in range(len(summaries)))
-                 + ' | медиана | min..max | CV, % |')
+    if not summaries:
+        lines.append('Успешных прогонов нет: медианы не строятся, артефакты отдельных'
+                     ' прогонов сохранены в run-*/.')
+        lines.append('')
+    lines.append('| метрика | ' + ' | '.join(run_labels) + ' | медиана | min..max | CV, % |')
     lines.append('|---|' + '---:|' * len(summaries) + '---:|---:|---:|')
     for prefix, stat, title in ROLLUP_KEYS:
         key = prefix + '.' + stat
@@ -818,6 +970,7 @@ def rollup(label_dir: Path, summaries: list[dict]) -> None:
         'label': meta.get('label', label_dir.name),
         'runs': [summary.get('meta', {}) for summary in summaries],
         'rollup': keyed,
+        'excluded': [{'run': name, 'status': status} for name, status in excluded],
     }, indent=2, sort_keys=True, ensure_ascii=False) + '\n', encoding='utf-8')
 
 
@@ -836,10 +989,16 @@ def main(argv: list[str] | None = None) -> int:
         print('no meta.json in ' + str(target) + ' or its run-* subdirectories', file=sys.stderr)
         return 2
     summaries: list[dict] = []
+    statuses: list[str] = []
     for run_dir in run_dirs:
-        summaries.append(summarize_run(run_dir))
+        summary = summarize_run(run_dir)
+        summaries.append(summary)
+        statuses.append(str(summary.get('meta', {}).get('status') or 'unknown'))
     if label_mode:
-        rollup(target, summaries)
+        included = [summary for summary, status in zip(summaries, statuses) if status == 'ok']
+        excluded = [(run_dir.name, status)
+                    for run_dir, status in zip(run_dirs, statuses) if status != 'ok']
+        rollup(target, included, excluded)
     if not args.quiet:
         print(str((target / 'summary.md' if label_mode else run_dirs[0] / 'summary.md').resolve()))
     return 0

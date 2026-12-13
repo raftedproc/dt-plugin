@@ -23,6 +23,10 @@ loop-образа с Btrfs или XFS, который готовит `prepare_fs
 измерить нельзя. Харнесс всегда работает в offline-режиме и **не принимает**
 флаг online: если передать его в `branchctl` вручную, тот сам откажется.
 
+Если `branchctl` собрать нельзя (нет cargo), остаётся сырой сценарий
+`run_raw_branch.sh` — он меряет только стоимость CoW-снапшота и старта второй
+базы (раздел 5.4) и **не заменяет** этот харнесс.
+
 Вместо online-метрики снимается **справочная** стоимость протокола BACKUP
 STAGE на том же объёме данных: ту же последовательность, что `branchctl`
 использует в online-режиме (`SET SESSION lock_wait_timeout=3`,
@@ -226,6 +230,82 @@ cd ~/mdb-branching && cargo build --release --locked
 `../mdb-branching/target/release/branchctl` от корня репозитория,
 `~/mdb-branching/target/release/branchctl`.
 
+### 5.4 Режим без branchctl: прямой замер Btrfs
+
+Если `branchctl` собрать нельзя (нет cargo) или нужен только ответ «сколько
+стоит CoW-снапшот и старт второй базы», есть `run_raw_branch.sh`. Это **не
+замена** `run_branch_bench.sh`: branchctl делает read-only снапшот,
+reflink-клон и `branch create`, а сырой режим — один writable-снапшот и второй
+`mariadbd` прямо на нём. Поэтому `snapshot_cmd_ms` здесь — нижняя граница, а
+сравнивать её с `branch_cmd_ms` нельзя.
+
+Что делает сценарий:
+
+1. `fallocate` + `mkfs.btrfs` + `losetup` + `mount` под `--root`
+   (по умолчанию `/var/tmp/branch-raw`), затем subvolume `main`.
+2. Останавливает `cdc-bench-replica`, копирует datadir через `docker cp` в
+   `main`, поднимает контейнер обратно. Копия консистентна, потому что сервер
+   остановлен; `mariadb-backup` не используется: ему нужен отдельный образ с
+   backup-утилитами и шаг restore, а копия всё равно offline. Простой реплики
+   измеряется (`prepare.stand_downtime_ms`) и попадает в CSV.
+3. Один раз поднимает копию хостовым `mariadbd`, создаёт InnoDB-фикстуру
+   sysbench (`--tables` × `--table-size`) и пустую таблицу `fixed_rows`, затем
+   штатно останавливает её.
+4. На каждый прогон: `btrfs subvolume snapshot` (writable) → `btrfs filesystem
+   sync` → второй `mariadbd` на снапшоте → опрос сокета до приветствия и
+   `SELECT 1` → вставка `--space-rows` строк → sysbench → `btrfs filesystem du`
+   до и после каждого шага.
+5. Во время sysbench раз в ~50 мс дергает `docker exec ... SELECT 1` на живом
+   контейнере и сравнивает p50/p95 с фоном до нагрузки. Это грубая проверка
+   «не просел ли основной инстанс», а не TPS.
+
+Требования: Linux, root, `btrfs-progs`, `docker` с запущенным
+`cdc-bench-replica`, `sysbench` и **хостовые** `mariadbd`/`mariadb` той же
+версии, что в контейнере (13.2.1), — те же бинарники, что нужны branchctl
+(раздел 5.1). Ни cargo, ни 13.2.2 не нужны. Ветка запускается с
+`--no-defaults` и не грузит DuckDB-плагин: она нужна только для InnoDB-
+фикстуры, а DuckDB-таблицы копии не читаются. Если плагин записан в
+`mysql.plugin` и его нет на хосте, в `mysqld.err` будут предупреждения; если
+сервер из-за этого не стартует, поставьте `mariadb-plugin-duckdb` той же
+версии.
+
+```bash
+# план без изменений
+bash bench/branching/run_raw_branch.sh --size-gib 1 --runs 3 --dry-run
+# проверки (read-only, контейнер не останавливает)
+sudo bash bench/branching/run_raw_branch.sh --size-gib 1 --check
+# прогон
+sudo bash bench/branching/run_raw_branch.sh --size-gib 1 --runs 3 --label raw-btrfs-1g
+```
+
+Артефакты — `bench/branching/artifacts/<label>/` (не `local/artifacts/`):
+`metrics.csv` в том же long-format, `summary.md` с медианой/min/max по фазам,
+`meta.env`/`meta.json`, `run.log`, `run-N/` с логами sysbench, probe и сервера.
+
+Флаги: `--size-gib` (размер образа, по умолчанию 1), `--runs` (3), `--label`,
+`--root` (`/var/tmp/branch-raw`), `--keep`, `--dry-run`; плюс `--container`,
+`--server`, `--client`, `--mariadb-user`, `--tables`, `--table-size`,
+`--space-rows`, `--write-workload`, `--write-seconds`, `--write-threads`,
+`--probe-seconds`, `--ready-timeout`, `--check`, `--force-label`.
+
+Что ограничивает числа:
+
+- копия datadir снимается при остановленной реплике; на время `docker cp`
+  стенд недоступен, это не «ветвление под нагрузкой»;
+- второй сервер запускается с минимальным конфигом (`skip-networking`,
+  `skip-log-bin`, буферный пул 128M), а не с конфигом контейнера; сравнивать
+  его TPS с контейнером нельзя;
+- `snapshot_cmd_ms` — только CoW-снапшот, без `branch create`; `--runs 3` без
+  `--keep` удаляет снапшот после каждого прогона, `--keep` копит их и может
+  упереться в размер образа;
+- по умолчанию 1 ГиБ образа хватает на текущий datadir реплики (~156 МиБ), для
+  реальных данных поднимайте `--size-gib`: datadir не должен занимать больше
+  75 % образа, плюс нужен запас после фикстуры;
+- сценарий проверен статически (`bash -n`, `shellcheck`, `tests/smoke.sh`) и
+  целиком не запускался на homelab (только `--check` и `--dry-run`); живой
+  чек-лист — те же пункты раздела 9, что и для branchctl, плюс `--check` и
+  `--dry-run`.
+
 ## 6. Быстрый старт
 
 ```bash
@@ -383,6 +463,7 @@ bench/branching/
   lib/common.sh          общие функции: пути, маркер корня, dry-run, CSV
   prepare_fs.sh          loop-образ, mkfs, монтирование, состояние
   run_branch_bench.sh    сценарий: fill, snapshot, branch, restart, write
+  run_raw_branch.sh      без branchctl: CoW-снапшот, старт второй базы, место, sysbench
   measure.py             метрики: probe, sample, watch, backup-stage, sysbench, lab, versions, meta
   summarize.py           сводка «размер × ФС × метрика», медиана/IQR
   check_env.sh           предусловия с подсказками
