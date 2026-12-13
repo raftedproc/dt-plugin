@@ -544,9 +544,10 @@ sudo "$BIN" --root "$LAB" start main
 `branchctl` внутри считает готовностью успешный `SELECT @@datadir` с опросом раз в 100 мс
 (`src/server.rs:530-547`) — его «total» квантуется этим интервалом.
 
-Поллер (файл `bench/branching/poll_ready.py`, интерфейс в Приложении B) в режиме `--once`
-ждёт handshake и пишет в CSV пары «монотонное время, событие». В режиме `--watch` он висит
-и пишет переходы `ok`/`missing` (connect refused тоже считается `missing`) — это нужно для M5.
+Поллер — reference-реализация ниже (`poll_ready.py`; в харнессе то же должен уметь
+`measure.py watch`/`ready`, см. Приложение B). В режиме `--once` он ждёт handshake и пишет в CSV
+пары «монотонное время, событие»; в режиме `--watch` висит и пишет переходы `ok`/`missing`
+(connect refused тоже считается `missing`) — это нужно для M5.
 
 ```python
 #!/usr/bin/env python3
@@ -686,8 +687,6 @@ grep -o 'offline shutdown/snapshot/restart: [0-9]* ms' "$RUN/branchctl-b$r.err"
 * `residual = outage − shutdown − snapshot − ready_src` — остаток, который нельзя разложить снаружи.
 
 Файл `ready-b$r.csv` даст `handshake_ns`; `SELECT 1` после него — это уже «готов принимать запросы».
-
-Тёплый рестарт (отдельная метрика, не смешивать с первым стартом):
 
 Тёплый рестарт (отдельная метрика, не смешивать с первым стартом):
 
