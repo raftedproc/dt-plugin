@@ -48,6 +48,8 @@ struct ApplyTimings
   uint64_t committer_commit_us = 0;
   uint64_t committer_clear_us = 0;
   uint64_t ddl_us = 0;
+  uint64_t decode_us = 0;
+  uint64_t wait_committer_us = 0;
   // What the decode of this window's records saw, counted where the row events were still in front
   // of the decoder. Unknown row events are counted apart and never inside the other two.
   uint64_t row_events = 0;

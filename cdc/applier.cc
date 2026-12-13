@@ -743,7 +743,11 @@ struct Applier::Impl : Link
   void Collect()
   {
     if (!commit_pending) return;
-    auto failure = committer->Wait();
+    std::string failure;
+    {
+      Duration duration{timings.wait_committer_us};
+      failure = committer->Wait();
+    }
     commit_pending = false;
     if (!failure.empty())
     {
@@ -1006,7 +1010,11 @@ struct Applier::Impl : Link
               "nonconsecutive spool sequence");
       Require(record.source_file.size() <= 4096 && record.source_position >= 4,
               "invalid checkpoint coordinates");
-      auto effect = DecodeEffects(record.payload, database, selection.get());
+      Effects effect;
+      {
+        Duration duration{timings.decode_us};
+        effect = DecodeEffects(record.payload, database, selection.get());
+      }
       timings.row_events+= effect.rows.images;
       timings.row_changes+= effect.rows.changes;
       timings.row_events_unknown+= effect.rows.unknown;

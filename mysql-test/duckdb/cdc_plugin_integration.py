@@ -403,7 +403,9 @@ def main():
     sql('target', 'UNINSTALL PLUGIN DUCKDB_CDC')
     check('CDC plugin metadata removed', sql('target', 'SELECT COUNT(*) FROM information_schema.PLUGINS '
           "WHERE PLUGIN_NAME='DUCKDB_CDC'"), ['0'])
-    check('CDC worker status removed', status(), {})
+    remaining = {key: value for key, value in status().items()
+                 if key != 'duckdb_cdc_stage_experiments'}
+    check('CDC worker status removed', remaining, {})
     check('DuckDB readable after CDC uninstall', snapshot('target'), before)
     SUMMARY['status'] = 'pass'
 

@@ -89,6 +89,19 @@ std::string Read(int fd, uint64_t offset, size_t size)
   return data;
 }
 
+void ReadInto(int fd, uint64_t offset, size_t size, std::string &data)
+{
+  if (data.size() < size) data.resize(size);
+  size_t done = 0;
+  while (done < size)
+  {
+    ssize_t n = pread(fd, &data[done], size - done, static_cast<off_t>(offset + done));
+    if (n < 0 && errno == EINTR) continue;
+    Require(n > 0, "read failed");
+    done += static_cast<size_t>(n);
+  }
+}
+
 uint64_t FileSize(int fd)
 {
   struct stat st{};
@@ -148,6 +161,10 @@ struct Spool::Impl
   // cost a pass over the whole backlog on the append path.
   uint64_t index_bytes = 0;
   bool failed = false;
+  bool reuse_read_buffer = false;
+  std::string read_buffer;
+  uint64_t buffer_reads = 0, buffer_reused = 0, buffer_bytes = 0;
+  size_t buffer_capacity = 0;
 
   // deque node overhead plus the entry itself plus the segment name, which is a std::string and
   // therefore owns its characters for names longer than the small-string buffer.
@@ -416,7 +433,9 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
   Fd segment;
   uint64_t segment_size = 0;
   const std::string *open_name = nullptr;
-  std::string range;
+  std::string local_range;
+  std::string &range = s.reuse_read_buffer ? s.read_buffer : local_range;
+  size_t range_size = 0;
   for (size_t i = 0; i < selected.size();)
   {
     const auto &first = selected[i];
@@ -432,12 +451,25 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
            selected[end].offset == first.offset + length && length + selected[end].size <= READ_RANGE)
       length += selected[end++].size;
     Require(segment_size >= first.offset + length, "record disappeared");
-    range = Read(segment.value, first.offset, static_cast<size_t>(length));
+    const bool reuse= s.reuse_read_buffer;
+    const bool grew= reuse && s.read_buffer.size() < length;
+    if (reuse)
+      ReadInto(segment.value, first.offset, static_cast<size_t>(length), range);
+    else
+      range = Read(segment.value, first.offset, static_cast<size_t>(length));
+    range_size = static_cast<size_t>(length);
+    if (reuse)
+    {
+      ++s.buffer_reads;
+      if (!grew) ++s.buffer_reused;
+      s.buffer_bytes+= length;
+      if (s.read_buffer.size() > s.buffer_capacity) s.buffer_capacity= s.read_buffer.size();
+    }
     for (; i < end; ++i)
     {
       const auto &entry = selected[i];
       uint64_t size;
-      auto record = s.DecodeMemory(range.data() + (entry.offset - first.offset), length - (entry.offset - first.offset), size);
+      auto record = s.DecodeMemory(range.data() + (entry.offset - first.offset), range_size - (entry.offset - first.offset), size);
       Require(size == entry.size && record.sequence == entry.sequence, "record changed");
       result.push_back(std::move(record));
     }
@@ -450,6 +482,23 @@ uint64_t Spool::IndexBytes() const
   auto &s = *impl_;
   std::lock_guard<std::mutex> guard(s.mutex);
   return s.index_bytes;
+}
+
+void Spool::ReuseReadBuffer(bool reuse)
+{
+  impl_->reuse_read_buffer = reuse;
+}
+
+void Spool::ReadBufferStats(uint64_t &reads, uint64_t &reused, uint64_t &bytes)
+{
+  reads= impl_->buffer_reads;
+  reused= impl_->buffer_reused;
+  bytes= impl_->buffer_bytes;
+}
+
+size_t Spool::ReadBufferCapacity()
+{
+  return impl_->buffer_capacity;
 }
 
 uint64_t Spool::Records() const
