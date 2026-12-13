@@ -108,10 +108,19 @@ struct Statistics
   ulonglong apply_us= 0;
   ulonglong apply_calls= 0;
   ulonglong last_injection_us= 0;
+  ulonglong last_injection_wait_us= 0;
+  ulonglong last_injection_cpu_us= 0;
+  ulonglong last_injection_workers_us= 0;
+  ulonglong last_injection_slowest_worker_us= 0;
+  ulonglong last_injection_slices= 0;
   ulonglong last_checkpoint_us= 0;
   ulonglong last_commit_us= 0;
   ulonglong last_ddl_us= 0;
   ulonglong injection_us= 0;
+  ulonglong injection_wait_us= 0;
+  ulonglong injection_cpu_us= 0;
+  ulonglong injection_workers_us= 0;
+  ulonglong injection_slices= 0;
   ulonglong flush_us= 0;
   ulonglong commit_us= 0;
   ulonglong buffered_records= 0;
@@ -123,6 +132,9 @@ struct Statistics
   ulonglong flushes= 0;
   ulonglong flushed_batches= 0;
   ulonglong max_flush_batches= 0;
+  ulonglong flushes_submitted= 0;
+  ulonglong flush_failures= 0;
+  ulonglong flush_batches_submitted= 0;
   ulonglong spool_index_bytes= 0;
   ulonglong spool_records= 0;
   ulonglong background_checkpoints= 0;
@@ -585,6 +597,11 @@ static void Run()
     statistics.applied= checkpoint.sequence;
     statistics.applied_file= checkpoint.file;
     statistics.applied_position= checkpoint.position;
+    // The reader publishes received after its own group, and the applier can be ahead of it: a
+    // monitor that subtracts the two would then see a negative backlog in unsigned arithmetic, so
+    // received is raised here rather than left to the next group publication.
+    statistics.received=
+        std::max<ulonglong>(statistics.received, std::max<ulonglong>(statistics.applied, 0));
     auto commit= pending_metrics.AppliedThrough(checkpoint.sequence);
     if (commit)
       statistics.applied_commit_timestamp= commit;
@@ -725,24 +742,73 @@ static void Run()
     reading.store(false);
     wake.notify_all();
   });
+  // Flushes() belongs to this Applier and starts at zero, so the status counters are published
+  // as deltas against the values already reported from it: disabling and enabling CDC must not
+  // make them fall. The state has to live outside the loop, or every pass would add the whole
+  // accumulated count again.
+  FlushCounters published_flushes;
+  auto publish_flushes= [&] {
+    auto counters= applier.Flushes();
+    // The committed figures describe flushes whose COMMIT returned and whose stage was released;
+    // the sent and failed ones are different events and have their own counters, so the ratio of
+    // flushes to elapsed time is never inflated by a flush that never committed.
+    statistics.flushes+= counters.flushes - published_flushes.flushes;
+    statistics.flushed_batches+= counters.batches - published_flushes.batches;
+    statistics.max_flush_batches=
+        std::max<ulonglong>(statistics.max_flush_batches, counters.max_batches);
+    statistics.flushes_submitted+= counters.submitted - published_flushes.submitted;
+    statistics.flush_batches_submitted+= counters.submitted_batches -
+                                         published_flushes.submitted_batches;
+    statistics.flush_failures+= counters.failed - published_flushes.failed;
+    published_flushes= counters;
+  };
+  // Timings() hands out the work done since the last call, and the committer can finish the last
+  // flush of a batch after Apply() has returned, in Settle(). It has to live outside the loop:
+  // the Settle before a vacuum and the exit path both publish from it, not only Apply().
+  auto publish_timings= [&] {
+    auto stages= applier.Timings();
+    // In the staged modes the checkpoint UPDATE and the COMMIT run on the committer thread,
+    // which reports its own time; both parts belong to the same counters.
+    const uint64_t checkpoint= stages.checkpoint_us + stages.committer_checkpoint_us;
+    const uint64_t commit= stages.commit_us + stages.committer_commit_us;
+    std::lock_guard<std::mutex> guard(lock);
+    // This also runs on idle passes, and the deltas are zero when nothing finished. The last
+    // measurements describe the last completed operation, so an empty pass must not clear them:
+    // only a non-zero delta replaces the figure it belongs to.
+    // The injection figures of one phase belong together: the wait is a part of the phase and
+    // the workers' sums describe the same flush, so they are published as one sample whenever a
+    // phase completed. The wait of a phase that never blocked the applying thread is a real
+    // zero and is published as such.
+    if (stages.injection_us)
+    {
+      statistics.last_injection_us= stages.injection_us;
+      statistics.last_injection_wait_us= stages.injection_wait_us;
+      statistics.last_injection_cpu_us= stages.injection_cpu_us;
+      statistics.last_injection_workers_us= stages.injection_busy_us;
+      statistics.last_injection_slowest_worker_us= stages.injection_slowest_worker_us;
+      statistics.last_injection_slices= stages.injection_slices;
+    }
+    if (checkpoint) statistics.last_checkpoint_us= checkpoint;
+    if (commit) statistics.last_commit_us= commit;
+    if (stages.ddl_us) statistics.last_ddl_us= stages.ddl_us;
+    statistics.injection_us+= stages.injection_us;
+    statistics.injection_wait_us+= stages.injection_wait_us;
+    statistics.injection_cpu_us+= stages.injection_cpu_us;
+    statistics.injection_workers_us+= stages.injection_busy_us;
+    statistics.injection_slices+= stages.injection_slices;
+    statistics.flush_us+= checkpoint;
+    statistics.commit_us+= commit;
+    statistics.native_batches= Applier::NativeBatches();
+    statistics.native_fallbacks= Applier::NativeFallbacks();
+    statistics.position_compactions= Applier::PositionCompactions();
+    statistics.position_compaction_skips= Applier::PositionCompactionSkips();
+    statistics.position_compaction_failures= Applier::PositionCompactionFailures();
+  };
   try
   {
     auto pending_since= std::chrono::steady_clock::now();
     bool recovery_ready= !filtered;
     bool pending= false;
-    // Flushes() belongs to this Applier and starts at zero, so the status counters are published
-    // as deltas against the values already reported from it: disabling and enabling CDC must not
-    // make them fall. The state has to live outside the loop, or every pass would add the whole
-    // accumulated count again.
-    FlushCounters published_flushes;
-    auto publish_flushes= [&] {
-      auto counters= applier.Flushes();
-      statistics.flushes+= counters.flushes - published_flushes.flushes;
-      statistics.flushed_batches+= counters.batches - published_flushes.batches;
-      statistics.max_flush_batches=
-          std::max<ulonglong>(statistics.max_flush_batches, counters.max_batches);
-      published_flushes= counters;
-    };
     while (Active())
     {
       {
@@ -759,6 +825,7 @@ static void Run()
           statistics.apply_stage= "VACUUM";
         }
         applier.Settle();
+        publish_timings();
         background_checkpointer->RunVacuum();
         {
           std::lock_guard<std::mutex> guard(lock);
@@ -807,6 +874,7 @@ static void Run()
       {
         applier.Settle();
         reclaim();
+        publish_timings();
         pending= false;
         Pause(20);
         continue;
@@ -822,6 +890,7 @@ static void Run()
       {
         applier.Poll();
         reclaim();
+        publish_timings();
         {
           std::lock_guard<std::mutex> guard(lock);
           statistics.apply_stage= "BATCH_WAIT";
@@ -843,25 +912,15 @@ static void Run()
       auto finish_apply= [&](const char *stage) {
         auto us= std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - apply_started).count();
-        auto stages= applier.Timings();
+        publish_timings();
         std::lock_guard<std::mutex> guard(lock);
-        statistics.last_injection_us= stages.injection_us;
-        // In the staged modes the checkpoint UPDATE and the COMMIT run on the committer
-        // thread, which reports its own time; both parts belong to the same counters.
-        statistics.last_checkpoint_us= stages.checkpoint_us + stages.committer_checkpoint_us;
-        statistics.last_commit_us= stages.commit_us + stages.committer_commit_us;
-        statistics.last_ddl_us= stages.ddl_us;
-        statistics.injection_us+= stages.injection_us;
-        statistics.flush_us+= stages.checkpoint_us + stages.committer_checkpoint_us;
-        statistics.commit_us+= stages.commit_us + stages.committer_commit_us;
+        // Apply() may throw after its flush reached the committer, and the failed flush is counted
+        // there; publishing here is what makes the failure visible without waiting for the next
+        // successful pass.
+        publish_flushes();
         statistics.last_apply_us= us;
         statistics.apply_us+= us;
         ++statistics.apply_calls;
-        statistics.native_batches= Applier::NativeBatches();
-        statistics.native_fallbacks= Applier::NativeFallbacks();
-        statistics.position_compactions= Applier::PositionCompactions();
-        statistics.position_compaction_skips= Applier::PositionCompactionSkips();
-        statistics.position_compaction_failures= Applier::PositionCompactionFailures();
         statistics.apply_stage= stage;
       };
       size_t count;
@@ -895,9 +954,50 @@ static void Run()
       }
       wake.notify_all();
     }
+    // The last flush of a burst can finish after the final publication in the loop, and a flush
+    // that was already sent when the loop ended is still waiting for its COMMIT. Quiesce waits for
+    // exactly that submitted work and starts nothing new, so the counters and the position cover
+    // it instead of leaving it to a successor that starts from the raised totals.
+    bool quiesced= true;
+    std::string quiesce_error;
+    try
+    {
+      applier.Quiesce();
+    }
+    catch (const std::exception &error)
+    {
+      // A COMMIT that failed here did not move the position: the records are still in the stage
+      // and the next start replays them. Stopping is not a failure of the daemon, so the message
+      // and the failed-flush counter are published and the thread still stops cleanly.
+      quiesced= false;
+      quiesce_error= error.what();
+    }
+    if (quiesced)
+    {
+      checkpoint= applier.Current();
+      publish_applied();
+    }
+    publish_timings();
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      publish_flushes();
+      if (!quiesced)
+        statistics.error= quiesce_error;
+    }
+    if (!quiesced)
+      sql_print_error("DuckDB CDC: the last flush did not commit before shutdown: %s",
+                      quiesce_error.c_str());
   }
   catch (...)
   {
+    // A flush that failed inside Apply, Settle or Poll is already counted in the applier. The
+    // figures have to reach the status variables before the thread reports the error, or the one
+    // flush that failed would never be visible to a monitor.
+    try { publish_timings(); } catch (...) {}
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      publish_flushes();
+    }
     reading.store(false);
     wake.notify_all();
     reader.join();
@@ -1297,11 +1397,20 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_batch_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::batch_payload_bytes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_apply_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_apply_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_injection_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_wait_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_cpu_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_workers_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_workers_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_slowest_worker_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_slowest_worker_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_slices", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_slices>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_checkpoint_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_commit_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_commit_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_ddl_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_ddl_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_injection_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_wait_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_cpu_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_workers_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_workers_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_slices", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_slices>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_flush_us", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_commit_us", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_calls>), SHOW_SIMPLE_FUNC},
@@ -1325,6 +1434,9 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_flushes", reinterpret_cast<char *>(ShowCounter<&Statistics::flushes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_flushed_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::flushed_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_max_flush_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::max_flush_batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flushes_submitted", reinterpret_cast<char *>(ShowCounter<&Statistics::flushes_submitted>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_failures>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_batches_submitted", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_batches_submitted>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_native_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::native_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_native_fallbacks", reinterpret_cast<char *>(ShowCounter<&Statistics::native_fallbacks>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_position_compactions", reinterpret_cast<char *>(ShowCounter<&Statistics::position_compactions>), SHOW_SIMPLE_FUNC},

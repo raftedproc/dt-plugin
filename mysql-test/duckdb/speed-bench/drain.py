@@ -412,7 +412,7 @@ def threads():
                    '--mysql-user=bench', '--mysql-password=' + PASSWORD, '--mysql-db=sbtest', '--auto-inc=off',
                    '--tables=' + str(a.tables), '--table-size=' + str(a.rows), '--point-selects=0', '--range-selects=off',
                    '--index-updates=1', '--non-index-updates=1', '--delete-inserts=1',
-                   '--mysql-ignore-errors=1213,1020,1205,1062', '--threads=32', '--rate=' + str(a.rate),
+                   '--mysql-ignore-errors=1213,1020,1205,1062', '--threads=' + str(a.load_threads), '--rate=' + str(a.rate),
                    '--time=' + str(a.seconds), '--rand-seed=' + str(2000 + i), 'run']
             c0, th0 = cpu_seconds(pid), thread_cpu(pid)
             sb = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -495,7 +495,7 @@ def live():
                    '--mysql-user=bench', '--mysql-password=' + PASSWORD, '--mysql-db=sbtest', '--auto-inc=off',
                    '--tables=' + str(a.tables), '--table-size=' + str(a.rows), '--point-selects=0', '--range-selects=off',
                    '--index-updates=1', '--non-index-updates=1', '--delete-inserts=1',
-                   '--mysql-ignore-errors=1213,1020,1205,1062', '--threads=32', '--rate=' + str(a.rate),
+                   '--mysql-ignore-errors=1213,1020,1205,1062', '--threads=' + str(a.load_threads), '--rate=' + str(a.rate),
                    '--time=' + str(a.seconds), '--rand-seed=' + str(1000 + i), 'run']
             sb = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             ages, failed = [], ''
