@@ -19,15 +19,19 @@
   vars_files:
     - ../../local/secrets.yml
   tasks:
+    # The gate itself must run under every tag selection: the CDC tasks are
+    # tagged cdc, and '--tags cdc' would otherwise skip the fact they depend on.
     - name: Look for duckdb_cdc.so on the control host
       ansible.builtin.stat:
         path: "{{ cdc_plugin_so_src }}"
       register: local_cdc_artifact
       changed_when: false
+      tags: [always]
 
     - name: Remember whether CDC can be enabled
       ansible.builtin.set_fact:
         local_cdc_available: "{{ local_cdc_artifact.stat.exists }}"
+      tags: [always]
 
     - name: Explain the engine-only mode
       ansible.builtin.debug:
@@ -35,6 +39,7 @@
           local/artifacts/duckdb_cdc.so is missing: the local stand runs the
           DuckDB engine only. Put the CDC module there to exercise CDC.
       when: not local_cdc_available | bool
+      tags: [always]
 
 - name: Common base inside the containers
   hosts: source:replica:client

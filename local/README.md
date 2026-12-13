@@ -5,12 +5,22 @@
 | Сервис | Контейнер | Порт | Что внутри |
 |---|---|---|---|
 | source | cdc-bench-source | 127.0.0.1:13306 | MariaDB 13.2.1, ROW/FULL/CRC32 binlog |
-| replica | cdc-bench-replica | 127.0.0.1:13307 | MariaDB 13.2.1 + DuckDB engine (+ CDC при артефакте) |
+| replica | cdc-bench-replica | 127.0.0.1:13307 | MariaDB 13.2.1 + DuckDB engine; в режиме пары — локально собранные engine и CDC |
 | client | cdc-bench-client | — | sysbench 1.0.20, mariadb-client, Python |
 | proxysql | cdc-bench-proxysql | 6033 (MySQL), 6032 (admin) | ProxySQL 3.0.13 |
 
 Порты наружу: 13306, 13307, 16033 (MySQL) и 16032 (admin).
 Пароли генерируются в local/.env при первом up.sh.
+
+У реплики два режима; режим хранится в REPLICA_TARGET (local/.env):
+
+* `analytics` (по умолчанию) — движок из релизного пакета
+  mariadb-plugin-duckdb, CDC нет;
+* `analytics-pair` — `ha_duckdb.so` и `duckdb_cdc.so`, собранные из одного
+  дерева исходников и лежащие в `local/images/mariadb/duckdb-pair/`.
+
+Переключение: `./local/up.sh --pair` и `./local/up.sh --analytics`,
+подробности — в разделе «Режим пары».
 
 ## Почему образ собирается, а не берётся с Docker Hub
 
@@ -20,6 +30,8 @@ local/images/mariadb/Dockerfile собирает FROM ubuntu:24.04, подклю
 archive.mariadb.org/mariadb-13.2.1/repo/ubuntu noble и ставит точные
 пакеты 1:13.2.1+maria~ubu2404. Для аналитического узла добавляется
 mariadb-plugin-duckdb=1:13.2.1-2.0.1+maria~ubu2404 и libatomic1.
+Режим пары этот пакет не ставит: та же база (стадия base) плюс четыре
+файла из local/images/mariadb/duckdb-pair (стадия analytics-pair).
 mariadb-install-db в Dockerfile условный: пакет уже инициализирует
 datadir, шаг нужен только если его нет.
 
@@ -27,11 +39,13 @@ datadir, шаг нужен только если его нет.
 
 ```bash
 ./local/up.sh              # собрать и поднять, сгенерировать .env/TLS/secrets.yml
+./local/up.sh --pair       # то же, но реплика из локально собранной пары
+./local/up.sh --analytics  # вернуть релизный движок без CDC
 ./local/up.sh --no-build   # только перезапустить/переконфигурировать
 ./local/up.sh --context homelab   # удалённый DOCKER_CONTEXT
 
-./local/status.sh          # ps, версии, DuckDB, CDC, ProxySQL
-./local/check-routing.sh   # report query -> hostgroup 30 с digest
+./local/status.sh          # режим, версии, DuckDB/CDC, ProxySQL
+./local/check-routing.sh   # report -> hostgroup 30, OLTP -> hostgroup 10
 ./local/down.sh            # остановить, данные сохранить
 ./local/down.sh --volumes  # остановить и удалить данные
 ./local/reset.sh           # down --volumes + up
@@ -42,11 +56,17 @@ up.sh делает всё одной командой:
 1. создаёт .env со случайными паролями (если файла нет);
 2. генерирует локальный CA и сертификат с SAN source,replica,localhost;
 3. рендерит init SQL, proxysql.cnf и SQL применения правил;
-4. собирает образы и поднимает контейнеры с healthcheck;
+4. собирает образы и поднимает контейнеры с healthcheck; в режиме пары
+   сначала проверяет четыре файла в duckdb-pair/, затем собирает
+   cdc-bench/mariadb:<ver>-pair, перетегирует её в
+   cdc-bench/mariadb:<ver>-duckdb (это имя стартует compose) и
+   пересоздаёт replica, чтобы модули точно взялись из нового образа;
 5. применяет init SQL и runtime-конфигурацию ProxySQL;
-6. отправляет отчётный запрос через ProxySQL и проверяет
-   stats_mysql_query_digest: должен быть hostgroup=30;
-7. пишет local/secrets.yml (chmod 600) для Ansible.
+6. запускает check-routing.sh: отчётный запрос должен уйти в hostgroup 30,
+   а обычный OLTP — остаться в 10;
+7. сверяет sha256 модулей в контейнере с файлами сборки и печатает, в
+   каком режиме поднят стенд (расхождение — ошибка, а не молчание);
+8. пишет local/secrets.yml (chmod 600) для Ansible.
 
 Параллельный запуск защищён flock (на macOS — fallback на lock-каталог).
 rm -rf в скриптах нет.
@@ -78,7 +98,8 @@ pipx inject ansible-core requests docker.
 
 ## CDC-артефакт
 
-duckdb_cdc.so не лежит в release. Положите его сюда:
+duckdb_cdc.so не лежит в release. Для режима `analytics` его можно
+положить сюда:
 
 ```
 local/artifacts/duckdb_cdc.so
@@ -89,6 +110,171 @@ Entrypoint копирует все *.so из /opt/cdc-artifacts в plugin dir п
 SHOW ENGINES → DUCKDB YES, CDC-плей не включается. После добавления
 файла перезапустите ./local/up.sh --no-build (или docker restart) и
 запустите local.yml; snapshot создаст таблицы на реплике.
+
+В режиме пары этот путь не нужен и опасен: модули уже в образе, а
+entrypoint всё равно копирует `local/artifacts/*.so` поверх них. Держите
+каталог пустым (или положите байт-в-байт те же модули): up.sh
+предупреждает о подмене, а status.sh сравнивает sha256 контейнера с
+`duckdb-pair/`.
+
+## Режим пары: локально собранные движок и CDC
+
+### Зачем
+
+Релизный mariadb-plugin-duckdb для 13.2.1 содержит только движок
+(ha_duckdb.so); CDC (duckdb_cdc.so) в релиз не входит и собирается из
+ветки cdc-apply-speed. Это два модуля одного плагина: у них общая версия
+(2.0.2 из файла VERSIONS) и общий Plugin API, а движок проверяет API и
+ABI CDC при инициализации. Если движок взять из релиза, а CDC собрать
+из другого дерева (или на другой версии SDK), пара может не загрузиться
+или отказаться работать. Режим пары кладёт в образ оба модуля из одной
+сборки, поэтому версии и API у них гарантированно совпадают.
+
+### Что лежит в local/images/mariadb/duckdb-pair/
+
+Цель analytics-pair в local/images/mariadb/Dockerfile копирует ровно
+четыре файла:
+
+| Файл | Откуда | Куда в образе |
+|---|---|---|
+| ha_duckdb.so | build/ha_duckdb.so | /usr/lib/mysql/plugin/ha_duckdb.so |
+| duckdb_cdc.so | build-cdc/duckdb_cdc.so | /usr/lib/mysql/plugin/duckdb_cdc.so |
+| duckdb.cnf | duckdb.cnf из корня дерева | /etc/mysql/mariadb.conf.d/50-duckdb.cnf |
+| z90-duckdb-cdc.cnf | операторский конфиг CDC | /etc/mysql/mariadb.conf.d/z90-duckdb-cdc.cnf |
+
+z90-duckdb-cdc.cnf должен содержать хотя бы именованную загрузку модуля
+(остальное допишет Ansible на local.yml своим шаблоном с паролем и
+позицией):
+
+```ini
+[mariadbd]
+plugin-maturity=gamma
+plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
+duckdb-cdc-enabled=OFF
+```
+
+### Как собрать артефакты
+
+Нужны MariaDB ровно 13.2.1 с Development/SDK-компонентом (заголовки
+mariadbd и клиента), cmake, ninja, ccache, zlib1g-dev, libssl-dev;
+CDC собирается только на 64-bit Linux. Исходники ветки cdc-apply-speed
+в репозитории duckdb-engine:
+
+```bash
+cd <duckdb-engine checkout>        # ветка cdc-apply-speed
+git submodule update --init        # DuckDB и quack
+
+# вариант 1: build.sh собирает оба проекта в build/ и build-cdc/
+./build.sh -t RelWithDebInfo -c
+
+# вариант 2: по отдельности; движок качает DuckDB, CDC от него не зависит
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j
+cmake -S cdc -B build-cdc -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build-cdc -j 4
+```
+
+Затем скопировать результат в репозиторий стенда:
+
+```bash
+cp build/ha_duckdb.so         local/images/mariadb/duckdb-pair/
+cp build-cdc/duckdb_cdc.so    local/images/mariadb/duckdb-pair/
+cp duckdb.cnf                 local/images/mariadb/duckdb-pair/
+cp cdc/duckdb-cdc.cnf.example local/images/mariadb/duckdb-pair/z90-duckdb-cdc.cnf
+```
+
+### Какие версии должны совпадать
+
+* MariaDB — ровно 13.2.1 и SDK той же сборки: плагин использует
+  внутренности сервера и на другой версии или пакете не грузится.
+* Версия модулей — общая, из файла VERSIONS (сейчас 2.0.2); она видна
+  как PLUGIN_VERSION.
+* Plugin API — DUCKDB_PLUGIN_API_VERSION в duckdb_plugin_api.h. Оба
+  модуля встраивают его в версию плагина суффиксом `;duckdb-api=N`,
+  а движок сверяет API/ABI CDC при инициализации.
+* В текущей сборке ветки cdc-apply-speed N = 10; фактическое значение
+  смотрите в information_schema.PLUGINS (ниже). У пары N должен
+  совпадать у обоих модулей.
+
+### Как поднять и проверить
+
+```bash
+./local/up.sh --pair
+```
+
+Скрипт проверяет наличие четырёх файлов (и печатает, что именно собрать,
+если чего-то нет), собирает cdc-bench/mariadb:<ver>-pair, перетегирует
+её в cdc-bench/mariadb:<ver>-duckdb и после запуска сверяет sha256 модулей
+в контейнере с duckdb-pair/. Если контейнер остался от другого режима
+или local/artifacts подменил движок, up.sh падает с объяснением.
+
+Проверка режима и версий:
+
+```bash
+./local/status.sh
+```
+
+Ожидаемый вывод для рабочей пары:
+
+```
+== replica mode
+  pair: ha_duckdb.so and duckdb_cdc.so match local/images/mariadb/duckdb-pair
+== replica plugins
+  engine  ACTIVE   2.0.2;duckdb-api=10
+  CDC     ACTIVE   2.0.2;duckdb-api=10
+  plugin API: 10
+```
+
+Строка DUCKDB_CDC появится после того, как local.yml отрендерит
+z90-duckdb-cdc.cnf и роль cdc_plugin включит CDC; до этого status.sh
+печатает, что модуль запечён, но ещё не загружен.
+
+Через SQL то же самое:
+
+```bash
+docker compose -f local/compose.yaml exec -T replica mariadb -N -B <<'SQL'
+SELECT PLUGIN_NAME, PLUGIN_STATUS, PLUGIN_VERSION
+FROM information_schema.PLUGINS WHERE PLUGIN_NAME LIKE 'DUCKDB%';
+SQL
+```
+
+Признаки совместимой пары: обе строки ACTIVE, одинаковый суффикс
+`;duckdb-api=N` и одна версия. Если CDC собран под другой API, движок
+отвергает его при загрузке: строки DUCKDB_CDC в PLUGINS не будет, в
+логе сервера — ошибка (docker compose logs replica), status.sh выдаёт
+предупреждение.
+
+Дополнительная проверка — побайтовое совпадение модулей:
+
+```bash
+sha256sum local/images/mariadb/duckdb-pair/*.so
+docker compose -f local/compose.yaml exec -T replica sha256sum \
+  /usr/lib/mysql/plugin/ha_duckdb.so /usr/lib/mysql/plugin/duckdb_cdc.so
+```
+
+### Переключение режимов и теги образов
+
+* `--pair` записывает REPLICA_TARGET=analytics-pair в local/.env; compose
+  читает этот файл, поэтому последующие `./local/up.sh --no-build` и
+  `reset.sh` остаются в режиме пары.
+* `--analytics` возвращает REPLICA_TARGET=analytics; без --no-build
+  релизный слой пересобирается заново.
+* В реестре живут оба тега: `cdc-bench/mariadb:<ver>-pair` (что собрали)
+  и `cdc-bench/mariadb:<ver>-duckdb` (что стартует compose). `down.sh --purge`
+  удаляет только второй тег, `-pair` удаляется вручную (`docker image rm`).
+
+### Ловушки
+
+* `local/artifacts/*.so` копируются entrypoint поверх плагинов образа.
+  В режиме пары каталог должен быть пустым (или содержать байт-в-байт
+  те же модули), иначе пара перестаёт быть парой.
+* Ansible-роль cdc_plugin на local.yml перезаписывает
+  z90-duckdb-cdc.cnf своим шаблоном с паролем и позицией. Это ожидаемо;
+  повторный up.sh --pair возвращает запечённый конфиг.
+* Образ пары — Linux той архитектуры, где шла сборка (на homelab
+  x86_64). Для macOS arm64 собирайте на homelab через --context.
+* Не смешивайте движок из релиза с CDC из пары (и наоборот): это разные
+  API, такой стенд не загрузит CDC.
 
 ## ProxySQL и правило маршрутизации
 
@@ -101,15 +287,35 @@ ProxySQL матчит не исходный SQL, а нормализованны
 
 up.sh применяет его не только в proxysql.cnf, но и через admin SQL
 (local/config/proxysql-apply.sql.tmpl), иначе ProxySQL после рестарта
-может оставить старое правило из /var/lib/proxysql. Проверка:
+может оставить старое правило из /var/lib/proxysql. Проверка
+(local/check-routing.sh, её же вызывает up.sh) идёт в обе стороны:
+
+* отчётный запрос `SELECT id,k FROM sbtest3 ORDER BY k LIMIT 1` должен
+  уйти в hostgroup 30;
+* обычный OLTP-запрос (`SELECT CONNECTION_ID()`, а при наличии данных на
+  source — ещё и точечный `SELECT id,k FROM sbtest3 WHERE id=1`) должен
+  остаться в hostgroup 10: правило не должно ловить лишнее.
+
+Перед пробами скрипт очищает stats_mysql_query_digest, поэтому видит
+только свои запросы. Ожидаемый вывод:
 
 ```
-ProxySQL report query -> hostgroup 30
+report query -> hostgroup 30 (count 1)
+OLTP query SELECT CONNECTION_ID() -> hostgroup 10 (count 1)
+
+routing is correct: report query -> hostgroup 30, OLTP -> hostgroup 10
 ```
 
-Если проверка упала, up.sh печатает фактическую строку digest и выходит
-с ошибкой. Роль ansible/roles/proxysql содержит такую же проверку
+Если проверка упала, скрипт печатает фактический hostgroup и digest-
+строку; up.sh в этом случае завершается с ошибкой. Роль
+ansible/roles/proxysql содержит такую же проверку
 (proxysql_verify_report_rule) для AWS и запускает её после snapshot.
+
+`./local/status.sh` показывает режим (analytics/pair по sha256 движка в
+контейнере), PLUGIN_VERSION движка, статус DUCKDB_CDC, Plugin API,
+состояние CDC (Duckdb_cdc_state, applied/received, lag, error) и
+предупреждения: модуль CDC лежит в образе, но не загружен; API движка и
+CDC различаются; local/artifacts перекрывает модули образа.
 
 ## Схема
 
@@ -125,8 +331,11 @@ cdc_bench.sbtest3 (1 строка), если её ещё нет; snapshot поз
 * Docker Desktop на macOS — arm64; архив MariaDB и плагин имеют arm64
   пакеты, но готовый .deb engine из release только amd64. Режим repo
   (по умолчанию) собирается и на arm64.
-* На удалённом homelab bind-mount пути (runtime/, artifacts/) должны
-  существовать на той машине; запускайте up.sh из клона репозитория
-  на homelab или через DOCKER_CONTEXT.
+* Образ пары собирается под архитектуру Docker-хоста: на macOS arm64
+  собирайте на homelab через --context, иначе .so не загрузятся.
+* На удалённом homelab bind-mount пути (runtime/, artifacts/, а также
+  images/mariadb/duckdb-pair/) должны существовать на той машине;
+  запускайте up.sh из клона репозитория на homelab или через
+  DOCKER_CONTEXT (build context передаётся с хоста).
 * local/ не запускает сбор метрик и live-прогон; это делают AWS-плейбуки
   или отдельные команды bench.

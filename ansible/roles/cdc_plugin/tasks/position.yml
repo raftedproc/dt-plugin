@@ -6,16 +6,21 @@
   failed_when: false
   no_log: true
 
+# regex_search returns None when the pattern does not match, so the result is
+# coerced to a list before first: a fresh host has no config yet, and asking
+# for group 1 of a failed match aborted the whole role.
+# The patterns use single backslashes: YAML single quotes are literal, so
+# '\\S' would reach the regex engine as a literal backslash.
 - name: Extract the existing binlog file
   ansible.builtin.set_fact:
     cdc_plugin_existing_file: >-
-      {{ (cdc_plugin_existing_config.content | default('') | b64decode
-          | regex_search('(?m)^duckdb-cdc-source-file=(\\S+)', '\\1')
-          | default([]) | first) | default('', true) }}
+      {{ (cdc_plugin_existing_config.content | default('', true) | b64decode
+          | regex_search('(?m)^duckdb-cdc-source-file=(\S+)', '\1')
+          | default([], true) | list | first) | default('', true) }}
     cdc_plugin_existing_position: >-
-      {{ (cdc_plugin_existing_config.content | default('') | b64decode
-          | regex_search('(?m)^duckdb-cdc-source-position=(\\S+)', '\\1')
-          | default([]) | first) | default('', true) }}
+      {{ (cdc_plugin_existing_config.content | default('', true) | b64decode
+          | regex_search('(?m)^duckdb-cdc-source-position=(\S+)', '\1')
+          | default([], true) | list | first) | default('', true) }}
   no_log: true
 
 - name: Start from explicitly supplied values

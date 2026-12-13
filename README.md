@@ -14,7 +14,7 @@
 | `scripts/` | `check-secrets.sh` (утечки ключей и паролей), `check-repo.sh` (fmt, syntax, yaml, compose) |
 | `tests/` | смоук-набор: `tests/smoke.sh` проверяет terraform, ansible, yaml, compose и секреты за минуту |
 | `deploy/`, `measure/` | legacy-скрипты прошлых замеров; сохраняются как источник логики, в работу не идут |
-| `docs/` | `infra-review.md` (ревизия legacy), `CDC_APPLY_SPEED_AWS_PLAN.md` (план замеров на AWS) |
+| `docs/` | `local-stand.md` (стенд с нуля), `bench-methodology.md` (методика замеров), `measurements-local.md` (результаты локальных прогонов), `features-local-bench.md` (план замера тогглов), `infra-review.md` (ревизия legacy), `CDC_APPLY_SPEED_AWS_PLAN.md` (план замеров на AWS), `reviews/` (независимые ревью) |
 
 ## Быстрый старт
 

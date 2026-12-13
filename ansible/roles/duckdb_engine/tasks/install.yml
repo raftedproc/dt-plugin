@@ -81,19 +81,25 @@
         mode: "0644"
       notify: mariadb restart
 
-- name: Check that the packaged duckdb.cnf exists
+# A locally built pair ships its own loader file under a different name, so the
+# check accepts any of the known configuration files instead of one exact path.
+- name: Look for a packaged DuckDB loader configuration
   ansible.builtin.stat:
-    path: "{{ duckdb_engine_config_dir }}/duckdb.cnf"
+    path: "{{ item }}"
+  loop: "{{ duckdb_engine_config_candidates }}"
   register: duckdb_engine_packaged_config
+  changed_when: false
   when: duckdb_engine_install_mode in ['repo', 'deb']
 
-- name: Fail when the package did not install duckdb.cnf
+- name: Fail when the package did not install a loader configuration
   ansible.builtin.assert:
     that:
-      - duckdb_engine_packaged_config.stat.exists
+      - duckdb_engine_packaged_config.results | selectattr('stat.exists') | list | length > 0
     fail_msg: >-
-      The plugin package is installed but {{ duckdb_engine_config_dir }}/duckdb.cnf
-      is missing; the engine will not load. Reinstall mariadb-plugin-duckdb.
+      The plugin package is installed but none of
+      {{ duckdb_engine_config_candidates | join(', ') }} exists;
+      the engine will not load. Reinstall mariadb-plugin-duckdb or provide the
+      loader file from the local pair.
     quiet: true
   when:
     - duckdb_engine_install_mode in ['repo', 'deb']

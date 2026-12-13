@@ -1,0 +1,569 @@
+#!/usr/bin/env bash
+# CDC apply-speed scenarios against the local docker stand.
+#
+# Scenarios:
+#   live   sysbench writes to the source at a fixed rate, CDC applies; the run
+#          measures apply tx/s, visibility lag and the catch-up after the load.
+#   drain  the CDC backlog is accumulated with duckdb_cdc_apply_hold=ON, then
+#          the hold is released and the drain rate is measured.
+#   paced  the backlog is released at duckdb_cdc_reader_max_tps, so the run
+#          checks whether the achieved apply rate follows the requested pace.
+#
+# Every run: prepare -> warmup/fill -> measurement -> collect. Raw data and
+# the summary are written to local/artifacts/bench/<label>/.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+. "$SCRIPT_DIR/lib/common.sh"
+
+SCENARIO_ARGS=()
+SCENARIOS=()
+LABEL=
+RUNS=1
+DURATION=60
+WARMUP=10
+RATE=1000
+THREADS=8
+TABLES=8
+TABLE_SIZE=100000
+FILL_SECONDS=60
+FILL_RATE=0
+PACE=20000
+CATCHUP_TIMEOUT=900
+PREPARE_TIMEOUT=300
+DRAIN_TIMEOUT=1800
+SETTLE_TIMEOUT=30
+ENABLE_CDC=0
+CREATE_FIXTURE=0
+CONTEXT=
+ENV_FILE=
+ARTIFACTS=
+SEED=
+LIVE_WORKLOAD=oltp_read_write
+FILL_WORKLOAD=oltp_write_only
+
+usage() {
+  cat <<'EOF'
+Usage: run_cdc_apply.sh [options]
+
+Run one or more CDC apply-speed scenarios and write raw artifacts plus a
+summary to local/artifacts/bench/<label>/.
+
+Scenarios:
+  --scenario NAME     live | drain | paced | all (repeatable, default: live)
+  --runs N            repetitions of each scenario (default: 1)
+  --label NAME        artifact label (default: cdc-<timestamp>); with several
+                      scenarios each gets <label>/<scenario>
+
+Load parameters:
+  --duration SEC      live measurement window (default: 60)
+  --warmup SEC        excluded warmup before the live measurement (default: 10)
+  --rate N            sysbench rate for the live scenario, 0 = max (default: 1000)
+  --threads N         sysbench threads (default: 8)
+  --tables N          sbtest tables (default: 8)
+  --table-size N      rows per table, used by sysbench (default: 100000)
+  --workload NAME     live sysbench workload (default: oltp_read_write)
+  --fill-workload NAME  drain/paced backlog workload (default: oltp_write_only)
+  --fill-seconds SEC  backlog fill time for drain/paced (default: 60)
+  --fill-rate N       fill rate, 0 = max (default: 0)
+  --pace N            duckdb_cdc_reader_max_tps for paced (default: 20000)
+  --seed N            sysbench rand seed (default: timestamp + run number)
+
+Timeouts and safety:
+  --prepare-timeout SEC   max wait for an idle CDC before a run (default: 300)
+  --catchup-timeout SEC   max wait for the post-load catch-up (default: 900)
+  --drain-timeout SEC     max wait for a backlog to clear (default: 1800)
+  --settle-timeout SEC    max wait for the receiver to stop growing the backlog after the fill (default: 30)
+  --create-fixture        run sysbench prepare when the source fixture is missing
+  --enable-cdc            SET GLOBAL duckdb_cdc_enabled=ON when it is off
+  --keep-hold             leave the CDC hold/pacing as the last run set them
+  --keep-remote           keep the helpers copied into the client container
+
+Stand and output:
+  --artifacts DIR     artifact root (default: local/artifacts/bench)
+  --env-file FILE     stand credentials (default: local/.env)
+  --context NAME      docker context (default: DOCKER_CONTEXT or local docker)
+  --check             read-only prerequisite check, no load
+  --dry-run           print the plan and exit without touching the stand
+  -h, --help          show this help
+
+Examples:
+  bench/run_cdc_apply.sh --scenario live --rate 2000 --duration 120 --runs 3
+  bench/run_cdc_apply.sh --scenario drain --fill-seconds 120 --runs 2
+  bench/run_cdc_apply.sh --scenario paced --pace 60000 --duration 300
+  bench/run_cdc_apply.sh --scenario all --runs 1 --check
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --scenario) [ $# -ge 2 ] || bench_usage_error '--scenario needs a value'; SCENARIO_ARGS+=("$2"); shift ;;
+    --runs) [ $# -ge 2 ] || bench_usage_error '--runs needs a value'; RUNS=$2; shift ;;
+    --label) [ $# -ge 2 ] || bench_usage_error '--label needs a value'; LABEL=$2; shift ;;
+    --duration) [ $# -ge 2 ] || bench_usage_error '--duration needs a value'; DURATION=$2; shift ;;
+    --warmup) [ $# -ge 2 ] || bench_usage_error '--warmup needs a value'; WARMUP=$2; shift ;;
+    --rate) [ $# -ge 2 ] || bench_usage_error '--rate needs a value'; RATE=$2; shift ;;
+    --threads) [ $# -ge 2 ] || bench_usage_error '--threads needs a value'; THREADS=$2; shift ;;
+    --tables) [ $# -ge 2 ] || bench_usage_error '--tables needs a value'; TABLES=$2; shift ;;
+    --table-size) [ $# -ge 2 ] || bench_usage_error '--table-size needs a value'; TABLE_SIZE=$2; shift ;;
+    --fill-seconds) [ $# -ge 2 ] || bench_usage_error '--fill-seconds needs a value'; FILL_SECONDS=$2; shift ;;
+    --fill-rate) [ $# -ge 2 ] || bench_usage_error '--fill-rate needs a value'; FILL_RATE=$2; shift ;;
+    --pace) [ $# -ge 2 ] || bench_usage_error '--pace needs a value'; PACE=$2; shift ;;
+    --seed) [ $# -ge 2 ] || bench_usage_error '--seed needs a value'; SEED=$2; shift ;;
+    --workload) [ $# -ge 2 ] || bench_usage_error '--workload needs a value'; LIVE_WORKLOAD=$2; shift ;;
+    --fill-workload) [ $# -ge 2 ] || bench_usage_error '--fill-workload needs a value'; FILL_WORKLOAD=$2; shift ;;
+    --prepare-timeout) [ $# -ge 2 ] || bench_usage_error '--prepare-timeout needs a value'; PREPARE_TIMEOUT=$2; shift ;;
+    --catchup-timeout) [ $# -ge 2 ] || bench_usage_error '--catchup-timeout needs a value'; CATCHUP_TIMEOUT=$2; shift ;;
+    --drain-timeout) [ $# -ge 2 ] || bench_usage_error '--drain-timeout needs a value'; DRAIN_TIMEOUT=$2; shift ;;
+    --settle-timeout) [ $# -ge 2 ] || bench_usage_error '--settle-timeout needs a value'; SETTLE_TIMEOUT=$2; shift ;;
+    --create-fixture) CREATE_FIXTURE=1 ;;
+    --enable-cdc) ENABLE_CDC=1 ;;
+    --keep-hold) BENCH_KEEP_HOLD=1 ;;
+    --keep-remote) BENCH_KEEP_REMOTE=1 ;;
+    --artifacts) [ $# -ge 2 ] || bench_usage_error '--artifacts needs a value'; ARTIFACTS=$2; shift ;;
+    --env-file) [ $# -ge 2 ] || bench_usage_error '--env-file needs a value'; ENV_FILE=$2; shift ;;
+    --context) [ $# -ge 2 ] || bench_usage_error '--context needs a value'; CONTEXT=$2; shift ;;
+    --check) BENCH_CHECK_ONLY=1 ;;
+    --dry-run) BENCH_DRY_RUN=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) bench_usage_error "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+bench_set_context "$CONTEXT"
+if [ -n "$ENV_FILE" ]; then BENCH_ENV_FILE=$ENV_FILE; fi
+if [ -n "$ARTIFACTS" ]; then BENCH_ARTIFACTS_ROOT=$ARTIFACTS; fi
+
+bench_require_positive "$RUNS" --runs
+bench_require_positive "$DURATION" --duration
+bench_require_uint "$WARMUP" --warmup
+bench_require_uint "$RATE" --rate
+bench_require_positive "$THREADS" --threads
+bench_require_positive "$TABLES" --tables
+bench_require_positive "$TABLE_SIZE" --table-size
+bench_require_positive "$FILL_SECONDS" --fill-seconds
+bench_require_uint "$FILL_RATE" --fill-rate
+bench_require_positive "$PACE" --pace
+bench_require_positive "$PREPARE_TIMEOUT" --prepare-timeout
+bench_require_positive "$CATCHUP_TIMEOUT" --catchup-timeout
+bench_require_positive "$DRAIN_TIMEOUT" --drain-timeout
+bench_require_positive "$SETTLE_TIMEOUT" --settle-timeout
+if [ -n "$SEED" ]; then bench_require_uint "$SEED" --seed; fi
+
+add_scenario() {
+  local candidate=$1 existing
+  case $candidate in
+    live|drain|paced) ;;
+    *) bench_usage_error "unknown scenario: $candidate (expected live, drain, paced or all)" ;;
+  esac
+  for existing in ${SCENARIOS[@]+"${SCENARIOS[@]}"}; do
+    if [ "$existing" = "$candidate" ]; then return 0; fi
+  done
+  SCENARIOS+=("$candidate")
+}
+
+if [ ${#SCENARIO_ARGS[@]} -eq 0 ]; then
+  add_scenario live
+else
+  for item in "${SCENARIO_ARGS[@]}"; do
+    case $item in
+      all) add_scenario live; add_scenario drain; add_scenario paced ;;
+      *) add_scenario "$item" ;;
+    esac
+  done
+fi
+
+if [ -z "$LABEL" ]; then LABEL="cdc-$(date +%Y%m%d-%H%M%S)"; fi
+BASE_DIR="$BENCH_ARTIFACTS_ROOT/$LABEL"
+
+print_plan() {
+  local scenario
+  cat <<EOF
+DRY-RUN: no container is touched.
+scenarios:   $(printf '%s ' "${SCENARIOS[@]}")
+runs:        $RUNS
+label:       $LABEL
+artifacts:   $BASE_DIR
+env file:    $BENCH_ENV_FILE
+containers:  source=$BENCH_SOURCE_CONTAINER replica=$BENCH_REPLICA_CONTAINER client=$BENCH_CLIENT_CONTAINER
+phases per run:
+EOF
+  for scenario in "${SCENARIOS[@]}"; do
+    case $scenario in
+      live) echo "  live:  prepare (CDC idle) -> warmup ${WARMUP}s sysbench ${LIVE_WORKLOAD} @ ${RATE} tx/s -> measure ${DURATION}s -> catch-up (<=${CATCHUP_TIMEOUT}s) -> collect" ;;
+      drain) echo "  drain: prepare -> fill ${FILL_SECONDS}s at rate ${FILL_RATE} with duckdb_cdc_apply_hold=ON -> release -> drain (<=${DRAIN_TIMEOUT}s) -> collect" ;;
+      paced) echo "  paced: prepare -> fill ${FILL_SECONDS}s at rate ${FILL_RATE} -> release at duckdb_cdc_reader_max_tps=${PACE} -> drain (<=${DRAIN_TIMEOUT}s) -> collect" ;;
+    esac
+  done
+  cat <<EOF
+counters sampled once a second: SHOW GLOBAL STATUS LIKE 'Duckdb_cdc%'
+output: $BASE_DIR/<scenario>/run-<n>/{samples.csv,sysbench-*.txt,summary.md,summary.csv}
+EOF
+}
+
+if [ "$BENCH_DRY_RUN" -eq 1 ]; then
+  print_plan
+  exit 0
+fi
+
+bench_load_env
+
+CHECKS_FAILED=0
+check_pass() { printf 'PASS  %s\n' "$*"; }
+check_fail() { printf 'FAIL  %s\n' "$*"; CHECKS_FAILED=$((CHECKS_FAILED + 1)); }
+
+run_checks() {
+  local service container count plugin enabled value
+  printf '== containers\n'
+  for service in source replica client; do
+    case $service in
+      source) container=$BENCH_SOURCE_CONTAINER ;;
+      replica) container=$BENCH_REPLICA_CONTAINER ;;
+      client) container=$BENCH_CLIENT_CONTAINER ;;
+    esac
+    if bench_container_running "$container"; then check_pass "$container is running"; else check_fail "$container is not running"; fi
+  done
+  printf '== credentials\n'
+  if [ -r "$BENCH_ENV_FILE" ]; then check_pass "$BENCH_ENV_FILE is readable"; else check_fail "$BENCH_ENV_FILE is missing"; fi
+  printf '== fixtures\n'
+  count=$(bench_source_sql "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$BENCH_DATABASE' AND TABLE_NAME LIKE 'sbtest%' AND ENGINE = 'InnoDB'" 2>/dev/null || true)
+  case $count in
+    ''|*[!0-9]*) check_fail "cannot inspect source fixture" ;;
+    *) if [ "$count" -ge "$TABLES" ]; then check_pass "source: $count InnoDB sbtest tables"; else check_fail "source: $count InnoDB sbtest tables, need $TABLES"; fi ;;
+  esac
+  count=$(bench_replica_sql "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$BENCH_DATABASE' AND TABLE_NAME LIKE 'sbtest%' AND ENGINE = 'DuckDB'" 2>/dev/null || true)
+  case $count in
+    ''|*[!0-9]*) check_fail "cannot inspect replica fixture" ;;
+    *) if [ "$count" -ge "$TABLES" ]; then check_pass "replica: $count DuckDB sbtest tables"; else check_fail "replica: $count DuckDB sbtest tables, need $TABLES (CDC snapshot)"; fi ;;
+  esac
+  printf '== cdc module\n'
+  plugin=$(bench_replica_sql "SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'DUCKDB_CDC'" 2>/dev/null || true)
+  case $plugin in
+    ACTIVE) check_pass 'DUCKDB_CDC is ACTIVE' ;;
+    '') check_fail 'DUCKDB_CDC is not loaded' ;;
+    *) check_fail "DUCKDB_CDC status is $plugin" ;;
+  esac
+  enabled=$(bench_replica_sql "SELECT @@global.duckdb_cdc_enabled" 2>/dev/null || true)
+  case $enabled in
+    1) check_pass 'duckdb_cdc_enabled=1' ;;
+    '') check_fail 'duckdb_cdc_enabled is not exposed' ;;
+    *) check_fail "duckdb_cdc_enabled=$enabled (use --enable-cdc or the cdc_plugin ansible role)" ;;
+  esac
+  value=$(bench_cdc_value Duckdb_cdc_state 2>/dev/null || true)
+  case $value in
+    RUNNING) check_pass 'Duckdb_cdc_state=RUNNING' ;;
+    ERROR) check_fail "CDC error: $(bench_cdc_value Duckdb_cdc_error 2>/dev/null || true)" ;;
+    STOPPED) check_fail 'Duckdb_cdc_state=STOPPED' ;;
+    '') check_fail 'Duckdb_cdc_state is missing' ;;
+    *) check_pass "Duckdb_cdc_state=$value" ;;
+  esac
+  value=$(bench_cdc_value Duckdb_cdc_backlog_records 2>/dev/null || true)
+  if [ -n "$value" ]; then check_pass "Duckdb_cdc_backlog_records=$value"; else check_fail 'Duckdb_cdc_backlog_records is missing'; fi
+  value=$(bench_cdc_value Duckdb_cdc_applied 2>/dev/null || true)
+  if [ -n "$value" ]; then check_pass "Duckdb_cdc_applied=$value"; else check_fail 'Duckdb_cdc_applied is missing'; fi
+  for scenario in "${SCENARIOS[@]}"; do
+    if [ "$scenario" = live ]; then continue; fi
+    value=$(bench_cdc_setting duckdb_cdc_apply_hold 2>/dev/null || true)
+    if [ -n "$value" ]; then check_pass 'duckdb_cdc_apply_hold exists'; else check_fail 'duckdb_cdc_apply_hold is not exposed'; fi
+    value=$(bench_cdc_setting duckdb_cdc_reader_max_tps 2>/dev/null || true)
+    if [ -n "$value" ]; then check_pass 'duckdb_cdc_reader_max_tps exists'; else check_fail 'duckdb_cdc_reader_max_tps is not exposed'; fi
+  done
+  printf '\n%s check(s) failed\n' "$CHECKS_FAILED"
+  return "$CHECKS_FAILED"
+}
+
+if [ "$BENCH_CHECK_ONLY" -eq 1 ]; then
+  if run_checks; then exit 0; else exit 1; fi
+fi
+
+record_status() { # file
+  { printf '# variable\tvalue\n'; bench_cdc_status; } >"$1"
+}
+
+record_settings() { # file
+  bench_replica_sql "SHOW VARIABLES LIKE 'duckdb%'" >"$1"
+}
+
+ensure_source_fixture() {
+  local count
+  count=$(bench_source_sql "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$BENCH_DATABASE' AND TABLE_NAME LIKE 'sbtest%' AND ENGINE = 'InnoDB'" 2>/dev/null || true)
+  case $count in ''|*[!0-9]*) bench_die 'cannot inspect the source fixture' ;; esac
+  if [ "$count" -ge "$TABLES" ]; then
+    bench_log "source fixture present: $count tables"
+    return 0
+  fi
+  if [ "$CREATE_FIXTURE" -ne 1 ]; then
+    bench_die "source has $count InnoDB sbtest tables, need $TABLES; add --create-fixture or prepare the fixture with sysbench"
+  fi
+  mkdir -p "$BASE_DIR"
+  bench_sysbench_target source 3306 bench
+  bench_sysbench_prepare "$BASE_DIR/sysbench-prepare.txt" "$FILL_WORKLOAD" "$TABLES" "$TABLE_SIZE"
+  bench_require_source_fixture "$TABLES"
+}
+
+preflight() {
+  local scenario value
+  bench_require_stand source replica client
+  ensure_source_fixture
+  bench_require_replica_fixture "$TABLES"
+  if [ "$ENABLE_CDC" -eq 1 ]; then
+    value=$(bench_replica_sql "SELECT @@global.duckdb_cdc_enabled" 2>/dev/null || true)
+    if [ "$value" != 1 ]; then
+      bench_log 'enabling CDC: SET GLOBAL duckdb_cdc_enabled=ON'
+      if ! bench_replica_sql 'SET GLOBAL duckdb_cdc_enabled=ON' >/dev/null 2>&1; then
+        bench_die 'cannot enable CDC: duckdb_cdc_enabled is not exposed, the module is not loaded'
+      fi
+      sleep 3
+    fi
+  fi
+  bench_require_cdc
+  for scenario in "${SCENARIOS[@]}"; do
+    if [ "$scenario" = live ]; then continue; fi
+    value=$(bench_cdc_setting duckdb_cdc_apply_hold 2>/dev/null || true)
+    if [ -z "$value" ]; then bench_die "the $scenario scenario needs duckdb_cdc_apply_hold, but the replica does not expose it"; fi
+    value=$(bench_cdc_setting duckdb_cdc_reader_max_tps 2>/dev/null || true)
+    if [ -z "$value" ]; then bench_die "the $scenario scenario needs duckdb_cdc_reader_max_tps, but the replica does not expose it"; fi
+    value=$(bench_cdc_value Duckdb_cdc_backlog_records 2>/dev/null || true)
+    if [ -z "$value" ]; then bench_die "the $scenario scenario needs Duckdb_cdc_backlog_records in SHOW GLOBAL STATUS"; fi
+  done
+  bench_require_no_sysbench
+}
+
+prepare_run() {
+  bench_require_no_sysbench
+  bench_cdc_reset_pacing
+  if ! bench_cdc_wait_caught_up "$PREPARE_TIMEOUT"; then
+    bench_die 'CDC did not become idle before the run; check Duckdb_cdc_state and Duckdb_cdc_backlog_records'
+  fi
+  record_status "$RUN_DIR/status-prepare.txt"
+  record_settings "$RUN_DIR/settings-replica.txt"
+}
+
+run_live() {
+  local sampler_seconds seed backlog buffered
+  sampler_seconds=$((WARMUP + DURATION + CATCHUP_TIMEOUT + 120))
+  seed=${SEED:-$(( $(date +%s) + RUN_INDEX ))}
+  bench_meta_set seed "$seed"
+  bench_sysbench_target source 3306 bench
+  bench_start_sampler "$sampler_seconds" 1
+  if [ "$WARMUP" -gt 0 ]; then
+    bench_event warmup_start
+    bench_sysbench_run "$RUN_DIR/sysbench-warmup.txt" "$WARMUP" "$RATE" "$THREADS" "$LIVE_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
+    bench_event warmup_end
+  fi
+  bench_event measure_start
+  bench_sysbench_run "$RUN_DIR/sysbench-measure.txt" "$DURATION" "$RATE" "$THREADS" "$LIVE_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
+  bench_event load_end
+  if [ "$(bench_cdc_value Duckdb_cdc_state 2>/dev/null || true)" = ERROR ]; then
+    bench_die "CDC is in ERROR state: $(bench_cdc_value Duckdb_cdc_error 2>/dev/null || true)"
+  fi
+  backlog=$(bench_cdc_value Duckdb_cdc_backlog_records 2>/dev/null || true)
+  buffered=$(bench_cdc_value Duckdb_cdc_buffered_records 2>/dev/null || true)
+  if [ "$(bench_cdc_value Duckdb_cdc_state 2>/dev/null || true)" = RUNNING ] \
+     && [ "${backlog:-1}" = 0 ] && [ "${buffered:-0}" = 0 ]; then
+    bench_event caught_up
+  elif bench_cdc_wait_caught_up "$CATCHUP_TIMEOUT"; then
+    bench_event caught_up
+  else
+    bench_warn 'CDC did not catch up before --catchup-timeout; the lag is reported at the last sample'
+    bench_meta_set catchup_timeout 1
+  fi
+  bench_stop_sampler
+}
+
+settle_backlog() { # timeout_seconds
+  local timeout=${1:-30} deadline current previous stable
+  deadline=$(( $(bench_now_int) + timeout ))
+  previous=
+  stable=0
+  while :; do
+    current=$(bench_cdc_value Duckdb_cdc_backlog_records 2>/dev/null || true)
+    if [ -n "$current" ] && [ "$current" = "$previous" ]; then
+      stable=$((stable + 1))
+    else
+      stable=0
+    fi
+    if [ "$stable" -ge 1 ]; then return 0; fi
+    previous=$current
+    if [ "$(bench_now_int)" -ge "$deadline" ]; then
+      bench_warn "backlog did not settle within ${timeout}s"
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+fill_backlog() {
+  local seed
+  seed=${SEED:-$(( $(date +%s) + RUN_INDEX ))}
+  bench_meta_set seed "$seed"
+  bench_sysbench_target source 3306 bench
+  bench_cdc_set duckdb_cdc_reader_max_tps 0
+  bench_cdc_set duckdb_cdc_apply_hold ON
+  bench_event fill_start
+  bench_sysbench_run "$RUN_DIR/sysbench-fill.txt" "$FILL_SECONDS" "$FILL_RATE" "$THREADS" "$FILL_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
+  bench_event fill_end
+  if ! settle_backlog "$SETTLE_TIMEOUT"; then
+    bench_warn 'the backlog kept growing after the fill; releasing anyway'
+  fi
+}
+
+run_drain() {
+  local sampler_seconds applied_before applied_after backlog
+  sampler_seconds=$((FILL_SECONDS + DRAIN_TIMEOUT + 180))
+  bench_start_sampler "$sampler_seconds" 1
+  applied_before=$(bench_cdc_value Duckdb_cdc_applied 2>/dev/null || true)
+  fill_backlog
+  applied_after=$(bench_cdc_value Duckdb_cdc_applied 2>/dev/null || true)
+  case $applied_before in ''|*[!0-9]*) applied_before=0 ;; esac
+  case $applied_after in ''|*[!0-9]*) applied_after=0 ;; esac
+  bench_meta_set fill_applied_delta "$((applied_after - applied_before))"
+  if [ "$((applied_after - applied_before))" -gt 0 ]; then
+    bench_warn 'apply moved during the fill: duckdb_cdc_apply_hold=ON did not freeze the apply path'
+    bench_meta_set hold_effective 0
+  else
+    bench_meta_set hold_effective 1
+  fi
+  backlog=$(bench_cdc_value Duckdb_cdc_backlog_records 2>/dev/null || true)
+  bench_meta_set backlog_at_release "$backlog"
+  if [ "${backlog:-0}" = 0 ]; then
+    bench_warn 'no backlog was accumulated during the fill; the drain window will be empty'
+  fi
+  bench_event release
+  bench_cdc_set duckdb_cdc_apply_hold OFF
+  if bench_wait_backlog_zero "$DRAIN_TIMEOUT"; then
+    bench_event cleared
+    bench_meta_set cleared 1
+  else
+    bench_meta_set cleared 0
+    bench_warn 'the backlog did not clear before --drain-timeout; the achieved rate is still reported'
+  fi
+  bench_stop_sampler
+}
+
+run_paced() {
+  local sampler_seconds applied_before applied_after backlog
+  sampler_seconds=$((FILL_SECONDS + DRAIN_TIMEOUT + 180))
+  bench_start_sampler "$sampler_seconds" 1
+  applied_before=$(bench_cdc_value Duckdb_cdc_applied 2>/dev/null || true)
+  fill_backlog
+  applied_after=$(bench_cdc_value Duckdb_cdc_applied 2>/dev/null || true)
+  case $applied_before in ''|*[!0-9]*) applied_before=0 ;; esac
+  case $applied_after in ''|*[!0-9]*) applied_after=0 ;; esac
+  bench_meta_set fill_applied_delta "$((applied_after - applied_before))"
+  if [ "$((applied_after - applied_before))" -gt 0 ]; then
+    bench_warn 'apply moved during the fill: duckdb_cdc_apply_hold=ON did not freeze the apply path'
+    bench_meta_set hold_effective 0
+  else
+    bench_meta_set hold_effective 1
+  fi
+  backlog=$(bench_cdc_value Duckdb_cdc_backlog_records 2>/dev/null || true)
+  bench_meta_set backlog_at_release "$backlog"
+  if [ "${backlog:-0}" = 0 ]; then
+    bench_warn 'no backlog was accumulated during the fill; the paced window will be empty'
+  fi
+  bench_event release
+  bench_cdc_set duckdb_cdc_reader_max_tps "$PACE"
+  bench_cdc_set duckdb_cdc_apply_hold OFF
+  if bench_wait_backlog_zero "$DRAIN_TIMEOUT"; then
+    bench_event cleared
+    bench_meta_set cleared 1
+  else
+    bench_meta_set cleared 0
+    bench_warn 'the paced replay did not clear before --drain-timeout; the achieved rate is still reported'
+  fi
+  bench_stop_sampler
+}
+
+run_one() { # scenario run_index label_dir
+  local scenario=$1 run_index=$2 label_dir=$3
+  RUN_INDEX=$run_index
+  RUN_DIR="$label_dir/run-$run_index"
+  BENCH_RUN_DIR=$RUN_DIR
+  mkdir -p "$RUN_DIR"
+  : >"$RUN_DIR/meta.env"
+  bench_meta_set label "$BASE_LABEL"
+  bench_meta_set scenario "$scenario"
+  bench_meta_set run "$run_index"
+  bench_meta_set started_at "$(bench_iso_utc)"
+  bench_meta_set git_commit "$(git -C "$BENCH_REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  bench_meta_set rate "$RATE"
+  bench_meta_set duration "$DURATION"
+  bench_meta_set warmup "$WARMUP"
+  bench_meta_set threads "$THREADS"
+  bench_meta_set tables "$TABLES"
+  bench_meta_set table_size "$TABLE_SIZE"
+  bench_meta_set fill_seconds "$FILL_SECONDS"
+  bench_meta_set fill_rate "$FILL_RATE"
+  bench_meta_set pace "$PACE"
+  bench_meta_set settle_timeout "$SETTLE_TIMEOUT"
+  bench_meta_set workload "$LIVE_WORKLOAD"
+  bench_meta_set fill_workload "$FILL_WORKLOAD"
+  bench_record_versions
+  bench_remote_deploy "$BASE_LABEL-$scenario-$run_index-$$"
+  bench_log "run $scenario/$run_index -> $RUN_DIR"
+  bench_event prepare_start
+  prepare_run
+  bench_event prepare_done
+  case $scenario in
+    live) run_live ;;
+    drain) run_drain ;;
+    paced) run_paced ;;
+  esac
+  bench_event collect_start
+  record_status "$RUN_DIR/status-end.txt"
+  bench_event collect_done
+  bench_meta_set finished_at "$(bench_iso_utc)"
+  bench_meta_set status ok
+  bench_meta_flush
+  python3 "$BENCH_DIR/summarize.py" "$RUN_DIR" --quiet || bench_warn 'summarize.py failed for this run'
+  BENCH_RUN_DIR=
+  bench_remote_cleanup
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  bench_stop_sampler || true
+  bench_cleanup_sysbench || true
+  bench_cdc_restore || true
+  if [ -n "${BENCH_RUN_DIR:-}" ] && [ -d "$BENCH_RUN_DIR" ]; then
+    bench_meta_set finished_at "$(bench_iso_utc)"
+    if [ "$rc" -eq 0 ]; then bench_meta_set status ok; else bench_meta_set status failed; fi
+    bench_meta_flush || true
+  fi
+  bench_remote_cleanup || true
+  exit "$rc"
+}
+
+BASE_LABEL="$LABEL"
+mkdir -p "$BASE_DIR"
+preflight
+trap cleanup EXIT INT TERM
+
+for scenario in "${SCENARIOS[@]}"; do
+  if [ ${#SCENARIOS[@]} -eq 1 ]; then
+    LABEL_DIR=$BASE_DIR
+  else
+    LABEL_DIR="$BASE_DIR/$scenario"
+  fi
+  mkdir -p "$LABEL_DIR"
+  for RUN_INDEX in $(seq 1 "$RUNS"); do
+    run_one "$scenario" "$RUN_INDEX" "$LABEL_DIR"
+  done
+  python3 "$BENCH_DIR/summarize.py" "$LABEL_DIR" --quiet || bench_warn 'summarize.py failed for this label'
+done
+
+if [ ${#SCENARIOS[@]} -gt 1 ]; then
+  {
+    printf '# %s: сводки по сценариям\n\n' "$BASE_LABEL"
+    printf 'Каждый сценарий лежит в своём подкаталоге.\n\n'
+    for scenario in "${SCENARIOS[@]}"; do
+      printf '* [%s](%s/summary.md)\n' "$scenario" "$scenario"
+    done
+  } >"$BASE_DIR/summary.md"
+fi
+
+bench_log "done: $BASE_DIR"

@@ -47,6 +47,12 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["mariadbd", "--user=mysql", "--bind-address=0.0.0.0"]
 
 # Analytics node: the DuckDB storage engine on top of the same MariaDB.
+#
+# Two variants:
+#   analytics        the published release package (engine only)
+#   analytics-pair   a locally built pair (ha_duckdb.so + duckdb_cdc.so) copied
+#                    from build context, so the engine and CDC come from the
+#                    same source tree and share one plugin API version
 FROM base AS analytics
 
 ARG MARIADB_VERSION=13.2.1
@@ -56,3 +62,17 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       mariadb-plugin-duckdb="${DUCKDB_PLUGIN_PACKAGE_VERSION}" \
  && rm -rf /var/lib/apt/lists/*
+
+# Locally built pair. The artifacts directory is mounted at build time; the
+# build fails loudly when a file is missing instead of producing a half stand.
+FROM base AS analytics-pair
+
+# Engine plugin and CDC plugin are built from one tree, so they always agree on
+# DUCKDB_PLUGIN_API_VERSION. Installing them together is the only supported way
+# to test the CDC path.
+COPY images/mariadb/duckdb-pair/ha_duckdb.so /usr/lib/mysql/plugin/ha_duckdb.so
+COPY images/mariadb/duckdb-pair/duckdb_cdc.so /usr/lib/mysql/plugin/duckdb_cdc.so
+COPY images/mariadb/duckdb-pair/duckdb.cnf /etc/mysql/mariadb.conf.d/50-duckdb.cnf
+COPY images/mariadb/duckdb-pair/z90-duckdb-cdc.cnf /etc/mysql/mariadb.conf.d/z90-duckdb-cdc.cnf
+RUN chmod 0644 /usr/lib/mysql/plugin/ha_duckdb.so /usr/lib/mysql/plugin/duckdb_cdc.so \
+ && chown mysql:mysql /usr/lib/mysql/plugin/ha_duckdb.so /usr/lib/mysql/plugin/duckdb_cdc.so

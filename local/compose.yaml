@@ -35,7 +35,10 @@ services:
     build:
       context: .
       dockerfile: images/mariadb/Dockerfile
-      target: analytics
+      # analytics: the published release package (engine only).
+      # analytics-pair: a locally built pair baked into the image
+      # (images/mariadb/duckdb-pair), so engine and CDC share one plugin API.
+      target: ${REPLICA_TARGET:-analytics}
       args:
         MARIADB_VERSION: "${MARIADB_VERSION:-13.2.1}"
         MARIADB_PACKAGE_VERSION: "${MARIADB_PACKAGE_VERSION:-1:13.2.1+maria~ubu2404}"

@@ -19,6 +19,11 @@ duckdb_engine_plugin_dir: /usr/lib/mysql/plugin
 duckdb_engine_plugin_file: ha_duckdb.so
 duckdb_engine_config_dir: /etc/mysql/mariadb.conf.d
 duckdb_engine_config_file: duckdb.cnf
+# Loader files that count as "the engine will load": the release package ships
+# duckdb.cnf, a locally built pair ships 50-duckdb.cnf next to it.
+duckdb_engine_config_candidates:
+  - "{{ duckdb_engine_config_dir }}/duckdb.cnf"
+  - "{{ duckdb_engine_config_dir }}/50-duckdb.cnf"
 duckdb_engine_manage_config: "{{ duckdb_engine_install_mode == 'so' }}"
 duckdb_engine_manage_tuning: true
 duckdb_engine_tuning_file: 99-duckdb-tuning.cnf
