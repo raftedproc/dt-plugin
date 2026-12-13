@@ -83,7 +83,7 @@ Filtered DDL импортирует и общий fixture напрямую; faul
 
 Общий fixture использует TCP 24491/24492; `cdc_binlog_gate.py` использует те же порты. Benchmark использует source 24591, target 24592/24594; 24593/24595 в нём — reader server IDs, не отдельные TCP listeners. **Прогоны с общими портами должны идти последовательно.**
 
-Integration scripts создают собственные datadir/spool под `/tmp/cdc-plugin-*`; binlog gate — `/tmp/cdc-binlog-gate-*`; package smoke — `/tmp/cdc-package-*`. Они сохраняют artifacts и останавливают собственные процессы. Fault tests намеренно используют SIGKILL/SIGSTOP и locks только на созданных ими fixtures. Не подставляйте production datadir/spool и не направляйте их на системную MariaDB.
+Integration scripts создают собственные datadir/spool под `/tmp/cdc-plugin-*`; binlog gate — `/tmp/cdc-binlog-gate-*`; package smoke — `/tmp/cdc-package-*`. Они сохраняют artifacts и останавливают собственные процессы. Сохранённые datadir'ы никто не убирает: полный прогон `cdc_staged_apply_integration.py` на 64 сценария занимает десятки гигабайт, и на машине с `/tmp` в tmpfs он упирается в ENOSPC. Признак — `bootstrap: 1 != 0` и `InnoDB: preallocating … failed with error 28` в `source-bootstrap.log`; лечится удалением старых `/tmp/cdc-plugin-*` между сценариями. Fault tests намеренно используют SIGKILL/SIGSTOP и locks только на созданных ими fixtures. Не подставляйте production datadir/spool и не направляйте их на системную MariaDB.
 
 Source/target defaults — `/usr/sbin/mariadbd`. Для общего fixture явно задавайте matching binaries и engine module, если он не установлен в стандартном plugin directory.
 

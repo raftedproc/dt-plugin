@@ -644,6 +644,15 @@ def bound():
     flushes(1, 1300)
     values = c.status()
     c.check('one flush per source transaction', int(values['duckdb_cdc_flushes']) >= 1300)
+    # The counters must come from the committer thread in this configuration, and they must be a
+    # total, not a per-publish sample: an idle applier publishes every 10-20 ms, so a publisher
+    # that loses its state inflates these figures instead of standing still.
+    idle = c.status()
+    time.sleep(2)
+    settled = c.status()
+    c.check('flush count stands still while idle', settled['duckdb_cdc_flushes'], idle['duckdb_cdc_flushes'])
+    c.check('flushed batch count stands still while idle',
+            settled['duckdb_cdc_flushed_batches'], idle['duckdb_cdc_flushed_batches'])
     c.check('position table compacted at start and after 1024 writes', int(values['duckdb_cdc_position_compactions']) >= 2)
     c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
     c.check('position table stays small', position_rows() <= 1100)
