@@ -34,7 +34,7 @@ proxysql_app_password: "{{ bench_password | default('') }}"
 proxysql_enable_report_rules: true
 # ProxySQL matches digest_text, where spaces after commas are removed.
 # Keep the patterns in the normalized form; sbtest3 is the report table.
-proxysql_report_pattern: '^SELECT (k % 100 AS bucket|k % 1000 AS b,|id,k FROM sbtest[0-9]+ ORDER BY k)'
+proxysql_report_pattern: '^SELECT\s+(k\s*%\s*100\s+AS\s+bucket|k\s*%\s*1000\s+AS\s+b,|id,k\s+FROM\s+sbtest[0-9]+\s+ORDER\s+BY\s+k)'
 proxysql_force_apply: false
 proxysql_verify_report_rule: true
 proxysql_verify_query: "SELECT id,k FROM sbtest3 ORDER BY k"

@@ -29,5 +29,5 @@ mysql_users =
 
 mysql_query_rules =
 (
-  { rule_id=1 active=1 match_pattern="^SELECT (k % 100 AS bucket|k % 1000 AS b,|id,k FROM sbtest[0-9]+ ORDER BY k)" destination_hostgroup=30 apply=1 }
+  { rule_id=1 active=1 match_pattern="^SELECT\s+(k\s*%\s*100\s+AS\s+bucket|k\s*%\s*1000\s+AS\s+b,|id,k\s+FROM\s+sbtest[0-9]+\s+ORDER\s+BY\s+k)" destination_hostgroup=30 apply=1 }
 )

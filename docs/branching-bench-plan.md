@@ -1,0 +1,1326 @@
+# План замера бранчинга MariaDB на CoW-снапшотах (Btrfs / XFS)
+
+> Статус: **план**. По этому документу на homelab ещё **ничего не запускалось**:
+> серии не начаты, образы не создавались, пакеты не ставились.
+>
+> Дата: 2026-12-14. Репозиторий: `cdc-bench-infra`, `main` @ `f4dc73a`.
+> Инструмент: `drrtuy/mdb-branching`, `master` @ `c0eb83a8` (2026-12-12), версия `0.1.0`.
+
+## 0. Коротко
+
+Нужно ответить на один вопрос: **за сколько поднимается копия базы и чем за это платим**.
+Плата измеряется в трёх величинах: время до готовности, место на диске, влияние на источник.
+
+Схема серии:
+
+* 5 метрик (§1), две файловые системы (§3), четыре размера данных 1/10/20/100 ГБ (§2);
+* Btrfs меряем через `branchctl` (offline-режим) плюс отдельно чистый `btrfs subvolume snapshot`;
+* XFS меряем руками через `cp -a --reflink=always`, потому что `branchctl` XFS не умеет;
+* online-режим `branchctl` (BACKUP STAGE без остановки записи) **на нашем стенде недоступен**:
+  он требует MariaDB ровно `13.2.2` (`src/main.rs:216`), а такой версии публично нет —
+  в серии 13.2 есть только `13.2.0` Preview (2026-09-23) и `13.2.1` RC (2026-11-23)
+  по данным `downloads.mariadb.org` REST API и тегов `MariaDB/server`;
+  у нас `13.2.1`, значит все «простои» — offline, и это надо писать в отчёте прямым текстом;
+* 100 ГБ на homelab не влезает (по разведке ~50 ГБ свободно), это отдельное решение владельца (§2.2).
+
+Что должно получиться на выходе (ориентиры, не обещания):
+
+| Метрика | Единица | Ожидание | Что будет означать выход за ожидание |
+|---|---|---|---|
+| M1 CoW-снапшот | мс | Btrfs 5–50 мс, XFS reflink 50–500 мс при фиксированном числе файлов | секунды = в снапшот попал `sync` или метаданные дорогие |
+| M2 старт ветки до готовности | мс | 1–5 с | десятки секунд = recovery/инициализация InnoDB, а не CoW |
+| M3 прирост места | МиБ на 1 ГиБ записей | 1,0–1,3 ГиБ | > 2 ГиБ = амплификация (метаданные/недописанные страницы) |
+| M4 деградация под записью | p95, TPS | +0–10 % | ×2 и больше = `btrfs filesystem sync` держит I/O |
+| M5 простой источника (offline) | с | 3–15 с на 20 ГБ | минуты = чистое выключение + recovery |
+
+Порядок чтения: §1 — что меряем, §2 — размеры, §3 — почему две ФС нельзя сравнивать «в лоб»,
+§4 — что даёт `branchctl`, §5 — процедура, §6 — шум, §7 — артефакты и отчёт,
+§8 — чек-лист, §9 — риски, §10 — фазы и бюджет, приложения — команды и скрипты.
+
+## 1. Что меряем и зачем
+
+### 1.1 Пять метрик
+
+| ID | Метрика | Что именно фиксируем | Чем снимаем | Единица |
+|---|---|---|---|---|
+| **M1** | Время CoW-снапшота | (а) только снапшот, (б) снапшот + `sync`; отдельно для «источник работает» и «источник остановлен» | `btrfs subvolume snapshot` / `cp -a --reflink=always`, таймер вокруг команды | мс |
+| **M2** | Старт ветки до готовности | от готового клона (Btrfs: каталог появился; XFS: копия закончилась) до первого успешного `SELECT 1`; плюс отдельно «тёплый рестарт» | свой поллер (§5.5), `server.err`, `branchctl branch create` целиком | мс |
+| **M3** | Прирост занятого места после N записей | Δ занятого места образа и Δ exclusive-места ветки после 1 ГиБ логических записей, с контрольным прогоном N=0 | `btrfs filesystem usage` / `df`, `btrfs filesystem du -s`, `Innodb_pages_written` | МиБ, амплификация |
+| **M4** | Деградация под записью | TPS и p95/p99 sysbench в окне снапшота против baseline того же прогона; максимальная пауза; ошибки | sysbench `--report-interval=1`, окна по времени | TPS, мс, % |
+| **M5** | Простой источника (offline) | время, когда источник не принимает коннекты: `snapshot` (только снапшот) и `branch create` (снапшот + клон + старт); разложение на shutdown / снапшот / старт | клиентский поллер + stderr `branchctl` + логи | мс, с |
+
+Зачем каждая:
+
+* **M1** — это и есть «магия CoW»: если она не миллисекунды, вся идея не работает.
+  Два числа нужны потому, что `branchctl` включает в снапшот `btrfs filesystem sync`
+  (`src/storage.rs:224-242`), и без разделения невозможно понять, что именно мы намерили.
+* **M2** — то, что чувствует пользователь: «ветка готова, можно коннектиться».
+  Это уже не CoW, а инициализация `mariadbd`; смешивать M1 и M2 в одно число нельзя.
+* **M3** — обратная сторона дешевизны: снапшот бесплатный, а расхождение веток — нет.
+  Нужна амплификация (сколько диска на гигабайт записей), чтобы оценивать бюджет.
+* **M4** — цена для работающего источника. На 13.2.1 её можно снять только для
+  **чистого снапшота без BACKUP STAGE** (см. §1.3 и §5.10); это нижняя граница того,
+  что стоила бы online-ветка, потому что BACKUP STAGE добавляет блокировку коммитов.
+* **M5** — честная цифра «простоя» для того режима, который у нас реально есть.
+  В BLOG_POST уже написано «150 мс lock-holding window», и это про online;
+  в offline простой — секунды, и это главный сюрприз, который надо показать.
+
+В брифе метрика называлась «простой на BACKUP STAGE». На 13.2.1 `BACKUP STAGE` через `branchctl`
+недоступен (проверка версии), поэтому основной M5 — **offline-простой** (остановка + снапшот +
+старт), а окно `BACKUP STAGE` — отдельный необязательный опыт (§5.10), который в пять метрик
+не входит и в статью идёт только как оговорка.
+
+### 1.2 Чего не меряем (и почему это не забывчивость)
+
+| Что | Почему нет |
+|---|---|
+| online-бранчинг (`--online`) | в коде жёсткая проверка `version == "13.2.2"` (`src/main.rs:216`), публичного 13.2.2 нет; `13.2.1` — RC |
+| `lock_wait_ms` / `lock_held_ms` из `branchctl` | это поля online-снапшота (`src/main.rs:100-104`, `:231`, `:244`), в offline всегда `None` |
+| 100 ГБ на homelab | не хватает диска (§2.2); нужно отдельное решение |
+| холодный кэш страниц (`drop_caches`) | `drop_caches` — общесистемный, на homelab рядом живут другие сервисы; по умолчанию не делаем (§6.5) |
+| несколько одновременных веток под нагрузкой | это следующий эксперимент, не первый |
+| durability при отключении питания | вне рамок; `branchctl` сам этого не обещает (AGENTS.md) |
+| импорт существующего продакшн-датадира | `branchctl` этого не умеет (README, «Current limitations») |
+
+### 1.3 Ограничения инструмента, которые придётся писать в отчёт
+
+| Ограничение | Где видно | Следствие для чисел |
+|---|---|---|
+| `innodb-buffer-pool-size=64M`, `innodb-log-file-size=32M` | генерируемый `server.cnf`, `src/server.rs:143-145` | все ветки стартуют с крошечным пулом; M2 — это «холодная» готовность, не продакшн |
+| `skip-networking` | там же | sysbench и поллер ходят **только по unix-сокету**; TCP-метрик нет |
+| `skip-log-bin` | там же | нет binlog, значит нет его влияния на снапшот (в плюс) |
+| нет команды удаления ветки | README, «Other operations» | повторы идут с разными именами, место чистится только сносом всего образа |
+| снапшот включает `btrfs filesystem sync` | `src/storage.rs:240` | M1(б) — честное «снапшот + сброс на диск», M1(а) — только метаданные |
+| `wait_ready` опрашивает раз в 100 мс | `src/server.rs:530-547` | «total» из `branchctl` квантуется 100 мс; внешний поллер точнее |
+| нет метрик по стадиям | `src/main.rs` печатает только агрегат | M5 раскладываем снаружи, по таймерам вокруг команд |
+| нет релизов и тегов, только `master` | GitHub API: `releases` = 0, `tags` = 0 | собирать из исходников (`cargo build --release --locked`) |
+| lab root ≤ 48 байт, образ nonsparse | `src/main.rs:361`, `src/storage.rs:97-114` | короткие пути, место выделяется сразу целиком |
+| XFS не поддерживается вообще | `src/storage.rs:129-139` (только `mkfs.btrfs`) | XFS — отдельный ручной путь со своей методикой (§3.2) |
+
+## 2. Размеры данных
+
+### 2.1 Почему именно 1, 10, 20 и 100 ГБ
+
+| Размер | Зачем нужен | Что на нём проверяем |
+|---|---|---|
+| **1 ГБ** | быстрый цикл, дешёвые повторы | методику, парный дизайн, все пять метрик «на кошке» |
+| **10 ГБ** | первый размер, где метаданные и число экстентов заметны | что M1 не растёт линейно, а M5 начинает зависеть от `sync` |
+| **20 ГБ** | максимум, который влезает в homelab; это же обещано в BLOG_POST | главные числа для статьи |
+| **100 ГБ** | то, что просил Роман и что обещает BLOG_POST | масштабирование M1/M2/M5; на homelab **не влезает** |
+
+### 2.2 Арифметика места: почему 100 ГБ не влезет
+
+`branchctl init --size-mib` создаёт **несжимаемый** (nonsparse) образ через `posix_fallocate`
+(`src/storage.rs:97-114`) и требует свободного места не меньше «размер образа + 256 МиБ».
+То есть образ на 20 ГБ занимает 20 ГиБ сразу, ещё до загрузки данных.
+Плюс внутри образа должно поместиться: системные таблицы (`mysql`, ~0,2 ГиБ), redo/undo,
+снапшоты (метаданные) и расхождение ветки. Поэтому:
+
+```text
+образ Btrfs = S (целевой датадир) + 1 ГиБ   # системные таблицы, redo/undo, метаданные снапшотов
+образ XFS   = S + 2 ГиБ                     # плюс метаданные XFS, лог и запас под refcount btree
+пик_парный  = образ Btrfs + образ XFS + 1,5 ГиБ (артефакты, расхождение, логи)
+пик_послед. = max(образ) + 1,5 ГиБ
+```
+
+| S, ГБ | образ Btrfs, ГиБ | образ XFS, ГиБ | пик парный, ГиБ | пик последовательный, ГиБ | влезает в ~50 ГБ |
+|---:|---:|---:|---:|---:|---|
+| 1 | 2 | 3 | ~6,5 | ~4,5 | да |
+| 10 | 11 | 12 | ~24,5 | ~13,5 | да |
+| 20 | 21 | 22 | ~44,5 | ~23,5 | **впритык**: только если 50 ГБ реально свободны и рядом ничего не пишет |
+| 100 | 101 | 102 | ~204,5 | ~103,5 | **нет**, нужно ≥ 210 ГБ свободного места |
+
+Что ещё занимает диск на homelab и должно быть учтено в gate:
+
+* docker-тома стенда `source-data`/`replica-data` (там своя фикстура; см. `docker system df`);
+* образы контейнеров (`docker images`, несколько ГиБ);
+* артефакты прогонов (логи `iostat`/`vmstat` — десятки МиБ, не проблема).
+
+Правило gate (жёсткое): перед созданием образа `df` должен показывать
+`free ≥ пик + 5 ГБ`. Не выполняется — размер пропускается или переходит в
+последовательный режим (сначала Btrfs, потом XFS), и это пишется в паспорт.
+
+**Что делать с 100 ГБ** (решение владельца, до старта серии):
+
+1. Найти диск на ≥ 250 ГБ свободного места: `vgs`, `lvs -o +data_percent`, `lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT`.
+   Если свободные экстенты в VG есть — можно `lvextend`, но это изменение хоста, нужно согласие.
+2. Или поднять стенд на AWS по `docs/CDC_APPLY_SPEED_AWS_PLAN.md` и прогнать 100 ГБ там.
+3. Или честно написать в статье: «100 ГБ — план, не измерено», как сейчас и написано в BLOG_POST.
+
+### 2.3 Как набрать размер: фикстура
+
+Фикстура одна на размер и **переносится** между ФС копией датадира (§5.4), чтобы байты были те же.
+
+1. `sysbench oltp_read_write --table-size=100000 --tables=8 prepare` в базу `bench` — десятки-сотни МиБ и быстро (точный объём зависит от набора символов; измерить `du`).
+2. Удвоение: `INSERT INTO bench.sbtestN SELECT id + (SELECT COUNT(*) …), k, c, pad FROM bench.sbtestN`,
+   пока до цели не останется ~3 %. Число строк удваивается: 100k → 200k → … → 6,4M за 6 шагов.
+3. Добор: `INSERT … SELECT … LIMIT <остаток>` до попадания в цель ±3 %.
+4. Таблица для M3: `bench.fill4k (id INT PRIMARY KEY, payload VARBINARY(4096))`,
+   ровно 262 144 строки = 1 ГиБ «жирных» страниц, чтобы обновление всех строк давало предсказуемые 1 ГиБ записей.
+5. `ANALYZE TABLE` по всем таблицам, затем снять `du -sb` датадира и `COUNT(*)`/`SUM(k)` по таблицам.
+
+Почему удвоение, а не `prepare --table-size=10M`: `prepare` вставляет построчно и на этом диске
+10 ГБ будут собираться десятки минут. Удвоение пишет ~2× финального объёма, но крупными
+транзакциями. Оценку «байт на строку» берём **измеренную** после первого шага (`du -sb / COUNT(*)`),
+а не из головы: `CHAR(120)`/`CHAR(60)` в utf8mb4 дают другую цифру, чем в latin1.
+
+Контроль одинаковости между ФС обязателен: `COUNT(*)`, `MIN(id)`, `MAX(id)`, `SUM(k)` по каждой
+таблице должны совпасть до и после переноса (это дёшево, в отличие от `CHECKSUM TABLE` на 20 ГБ).
+
+## 3. Файловые системы: две разные методики
+
+### 3.1 Btrfs: `subvolume snapshot`
+
+* Снапшот — это новый сабвольюм с начальным содержимым: extents общие, копируются только
+  метаданные (корень дерева extents). Стоимость не зависит от объёма данных, зависит от
+  числа файлов/экстентов и от `sync`.
+* `branchctl` делает `btrfs subvolume snapshot [-r] <src> <dst>` + `btrfs filesystem sync <parent>`
+  (`src/storage.rs:224-242`): read-only база, затем writable клон из неё (`src/main.rs:264`).
+* ФС создаётся `mkfs.btrfs` без опций (`src/storage.rs:135`) — по умолчанию metadata DUP, data single
+  (**проверить** `btrfs filesystem df`); монтируется `-t btrfs -o nosuid,nodev` (`src/storage.rs:201`).
+  Никакого `compress`, `autodefrag` — хорошо для честности.
+* Учёт места: `btrfs filesystem usage` даёт `Used` (реально занято) и `Device allocated`
+  (включая зарезервированные чанки) — **отчитываемся по `Used` и `df`, не по `Device allocated`**.
+  `btrfs filesystem du -s <subvol>` даёт total/exclusive/set-shared, но это полный обход (на 20 ГБ — десятки секунд).
+  qgroup-ы **не включаем**: они меняют поведение и сами стоят производительности.
+* Удаление: `btrfs subvolume delete` — быстро; но `branchctl` такой команды не имеет,
+  поэтому чистим образ целиком (§5.11).
+
+### 3.2 XFS: reflink через `cp --reflink=always`
+
+* XFS умеет разделять экстенты между файлами через refcount btree; `mkfs.xfs` включает это
+  **по умолчанию** (`-m reflink=1` при `crc=1`, см. `mkfs.xfs(8)`, раздел `reflink=value`).
+  Проверка на месте: `xfs_info /mnt | tr ',' '\n' | grep reflink` → `reflink=1`.
+* Копия делается пофайлово: `cp -a --reflink=always <src>/ <dst>/`.
+  `--reflink=always` падает, если CoW недоступен (`cp(1)`), — это хорошо: не получим молчаливый полный копир.
+* **Ключевая асимметрия**: снапшота каталога в XFS нет. `cp` идёт файл за файлом,
+  поэтому копия **не атомарна**: если источник пишет, получим несогласованный набор файлов.
+  Значит XFS-ветка возможна только offline (источник остановлен) — и это принципиально другой
+  продукт, чем online-снапшот Btrfs.
+* Стоимость копии ∝ числу файлов и экстентов, не объёму. Датадир MariaDB — это десятки-сотни
+  файлов (`ibdata1`, redo-логи — `ib_logfile*` или `#innodb_redo/*`, зависит от версии, — и `*.ibd`),
+  поэтому 20 ГБ из сотни крупных файлов копируются быстрее, чем те же 20 ГБ из 5 000 мелких
+  таблиц (§5.13, вариант «много мелких таблиц»).
+* Учёт места: `df` по образу; `du` **врёт** (shared-блоки считаются полными), поэтому нужен
+  `filefrag -v` / `xfs_io -c "fiemap -v"` для проверки флага shared, а амплификацию считать по `df`.
+* Удаление: `rm -rf` копии — пофайлово и медленно; замерить один раз как скрытую стоимость.
+
+### 3.3 Почему цифры Btrfs и XFS нельзя сравнивать «в лоб»
+
+| Свойство | Btrfs (`branchctl`) | XFS (`cp --reflink`) |
+|---|---|---|
+| Атомарность | да (атомарный снапшот сабвольюма) | нет (пофайлово) |
+| Можно ли с работающего источника | да (crash-consistent) | нет (нужен останов) |
+| Стоимость от объёма | не зависит | не зависит |
+| Стоимость от числа файлов | слабо | сильно |
+| Инструмент | `branchctl` | руками (свой cnf/старт) |
+| Консистентность offline-копии | чистая (сервер остановлен) | чистая (сервер остановлен) |
+| Простой источника | полный (offline) | полный (offline) |
+
+Отсюда правила сравнения:
+
+1. **Основное сравнение — offline против offline**: обе ФС останавливают источник, обе дают чистую копию.
+   Только тогда «время до готовности» и «простой» сопоставимы.
+2. **Одна фикстура, один `server.cnf`, один поллер, один sysbench** — иначе разница ФС утонет в разнице настроек.
+3. **Парный дизайн** на 1 ГБ (Btrfs и XFS по очереди, 5 пар) — там, где место позволяет держать оба образа;
+   на 10/20 ГБ — последовательные блоки с калибровкой шума (§6).
+4. **В каждой строке таблицы подписан режим**: `offline`, `snapshot-only`, `under-load`.
+   Строки с разным режимом не сравниваются между собой.
+5. Online-числа для XFS **не существуют**; если в статье появится «XFS vs Btrfs online», это ошибка.
+6. В существующем харнессе `--fs xfs` — это **внешняя** ФС образа (внутри всё равно Btrfs), а не
+   reflink-ветка. Это другая метрика; путать её с плечом XFS из §3.2 нельзя (Приложение B).
+
+### 3.4 Что у нас общего для обеих ФС (иначе не сравнить)
+
+| Параметр | Значение |
+|---|---|
+| Фикстура | одна и та же копия датадира, перенесённая с Btrfs на XFS (§5.4) |
+| `server.cnf` | как у `branchctl`: 64M pool, 32M log, `skip-networking`, `skip-log-bin`, `event-scheduler=OFF` |
+| Пользователь | `mysql` (uid ≠ 0), все SQL — от OS-пользователя `mysql` по unix-сокету |
+| Готовность | AF_UNIX handshake + `SELECT 1` (§5.5) |
+| Нагрузка | sysbench 1.0.20, `oltp_read_write`, фиксированный rate и потоки |
+| Шум | одни и те же коллекторы (`iostat`, `vmstat`, `mpstat`, PSI, loadavg) |
+| Единицы | мс, ГиБ, TPS; медиана по n, размах min..max |
+
+## 4. `branchctl`: что даёт и что делаем руками
+
+Ниже — не пересказ README, а то, что реально проверено по репозиторию `drrtuy/mdb-branching`
+(`master` @ `c0eb83a8`): `README.md`, `AGENTS.md`, `BLOG_POST.md`, `src/main.rs`, `src/storage.rs`,
+`src/server.rs`, `Cargo.toml`. Ссылки вида `src/main.rs:216` — на этот коммит.
+
+### 4.1 Команды и что они печатают (по `src/main.rs`)
+
+| Команда | Что делает | Что печатает | Код |
+|---|---|---|---|
+| `init --size-mib N [--user mysql] [--server …] [--install-db …] [--client …]` | создаёт образ, `mkfs.btrfs`, loop, mount, `mariadb-install-db`, стартует `main` | JSON статуса в stdout | `main.rs:402-451` |
+| `start NAME` / `stop NAME` | старт/чистый стоп отдельного `mariadbd` | JSON статуса | `main.rs:143-181` |
+| `snapshot NAME --from main [--online]` | read-only снапшот; offline = стоп/снапшот/старт | строку `offline shutdown/snapshot/restart: N ms` в stderr; JSON | `main.rs:182-213` |
+| `branch create NAME --from main [--online]` | снапшот + writable клон + конфиг + старт + готовность | ту же строку про offline; JSON | `main.rs:255-270` |
+| `list` / `status` | состояние | JSON: `phase`, `loop_device`, `filesystem_uuid`, `instances{phase,running,pid,datadir,socket}`, `snapshots{online,lock_wait_ms,lock_held_ms}` | `main.rs:271-287`, `466-470` |
+| `mount` / `unmount` | повторный монтаж образа / размонтирование + detach | JSON | `main.rs:288-332` |
+
+Что из этого — метрики, а что нет:
+
+* `offline shutdown/snapshot/restart: N ms` — **единственная** готовая метрика; это сумма
+  «стоп источника + снапшот + старт источника до готовности», то есть M5 целиком, но без разложения.
+* `online backup lock wait: N ms; held through snapshot/release: N ms` — online-метрика,
+  которую мы получить не можем (`main.rs:247`).
+* Готовность клона и полное время `branch create` инструмент **не печатает** — меряем снаружи.
+* `snapshots[].lock_wait_ms/lock_held_ms` в offline всегда `null`.
+
+### 4.2 Чего `branchctl` не умеет (и что это значит для плана)
+
+Метрик нет → все тайминги снимаются внешним харнессом (§5, Приложение B).
+Нет удаления ветки → имена `b1..b5`, чистка только сносом образа (§5.11).
+Нет XFS → отдельный ручной путь (§3.2, §5.3).
+Нет настройки пула/log/порта → все ветки 64M/skip-networking; это фиксированная константа серии.
+Нет online на 13.2.1 → M4/M5 только offline-варианты (§1.2).
+Нет релизов → сборка из исходников (§4.3).
+
+### 4.3 Сборка
+
+```bash
+# на homelab, обычным пользователем (не root)
+rustc --version   # нужен >= 1.89: edition 2024, rust-version = "1.89"
+cargo --version
+git clone https://github.com/drrtuy/mdb-branching.git ~/src/mdb-branching   # приватный, нужен доступ
+cd ~/src/mdb-branching
+cargo build --release --locked      # ~1-2 мин, зависимости зафиксированы в Cargo.lock
+cargo test --locked                 # обычные тесты, без root и без образов
+./target/release/branchctl --help
+```
+
+* Релизов и тегов в репозитории нет (`gh api .../releases` → 0, `/tags` → 0), только `master`.
+  Значит версия = коммит `c0eb83a8`; её и писать в паспорт.
+* Если на homelab нет сети до crates.io — `cargo vendor` на машине с сетью,
+  перенести `vendor/` и собрать с `.cargo/config.toml` (зависимости чистые Rust: `anyhow`, `clap`, `libc`, `serde`, `serde_json`).
+* Root-only acceptance-тесты (`--test offline/online -- --ignored`) на homelab **не запускаем**:
+  они создают 2 ГиБ образы в `/tmp` и нам не нужны.
+* `RUSTFLAGS='-D warnings' cargo build --release --locked` — если хотим проверить, что сборка без предупреждений.
+
+### 4.4 MariaDB на хосте: обязательное предусловие
+
+`branchctl` работает **не с контейнером**, а с бинарями на хосте:
+`/usr/sbin/mariadbd`, `/usr/bin/mariadb-install-db`, `/usr/bin/mariadb` по умолчанию,
+и требует, чтобы они были root-owned и не group/world-writable (`src/server.rs:46-51`),
+а версия сервера и клиента совпадала (`src/server.rs:77`). `basedir` вычисляется как
+`dirname(dirname(server))` (`src/server.rs:204`).
+
+По разведке MariaDB 13.2.1 у нас живёт **в docker**, на хосте её нет (**проверить**: `which mariadbd`, `systemctl status mariadb`). Варианты:
+
+| Вариант | Как | Риск |
+|---|---|---|
+| **A (основной)** | распаковать официальный тарбол `mariadb-13.2.1-linux-systemd-x86_64.tar.gz` из `archive.mariadb.org/mariadb-13.2.1/bintar-linux-systemd-x86_64/` в `/opt/mariadb-13.2.1`, передать пути в `init` | нужно проверить `ldd`: на хосте Ubuntu 26.10 библиотеки новее, чем в сборке; тарбол несёт свои `lib/`, но не всё |
+| B (fallback) | вытащить бинари из образа `cdc-bench/mariadb:13.2.1` через `docker cp` | сборка под Ubuntu 24.04, на 26.10 может не найти `libssl.so.3`; хрупко |
+| C | поставить пакеты 13.2.1 из `archive.mariadb.org` в систему | поднимет системный `mariadb`, может конфликтовать с docker-стендом и занять порт 3306 |
+
+Проверки для варианта A (обязательны до серии):
+
+```bash
+sudo tar -xzf mariadb-13.2.1-linux-systemd-x86_64.tar.gz -C /opt
+sudo mv /opt/mariadb-13.2.1-linux-systemd-x86_64 /opt/mariadb-13.2.1
+sudo /opt/mariadb-13.2.1/bin/mariadbd --version        # ждём 13.2.1
+sudo /opt/mariadb-13.2.1/bin/mariadb --version         # та же версия
+ldd /opt/mariadb-13.2.1/bin/mariadbd | grep -i 'not found' || echo 'ldd ok'
+sudo chown -R root:root /opt/mariadb-13.2.1 && sudo chmod -R go-w /opt/mariadb-13.2.1
+id mysql                                                # пользователь должен существовать
+```
+
+Версия — `13.2.1 RC` (release API: «MariaDB Server 13.2.1 RC», 2026-11-23). В паспорт и в статью.
+`--online` на этой версии откажет: `ensure!(self.binaries.version == "13.2.2" …)`.
+Парсер версии отрезает суффикс сборки (`src/server.rs:53-64`), так что сборка вида
+`13.2.2-MariaDB-ubu2404` подошла бы — если бы 13.2.2 вышла.
+
+## 5. Процедура
+
+### 5.0 Переменные и общий каркас
+
+Все команды — для homelab, из клона репозитория; `sudo` настроен без пароля (`sudo -n true` проходит).
+
+```bash
+export REPO=$HOME/src/cdc-bench-infra       # клон репозитория на homelab
+export BR=/srv/branchbench                 # рабочий каталог серии, создаётся один раз
+export MDB=/opt/mariadb-13.2.1             # тарбол MariaDB 13.2.1 (§4.4)
+export BIN=$HOME/src/mdb-branching/target/release/branchctl
+export S=20                                # целевой размер датадира, ГиБ
+export LAB=$BR/${S}g/btrfs/lab             # лаборатория branchctl (<= 48 байт!)
+export XROOT=$BR/${S}g/xfs                 # корень XFS-части
+export LABEL=branching-$(date +%F)
+export ART=$REPO/local/artifacts/branching/$LABEL
+export RUN=$ART/btrfs-${S}g-r1             # каталог артефактов текущего прогона
+mkdir -p "$RUN"
+```
+
+Практически батареи гоняет `bench/branching/run_branch_bench.sh` (Приложение B); ручные шаги
+ниже — reference implementation: по ним видно, что именно должна делать каждая фаза, и по ним
+же отлаживают харнесс, когда он расходится с ожиданием.
+
+Один прогон = один каталог репетиции `run-N/` внутри `$ART`; всё, что снято, лежит там (§7.1).
+Артефакты — в клоне репозитория (там `local/artifacts/` уже в `.gitignore`), образы — в `$BR`
+на большом FS. Если клона на homelab нет, его надо привезти (`rsync`/`git clone`) до начала серии.
+
+### 5.1 Gate: без этих проверок серия не начинается
+
+| # | Проверка | Команда | Что должно быть |
+|---|---|---|---|
+| 0 | харнесс видит хост | `bash bench/branching/check_env.sh` (или `--strict`) | все строки PASS, либо SKIP с причиной |
+| 1 | `sudo` без пароля | `sudo -n true && echo ok` | `ok` |
+| 2 | `branchctl` собран и запускается | `sudo "$BIN" --help` | код возврата 0 |
+| 3 | btrfs-progs | `btrfs --version; mkfs.btrfs --version` | любые версии, команды есть |
+| 4 | xfsprogs | `mkfs.xfs -V; xfs_info -V` | команды есть |
+| 5 | loop | `ls -l /dev/loop-control; losetup -f` | есть control и свободный `/dev/loopN` |
+| 6 | MariaDB на хосте | `"$MDB/bin/mariadbd" --version` | `13.2.1`, `ldd` без `not found` |
+| 7 | пользователь | `id mysql` | uid ≠ 0 |
+| 8 | MariaDB не запущена как сервис | `systemctl is-active mariadb 2>/dev/null` | `inactive`/`unknown` |
+| 9 | место | `df -hB1 "$BR"` | свободно ≥ пик + 5 ГБ (§2.2) |
+| 10 | мусор от прошлых попыток | `mount \| grep branchbench; losetup -a \| grep branchbench` | пусто |
+| 11 | соседи | `docker ps --format '{{.Names}}'; cat /proc/loadavg` | известно, что живёт рядом (§6.1) |
+| 12 | sysbench | `sysbench --version` или контейнер `client` | 1.0.20 (как в стенде) |
+| 13 | sysstat | `iostat -V; mpstat -V; pidstat -V` | есть |
+| 14 | PSI | `ls /proc/pressure` | `cpu io memory` (если нет — писать «нет PSI») |
+
+Если gate не проходит — серия не начинается: половина чисел будет про другое.
+
+Порядок работ по ФС и размерам (он же — порядок в журнале серии):
+
+| Шаг | Размер | ФС | Режим | Что делаем |
+|---|---:|---|---|---|
+| 1 | 1 ГБ | Btrfs | парный | лаборатория, фикстура, батареи A–D; XFS-образ создаём и переносим фикстуру |
+| 2 | 1 ГБ | XFS | парный | те же батареи, вперемешку с Btrfs по 5 пар |
+| 3 | 1 ГБ | — | — | калибровка (10 прогонов снапшота), таблица F |
+| 4 | 10 ГБ | Btrfs → XFS | последовательный | блок Btrfs целиком, затем блок XFS (место не держит оба) |
+| 5 | 20 ГБ | Btrfs → XFS | последовательный (парный — только если `df` позволяет) | главные числа |
+| 6 | 100 ГБ | — | — | только после решения по диску (§2.2) |
+
+Внутри каждого блока: **A** (снапшоты) → **B** (offline-ветка, готовность, простой) → **C** (место) →
+**D** (деградация) → **E** (опционально) → уборка. D идёт последней, потому что она пишет в `main`
+и меняет состояние источника для следующих шагов.
+
+### 5.2 Btrfs: образ и лаборатория
+
+```bash
+sudo mkdir -p "$BR/${S}g/btrfs" "$BR/${S}g/xfs"
+sudo "$BIN" --root "$LAB" init \
+  --size-mib $(( S * 1024 + 1024 )) \
+  --server "$MDB/bin/mariadbd" \
+  --install-db "$MDB/bin/mariadb-install-db" \
+  --client "$MDB/bin/mariadb" \
+  --user mysql
+sudo "$BIN" --root "$LAB" status | jq '{phase, loop_device, main: .instances.main.phase}'
+sudo mkdir -p "$LAB/fs/bench"      # только наши снапшоты, вне instances/ и snapshots/
+```
+
+`init` создаёт образ, `mkfs.btrfs`, loop, монтирует в `$LAB/fs`, делает `mariadb-install-db`
+и стартует `main`. Дальше `main` живёт под управлением `branchctl`; наши сабвольюмы лежат
+в `fs/bench/` и state.json не трогают.
+
+Проверить, что получилось ровно то, что думаем:
+
+```bash
+sudo btrfs filesystem usage -b "$LAB/fs" | sed -n '1,12p'
+sudo findmnt -no TARGET,FSTYPE,OPTIONS "$LAB/fs"
+sudo jq '{phase, imagesize: .instances}' "$LAB/state.json" >/dev/null; sudo ls -l "$LAB/disk.img"
+```
+
+### 5.3 XFS: образ
+
+```bash
+export IMG=$XROOT/xfs.img
+sudo mkdir -p "$XROOT/mnt"
+sudo fallocate -l $(( (S + 2) * 1024 * 1024 * 1024 )) "$IMG"   # nonsparse, как у branchctl
+sudo mkfs.xfs -f -L "bb${S}g" "$IMG"
+sudo ls -l "$IMG"                       # размер = (S+2) ГиБ, занято столько же
+export LOOP=$(sudo losetup --find --show --nooverlap "$IMG")
+sudo mount -t xfs -o noatime,nodiratime "$LOOP" "$XROOT/mnt"
+sudo xfs_info "$XROOT/mnt" | tr ',' '\n' | grep -E 'reflink|rmapbt|crc'
+sudo mkdir -p "$XROOT/mnt"/{main,branches} "$XROOT/run"/{main,tmp}
+```
+
+`xfs_info` должен показать `reflink=1`. Если `reflink=0` — образ сделан с `-m crc=0`,
+пересоздать: без reflink весь план по XFS теряет смысл.
+
+### 5.4 Фикстура и перенос в XFS
+
+Порядок важен: фикстура строится **один раз** на Btrfs, потом её байты переносятся на XFS,
+чтобы обе ФС мерили один и тот же датадир.
+
+```bash
+# 1) база и таблицы sysbench (мало строк, быстро)
+SQL() { sudo -u mysql -- "$MDB/bin/mariadb" --no-defaults --protocol=SOCKET \
+        --socket="$LAB/run/main/server.sock" --user=mysql --batch --raw --skip-column-names -e "$1"; }
+SQL 'CREATE DATABASE bench'
+sudo -u mysql -- sysbench oltp_read_write --db-driver=mysql \
+  --mysql-socket="$LAB/run/main/server.sock" --mysql-user=mysql --mysql-db=bench \
+  --tables=8 --table-size=100000 prepare
+SQL 'SELECT COUNT(*) FROM bench.sbtest1'
+
+# 2) наращивание удвоением до цели-3%, затем добор LIMIT
+for i in $(seq 1 6); do
+  for t in 1 2 3 4 5 6 7 8; do
+    SQL "INSERT INTO bench.sbtest$t (id,k,c,pad) SELECT id + (SELECT COUNT(*) FROM bench.sbtest$t), k, c, pad FROM bench.sbtest$t"
+  done
+  SQL 'SELECT COUNT(*) FROM bench.sbtest1'
+done
+```
+
+Дальше — добор до цели (число строк считать по измеренному «байт на строку»), таблица под M3,
+`ANALYZE` и снятие контрольных чисел:
+
+```bash
+SQL 'CREATE TABLE bench.fill4k (id INT PRIMARY KEY, payload VARBINARY(4096) NOT NULL) ENGINE=InnoDB'
+SQL 'INSERT INTO bench.fill4k SELECT seq, CONCAT(RANDOM_BYTES(1024), RANDOM_BYTES(1024), RANDOM_BYTES(1024), RANDOM_BYTES(1024)) FROM seq_1_to_262144'
+SQL 'ANALYZE TABLE bench.sbtest1, bench.sbtest2, bench.sbtest3, bench.sbtest4, bench.sbtest5, bench.sbtest6, bench.sbtest7, bench.sbtest8, bench.fill4k'
+sudo du -sb "$LAB/fs/instances/main" | tee "$RUN/fixture-du.txt"
+SQL 'SELECT COUNT(*), MIN(id), MAX(id), SUM(k) FROM bench.sbtest1' | tee -a "$RUN/fixture-check.txt"
+```
+
+`seq_1_to_262144` — виртуальная таблица движка `sequence` (в MariaDB доступна по умолчанию;
+если вдруг нет — цикл вставок пачками; **проверить** на месте). `RANDOM_BYTES()` появился в
+MariaDB 10.10 и принимает **не больше 1024 байт за вызов**, поэтому 4 КиБ собираются из четырёх
+вызовов; если функции нет — `UNHEX(REPEAT(SHA2(CONCAT(seq, RAND()), 256), 16))` (медленнее, но один раз).
+
+Перенос в XFS (источник уже остановлен, снапшот read-only — байты не меняются):
+
+```bash
+# 3) остановить main и заморозить датадир
+sudo "$BIN" --root "$LAB" stop main
+sudo btrfs subvolume snapshot -r "$LAB/fs/instances/main" "$LAB/fs/bench/frozen"
+sudo btrfs filesystem sync "$LAB/fs/bench"
+
+# 4) скопировать замороженный датадир в XFS (полная копия, не reflink: ФС разные)
+sudo cp -a "$LAB/fs/bench/frozen/." "$XROOT/mnt/main/"
+sudo sync
+sudo du -sb "$XROOT/mnt/main" | tee "$RUN/xfs-main-du.txt"
+```
+
+Конфиг для XFS-инстансов — копия того, что генерирует `branchctl` (`src/server.rs:143-145`),
+с подставленными путями. Один файл на инстанс, владелец `mysql`, режим 0600:
+
+```bash
+mk_cnf() { # $1 = имя инстанса, $2 = datadir, $3 = runtime-каталог
+  sudo mkdir -p "$3/tmp"; sudo chown mysql:mysql "$3" "$3/tmp"; sudo chmod 700 "$3"
+  sudo tee "$3/server.cnf" >/dev/null <<CNF
+[mariadbd]
+datadir="$2"
+socket="$3/server.sock"
+pid-file="$3/server.pid"
+log-error="$3/server.err"
+tmpdir="$3/tmp"
+innodb-buffer-pool-size=64M
+innodb-log-file-size=32M
+skip-networking
+skip-log-bin
+skip-slave-start
+event-scheduler=OFF
+loose-wsrep-on=OFF
+CNF
+  sudo chown mysql:mysql "$3/server.cnf"; sudo chmod 600 "$3/server.cnf"
+}
+mk_cnf main "$XROOT/mnt/main" "$XROOT/run/main"
+sudo "$MDB/bin/mariadbd" --defaults-file="$XROOT/run/main/server.cnf" --user=mysql &
+```
+
+После старта — сверить, что данные те же, и вернуть Btrfs в строй:
+
+```bash
+# 5) проверка одинаковости и старт main на Btrfs
+sudo -u mysql -- "$MDB/bin/mariadb" --no-defaults --protocol=SOCKET --socket="$XROOT/run/main/server.sock" \
+  --user=mysql --batch --raw --skip-column-names -e \
+  'SELECT COUNT(*), MIN(id), MAX(id), SUM(k) FROM bench.sbtest1' | tee -a "$RUN/fixture-check.txt"
+sudo "$BIN" --root "$LAB" start main
+```
+
+Строки `fixture-check.txt` от Btrfs и XFS должны совпасть. Если нет — размеры/данные разные,
+серия недействительна (правило дисквалификации §6.4).
+
+### 5.5 Готовность: что считаем «принимает коннекты»
+
+Определение (одно для обеих ФС):
+
+1. **handshake** — удалось подключиться к unix-сокету и получить первый байт приветствия сервера;
+2. **select1** — сразу после handshake `SELECT 1` по тому же сокету вернул ответ.
+
+Второй шаг добавляет ~10–20 мс на запуск клиента, поэтому в отчёте два числа и явная пометка.
+`branchctl` внутри считает готовностью успешный `SELECT @@datadir` с опросом раз в 100 мс
+(`src/server.rs:530-547`) — его «total» квантуется этим интервалом.
+
+Поллер (файл `bench/branching/poll_ready.py`, интерфейс в Приложении B) в режиме `--once`
+ждёт handshake и пишет в CSV пары «монотонное время, событие». В режиме `--watch` он висит
+и пишет переходы `ok`/`missing` (connect refused тоже считается `missing`) — это нужно для M5.
+
+```python
+#!/usr/bin/env python3
+# poll_ready.py SOCK OUT.csv --once | --watch [--timeout 120]
+import socket, sys, time
+
+sock_path, out = sys.argv[1], sys.argv[2]
+mode = sys.argv[3] if len(sys.argv) > 3 else "--once"
+timeout = 120.0
+if "--timeout" in sys.argv:
+    timeout = float(sys.argv[sys.argv.index("--timeout") + 1])
+
+def state():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.2)
+    try:
+        s.connect(sock_path)
+        return "ok" if s.recv(1) else "missing"
+    except OSError:
+        return "missing"
+    finally:
+        s.close()
+
+start = time.monotonic_ns()
+deadline = start + int(timeout * 1e9)
+last = None
+with open(out, "a", buffering=1) as f:
+    while time.monotonic_ns() < deadline:
+        now = time.monotonic_ns()
+        cur = state()
+        if cur != last:
+            f.write(f"{now},{cur},{time.time_ns()}\n")
+            last = cur
+            if mode == "--once" and cur == "ok":
+                sys.exit(0)
+        time.sleep(0.02 if mode == "--watch" else 0.005)
+sys.exit(2 if mode == "--once" else 0)
+```
+
+`time.monotonic_ns()` — это `CLOCK_MONOTONIC`, он общий для процессов на хосте, поэтому
+таймстемпы поллера и харнесса сравнимы. Стенные часы (`time.time_ns`) пишем рядом для отчёта.
+
+### 5.6 Батарея A — M1, чистое время снапшота
+
+Цель: отделить «снапшот» от «снапшот + сброс на диск» и от «пользовательская команда».
+
+**Btrfs, источник работает** (5 повторов, между повторами удаляем сабвольюм).
+Обёртка `ms` печатает миллисекунды вокруг команды; запуск python в измеряемое окно не входит:
+
+```bash
+ms() { python3 - "$@" <<'PY'
+import subprocess, sys, time
+t0 = time.monotonic_ns()
+rc = subprocess.run(sys.argv[1:]).returncode
+print(f"{(time.monotonic_ns() - t0) / 1e6:.1f}")
+sys.exit(rc)
+PY
+}
+
+for r in $(seq 1 5); do
+  SNAP=$LAB/fs/bench/a$r
+  snap_ms=$(ms sudo btrfs subvolume snapshot -r "$LAB/fs/instances/main" "$SNAP")
+  sync_ms=$(ms sudo btrfs filesystem sync "$LAB/fs/bench")
+  printf '%s,%s,%s\n' "$r" "$snap_ms" "$sync_ms" >> "$RUN/timings-A-btrfs.csv"
+  sudo btrfs subvolume delete "$SNAP"
+done
+```
+
+То же при остановленном источнике (A3) — это ровно то, что делает offline-ветка:
+`stop main`, те же две команды, `start main`.
+
+Если `btrfs subvolume delete` откажет на read-only снапшоте (**проверить** на своей версии btrfs-progs),
+сначала снять флаг: `sudo btrfs property set "$SNAP" ro false`, затем удалить.
+
+Варианты, которые надо снять в этой батарее:
+
+| Вариант | Что именно | Зачем |
+|---|---|---|
+| A1 | `btrfs subvolume snapshot -r`, источник работает | чистая стоимость CoW под живой базой |
+| A2 | A1 + `btrfs filesystem sync` | то, что делает `branchctl`; видно цену сброса |
+| A3 | то же при **остановленном** источнике | сравнение с offline-веткой |
+| A4 | `cp -a --reflink=always` на XFS (источник стоит) | M1 для XFS |
+| A5 | A4 + `sync` | M1(б) для XFS |
+| A6 | A4 при работающем источнике — **только для M4**, копия невалидна | цена reflink-копии для I/O |
+
+Для каждой строки фиксируем характеристики датадира, иначе XFS-числа будут «про файлы»:
+
+```bash
+sudo find "$LAB/fs/instances/main" -type f | wc -l | tee "$RUN/datadir-files.txt"
+sudo du -sb "$LAB/fs/instances/main" | tee "$RUN/datadir-bytes.txt"
+sudo filefrag -v "$LAB/fs/instances/main/ibdata1" | tail -n +3 | wc -l | tee "$RUN/ibdata1-extents.txt"
+```
+
+XFS-копия делается так (дестинация не должна существовать; `cp` должен идти от root, чтобы сохранить владельца):
+
+```bash
+X=$(ms sudo cp -a --reflink=always "$XROOT/mnt/main" "$XROOT/mnt/branches/a$r")
+Xs=$(ms sudo sync)
+sudo rm -rf "$XROOT/mnt/branches/a$r"
+```
+
+### 5.7 Батарея B — M2 (готовность) и M5 (простой)
+
+**Btrfs, через `branchctl`** (5 повторов; каждая ветка — новое имя, удаления нет).
+Оба поллера поднимаются **до** команды: ветка стартует быстро, и `--once` можно опоздать.
+
+```bash
+python3 bench/branching/poll_ready.py "$LAB/run/main/server.sock" "$RUN/outage-b$r.csv" --watch & WATCH=$!
+python3 bench/branching/poll_ready.py "$LAB/run/b$r/server.sock"  "$RUN/ready-b$r.csv"  --once --timeout 180 & POLL=$!
+sleep 0.3
+date +%s%N > "$RUN/cmd-start.ns"
+sudo "$BIN" --root "$LAB" branch create "b$r" --from main \
+  2> "$RUN/branchctl-b$r.err" > "$RUN/branchctl-b$r.json"
+date +%s%N > "$RUN/cmd-end.ns"
+wait $POLL; date +%s%N > "$RUN/ready-at.ns"
+sudo -u mysql -- "$MDB/bin/mariadb" --no-defaults --protocol=SOCKET \
+  --socket="$LAB/run/b$r/server.sock" --user=mysql --batch --raw --skip-column-names -e 'SELECT 1' >/dev/null
+kill $WATCH; wait $WATCH 2>/dev/null || true
+grep -o 'offline shutdown/snapshot/restart: [0-9]* ms' "$RUN/branchctl-b$r.err"
+```
+
+Что даёт этот прогон:
+
+* `offline shutdown/snapshot/restart: N ms` — простой **источника** по часам `branchctl` (M5);
+* `outage-b$r.csv` — простой с точки зрения клиента (последний `ok`, затем `missing`, затем `ok`):
+  независимая проверка той же величины, расхождение > 10 % — разбираться;
+* `cmd-end − cmd-start` — полное время ветки (то, что чувствует пользователь): M2 + M5 + JSON;
+* `ready-at.ns − cmd-start.ns` — время до готовности ветки (M2) по внешним часам;
+* из `branchctl-b$r.json` берём `instances.b$r.phase` и `snapshots.*.phase`, чтобы не принять
+  неудачный прогон за результат.
+
+Разложение M5 для Btrfs (приблизительное, но проверяемое):
+
+* `shutdown` = первое `missing` сокета `main` минус последний `ok`;
+* `ready_src` = первое `ok` сокета `main` после этого — момент мы видим, а вот момент *запуска* нет;
+* `snapshot` = из батареи A (отдельное измерение);
+* `residual = outage − shutdown − snapshot − ready_src` — остаток, который нельзя разложить снаружи.
+
+Файл `ready-b$r.csv` даст `handshake_ns`; `SELECT 1` после него — это уже «готов принимать запросы».
+
+Тёплый рестарт (отдельная метрика, не смешивать с первым стартом):
+
+Тёплый рестарт (отдельная метрика, не смешивать с первым стартом):
+
+```bash
+sudo "$BIN" --root "$LAB" stop "b$r"
+python3 bench/branching/poll_ready.py "$LAB/run/b$r/server.sock" "$RUN/restart-b$r.csv" --once &
+sudo "$BIN" --root "$LAB" start "b$r"
+```
+
+Важная оговорка: offline-ветка — это копия **чисто остановленной** базы, recovery при старте нет.
+Поэтому M2 здесь — «холодная инициализация», а не «recovery crash-consistent образа».
+Для online-ветки M2 была бы больше; это надо написать в отчёте.
+
+**XFS, руками** (те же 5 повторов, каждый раз чистая копия):
+
+```bash
+python3 bench/branching/poll_ready.py "$XROOT/run/main/server.sock" "$RUN/outage-x$r.csv" --watch & WATCH=$!
+t0=$(date +%s%N)
+sudo -u mysql -- "$MDB/bin/mariadb-admin" --no-defaults --protocol=SOCKET \
+  --socket="$XROOT/run/main/server.sock" --user=mysql shutdown
+timeout 60 sh -c 'while [ -e "$1" ]; do sleep 0.02; done' _ "$XROOT/run/main/server.sock"
+t1=$(date +%s%N)
+sudo cp -a --reflink=always "$XROOT/mnt/main" "$XROOT/mnt/branches/b$r"; t2=$(date +%s%N)
+mk_cnf "b$r" "$XROOT/mnt/branches/b$r" "$XROOT/run/b$r"
+python3 bench/branching/poll_ready.py "$XROOT/run/b$r/server.sock" "$RUN/ready-x$r.csv" --once --timeout 180 & POLL=$!
+date +%s%N > "$RUN/start-x$r.ns"
+sudo -b "$MDB/bin/mariadbd" --defaults-file="$XROOT/run/b$r/server.cnf" --user=mysql
+wait $POLL; t3=$(date +%s%N)
+sudo -u mysql -- "$MDB/bin/mariadb" --no-defaults --protocol=SOCKET --socket="$XROOT/run/b$r/server.sock" \
+  --user=mysql --batch --raw --skip-column-names -e 'SELECT 1' >/dev/null
+kill $WATCH; wait $WATCH 2>/dev/null || true
+# shutdown=(t1-t0)/1e6, copy=(t2-t1)/1e6, ready=(t3-t2)/1e6 — писать в timings.csv
+```
+
+`sudo -b` нужен, чтобы `mariadbd` не умер вместе с shell и не получал SIGHUP; останавливать его
+всегда через `mariadb-admin … shutdown` (§5.11), а не `kill`. `timeout` вокруг ожидания сокета —
+чтобы скрипт не завис, если сокет не удалился.
+
+Здесь разложение точное, потому что каждый шаг делает наш скрипт. Именно эти числа
+показывают, что «простой» — это в основном shutdown и старт, а не копия.
+
+**Простой под нагрузкой** (реалистичный offline): тот же сценарий, но в это время на `main`
+идёт sysbench (§5.9). Источник останавливается с грязными страницами → shutdown дольше.
+В отчёт — отдельной строкой `offline-under-load`.
+
+### 5.8 Батарея C — M3, прирост места
+
+Схема: контрольная ветка без записей и ветка с 1 ГиБ записей; разница минус контроль = цена записей.
+
+```bash
+# 1) обе ветки создаём заранее и сразу чисто останавливаем: их фиксированная цена
+#    (redo, undo, метаданные) войдёт в used_ctl и не смешается с записями
+used_before=$(sudo btrfs filesystem usage -b "$LAB/fs" | awk '/Used:/ {print $2}')
+sudo "$BIN" --root "$LAB" branch create bg0 --from main
+sudo "$BIN" --root "$LAB" branch create bg1 --from main
+sudo "$BIN" --root "$LAB" stop bg0
+sudo "$BIN" --root "$LAB" stop bg1
+sudo btrfs filesystem sync "$LAB/fs"
+used_ctl=$(sudo btrfs filesystem usage -b "$LAB/fs" | awk '/Used:/ {print $2}')
+
+# 2) пишем 1 ГиБ в bg1 и снова чисто останавливаем
+sudo "$BIN" --root "$LAB" start bg1
+SQLB() { sudo -u mysql -- "$MDB/bin/mariadb" --no-defaults --protocol=SOCKET \
+          --socket="$LAB/run/bg1/server.sock" --user=mysql --batch --raw --skip-column-names -e "$1"; }
+for a in 0 65536 131072 196608; do
+  b=$((a + 65535))
+  SQLB "UPDATE bench.fill4k SET payload = CONCAT(LEFT(payload,4095), CHAR(65 + (id % 26))) WHERE id BETWEEN $a AND $b"
+done
+sudo "$BIN" --root "$LAB" stop bg1
+sudo btrfs filesystem sync "$LAB/fs"
+used_after=$(sudo btrfs filesystem usage -b "$LAB/fs" | awk '/Used:/ {print $2}')
+sudo btrfs filesystem du -s "$LAB/fs/instances/bg1" | tee "$RUN/du-bg1.txt"
+```
+
+Формулы для отчёта:
+
+* `delta_ctl = used_ctl − used_before` — фиксированная цена «появления ветки» (redo, undo, метаданные);
+* `delta_grow = used_after − used_ctl` — цена 1 ГиБ записей;
+* `amp = delta_grow / 1 ГиБ` — амплификация;
+* `Innodb_pages_written` до/после — проверка, что записали именно ~1 ГиБ страниц (иначе запись не доехала).
+
+Почему `UPDATE` такой странный: `LEFT(payload,4095) + один символ` даёт ровно 4096 байт и меняет
+одну строку, но InnoDB всё равно переписывает всю страницу 16 КиБ — то есть 262 144 строки
+по 4 КиБ = 65 536 страниц = ровно 1 ГиБ грязных страниц. Дешевле по CPU, чем генерировать
+4 КиБ случайных данных на каждую строку.
+
+`stop` перед измерением обязателен: InnoDB сбрасывает грязные страницы при clean shutdown,
+иначе часть данных останется в буферном пуле и место «не прибавится».
+
+XFS: то же самое, но вместо `branchctl` — `cp` и ручной старт, вместо `btrfs filesystem usage` — `df -B1`,
+и дополнительно `du -s` vs `du -s --apparent-size` (показать, что `du` врёт из-за shared-блоков):
+
+```bash
+df -B1 "$XROOT/mnt" | awk 'NR==2 {print $3" "$4}'
+du -s "$XROOT/mnt/branches/bg1" "$XROOT/mnt/main"
+du -s --apparent-size "$XROOT/mnt/branches/bg1"
+sudo filefrag -v "$XROOT/mnt/branches/bg1/bench/fill4k.ibd" | head -20   # проверить флаг shared
+```
+
+Повторов — 3 (дорого), медиана; контроль меряется один раз на размер и переиспользуется.
+
+### 5.9 Батарея D — M4, деградация под записью
+
+Нагрузка: sysbench 1.0.20 `oltp_read_write`, 4 потока, фиксированный `--rate` (200–300), 180 с,
+`--report-interval=1`. Низкий rate нужен, чтобы машина не была в насыщении: иначе снапшот утонет
+в очереди и эффект не отделить от общей перегрузки.
+
+```bash
+sudo -u mysql -- sysbench oltp_read_write --db-driver=mysql \
+  --mysql-socket="$LAB/run/main/server.sock" --mysql-user=mysql --mysql-db=bench \
+  --tables=8 --table-size=$TARGET_ROWS --threads=4 --rate=250 --time=180 \
+  --report-interval=1 --percentile=99 run > "$RUN/sysbench.txt" 2>&1 &
+SB=$!
+sleep 60                                            # baseline
+date +%s%N > "$RUN/trigger.ns"
+sudo btrfs subvolume snapshot -r "$LAB/fs/instances/main" "$LAB/fs/bench/d$r"
+sudo btrfs filesystem sync "$LAB/fs/bench"
+wait $SB
+```
+
+Анализ:
+
+* окна: baseline — 10–55 с, снапшот — `trigger..trigger+15 с`, восстановление — 150–180 с;
+* метрики: TPS (по интервалам), p95/p99 интервала, максимальная пауза (видна по p99 и по `errors`),
+  отношение `p95_snap / p95_base`;
+* дополнительные счётчики: `Innodb_pages_written`, `Innodb_buffer_pool_pages_flushed`,
+  `iostat` `%util`/`await` в окне — они объясняют, куда ушло время;
+* отдельно — контрольный прогон без триггера: сколько «шума» даёт сам sysbench;
+* повторов — 3, медиана по окнам; `rate` и `threads` не меняются между ФС.
+
+Для XFS триггер — `cp -a --reflink=always` под нагрузкой. Копия при этом **невалидна**
+(файлы менялись во время копии); нас интересует только влияние на sysbench, в отчёт это идёт
+строкой `under-load`, а не как ветка.
+
+### 5.10 Батарея E — BACKUP STAGE (необязательно, вне пяти метрик)
+
+Нужна только если Роман захочет показать «а что было бы в online». Важно: это **не** ветка
+через `branchctl` (он откажет по версии) и **не** то же самое, что online-режим: меряем только
+окно блокировки коммитов на 13.2.1. В основной отчёт не входит; в статью — только как оговорка
+или отдельная врезка.
+
+```sql
+-- одно постоянное соединение, таймауты как у клиента branchctl
+SET SESSION lock_wait_timeout=3, max_statement_time=5, wait_timeout=15;
+BACKUP STAGE START;
+BACKUP STAGE BLOCK_COMMIT;      -- с этого момента новые коммиты ждут
+-- здесь снаружи делается btrfs snapshot + sync, время пишется
+BACKUP STAGE END;
+```
+
+Что фиксировать: время до подтверждения `START` (flush + ожидание DDL), время до подтверждения
+`BLOCK_COMMIT`, длительность снапшота, время до `END` и главное — паузы коммитов на втором
+соединении (p95/max, сколько транзакций не смогли закоммититься).
+
+Риски и правила:
+
+* коммиты блокируются на всё окно; если наша сессия зависнет — блокировка до `wait_timeout`/kill;
+* `BACKUP STAGE START` может ждать активный DDL — на стенде без DDL это мгновенно;
+* команды есть в документации MariaDB, но `branchctl` разрешает online только на 13.2.2;
+  поведение 13.2.1 и 13.2.2 может отличаться — результат помечается «механизм, не продукт»;
+* результат никогда не публикуется как «online-ветка MariaDB».
+
+### 5.11 Уборка и учёт места
+
+Между размерами образы удаляются **полностью** (иначе следующий размер не влезет).
+Между прогонами внутри размера чистим то, что можно: XFS-копии веток — `rm -rf` после снятия
+метрик; Btrfs-ветки удалить нельзя (`branchctl` не умеет, а правка `state.json` запрещена),
+поэтому их копится ровно столько, сколько имён предусмотрено блоком (`b1..b5`, `bg0`, `bg1`).
+
+```bash
+# Btrfs: остановить всё, размонтировать, снять образ
+for n in bg0 bg1 b1 b2 b3 b4 b5 main; do sudo "$BIN" --root "$LAB" stop "$n" 2>/dev/null || true; done
+sudo "$BIN" --root "$LAB" unmount
+sudo losetup -a | grep "$LAB" && echo 'ОСТАЛСЯ LOOP' || true
+sudo rm -rf "${BR:?}/${S:?}g/btrfs"
+
+# XFS: остановить инстансы, размонтировать, снять образ
+for d in "$XROOT"/run/*/server.sock; do
+  sudo -u mysql -- "$MDB/bin/mariadb-admin" --no-defaults --protocol=SOCKET --socket="$d" --user=mysql shutdown || true
+done
+LOOP=$(findmnt -no SOURCE "$XROOT/mnt")          # не полагаемся на переменную из другого shell
+sudo umount "$XROOT/mnt" && sudo losetup -d "$LOOP" && sudo rm -f "${IMG:?}"
+```
+
+Проверка после уборки (обязательна, иначе следующий шаг упадёт на занятом loop/месте):
+
+```bash
+findmnt | grep -c branchbench || true      # 0
+losetup -a | grep -c branchbench || true   # 0
+df -h "$BR"
+```
+
+Учёт места по фазам (для журнала серии):
+
+| Фаза | Что занимает | Ожидаемо при S=20 |
+|---|---|---|
+| Btrfs: фикстура | образ | ~21 ГиБ |
+| Btrfs: ветки b1..b5 | shared extents + redo/undo каждой | +0,5–2 ГиБ |
+| Перенос в XFS | второй образ | пик ~44 ГиБ |
+| XFS: копии веток | shared + расхождение | +0,5–2 ГиБ |
+| M3 | 1 ГиБ записей в ветке | +1–1,3 ГиБ |
+| Артефакты | логи iostat/vmstat/sysbench | десятки МиБ |
+
+### 5.12 Шумовые коллекторы (запускаются на каждый прогон)
+
+```bash
+start_noise() { # $1 = каталог прогона
+  local d=$1; mkdir -p "$d"; : > "$d/pids"
+  iostat -xdm 1 -t > "$d/iostat.txt" 2>&1 & echo $! >> "$d/pids"
+  vmstat 1 > "$d/vmstat.txt" 2>&1 & echo $! >> "$d/pids"
+  mpstat -P ALL 1 > "$d/mpstat.txt" 2>&1 & echo $! >> "$d/pids"
+  pidstat -dru -h -C mariadbd 1 > "$d/pidstat.txt" 2>&1 & echo $! >> "$d/pids"
+}
+
+stop_noise() { local d=$1; while read -r p; do kill "$p" 2>/dev/null || true; done < "$d/pids"; wait 2>/dev/null || true; }
+
+noise_fingerprint() { # $1 = файл
+  { date -Is; cat /proc/loadavg;
+    cat /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory 2>/dev/null || echo 'PSI: нет';
+    free -m | head -2; df -hB1 "$BR";
+    docker ps --format '{{.Names}}' 2>/dev/null | sort | tr '\n' ' '; echo;
+    nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader 2>/dev/null || true;
+  } > "$1"
+}
+```
+
+Перед каждым таймируемым запуском — «тихое окно»: дождаться, чтобы `iostat` `%util` был < 5 %
+три секунды подряд и PSI `io some avg10` < 1 %. Это дешевле и честнее, чем потом выкидывать прогоны.
+
+### 5.13 Необязательные варианты (если останется время)
+
+| Вариант | Что сделать | Что показывает |
+|---|---|---|
+| «Много мелких таблиц» | 5 000 таблиц × 100 строк, суммарно ~1 ГБ; снять M1 на обеих ФС | XFS-копия деградирует по числу файлов, Btrfs — почти нет; это ответ на вопрос из BLOG_POST |
+| Холодный кэш | `sync; echo 3 > /proc/sys/vm/drop_caches` перед прогоном (только с согласия владельца) | насколько M2 зависит от кэша; без согласия — не делать |
+| Ветка от ветки | `branch create b6 --from b1` | что цепочка не ломается (функциональная проверка) |
+| 100 ГБ | другой диск / AWS | масштабирование M1/M2/M5 |
+## 6. Шум homelab и как его учитывать
+### 6.1 Источники шума
+
+| Источник | Как проявляется | Что делаем |
+|---|---|---|
+| Соседние контейнеры стенда `cdc-bench-*` и чужие контейнеры | скачки CPU и I/O, `%util` 100 % в чужом окне | фиксируем `docker ps` в отпечатке; на время блока не гоняем CDC-замеры |
+| LLM-брокер на GPU (см. `~/.dsh/AGENTS.md`) | пакетные задания занимают GPU и диск | на время блока не запускать GPU-задачи; проверять `nvidia-smi` |
+| Общий диск (docker-тома + наши образы) | выбросы `await`/`%util`, «плавающий» `sync` | образы и артефакты — на одном заранее выбранном FS; `iostat` в каждом прогоне |
+| Кэш страниц Linux | второй прогон быстрее первого | прогрев отбрасываем; `Cached`/`Dirty` пишем; холодный кэш — отдельный вариант (§5.13) |
+| `vm.dirty_*` | время `btrfs filesystem sync` зависит от порогов сброса | значения записываем один раз и не меняем; меняются — серия недействительна |
+| Дрейф фикстуры | `main` растёт от прогонов M4 | M4 — последняя батарея (§5.0); размер до/после пишем |
+| Часы | скачок NTP ломает `date`-разницы | тайминги — по `CLOCK_MONOTONIC` (`time.monotonic_ns`), стенные — только для отчёта |
+
+Отдельно фиксируем `steal time` (`vmstat`, колонка `st`): на виртуалке это чужой гипервизор,
+и если `st` > 2 %, блок помечается шумным.
+
+### 6.2 Калибровка: 10 прогонов одного и того же
+
+Перед первой содержательной батареей (и в начале каждого нового блока, если блок идёт в другое время суток):
+
+* 10 прогонов **одной и той же** операции — `btrfs subvolume snapshot -r` + `sync` на размере 1 ГБ;
+* считаем `med`, `IQR = q75 − q25`, `CV = σ/μ`;
+* разрешение: `2 × IQR / med`. ≤ 10 % — можно искать эффекты от 10 %; 15–25 % — только от 20–25 %;
+  > 30 % — в этот день стенд годится только для «работает / не работает»;
+* результат калибровки — обязательная строка в отчёте (§7.3, таблица F).
+
+Калибровать надо именно ту операцию, которой принимается решение, а не «вообще шум»:
+у снапшота и у sysbench разные распределения.
+
+### 6.3 Сколько повторов и что считать медианой
+
+| Метрика | Повторов | Почему | Что в таблицу |
+|---|---:|---|---|
+| M1 (снапшот, обе ФС) | **5** | дёшево, разброс маленький | медиана, min..max, CV |
+| M2 (готовность) | **5** | дёшево, но разброс от кэша | медиана, min..max |
+| M5 (простой) | **5** | идёт вместе с M2 | медиана, min..max, разложение |
+| M3 (место) | **3** | дорого (записи + stop + sync) | медиана, min..max |
+| M4 (деградация) | **3** | 3 минуты sysbench на прогон | медиана p95/TPS по окнам |
+
+Правила:
+
+* **Первый прогон блока — прогревочный, в медиану не идёт** и это фиксируется в паспорте:
+  то есть на блок из 5 учитываемых — 6 запусков, на блок из 3 — 4 запуска;
+* медиана — по повторам одной конфигурации; для сравнения ФС на 1 ГБ — медиана **парных разностей**
+  (а не разность медиан): `Δ_i = XFS_i − Btrfs_i`, затем `med(Δ)`, `IQR(Δ)`, число знаков;
+* порядок внутри пары чередуется: `B X | X B | B X | X B | B X` — чтобы дрейф не приписывался одной стороне;
+* на 10/20 ГБ парный дизайн возможен только если место позволяет держать оба образа (§2.2);
+  иначе — последовательные блоки, и тогда сравнение ФС опирается на калибровку и на то,
+  что разница заведомо больше шума;
+* эффект считается установленным, если `|med(Δ)| ≥ T`, где `T = max(10 % × med(Btrfs), 2 × IQR_cal)`,
+  и минимум 4 из 5 разностей одного знака (адаптация правил `docs/features-local-bench.md:214-232`).
+
+### 6.4 Правила дисквалификации
+
+1. `load1` на одной стороне пары больше, чем на другой, в 2 раза и выше — пара перегоняется.
+2. `st` > 2 % или PSI `io some avg10` > 10 % в окне — прогон помечается шумным.
+3. `COUNT(*)`/`SUM(k)` Btrfs и XFS не совпали — блок недействителен (§5.4).
+4. Размер датадира ушёл от цели больше чем на 5 % — размер пересобирается, числа не смешиваются.
+5. Монотонный тренд метрики по номеру прогона (виден глазами на 5 точках) — блок недействителен.
+6. `branchctl` вернул не-`ready` фазу, `snapshots.*.phase != ready`, или в `server.err` есть
+   `Shutdown complete` не после нашего `stop` — прогон недействителен, разбираемся.
+7. `btrfs filesystem usage` показывает `Device unallocated` < 10 % образа — риск ENOSPC,
+   место чистим, прогон перегоняем (иначе получим не метрику, а отказ).
+
+### 6.5 Тёплый кэш как ограничение, а не как настройка
+
+`drop_caches` на homelab — общесистемная операция: она выбьет кэш и у docker-стенда, и у чужих
+сервисов. По умолчанию **не делаем**. Следствие:
+
+* на 20 ГБ при 62 ГБ RAM часть датадира уже в кэше, поэтому M2 может выглядеть лучше, чем
+  на холодной машине;
+* M1 от кэша почти не зависит (метаданные), M3 — не зависит, M4 — зависит через writeback.
+
+В отчёте это формулируется так: «числа получены на тёплом кэше страниц; холодный старт не измерялся».
+Если владелец разрешит — делаем один дополнительный блок с `sync; echo 3 > /proc/sys/vm/drop_caches`
+и показываем разницу отдельной строкой.
+
+## 7. Артефакты и таблица результатов
+
+### 7.1 Раскладка каталогов
+
+Раскладка — как у существующего харнесса `bench/branching` (см. Приложение B); мы её не меняем,
+чтобы план и код говорили на одном языке.
+
+```text
+local/artifacts/branching/<label>/          # label = br-<fs>-<size>g, в git не попадает
+  metrics.csv                              # long-format: timestamp,label,run,phase,metric,value,unit,fs,size_gib,note
+  meta.env / meta.json                     # паспорт прогона (§7.2)
+  run.log                                  # каждая команда и предупреждение
+  run-1/ run-2/ …                          # по каталогу на репетицию:
+    branchctl-*.json, snapshot.json, sysbench-*.txt, ready-*.csv, outage-*.csv
+  summary.md summary.csv summary.json      # сводка (summarize.py)
+```
+
+Образы и лаборатория лежат **не здесь**, а в bench-root харнесса
+(`MDB_DEFAULT_ROOT`, по умолчанию `/var/tmp/mdb-branch-bench`); в плане это `$BR`, на homelab его
+надо переопределить на большой FS: `--root /srv/branchbench` или `export MDB_DEFAULT_ROOT=…`.
+`local/artifacts/` уже в `.gitignore`, `*.log`/`*.cnf` тоже — сырьё в репозиторий не попадёт.
+
+### 7.2 Паспорт прогона (обязательные поля)
+
+К полям `docs/bench-methodology.md:229-248` добавляются:
+
+```text
+label            branching-YYYY-MM-DD
+ветка/коммит     cdc-bench-infra @ <sha>; mdb-branching @ c0eb83a8
+ФС и размер      btrfs|xfs, S=1|10|20|100 ГБ, фактический du датадира
+образ            размер образа, mkfs-опции, mount-опции, UUID
+cnf              pool=64M, log=32M, skip-networking, skip-log-bin
+фикстура         8×sbtestN по <rows>, fill4k=262144×4 КиБ, COUNT/SUM, seed
+режим            offline | snapshot-only | under-load (в каждой строке!)
+повторы          n=5|3, порядок, какой прогон прогрев и выброшен
+шум              load1 до/после, PSI, st, iostat util/await, docker ps, nvidia-smi
+результат        медиана [min..max], IQR или CV
+сырые данные     путь к каталогу прогона
+```
+
+### 7.3 Таблицы результатов
+
+**Таблица A. Основные метрики** (одна строка = ФС × размер × метрика × режим):
+
+| ФС | S факт, ГиБ | Метрика | Режим | n | Медиана | min | max | CV, % | Шум (load1 / PSI io) | Комментарий |
+|---|---:|---|---|---:|---:|---:|---:|---:|---|---|
+
+**Таблица B. Парное сравнение на 1 ГБ** (медиана разностей):
+
+| Метрика | med Btrfs | med XFS | med(Δ) | IQR(Δ) | Знаков | T = max(10 %, 2×IQR_cal) | Вердикт |
+|---|---:|---:|---:|---:|---|---:|---|
+
+**Таблица C. Прирост места** (M3):
+
+| ФС | S, ГиБ | `delta_ctl`, МиБ | `delta_grow`, МиБ | Амплификация × | `Innodb_pages_written`, МиБ | Комментарий |
+|---|---:|---:|---:|---:|---:|---|
+
+**Таблица D. Деградация** (M4):
+
+| ФС | Окно | TPS | p95, мс | p99, мс | p95 snap / p95 base | Ошибки | Комментарий |
+|---|---|---:|---:|---:|---:|---:|---|
+
+**Таблица E. Простой** (M5):
+
+| ФС | Режим | Клиентский простой, мс | `branchctl` (stderr), мс | shutdown | snapshot | start→ready | Остаток |
+|---|---|---:|---:|---:|---:|---:|---:|
+
+**Таблица F. Калибровка** (обязательна в каждом блоке):
+
+| Блок | Операция | n | med, мс | IQR, мс | 2×IQR/med, % | Разрешение |
+|---|---|---:|---:|---:|---:|---|
+
+Таблицы A–F — шаблоны: строки в них генерирует `summarize.py` из `runs.csv`, руками их не набирают.
+
+Правила заполнения:
+
+* режим (`offline`/`snapshot-only`/`under-load`) — в каждой строке, без него строка не читается;
+* если калибровки для блока нет, таблица результатов этого блока недействительна;
+* `branchctl`-число и клиентский простой — рядом: расхождение больше 10 % означает,
+  что мы неверно поняли, что именно мерили.
+
+### 7.4 Что пойдёт в `BLOG_POST.md`
+
+Сейчас в BLOG_POST написано: «measurements on populated 20 GB and 100 GB databases are planned».
+После серии туда добавляется:
+
+1. **Метод** — один абзац: 13.2.1 RC, offline-ветвление, Btrfs против XFS, размеры 1/10/20 ГБ,
+   `n=5`, медианы, та же фикстура; online не измерялся, потому что 13.2.2 нет.
+2. **Таблица 1** — M1/M2/M5 по ФС и размерам (медиана и размах).
+3. **Таблица 2** — M3: сколько диска стоит 1 ГиБ записей в ветке.
+4. **Рисунок 1** — M1 и M2 от размера (лог-шкала): видно, что M1 не растёт, а M2 растёт слабо.
+5. **Врезка «почему XFS ≠ Btrfs»** — атомарность, offline-ограничение, стоимость по файлам;
+   одна фраза, что «XFS-цифры не про online».
+6. **Раздел «Чего не измерили»** — 100 ГБ (нет диска), online/BACKUP STAGE (нет 13.2.2),
+   холодный кэш, несколько веток одновременно.
+7. **Оговорка к старому числу** — «150 ms lock-holding window» из прошлой демонстрации:
+   это 2 ГиБ образ и почти пустая база; на 20 ГБ мы это не воспроизводили и не можем на 13.2.1.
+
+Чего в BLOG_POST не будет: сравнения «Btrfs быстрее XFS» без указания режима; любых online-чисел;
+чисел для 100 ГБ; выводов про продакшн-диски (loop на ext4 — не NVMe и не gp3).
+
+### 7.5 Что пойдёт в репозиторий
+
+| Файл | Что внутри |
+|---|---|
+| `docs/branching-bench-plan.md` | этот план |
+| `docs/measurements-branching.md` | числа серии, паспорт, шумовая секция, выводы (по шаблону §7.2–7.3) |
+| `bench/branching/` | харнесс уже есть; дополняется по Приложению B (`reflink`-плечо, handshake-поллинг, фиксированные 1 ГиБ записей, окно деградации) |
+| `README.md` | строка в таблице `docs/` |
+
+## 8. Чек-лист предусловий
+
+### 8.1 Место
+
+* [ ] `df -hB1 /srv` — свободно ≥ пик + 5 ГБ для выбранного размера (§2.2);
+* [ ] `vgs`/`lvs -o +data_percent` — понятно, есть ли куда расширяться (для 100 ГБ);
+* [ ] `docker system df` — сколько занимают тома и образы стенда;
+* [ ] выбран каталог `$BR` на **одном** FS (не на разных), иначе `%util` будет разный;
+* [ ] в `$BR` нет остатков прошлых серий (`mount | grep branchbench`, `losetup -a`).
+
+### 8.2 Права
+
+* [ ] `sudo -n true` (без пароля) — иначе автоматизация невозможна;
+* [ ] `branchctl` запускается только от root (`main.rs:454`); SQL — от OS-пользователя `mysql`;
+* [ ] `id mysql` есть, uid ≠ 0, домашний каталог не нужен;
+* [ ] `sudo -u mysql -- mariadb …` проходит (проверить на живом инстансе).
+
+### 8.3 Пакеты и версии
+
+* [ ] `btrfs-progs` (`btrfs`, `mkfs.btrfs`);
+* [ ] `xfsprogs` (`mkfs.xfs`, `xfs_info`);
+* [ ] `util-linux` (`losetup`, `mount`, `findmnt`, `blkid`);
+* [ ] `sysstat` (`iostat`, `mpstat`, `pidstat`), `procps` (`vmstat`, `free`), `jq`;
+* [ ] `sysbench` 1.0.20 (или контейнер `cdc-bench/client:local`);
+* [ ] Python 3 (поллер, `ms`, `summarize.py`);
+* [ ] всё это записано в паспорт серии (`dpkg -l` по этим пакетам).
+
+### 8.4 Сборка и бинари
+
+* [ ] `rustc`/`cargo` ≥ 1.89, `cc` (gcc) для линковки;
+* [ ] `cargo build --release --locked` → `target/release/branchctl`;
+* [ ] `cargo test --locked` зелёный (без root-тестов);
+* [ ] тарбол MariaDB 13.2.1 распакован в `/opt/mariadb-13.2.1`, `ldd` без `not found`;
+* [ ] `mariadbd --version` = `mariadb --version` = 13.2.1;
+* [ ] бинари root-owned, `chmod go-w`;
+* [ ] `branchctl init` с `--server/--install-db/--client` на эти пути проходит (пилот).
+
+### 8.5 Стенд и соседи
+
+* [ ] известно, что запущено на homelab: `docker ps`, `nvidia-smi`, `cat /proc/loadavg`;
+* [ ] на время блока не запускаются CDC-замеры, сборки и GPU-задачи;
+* [ ] время серии согласовано (лучше — ночь/выходные, когда машина тише);
+* [ ] `timedatectl` — синхронизация времени включена.
+
+### 8.6 Границы: что не трогаем
+
+* [ ] не меняем `vm.dirty_*`, `drop_caches` не делаем без согласия;
+* [ ] не трогаем docker-тома стенда (`local/down.sh --volumes` НЕ запускаем);
+* [ ] не форматируем ничего, кроме наших образов в `$BR`;
+* [ ] не оставляем за собой loop-устройства и монтирования;
+* [ ] чужие GPU-задачи не отменяем;
+* [ ] пакеты не ставим без согласия владельца.
+
+## 9. Риски и что делать
+
+| Риск | Признак | Действие |
+|---|---|---|
+| Нет места на образ | `fallocate`/`init` падает с ENOSPC | освободить, взять размер меньше, заново пройти gate |
+| Посыпался `sync` и число нестабильно | CV > 30 % в калибровке | уменьшить размер, повторить блок в другое время, писать как «не решено» |
+| `branchctl` отказывает в старте ветки | `phase != ready`, `server.err` | смотреть `server.err`, чаще всего порт/сокет/плагин; не «лечить» правкой state.json |
+| Ветки накопились и съели место | `btrfs filesystem usage` растёт | снести образ целиком между размерами (§5.11) |
+| Перепутали режим | в таблице есть строки без режима | перегонять блок: строка без режима недействительна |
+| Обнаружили, что 100 ГБ не влезает уже после начала | `df` не проходит gate | 100 ГБ уходит в «план на AWS», статья не блокируется |
+| `mariadbd` не стартует на XFS-копии | «unknown variable»/«cannot open» в `server.err` | сравнить `server.cnf` с `$LAB/run/main/server.cnf`; проверить владельца файлов |
+| Разные данные на Btrfs и XFS | `fixture-check.txt` расходится | блок недействителен, переносить заново (§5.4) |
+
+## 10. Порядок фаз и бюджет
+
+| Фаза | Что | Время | Выход |
+|---|---|---:|---|
+| 0 | gate + сборка + тарбол + пилот на S=1 (Btrfs и XFS, по одному прогону) | 1,5–2 ч | что всё запускается, команды сходятся |
+| 1 | калибровка 10 прогонов (S=1, снапшот) | 0,5 ч | таблица F, разрешение стенда |
+| 2 | S=1: 5 пар Btrfs/XFS (M1, M2, M5) + M3 (3) + M4 (3) | 2–2,5 ч | таблица B целиком |
+| 3 | S=10: блок Btrfs и блок XFS последовательно | 2–2,5 ч | строки 10 ГБ в таблицах A/C/D/E |
+| 4 | S=20: так же (парный режим — только если `df` позволяет) | 2–3 ч | главные числа для статьи |
+| 5 | опции: 5 000 мелких таблиц, BACKUP STAGE (если решено) | 1–1,5 ч | врезки в статью |
+| 6 | сводка, `summary.md`, `docs/measurements-branching.md`, правка BLOG_POST | 2–3 ч | отчёт и статья |
+
+Итого ~9–12 ч машинного времени и 2–3 ч на текст; лучше разбить на 2–3 дня,
+начиная каждый блок с калибровки (машина меняется от часа к часу).
+
+100 ГБ в этот бюджет **не входит** — это отдельная фаза после решения по диску (§2.2).
+
+## Приложение A. Шпаргалка команд
+
+```bash
+# 1. Btrfs-лаборатория и проверка
+sudo "$BIN" --root "$LAB" init --size-mib $(( S * 1024 + 1024 )) \
+  --server "$MDB/bin/mariadbd" --install-db "$MDB/bin/mariadb-install-db" \
+  --client "$MDB/bin/mariadb" --user mysql
+sudo "$BIN" --root "$LAB" status
+
+# 2. XFS-образ
+sudo fallocate -l $(( (S + 2) * 1024 * 1024 * 1024 )) "$IMG"
+sudo mkfs.xfs -f -L "bb${S}g" "$IMG"
+export LOOP=$(sudo losetup --find --show --nooverlap "$IMG")
+sudo mount -t xfs -o noatime,nodiratime "$LOOP" "$XROOT/mnt"
+sudo xfs_info "$XROOT/mnt" | tr ',' '\n' | grep reflink
+
+# 3. Ветка через branchctl (offline) и её готовность
+sudo "$BIN" --root "$LAB" branch create b1 --from main
+sudo "$BIN" --root "$LAB" list | jq '.instances.b1'
+
+# 4. Ветка на XFS (offline, руками)
+sudo -u mysql -- "$MDB/bin/mariadb-admin" --socket="$XROOT/run/main/server.sock" --user=mysql shutdown
+sudo cp -a --reflink=always "$XROOT/mnt/main" "$XROOT/mnt/branches/b1"
+mk_cnf b1 "$XROOT/mnt/branches/b1" "$XROOT/run/b1"
+sudo "$MDB/bin/mariadbd" --defaults-file="$XROOT/run/b1/server.cnf" --user=mysql &
+
+# 5. Место
+sudo btrfs filesystem usage -b "$LAB/fs" | sed -n '1,12p'
+sudo btrfs filesystem du -s "$LAB/fs/instances/bg1"
+df -B1 "$XROOT/mnt"
+
+# 6. Уборка
+sudo "$BIN" --root "$LAB" unmount && sudo rm -rf "$BR/${S}g/btrfs"
+sudo umount "$XROOT/mnt" && sudo losetup -d "$LOOP" && sudo rm -f "$IMG"
+```
+
+## Приложение B. Как это ложится на `bench/branching`
+
+Харнесс для этой задачи **уже написан** и лежит в `bench/branching/` (README, `check_env.sh`,
+`prepare_fs.sh`, `run_branch_bench.sh`, `measure.py`, `summarize.py`, `dry_run.sh`,
+`lib/common.sh`, `tests/smoke.sh`). План не предлагает второй харнесс — он описывает, что этот
+харнесс должен мерить и где у него дыры. Соответствие:
+
+| Метрика плана | Что уже есть в харнессе | Чего не хватает |
+|---|---|---|
+| **M1** снапшот | фаза `snapshot`: `snapshot_cmd_ms` (wall clock вокруг `branchctl snapshot`) | отдельного «только `btrfs subvolume snapshot`» и «snapshot + `sync`» нет; добавить двумя метриками в ту же фазу |
+| **M2** готовность ветки | фазы `branch` (`branch_cmd_ms`) и `startup` (`branch_stop_ms`, `branch_start_ms`) | нет разложения «клон → ready» и нет handshake-поллинга (сейчас опрос сокета раз в 100 мс); добавить `measure.py watch`/`ready` |
+| **M3** прирост места | фазы `after-snapshot`, `after-branch`, `after-write`, `space_*` из `btrfs filesystem du -s --raw` | нет фиксированного объёма записей (1 ГиБ) и контрольной ветки без записей; сейчас пишет sysbench `--write-seconds`, это не нормируется на ГиБ |
+| **M4** деградация | фаза `write`: `write_branch_tps` против `write_baseline_tps` → `write_slowdown_pct` | это «ветка медленнее источника», а не «источник просел в момент снапшота»; второго вопроса (p95 в окне снапшота под нагрузкой) нет |
+| **M5** простой | `snapshot_downtime_ms`, `branch_downtime_ms` (опрос сокета) | ок, плюс нужен `offline-under-load` вариант |
+| BACKUP STAGE | фаза `backup-stage` в `measure.py` (`*_start_ms`, `*_block_commit_ms`, `*_end_ms`, `backup_stage_supported`) | ок — это ровно §5.10, вне пяти метрик |
+
+**Главная дыра — XFS.** В харнессе `--fs xfs` означает «внешняя ФС образа» (`prepare_fs.sh:48`),
+внутри всё равно Btrfs, и `reflink` в коде харнесса не встречается вообще. То есть ячейка
+`xfs` сейчас отвечает на вопрос «как влияет ext4-vs-XFS под образом», а не «сколько стоит
+XFS-ветка через `cp --reflink`». Это разные метрики, и подменять одну другой нельзя (§3.3).
+
+Что добавить в харнесс, чтобы закрыть бриф:
+
+1. `--branch-method btrfs|reflink` для `run_branch_bench.sh`: при `reflink` датадир живёт прямо
+   в XFS-образе (`mnt/<fs>-<size>g/xfs/main`), клон — `cp -a --reflink=always`, старт — `mariadbd`
+   с тем же `server.cnf`, что генерирует `branchctl` (§5.4, §5.7);
+2. `measure.py ready` — AF_UNIX handshake + `SELECT 1` (§5.5), вместо опроса раз в 100 мс;
+3. `measure.py snapshot-raw` — два таймера: `btrfs subvolume snapshot` и `+ btrfs filesystem sync`;
+4. `measure.py space-delta` — контрольная ветка без записей + ветка с фиксированными 1 ГиБ записей (§5.8);
+5. `measure.py stall` — sysbench-окно вокруг снапшота (p95/p99/max) для второго вопроса M4 (§5.9).
+
+Требования к коду остаются прежние (`docs/reviews/bench-harness-review.md`): `set -euo pipefail`,
+идемпотентность, `flock`, никаких захардкоженных путей, все параметры — в `meta.env`,
+ни одного шага, который молча продолжает после ошибки.
+
+## Приложение C. Что помечено «проверить»
+
+Список собран, чтобы ничего не потерялось до старта: это места, где план опирается на разведку,
+а не на проверенный факт.
+
+| # | Что проверить | Где в плане | Как проверить |
+|---|---|---|---|
+| 1 | какие пакеты MariaDB стоят на хосте (или их нет) | §4.4 | `which mariadbd mariadb-install-db`, `dpkg -l \| grep -i mariadb` |
+| 2 | тарбол 13.2.1 запускается на Ubuntu 26.10 (`ldd`) | §4.4 | `ldd /opt/mariadb-13.2.1/bin/mariadbd` |
+| 3 | тарбол содержит `mariadb-install-db` и клиент | §4.4 | `ls /opt/mariadb-13.2.1/bin` |
+| 4 | пользователь `mysql` существует и подходит | §4.4, §8.2 | `id mysql` |
+| 5 | профили Btrfs по умолчанию (metadata DUP) | §3.1 | `btrfs filesystem df <mnt>` |
+| 6 | `xfs_info` показывает `reflink=1` | §5.3 | `xfs_info` |
+| 7 | движок `sequence` (`seq_1_to_N`) доступен | §5.4 | `SELECT COUNT(*) FROM seq_1_to_10` |
+| 8 | `RANDOM_BYTES` есть и принимает 1024 | §5.4 | `SELECT LENGTH(RANDOM_BYTES(1024))` |
+| 9 | `filefrag -v` показывает флаг shared | §3.2, §5.8 | `filefrag -v` на разделяемом файле |
+| 10 | `drop_caches`/PSI присутствуют | §5.1, §6.5 | `ls /proc/pressure`, `ls /proc/sys/vm/drop_caches` |
+| 11 | свободное место и LVM (для 100 ГБ) | §2.2, §8.1 | `df -hB1`, `vgs`, `lvs -o +data_percent` |
+| 12 | на хосте нет системного `mariadbd` (порт/сокет) | §5.1 | `systemctl is-active mariadb`, `ss -ltnp` |
+| 13 | `sysbench` на хосте той же версии, что в стенде | §8.3 | `sysbench --version` |
+| 14 | `cargo`/`rustc` ≥ 1.89 и `cc` есть | §4.3, §8.4 | `cargo --version`, `cc --version` |
+| 15 | доступ к приватному репозиторию с homelab | §4.3 | `git ls-remote https://github.com/drrtuy/mdb-branching.git` |
+| 16 | формат `iostat -xdm`/`mpstat` на этой версии sysstat | §5.12 | один пробный запуск на 5 с |
+
+## Приложение D. Источники
+
+**Инструмент** (приватный репозиторий, `master` @ `c0eb83a8`):
+
+* `README.md` — команды, требования, ограничения, «Measurements … planned, not completed».
+* `AGENTS.md` — контракт рантайма: root, loop, `/proc`, pidfd, MariaDB 13.2.2 для online.
+* `BLOG_POST.md` — дизайн, 15 мс / 150 мс / 1,725 с из маленькой демонстрации, планы на 20/100 ГБ.
+* `src/main.rs` — команды и проверки (`:216` версия для online, `:206` offline-строка, `:247` online-строка, `:361` лимит пути).
+* `src/storage.rs` — `posix_fallocate` (`:97`), `mkfs.btrfs` (`:135`), loop (`:154`), mount (`:201`), snapshot+sync (`:224`).
+* `src/server.rs` — `server.cnf` (`:143`), basedir (`:204`), старт (`:228`), `wait_ready` (`:527`).
+
+**MariaDB:**
+
+* BACKUP STAGE: <https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/backup-commands/backup-stage.md> — стадии, `BLOCK_COMMIT` блокирует коммиты, `END` освобождает.
+* Storage Snapshots + BACKUP STAGE: <https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/backup-commands/storage-snapshots-and-backup-stage-commands.md> — последовательность для снапшотов.
+* Релизы 13.2: <https://downloads.mariadb.org/rest-api/mariadb/13.2/> — `13.2.0` Preview (2026-09-23), `13.2.1` RC (2026-11-23), 13.2.2 нет.
+* Тарбол: <https://archive.mariadb.org/mariadb-13.2.1/bintar-linux-systemd-x86_64/> — `mariadb-13.2.1-linux-systemd-x86_64.tar.gz`.
+* `RANDOM_BYTES`: <https://mariadb.com/docs/server/reference/sql-functions/secondary-functions/encryption-hashing-and-compression-functions/random_bytes.md> — с 10.10.0, длина 1–1024.
+
+**Файловые системы:**
+
+* `btrfs-subvolume(8)`: <https://btrfs.readthedocs.io/en/stable/btrfs-subvolume.html> — снапшот как сабвольюм с общими extents.
+* `btrfs-filesystem(8)`: <https://btrfs.readthedocs.io/en/stable/btrfs-filesystem.html> — `sync`, `usage`, `du` (exclusive/set-shared).
+* `mkfs.xfs(8)`: <https://man7.org/linux/man-pages/man8/mkfs.xfs.8.html> — reflink включён по умолчанию.
+* `cp(1)`: <https://man7.org/linux/man-pages/man1/cp.1.html> — `--reflink=always` падает, если CoW нет.
+
+**Репозиторий `cdc-bench-infra`:**
+
+* `docs/bench-methodology.md:229-248` — паспорт прогона; `:289-300` — «один прогон — не результат».
+* `docs/features-local-bench.md:177-260` — шум, парный дизайн, дисквалификация (использовано как шаблон §6).
+* `docs/measurements-local.md:75-87` — разброс 5,5× на идентичных прогонах, правило «3–5 повторов, медиана».
+* `docs/local-stand.md:113-124` — требования к хосту и то, что контекста `homelab` может не быть.
+* `local/compose.yaml:10-12`, `local/images/mariadb/Dockerfile:6-23` — MariaDB 13.2.1 из `archive.mariadb.org`.
+

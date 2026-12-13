@@ -448,6 +448,12 @@ run_paced() {
   sampler_seconds=$((FILL_SECONDS + DRAIN_TIMEOUT + 180))
   bench_start_sampler "$sampler_seconds" 1
   applied_before=$(bench_cdc_value Duckdb_cdc_applied 2>/dev/null || true)
+  # Pace the reader for the whole fill: while apply_hold=ON the reader keeps
+  # moving binlog into the spool, so the pace must be in force before the
+  # backlog grows, otherwise the release drains an already-spooled backlog and
+  # the run silently measures a plain drain.
+  bench_cdc_set duckdb_cdc_reader_max_tps "$PACE"
+  bench_meta_set pace_before_fill 1
   fill_backlog
   applied_after=$(bench_cdc_value Duckdb_cdc_applied 2>/dev/null || true)
   case $applied_before in ''|*[!0-9]*) applied_before=0 ;; esac
@@ -465,6 +471,10 @@ run_paced() {
     bench_warn 'no backlog was accumulated during the fill; the paced window will be empty'
   fi
   bench_event release
+  # The reader is paced before the hold is released, and the pace is also set
+  # before the fill: with apply_hold=ON the reader keeps draining the binlog
+  # into the spool, so a pace applied only at release time has nothing left to
+  # throttle and the window measures a plain drain.
   bench_cdc_set duckdb_cdc_reader_max_tps "$PACE"
   bench_cdc_set duckdb_cdc_apply_hold OFF
   if bench_wait_backlog_zero "$DRAIN_TIMEOUT"; then
