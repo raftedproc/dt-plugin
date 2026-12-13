@@ -1,0 +1,15 @@
+# Copy to envs/<shape>/backend.hcl (git-ignored), fill in the values, then:
+#   make init ENV=<shape> TF_WORKSPACE=<workspace> BACKEND_CONFIG=backend.hcl
+#
+# The workspace is appended to the state key by Terraform itself; do not put
+# the workspace name into key.
+bucket = "REPLACE_ME-terraform-state"
+key    = "cdc-bench-infra/shape.tfstate"
+region = "us-east-1"
+encrypt = true
+
+# State locking.
+# Terraform >= 1.10 can use a native S3 lock file (no DynamoDB table):
+# use_lockfile = true
+# Older Terraform needs a DynamoDB table whose partition key is LockID:
+# dynamodb_table = "REPLACE_ME-terraform-locks"
