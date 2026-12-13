@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metrics.h"
 #include "spool.h"
 
 #include <cstddef>
@@ -19,7 +20,18 @@ struct Checkpoint
 
 struct ApplyTimings
 {
+  // Wall time of an injection phase: from submitting the slices to the last worker finishing. The
+  // phase contains the wait of the applying thread, so injection_wait_us is a part of
+  // injection_us and the two must never be added: the rest of the phase is the workers running
+  // while the applying thread decoded the next batch.
   uint64_t injection_us = 0;
+  uint64_t injection_wait_us = 0;
+  // The workers' own CPU time, the sum of their durations and the slowest single worker. The sum
+  // of the durations is not comparable with the phase: slices run in parallel.
+  uint64_t injection_cpu_us = 0;
+  uint64_t injection_busy_us = 0;
+  uint64_t injection_slowest_worker_us = 0;
+  uint64_t injection_slices = 0;
   uint64_t checkpoint_us = 0;
   uint64_t commit_us = 0;
   // With duckdb_cdc_apply_pipeline or more than one inject worker the checkpoint UPDATE and
@@ -28,13 +40,19 @@ struct ApplyTimings
   uint64_t committer_checkpoint_us = 0;
   uint64_t committer_commit_us = 0;
   uint64_t ddl_us = 0;
-};
 
-struct FlushCounters
-{
-  uint64_t flushes = 0;
-  uint64_t batches = 0;
-  uint64_t max_batches = 0;
+  // Adds one completed phase to the deltas published since the previous Timings() call. The
+  // slowest worker is a maximum, not a sum: it describes one flush, not the window.
+  void AddInjection(const InjectionPhase &phase)
+  {
+    injection_us += phase.wall_us;
+    injection_wait_us += phase.wait_us;
+    injection_cpu_us += phase.cpu_us;
+    injection_busy_us += phase.busy_us;
+    injection_slices += phase.slices;
+    if (phase.slowest_us > injection_slowest_worker_us)
+      injection_slowest_worker_us = phase.slowest_us;
+  }
 };
 
 struct CommitterState
@@ -57,6 +75,12 @@ public:
   Checkpoint Staged();
   void Settle();
   void Poll();
+  // Waits for the work that was already submitted when the plugin stops: the injection that is
+  // in flight and the flush the committer is running (its COMMIT and the stage release included).
+  // It starts nothing new, so a staged batch stays staged and is replayed by the next start, and
+  // it is idempotent: a second call after a successful one does nothing. Exceptions propagate; the
+  // checkpoint stays at the last committed flush when the COMMIT fails.
+  void Quiesce();
   void Accumulate(bool enabled, uint64_t bytes);
   FlushCounters Flushes() const;
   ApplyTimings Timings();

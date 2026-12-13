@@ -10,11 +10,15 @@
 
 #include <mysql/service_sql.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <ctime>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -47,6 +51,51 @@ void Require(bool ok, const char *message)
 {
   if (!ok) throw std::runtime_error(std::string("CDC applier: ") + message);
 }
+// CPU time of the calling thread. The injection workers run in process, so their share of the
+// phase is a thread CPU figure, not a process one: it must not be confused with the wall time of
+// the phase, where the workers wait on the local SQL service.
+uint64_t ThreadCpuUs()
+{
+  timespec now{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) return 0;
+  return uint64_t(now.tv_sec) * 1000000 + uint64_t(now.tv_nsec) / 1000;
+}
+uint64_t UsSince(std::chrono::steady_clock::time_point since)
+{
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - since).count());
+}
+#ifdef DUCKDB_CDC_TEST_HOOKS
+// Test hooks for the committer path. DUCKDB_CDC_TEST_COMMIT_FAIL names a marker file: while it
+// exists the next COMMIT fails and the marker is removed, so a test decides from outside the
+// server which flush has to fail. DUCKDB_CDC_TEST_COMMIT_SLEEP_US stretches the COMMIT that
+// follows, which keeps a flush in flight long enough for a stop to catch it there. Neither hook
+// exists in a normal build, and no environment is read on the commit path of one.
+void CommitHook()
+{
+  static const std::string marker = [] {
+    const char *value = std::getenv("DUCKDB_CDC_TEST_COMMIT_FAIL");
+    return value ? std::string(value) : std::string();
+  }();
+  static const uint64_t sleep_us = [] {
+    const char *value = std::getenv("DUCKDB_CDC_TEST_COMMIT_SLEEP_US");
+    return value ? std::strtoull(value, nullptr, 10) : 0;
+  }();
+  if (sleep_us)
+    std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+  if (marker.empty())
+    return;
+  struct stat info
+  {
+  };
+  if (stat(marker.c_str(), &info) != 0)
+    return;
+  unlink(marker.c_str());
+  throw std::runtime_error("CDC applier: injected COMMIT failure (DUCKDB_CDC_TEST_COMMIT_FAIL)");
+}
+#else
+void CommitHook() {}
+#endif
 std::string Hex(const std::string &s)
 {
   static const char digits[] = "0123456789ABCDEF";
@@ -225,6 +274,18 @@ public:
     std::lock_guard<std::mutex> guard(mutex_);
     return !idle_;
   }
+  // Duration and thread CPU time of the job this worker ran last. Read after Wait() returned, so
+  // the job that just ended is the one described here.
+  uint64_t LastBusyUs()
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return last_busy_us_;
+  }
+  uint64_t LastCpuUs()
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return last_cpu_us_;
+  }
 
 private:
   void Main()
@@ -243,6 +304,8 @@ private:
         pending_ = false;
       }
       std::string failure;
+      const auto started = std::chrono::steady_clock::now();
+      const uint64_t cpu_started = ThreadCpuUs();
       try
       {
         Require(ready, "cannot initialize worker thread");
@@ -255,6 +318,10 @@ private:
       }
       catch (const std::exception &error) { failure = error.what(); }
       catch (...) { failure = "unexpected worker failure"; }
+      // A failed slice still took its time, and the connection setup above is not part of the
+      // slice: the figures describe the work the applier submitted, not the worker's lifetime.
+      const uint64_t busy_us = UsSince(started);
+      const uint64_t cpu_end = ThreadCpuUs();
       if (!failure.empty() && opened)
       {
         try { link.Sql("ROLLBACK"); } catch (...) {}
@@ -262,6 +329,8 @@ private:
       {
         std::lock_guard<std::mutex> guard(mutex_);
         error_ = failure;
+        last_busy_us_ = busy_us;
+        last_cpu_us_ = cpu_end - cpu_started;
         idle_ = true;
       }
       finished_.notify_all();
@@ -275,6 +344,7 @@ private:
   std::condition_variable wake_, finished_;
   std::function<void(Link &)> job_;
   std::string error_;
+  uint64_t last_busy_us_ = 0, last_cpu_us_ = 0;
   bool pending_ = false, stopping_ = false, idle_ = true;
 };
 
@@ -303,6 +373,9 @@ struct Applier::Impl : Link
   uint64_t accumulate_bytes = 0;
   uint64_t generation = 0;
   uint64_t open_first = 0, open_batches = 0, open_bytes = 0;
+  // Input batches of the flush that is with the committer. The committed and failed counters are
+  // updated from Collect(), where the outcome of that flush is known.
+  uint64_t pending_batches = 0;
   Checkpoint staged, pending_checkpoint, open_target;
   std::atomic<uint64_t> position_writes{PositionCompactWrites() - 1};
   uint64_t published_committer_checkpoint_us = committer_checkpoint_us_total.load();
@@ -642,12 +715,21 @@ struct Applier::Impl : Link
     if (EngineStage::ClearAll(error))
       throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
   }
+  // The only place where a flush stops being in flight. The committer runs asynchronously, so the
+  // outcome of a flush is known here and nowhere else: a flush counts as committed only when its
+  // COMMIT returned and the stage was released, and it counts as failed once, here, whoever
+  // collects it (Poll, Settle, Quiesce).
   void Collect()
   {
     if (!commit_pending) return;
     auto failure = committer->Wait();
     commit_pending = false;
-    if (!failure.empty()) throw std::runtime_error(failure);
+    if (!failure.empty())
+    {
+      flushes.Fail();
+      throw std::runtime_error(failure);
+    }
+    flushes.Commit(pending_batches);
     checkpoint = pending_checkpoint;
   }
   void Launch()
@@ -687,6 +769,7 @@ struct Applier::Impl : Link
       committer_checkpoint_us_total+= elapsed_us(flush_started);
       committer_phase = "COMMITTING";
       const auto commit_started = std::chrono::steady_clock::now();
+      CommitHook();
       link.Sql("COMMIT");
       committer_commit_us_total+= elapsed_us(commit_started);
       committer_phase = "CLEARING";
@@ -695,9 +778,10 @@ struct Applier::Impl : Link
       if (failed)
         throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
     };
-    ++flushes.flushes;
-    flushes.batches += open_batches;
-    flushes.max_batches = std::max(flushes.max_batches, open_batches);
+    // Sent, not committed: the flush is counted when Collect() sees the outcome. The batches that
+    // went into it are remembered for the same reason.
+    flushes.Submit(open_batches);
+    pending_batches = open_batches;
     pending_checkpoint = open_target;
     open_batches = 0;
     open_bytes = 0;
@@ -721,17 +805,28 @@ struct Applier::Impl : Link
     Launch();
     Collect();
   }
+  // No Launch() and no FinishInject(): the flush of whatever is still open belongs to the next
+  // start, which replays it from the stage. This only waits for work that was already sent.
+  void Quiesce()
+  {
+    if (inject_pending) JoinInject();
+    if (commit_pending) Collect();
+  }
   bool InjectBusy()
   {
     for (size_t w = 0; w < inflight_slices.size(); ++w)
       if (workers[w]->Busy()) return true;
     return false;
   }
+  // Joins the slices that are already running. The phase is measured around the workers, not
+  // around the entry: the wall time runs from the submit to the last worker finishing, and the
+  // wait is the part of it this thread spent blocked in Worker::Wait(). Whatever the workers did
+  // while this thread was decoding the next batch is therefore inside the phase and outside the
+  // wait, instead of the wait being reported as the whole phase.
   void JoinInject()
   {
     inject_pending = false;
-    timings.injection_us += std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - inflight_submitted).count();
+    const auto wait_started = std::chrono::steady_clock::now();
     {
       std::string failure;
       for (size_t w = 0; w < inflight_slices.size(); ++w)
@@ -739,6 +834,19 @@ struct Applier::Impl : Link
         auto error = workers[w]->Wait();
         if (failure.empty()) failure = error;
       }
+      // The measurements belong to the phase whether or not a slice was accepted: the time was
+      // spent either way, and a failed phase that reports nothing hides the cost of the failure.
+      std::vector<InjectionWorker> measured;
+      measured.reserve(inflight_slices.size());
+      for (size_t w = 0; w < inflight_slices.size(); ++w)
+        measured.push_back({workers[w]->LastBusyUs(), workers[w]->LastCpuUs()});
+      const auto done = std::chrono::steady_clock::now();
+      timings.AddInjection(InjectionFromWorkers(
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+              done - inflight_submitted).count()),
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+              done - wait_started).count()),
+          measured));
       if (!failure.empty()) throw std::runtime_error(failure);
     }
     if (!committer) committer = std::make_unique<Worker>();
@@ -961,6 +1069,19 @@ void Applier::Poll()
   catch (...)
   {
     impl_->failed = true;
+    throw;
+  }
+}
+void Applier::Quiesce()
+{
+  try { impl_->Quiesce(); }
+  catch (...)
+  {
+    // A failed COMMIT leaves the local transaction open and the position at the last good flush:
+    // the records stay in the stage and are replayed by the next start, but this applier must not
+    // be used for anything else.
+    impl_->failed = true;
+    mysql_real_query(impl_->mysql, "ROLLBACK", 8);
     throw;
   }
 }
