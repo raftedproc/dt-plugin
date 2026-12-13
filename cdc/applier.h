@@ -34,12 +34,28 @@ struct ApplyTimings
   uint64_t injection_slices = 0;
   uint64_t checkpoint_us = 0;
   uint64_t commit_us = 0;
-  // With duckdb_cdc_apply_pipeline or more than one inject worker the checkpoint UPDATE and
-  // the COMMIT run on the committer thread. They are published here as deltas of that
-  // thread's running totals, so one flush that covers several batches is counted once.
+  // The stage release that follows a successful COMMIT, measured around EngineStage::Clear() and
+  // not around the ClearAll() a start or a stop runs: those release what a previous run left.
+  uint64_t clear_us = 0;
+  // Successful COMMITs and the ones that threw, since the previous Timings() call. A COMMIT that
+  // failed moved no position, so it is counted apart and never inside commits.
+  uint64_t commits = 0;
+  uint64_t commit_failures = 0;
+  // With duckdb_cdc_apply_pipeline or more than one inject worker the checkpoint UPDATE, the
+  // COMMIT and the stage release run on the committer thread. They are published here as deltas
+  // of that thread's running totals, so one flush that covers several batches is counted once.
   uint64_t committer_checkpoint_us = 0;
   uint64_t committer_commit_us = 0;
+  uint64_t committer_clear_us = 0;
   uint64_t ddl_us = 0;
+  // What the decode of this window's records saw, counted where the row events were still in front
+  // of the decoder. Unknown row events are counted apart and never inside the other two.
+  uint64_t row_events = 0;
+  uint64_t row_events_unknown = 0;
+  uint64_t row_changes = 0;
+  // Bytes of the statements the applier handed to the engine: a BINLOG chunk per slice in the
+  // staged modes and one per statement in the synchronous path, counted before they are sent.
+  uint64_t staged_statement_bytes = 0;
 
   // Adds one completed phase to the deltas published since the previous Timings() call. The
   // slowest worker is a maximum, not a sum: it describes one flush, not the window.

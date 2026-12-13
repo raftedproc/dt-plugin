@@ -1,0 +1,234 @@
+#include "events.h"
+
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+using namespace myduck::cdc;
+
+// The counters of the decoder are only useful if they are exact, so the cases below are built the
+// way the source writes them: one table map, then row events that carry one or more rows, each row
+// one image of a FULL row image table, and an UPDATE carrying two images per row.
+//
+//   column 1: INT (binlog type 3, no metadata)
+//   column 2: VARCHAR(200) (binlog type 15, metadata: 2 bytes of maximum length)
+
+static int step= 0;
+
+static void Need(bool ok)
+{
+  if (!ok)
+    throw std::runtime_error("CDC row-count test failed");
+}
+
+static std::string Event(unsigned type, const std::string &body)
+{
+  std::string result(19, 0);
+  result[4]= type;
+  result+= body;
+  result.append(4, 0);
+  unsigned length= result.size();
+  for (unsigned i= 0; i < 4; ++i)
+    result[9 + i]= (length >> (8 * i)) & 255;
+  return result;
+}
+
+// A format description whose last body byte says "checksummed", so that the four trailer bytes of
+// every event are skipped exactly as they are on the wire.
+static std::string Format()
+{
+  return Event(15, std::string(1, 1));
+}
+
+static std::string Query(const std::string &sql)
+{
+  std::string body(13, 0);
+  body[8]= 2;
+  body+= "db";
+  body+= '\0';
+  body+= sql;
+  return Event(2, body);
+}
+
+static std::string TableMap(uint64_t id, const std::string &table, const std::string &types,
+                            const std::string &metadata)
+{
+  std::string body(8, 0);
+  for (unsigned i= 0; i < 6; ++i)
+    body[i]= (id >> (8 * i)) & 255;
+  body+= char(2);
+  body+= "db";
+  body+= '\0';
+  body+= char(table.size());
+  body+= table;
+  body+= '\0';
+  body+= char(types.size());
+  body+= types;
+  body+= char(metadata.size());
+  body+= metadata;
+  body.append((types.size() + 7) / 8, 0);
+  return Event(19, body);
+}
+
+// One row of the two columns above: a null bitmap, then the values of the columns it marks present.
+static std::string Row(int key, const std::string &text, bool null_text= false)
+{
+  std::string row(1, null_text ? char(2) : char(0));
+  row.append(reinterpret_cast<const char *>(&key), 4);
+  if (null_text)
+    return row;
+  row+= char(text.size());
+  row+= text;
+  return row;
+}
+
+static std::string Rows(unsigned type, uint64_t id, const std::string &rows, bool last= true,
+                        const std::string &extra= std::string())
+{
+  std::string body(8, 0);
+  for (unsigned i= 0; i < 6; ++i)
+    body[i]= (id >> (8 * i)) & 255;
+  if (last)
+    body[6]= 1;  // STMT_END
+  if (type >= 30)
+  {
+    // Version 2 events carry an extra-data block between the post-header and the column count,
+    // and its first two bytes are its own length.
+    body+= char(2 + extra.size());
+    body+= '\0';
+    body+= extra;
+  }
+  body+= char(2);  // columns in the row images
+  // Each image names the columns it carries: one bitmap for an INSERT or a DELETE, two for an
+  // UPDATE. Both columns are present, so the two low bits are set.
+  body+= char(0x03);
+  if (type == 24 || type == 31)
+    body+= char(0x03);
+  body+= rows;
+  return Event(type, body);
+}
+
+static int Run()
+{
+  const std::string types= std::string(1, char(3)) + char(15);
+  const std::string metadata= std::string(1, char(200)) + char(0);
+  auto map= TableMap(7, "t", types, metadata);
+  auto text= std::string(1, 1);  // unused, keeps the compiler from warning about the signature
+
+  // Three rows in one INSERT event: three images, three changes.
+  step= 1;
+  auto insert= Format() + map + Rows(23, 7, Row(1, "a") + Row(2, "bb") + Row(3, "ccc"));
+  auto insert_counts= DecodeEffects(insert, "db").rows;
+  Need(insert_counts.images == 3);
+  Need(insert_counts.changes == 3);
+  Need(insert_counts.unknown == 0);
+
+  // One row in a DELETE event: one image, one change.
+  step= 2;
+  auto remove= Format() + map + Rows(25, 7, Row(4, "d"));
+  auto remove_counts= DecodeEffects(remove, "db").rows;
+  Need(remove_counts.images == 1 && remove_counts.changes == 1 && remove_counts.unknown == 0);
+
+  // An UPDATE of two rows carries the old and the new image of each: four images, two changes.
+  step= 3;
+  auto update= Format() + map +
+               Rows(24, 7, Row(1, "a") + Row(1, "aa") + Row(2, "b") + Row(2, "bb"));
+  auto update_counts= DecodeEffects(update, "db").rows;
+  Need(update_counts.images == 4);
+  Need(update_counts.changes == 2);
+  Need(update_counts.unknown == 0);
+
+  // A null value has no bytes of its own: the bitmap decides, not the length.
+  step= 4;
+  auto nulls= Format() + map + Rows(23, 7, Row(9, "", true) + Row(10, "x"));
+  auto null_counts= DecodeEffects(nulls, "db").rows;
+  Need(null_counts.images == 2 && null_counts.changes == 2 && null_counts.unknown == 0);
+
+  // The version 2 events of a newer source carry the same rows behind an extra-data block.
+  step= 5;
+  auto v2= Format() + map + Rows(31, 7, Row(1, "a") + Row(1, "aa"), true, std::string(1, 0x55));
+  auto v2_counts= DecodeEffects(v2, "db").rows;
+  Need(v2_counts.images == 2 && v2_counts.changes == 1 && v2_counts.unknown == 0);
+
+  // Two events in one transaction add up.
+  step= 6;
+  auto two= Format() + map + Rows(23, 7, Row(1, "a"), false) + Rows(23, 7, Row(2, "b"));
+  auto two_counts= DecodeEffects(two, "db").rows;
+  Need(two_counts.images == 2 && two_counts.changes == 2 && two_counts.unknown == 0);
+
+  // A column type the walker cannot step over is not guessed: the event is counted as unknown and
+  // in neither of the other two, and the next event is still counted.
+  auto unsupported= TableMap(8, "u", std::string(1, char(242)), std::string());
+  step= 7;
+  auto skipped= Format() + unsupported + Rows(23, 8, Row(1, "a"), false) + Rows(23, 8, Row(2, "b"));
+  auto skipped_counts= DecodeEffects(skipped, "db").rows;
+  Need(skipped_counts.images == 0 && skipped_counts.changes == 0 && skipped_counts.unknown == 2);
+
+  // A truncated row image is a wrong geometry wherever it comes from, and is counted the same way.
+  step= 8;
+  auto truncated= Format() + map + Rows(23, 7, Row(1, "a").substr(0, 3));
+  auto truncated_counts= DecodeEffects(truncated, "db").rows;
+  Need(truncated_counts.images == 0 && truncated_counts.unknown == 1);
+
+  // Bytes left over past the last row image mean the walk stepped wrong: published as unknown.
+  step= 9;
+  auto trailing= Format() + map + Rows(23, 7, Row(1, "a") + std::string(1, char(9)));
+  auto trailing_counts= DecodeEffects(trailing, "db").rows;
+  Need(trailing_counts.images == 0 && trailing_counts.unknown == 1);
+
+  // No row event at all: nothing counted, nothing unknown.
+  step= 10;
+  auto empty= DecodeEffects(Format() + Query("COMMIT"), "db").rows;
+  Need(empty.images == 0 && empty.changes == 0 && empty.unknown == 0);
+
+  // What the counting pass costs. One INSERT event of 5000 rows is decoded many times over, so the
+  // per-row figure is the marginal cost of the walk itself, and it is printed next to the cost of
+  // the decode it rides on and next to the cost of one steady_clock reading pair.
+  step= 11;
+  std::string bulk;
+  for (int i= 0; i < 5000; ++i)
+    bulk+= Row(i, "value");
+  auto payload= Format() + map + Rows(23, 7, bulk);
+  const uint64_t rows_per_payload= 5000;
+  const int rounds= 20;
+  auto measure= [&](const char *name, auto &&body) {
+    const auto started= std::chrono::steady_clock::now();
+    for (int i= 0; i < rounds; ++i)
+      body();
+    const auto us= std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    std::cout << name << ": " << (us / double(rounds) / double(rows_per_payload)) << " ns per row"
+              << std::endl;
+    return us;
+  };
+  RowCounts counted;
+  measure("count", [&] { counted= CountRows(payload); });
+  Need(counted.images == rows_per_payload && counted.changes == rows_per_payload);
+  measure("decode+count", [&] { DecodeEffects(payload, "db"); });
+  // One reading per iteration, summed so that the loop cannot be optimised away.
+  const int readings= rounds * 1000;
+  uint64_t sink= 0;
+  const auto clock_started= std::chrono::steady_clock::now();
+  for (int i= 0; i < readings; ++i)
+    sink+= uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+  const auto clock_ns= std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - clock_started).count();
+  std::cout << "steady_clock reading: " << (clock_ns / double(readings)) << " ns (sink "
+            << (sink != 0 ? "kept" : "empty") << ")" << std::endl;
+  (void)text;
+  return 0;
+}
+
+int main()
+{
+  try
+  {
+    return Run();
+  }
+  catch (const std::exception &e)
+  {
+    std::cerr << "step " << step << ": " << e.what() << std::endl;
+    return 1;
+  }
+}

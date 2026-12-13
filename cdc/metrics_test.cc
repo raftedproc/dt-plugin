@@ -144,6 +144,84 @@ int main()
   // the whole phase rather than a fraction of it.
   auto serial= InjectionFromWorkers(750, 750, {{740, 600}});
   Need(serial.slices == 1 && serial.wait_us == serial.wall_us);
+  // The volume block: an UPDATE of a FULL image row is two row images and one change, so the
+  // images contain the changes; a payload is never smaller than the bytes it carries, and a row
+  // event the decoder could not step over is counted apart from both totals.
+  VolumeCounters volume;
+  Need(volume.Consistent());
+  RowCounts insert_rows;
+  insert_rows.images= 3;
+  insert_rows.changes= 3;
+  volume.Decode(insert_rows);
+  RowCounts update_rows;
+  update_rows.images= 4;
+  update_rows.changes= 2;
+  volume.Decode(update_rows);
+  RowCounts unknown_rows;
+  unknown_rows.unknown= 2;
+  volume.Decode(unknown_rows);
+  Need(volume.row_events == 7 && volume.row_changes == 5 && volume.row_events_unknown == 2);
+  Need(volume.row_events >= volume.row_changes && volume.row_changes >= 0);
+  Need(volume.Consistent());
+  volume.Receive(100, 148);
+  volume.Receive(0, 48);
+  Need(volume.transactions == 2 && volume.payload_bytes == 100 && volume.framed_bytes == 196);
+  Need(volume.framed_bytes >= volume.payload_bytes);
+  volume.Stage(4096);
+  Need(volume.staged_statement_bytes == 4096 && volume.Consistent());
+
+  // The stage path: keys are a set and rows are not, so the distinct keys of a flush can never
+  // outnumber the stage rows that carried them, and the cumulative pair keeps that order.
+  FlushVolume flush;
+  Need(flush.Consistent());
+  flush.Merge(10, 4, 6, 4, 0);
+  Need(flush.flushes == 1 && flush.stage_rows == 10 && flush.stage_rows_in_flush == 10);
+  Need(flush.keys == 4 && flush.keys_total == 4 && flush.rows_deleted == 6 && flush.rows_inserted == 4);
+  Need(flush.Consistent());
+  flush.Merge(6, 3, 2, 3, 1);
+  Need(flush.flushes == 2 && flush.stage_rows == 16 && flush.stage_rows_in_flush == 6);
+  Need(flush.rows_deleted_unknown == 1);
+  Need(flush.Consistent());
+  // A flush whose keys were not measured keeps the previous gauge instead of publishing a guess,
+  // and the cumulative pair still has to hold: every key that was staged carried at least one row.
+  flush.Merge(5, 0, 0, 0, 0);
+  Need(flush.keys == 3 && flush.keys_total == 7 && flush.stage_rows == 21);
+  Need(flush.stage_rows_in_flush == 5);
+  Need(flush.keys_total <= flush.stage_rows);
+  Need(flush.Consistent());
+  // A measured flush after an unmeasured one moves both the gauge and the sum again.
+  flush.Merge(9, 2, 1, 2, 0);
+  Need(flush.flushes == 4 && flush.keys == 2 && flush.keys_total == 9 && flush.stage_rows == 30);
+  Need(flush.Consistent());
+
+  // The backlog is a gauge of two monotone counters read at one instant: applied never overtakes
+  // received, and a pairing that says it did is reported as zero rather than as a wrap.
+  Need(BacklogRecords(10, 4) == 6);
+  Need(BacklogRecords(10, 10) == 0);
+  Need(BacklogRecords(0, 0) == 0);
+  Need(BacklogRecords(4, 10) == 0);
+  // The published pair never goes backwards, so the gauge is monotone while the apply catches up
+  // and reaches zero only when every received record is applied.
+  uint64_t received= 0, applied= 0;
+  for (uint64_t i= 0; i < 64; ++i)
+  {
+    received+= 3;
+    const uint64_t backlog= BacklogRecords(received, applied);
+    Need(backlog == received - applied && backlog <= received);
+    if (i % 2)
+      applied+= 2;
+    Need(BacklogRecords(received, applied) <= backlog || applied >= received);
+  }
+  applied= received;
+  Need(BacklogRecords(received, applied) == 0);
+
+  // The publication epoch grows by one per published block and never repeats, which is what lets a
+  // monitor read it before and after a snapshot and tell a torn block from a clean one.
+  StatusEpoch epoch;
+  Need(epoch.Value() == 0);
+  for (uint64_t i= 1; i < 1000; ++i)
+    Need(epoch.Publish() == i && epoch.Value() == i);
+
   ApplyTimings timings;
   timings.AddInjection(serial);
   Need(timings.injection_us == timings.injection_wait_us && timings.injection_us == 750);
