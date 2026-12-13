@@ -1,0 +1,10 @@
+*.tfstate
+*.tfstate.*
+.terraform/
+terraform.tfstate.d/
+*.plan
+*.log
+secrets.env
+*.cnf
+env.sh
+hosts*.json
