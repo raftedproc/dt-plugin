@@ -315,6 +315,335 @@ static void CheckRow(std::string_view event, unsigned type, size_t end, uint64_t
   Require(minimum <= end - offset, "truncated row image");
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Row geometry: what it takes to step over a row image without decoding its values.
+//
+// A row image is a null bitmap followed by the values of the columns the bitmap marked present,
+// and the width of a value is decided by the binlog type of its column, not by the bytes that
+// follow. The table map carries that type and its metadata; a table map that uses a type this
+// walker does not know is marked unknown, and the row events of that map are then counted in the
+// unknown counter rather than parsed on a guess: one wrong length would misplace every later row
+// of the event, and the total would look like a measurement while being an artefact.
+// ---------------------------------------------------------------------------------------------
+namespace
+{
+enum class Skip : uint8_t
+{
+  Fixed,     // width bytes, always present
+  Length,    // width bytes of length prefix, then that many bytes
+  Decimal,   // packed decimal: the number of digits fixes the width
+  Unsupported
+};
+
+struct ColumnSkip
+{
+  Skip kind= Skip::Unsupported;
+  uint8_t width= 0;
+  uint8_t precision= 0;
+  uint8_t scale= 0;
+};
+
+struct RowShape
+{
+  std::vector<ColumnSkip> columns;
+  std::string database, table;
+  uint64_t count= 0;
+  bool known= false;
+};
+
+// Bytes of a packed decimal of the given precision and scale (MySQL's decimal_bin_size).
+uint8_t DecimalWidth(uint8_t precision, uint8_t scale)
+{
+  static const uint8_t digits[]= {0, 1, 1, 2, 2, 3, 3, 4, 4, 4};
+  const uint8_t whole= precision > scale ? uint8_t(precision - scale) : 0;
+  const uint8_t fraction= scale <= precision ? scale : precision;
+  return uint8_t(digits[whole] + digits[fraction]);
+}
+
+// One column of a table map: its value width, taken from the type and the metadata that follows
+// the type array. Returns false when the type is one the walker cannot step over, which also
+// means the rest of the metadata cannot be trusted and the whole map is unknown.
+bool ColumnFromMap(uint8_t type, std::string_view event, size_t &offset, size_t end, ColumnSkip &out)
+{
+  auto metadata= [&](unsigned length) {
+    if (length > end - offset) return false;
+    offset+= length;
+    return true;
+  };
+  auto byte= [&](unsigned at) { return static_cast<unsigned char>(event[offset + at]); };
+  switch (type)
+  {
+  // Types without metadata.
+  case 1: out.kind= Skip::Fixed; out.width= 1; return true;   // TINY
+  case 2: out.kind= Skip::Fixed; out.width= 2; return true;   // SHORT
+  case 3: out.kind= Skip::Fixed; out.width= 4; return true;   // LONG
+  case 8: out.kind= Skip::Fixed; out.width= 8; return true;   // LONGLONG
+  case 9: out.kind= Skip::Fixed; out.width= 3; return true;   // INT24
+  case 6: out.kind= Skip::Fixed; out.width= 0; return true;   // NULL
+  case 7: out.kind= Skip::Fixed; out.width= 4; return true;   // TIMESTAMP
+  case 10: case 11: case 14:                                   // DATE, TIME, NEWDATE
+    out.kind= Skip::Fixed; out.width= 3; return true;
+  case 12: out.kind= Skip::Fixed; out.width= 8; return true;  // DATETIME
+  case 13: out.kind= Skip::Fixed; out.width= 1; return true;  // YEAR
+  // Float and double carry their pack length as metadata; the value has that width.
+  case 4: case 5:
+    if (!metadata(1)) return false;
+    out.kind= Skip::Fixed; out.width= byte(0); return true;
+  // Strings: the metadata holds the maximum length, which decides the prefix width.
+  case 15: case 253:                                           // VARCHAR, VAR_STRING
+  {
+    if (!metadata(2)) return false;
+    const unsigned length= byte(0) | byte(1) << 8;
+    out.kind= Skip::Length; out.width= length > 255 ? 2 : 1; return true;
+  }
+  case 252:                                                    // BLOB and its relatives
+    if (!metadata(1)) return false;
+    out.kind= Skip::Length; out.width= byte(0); return true;
+  case 255:                                                    // GEOMETRY
+    if (!metadata(1)) return false;
+    out.kind= Skip::Length; out.width= 4; return true;
+  case 254:                                                    // STRING, and ENUM/SET inside it
+  {
+    if (!metadata(2)) return false;
+    unsigned real= byte(0), max_length= byte(1);
+    if ((real & 0x30) != 0x30) { real= real | 0x30; max_length= (((real & 0x30) ^ 0x30) << 4) | max_length; }
+    if (real == 254)
+    {
+      out.kind= Skip::Length; out.width= max_length > 255 ? 2 : 1; return true;
+    }
+    out.kind= Skip::Fixed; out.width= uint8_t(max_length); return true;
+  }
+  case 16:                                                     // BIT
+    if (!metadata(2)) return false;
+    out.kind= Skip::Fixed;
+    out.width= uint8_t((unsigned(byte(0)) * 8 + unsigned(byte(1)) + 7) / 8);
+    return true;
+  case 17: out.kind= Skip::Fixed; out.width= 4; return metadata(1);   // TIMESTAMP2
+  case 18: out.kind= Skip::Fixed; out.width= 5; return metadata(1);   // DATETIME2
+  case 19: out.kind= Skip::Fixed; out.width= 3; return metadata(1);   // TIME2
+  case 245:                                                    // JSON
+    if (!metadata(1)) return false;
+    out.kind= Skip::Length; out.width= byte(0); return true;
+  case 0: case 246:                                            // DECIMAL, NEWDECIMAL
+    if (!metadata(2)) return false;
+    out.kind= Skip::Decimal; out.precision= byte(0); out.scale= byte(1); return true;
+  case 247: case 248:                                          // ENUM, SET
+    if (!metadata(1)) return false;
+    out.kind= Skip::Fixed; out.width= byte(0); return true;
+  default:
+    return false;
+  }
+}
+
+// Row geometry of one table map event (type 19). The metadata block is walked column by column,
+// so a type the walker does not know leaves the map unknown instead of shifting every column
+// after it.
+RowShape BuildRowShape(std::string_view event, size_t end)
+{
+  RowShape shape;
+  try
+  {
+    size_t offset= 19;
+    Number(event, offset, end, 6);            // table id
+    Number(event, offset, end, 2);            // flags
+    auto name= [&] {
+      auto length= Number(event, offset, end, 1);
+      Require(length && size_t(length) < end - offset, "invalid table-map name");
+      std::string out(event.substr(offset, size_t(length)));
+      offset+= size_t(length) + 1;
+      return out;
+    };
+    shape.database= name();
+    shape.table= name();
+    shape.count= Packed(event, offset, end);
+    Require(shape.count && shape.count <= 4096 && shape.count <= end - offset,
+            "invalid table-map column count");
+    std::vector<uint8_t> types(event.begin() + offset, event.begin() + offset + shape.count);
+    offset+= shape.count;
+    auto metadata= Packed(event, offset, end);
+    Require(metadata <= end - offset, "invalid table-map metadata");
+    const size_t metadata_end= offset + metadata;
+    shape.columns.reserve(shape.count);
+    for (uint8_t type : types)
+    {
+      ColumnSkip column;
+      if (!ColumnFromMap(type, event, offset, metadata_end, column))
+        return shape;
+      shape.columns.push_back(column);
+    }
+    Require(offset == metadata_end, "table-map metadata length mismatch");
+    shape.known= true;
+  }
+  catch (const std::runtime_error &)
+  {
+    shape.known= false;
+  }
+  return shape;
+}
+
+// Steps over one row image. Returns the offset just past it, or 0 when the image runs past the
+// event, which is how a wrong geometry shows up.
+//
+// An image is a null bitmap followed by the values the bitmap marked present. A column that is not
+// in the image has its bit set in that same bitmap, so one rule covers both a NULL and a column the
+// source did not send.
+size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowShape &shape)
+{
+  const size_t bitmap= (shape.count + 7) / 8;
+  if (bitmap > end - offset)
+    return 0;
+  const size_t nulls= offset;
+  offset+= bitmap;
+  for (size_t c= 0; c < shape.count; ++c)
+  {
+    if (static_cast<unsigned char>(event[nulls + c / 8]) & (1 << (c % 8)))
+      continue;
+    const auto &column= shape.columns[c];
+    size_t width= 0;
+    switch (column.kind)
+    {
+    case Skip::Fixed: width= column.width; break;
+    case Skip::Decimal: width= DecimalWidth(column.precision, column.scale); break;
+    case Skip::Length:
+    {
+      if (column.width < 1 || column.width > 4 || column.width > end - offset)
+        return 0;
+      width= 0;
+      for (unsigned i= 0; i < column.width; ++i)
+        width|= size_t(static_cast<unsigned char>(event[offset + i])) << (8 * i);
+      offset+= column.width;
+      break;
+    }
+    case Skip::Unsupported: return 0;
+    }
+    if (width > end - offset)
+      return 0;
+    offset+= width;
+  }
+  return offset;
+}
+} // namespace
+
+// Counts the row images and the logical changes of one payload. The payload is walked once more,
+// over the table maps and the row events only: names, values and the transaction structure are
+// the decoder's business, and this pass never throws on a payload the decoder accepted - an event
+// it cannot step over is counted as unknown and the walk carries on with the next one.
+RowCounts CountRows(const std::string &payload, const TableSelection *selection)
+{
+  struct Mapped
+  {
+    RowShape shape;
+    bool selected;
+  };
+  RowCounts counts;
+  std::vector<std::pair<uint64_t, Mapped>> shapes;
+  bool checksum= false, format_seen= false;
+  for (auto event : EventRange(payload))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    if (type == 15)
+    {
+      format_seen= true;
+      checksum= event.size() >= 24 && static_cast<unsigned char>(event[event.size() - 5]) == 1;
+      continue;
+    }
+    if (!format_seen || event.size() < 27 + (checksum ? 4u : 0u))
+      continue;
+    const size_t end= event.size() - (checksum ? 4 : 0);
+    if (type == 19)
+    {
+      size_t offset= 19;
+      auto id= Number(event, offset, end, 6);
+      Mapped mapped{BuildRowShape(event, end), true};
+      // The selection decides what is counted: a row event of an excluded table is material for the
+      // spool and for nobody else, and counting it would inflate the change rate.
+      if (selection && mapped.shape.known)
+        mapped.selected= selection->Matches({mapped.shape.database, mapped.shape.table});
+      shapes.emplace_back(id, std::move(mapped));
+      continue;
+    }
+    if (type != 23 && type != 24 && type != 25 && type != 30 && type != 31 && type != 32)
+      continue;
+    size_t offset= 19;
+    const uint64_t id= Number(event, offset, end, 6);
+    offset+= 2;
+    const Mapped *mapped= nullptr;
+    for (const auto &entry : shapes)
+      if (entry.first == id) { mapped= &entry.second; break; }
+    if (!mapped || !mapped->shape.known)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    if (!mapped->selected)
+      continue;
+    const RowShape &shape= mapped->shape;
+    if (type >= 30)
+    {
+      if (end - offset < 2)
+      {
+        ++counts.unknown;
+        continue;
+      }
+      const size_t extra= size_t(static_cast<unsigned char>(event[offset])) |
+                          size_t(static_cast<unsigned char>(event[offset + 1])) << 8;
+      offset+= extra;
+    }
+    size_t cursor= offset;
+    auto columns= Packed(event, cursor, end);
+    if (columns != shape.count)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    const bool update= type == 24 || type == 31;
+    // Each image of the event names the columns it carries in one bitmap before the rows: one for
+    // an INSERT or a DELETE, two for an UPDATE. These bits are what tells a full row image from a
+    // minimal one, and they are not part of any row, so they are stepped over first.
+    const size_t bitmap= (shape.count + 7) / 8;
+    const size_t headers= (update ? 2 : 1) * bitmap;
+    if (headers > end - cursor)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    cursor+= headers;
+    uint64_t rows= 0;
+    bool failed= false;
+    while (cursor < end)
+    {
+      size_t next= SkipImage(event, cursor, end, shape);
+      if (!next)
+      {
+        failed= true;
+        break;
+      }
+      if (update)
+      {
+        next= SkipImage(event, next, end, shape);
+        if (!next)
+        {
+          failed= true;
+          break;
+        }
+      }
+      cursor= next;
+      ++rows;
+    }
+    // The row images fill the event exactly: a walk that ends anywhere else stepped over the wrong
+    // number of bytes, so its count is not published.
+    if (failed || !rows || cursor != end)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    counts.images+= rows * (update ? 2 : 1);
+    counts.changes+= rows;
+  }
+  return counts;
+}
+
 using SelectedMaps= std::vector<std::pair<uint64_t, SelectedMap>>;
 
 static SelectedMaps::iterator FindMap(SelectedMaps &maps, uint64_t id)
@@ -454,6 +783,7 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
   }
   Require(!result.format.empty() && maps.empty() &&
           (!(gtid || begun) || result.transaction_end), "incomplete transaction payload");
+  result.rows= CountRows(payload, &selection);
   if (result.rollback)
   {
     result.statements.clear();
@@ -570,6 +900,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
     throw std::runtime_error("CDC: incomplete transaction payload");
   if (result.rollback)
     result.statements.clear();
+  result.rows= CountRows(payload);
   return result;
 }
 

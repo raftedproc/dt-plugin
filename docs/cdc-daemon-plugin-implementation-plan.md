@@ -25,7 +25,7 @@
 - DDL-parser намеренно ограничен ASCII, не допускает выражения DEFAULT, UNIQUE, generated columns, partitioning и произвольный ALTER. DDL с TIMESTAMP отклоняется до реализации исходного временного контекста и неявных timestamp-defaults. Это ограничение DDL, не общий запрет row events для заранее созданных temporal-колонок.
 - Не реализованы XA, MINIMAL/FULL_NODUP, сжатые/зашифрованные event formats, автоматический failover и resnapshot. Source file positions ограничены 32 битами текущего Connector/C dump API.
 - Счётчики `received`/`applied` означают последовательности spool records, включая служебные границы rotate; `spool_bytes` — физически удерживаемые байты, включая применённый хвост активного сегмента. Новые `pending_records`/`pending_bytes` считают точную известную неприменённую очередь и payload bytes (включая FDE/rotate), не число пользовательских транзакций. `received_file/position` и `applied_file/position` публикуют source coordinates. `pending_age_seconds` — возраст самого старого известного события очереди, а `apply_lag_seconds` становится UNKNOWN при отсутствии открытого source connection. Это локальные spool snapshots, а не гарантия достижения upstream head. `metrics_ready=0` означает незавершённую инициализацию; timestamp=0 означает неизвестное время. Заголовки имеют секундное разрешение, отрицательные clock-skew интервалы ограничены нулём.
-- `last_apply_us`/`apply_us`/`apply_calls` включают завершённые попытки Apply, в том числе ошибочные; `apply_stage` показывает текущую стадию. `last_injection_us` измеряет фазу инъекции (в синхронном режиме — BINLOG encoding/application), `last_checkpoint_us` — checkpoint UPDATE вместе с вызываемым им engine flush, `last_commit_us` — явные COMMIT. `last_ddl_us` охватывает всю DDL-операцию и пересекается с checkpoint/commit durations. Отдельная чистая DeltaAppender flush duration пока не инструментирована. SHOW-переменные снимаются по отдельности и не образуют атомарный многоколоночный snapshot. Точный смысл счётчиков флашей и фаз инъекции — в разделе «Счётчики SHOW STATUS: флаши и инъекция» ниже.
+- `last_apply_us`/`apply_us`/`apply_calls` включают завершённые попытки Apply, в том числе ошибочные; `apply_stage` показывает текущую стадию. `last_injection_us` измеряет фазу инъекции (в синхронном режиме — BINLOG encoding/application), `last_checkpoint_us` — checkpoint UPDATE вместе с вызываемым им engine flush, `last_commit_us` — явные COMMIT. `last_ddl_us` охватывает всю DDL-операцию и пересекается с checkpoint/commit durations. Чистая длительность DeltaAppender flush и слияния стейджа измеряется с версии API 10 внутри движка (`duckdb_cdc_flush_only_us`, `duckdb_cdc_merge_us`), потому что оба вызова сделаны там, а не в плагине. SHOW-переменные снимаются по отдельности и не образуют атомарного многоколоночного snapshot, поэтому появился `duckdb_cdc_status_epoch`: монитор читает эпоху до и после блока и требует совпадения. Точный смысл счётчиков флашей и фаз инъекции — в разделе «Счётчики SHOW STATUS: флаши и инъекция» ниже, счётчиков стадии, объёма и согласованности — в разделе «Счётчики SHOW STATUS: время стадии, объём и согласованность».
 - Connect/read/write timeouts не дают строгой верхней границы времени DNS resolution или завершения DuckDB commit.
 - Полный CDC performance gate на 8 × 10 млн строк ещё не выполнен; результаты native replication не являются измерением этого CDC.
 
@@ -62,6 +62,125 @@
 Остановка (`OFF`, выгрузка плагина, SIGTERM) не теряет уже отправленную работу: перед последней публикацией applier выполняет `Quiesce()` — дожидается текущей инъекции и коммиттера, включая COMMIT и очистку стадии, но не запускает новых флашей. Поэтому `applied` и метрики времени на момент `STOPPED` описывают всю закоммиченную работу, а записи, оставшиеся в стадии или в спуле, переигрываются следующим запуском. Если последний COMMIT завершился ошибкой, позиция не двигается, ошибка публикуется в `error` и увеличивается `flush_failures`, но остановка не превращается в падение потока.
 
 В сборке с `-DDUCKDB_CDC_TEST_HOOKS=ON` путь ошибки COMMIT проверяется маркерами: `DUCKDB_CDC_TEST_COMMIT_FAIL` — путь к файлу, при существовании которого следующий COMMIT коммиттера падает (файл удаляется), `DUCKDB_CDC_TEST_COMMIT_SLEEP_US` — удлиняет COMMIT, чтобы флаш гарантированно был в работе во время остановки. В обычной сборке этих переменных нет, и на пути COMMIT окружение не читается.
+
+
+### Счётчики SHOW STATUS: время стадии, объём и согласованность
+
+Часть пути коммита плагин не видит: COMMIT, который он выдаёт, внутри движка проходит через
+`DuckdbContext::flush_appenders()` (`runtime/duckdb_context.h`), а тот делает две разные вещи -
+`DeltaAppenders::flush_all()` и `CdcStage::Merge()`. Оба вызова живут в `ha_duckdb.so`, поэтому
+время и строки считаются там, где вызовы сделаны, и отдаются плагину одним блоком через
+`stage_report()` - последнее поле `duckdb_engine_api_v1` (версия API 10). Плагин читает блок
+одним вызовом под тем же мьютексом, под которым публикует статус, и выкладывает поля как свои
+счётчики. Движок без этого поля (указатель NULL) грузится и работает, но stage-счётчики не
+публикуются; плагин, собранный против версии API 9, к движку версии 10 не подключается вообще,
+так что пара библиотек всегда описывает один и тот же набор полей.
+
+Вложенность - единственное, что позволяет вычитать эти числа друг из друга:
+
+    [секция чекпойнта]  CompactPosition, BEGIN, RequestMerge, UPDATE позиции
+                        -> Duckdb_cdc_flush_us                       (измеряется)
+    [COMMIT]            flush_all, CdcStage::Merge, WAL, fsync
+                        -> Duckdb_cdc_commit_us                      (измеряется, содержит два следующих)
+          внутри, последовательно и без пересечения:
+             flush_all  -> Duckdb_cdc_flush_only_us               (новый)
+             Merge      -> Duckdb_cdc_merge_us                    (новый)
+    [Clear]             освобождение сегментов стейджа после COMMIT
+                        -> Duckdb_cdc_clear_us                       (новый, вне COMMIT)
+
+`flush_us` (секция чекпойнта) не содержит ни `flush_only_us`, ни `merge_us`: это соседние
+операции одного коммита, а не родитель и ребёнок. `clear_us` идёт после успешного COMMIT и в
+`commit_us` не входит. Разрешённые формулы: доля записи в окне -
+`(d_flush_only_us + d_merge_us) / 1e6 / window_s`; среднее COMMIT без детей -
+`(d_commit_us - d_flush_only_us - d_merge_us) / d_flushes` (делить на успешные флаши, не на
+вызовы Apply). Все три таймера двигаются только в staged-режимах
+(`duckdb_cdc_inject_workers > 1` или `apply_pipeline`); в синхронном пути стадии нет, и они
+остаются нулевыми - это свойство пути, а не пропущенное измерение.
+
+| Счётчик | Единица | Что означает | Инвариант |
+|---|---|---|---|
+| `duckdb_cdc_merge_us` | мкс, кумулятивно | время `CdcStage::Merge()` по всем соединениям | монотонный; вложен в `duckdb_cdc_commit_us` |
+| `duckdb_cdc_last_merge_us` | мкс | тот же merge последнего вызова | гейдж |
+| `duckdb_cdc_flush_only_us` | мкс, кумулятивно | время `DeltaAppenders::flush_all()` | монотонный; сосед merge внутри COMMIT |
+| `duckdb_cdc_last_flush_only_us` | мкс | последний flush_all | гейдж |
+| `duckdb_cdc_clear_us` | мкс, кумулятивно | освобождение стадии после COMMIT (`EngineStage::Clear`) | монотонный; вне `commit_us` |
+| `duckdb_cdc_last_clear_us` | мкс | последний Clear | гейдж |
+| `duckdb_cdc_commit_calls` | шт, кумулятивно | COMMIT, вернувшие успех | монотонный; `flushes <= commit_calls` |
+| `duckdb_cdc_commit_failures` | шт, кумулятивно | COMMIT, бросившие исключение | монотонный; в `commit_calls` не входят |
+
+Объём - счётчики, а не гейджи: это суммы за всё время работы процесса.
+
+| Счётчик | Единица | Что означает | Инвариант |
+|---|---|---|---|
+| `duckdb_cdc_src_transactions` | записи спула, кумулятивно | прочитанные с источника транзакции; служебная запись rotate входит, как и в `received` | монотонный |
+| `duckdb_cdc_row_events` | образы строк, кумулятивно | образы строк в бинарном логе: UPDATE FULL = 2, INSERT и DELETE = 1 | `>= duckdb_cdc_row_changes` |
+| `duckdb_cdc_row_events_unknown` | row-события, кумулятивно | события, геометрию которых декодер не прошёл (неизвестный тип колонки, обрезанный образ, лишние байты) | вне `row_events` и `row_changes` |
+| `duckdb_cdc_row_changes` | изменения, кумулятивно | логические изменения: UPDATE одной строки = 1 | `<= row_events` |
+| `duckdb_cdc_stage_rows` | строки, кумулятивно | записано в stage-таблицы, оба пути (native inject и staged BINLOG) | `>= duckdb_cdc_flush_keys_total` |
+| `duckdb_cdc_rows_deleted` | строки, кумулятивно | удалено merge из целевых таблиц, из результата DELETE | монотонный |
+| `duckdb_cdc_rows_inserted` | строки, кумулятивно | вставлено merge в целевые таблицы | монотонный |
+| `duckdb_cdc_rows_deleted_unknown` | операторы, кумулятивно | DELETE, результат которого не принёс счётчика строк | вне `rows_deleted` |
+| `duckdb_cdc_payload_bytes` | байты, кумулятивно | payload записей спула | `<= framed_bytes` |
+| `duckdb_cdc_framed_bytes` | байты, кумулятивно | 48 + имя файла + payload: то, что спул пишет на диск | `>= payload_bytes` |
+| `duckdb_cdc_staged_statement_bytes` | байты, кумулятивно | операторы, отданные движку (BINLOG-куски), не payload | монотонный |
+
+Ключи и схлопывание батча:
+
+| Счётчик | Единица | Что означает | Инвариант |
+|---|---|---|---|
+| `duckdb_cdc_flush_keys` | ключи | уникальные ключи последнего измеренного флаша (размер отбора победителей) | гейдж; `<= duckdb_cdc_flush_stage_rows` того же флаша |
+| `duckdb_cdc_flush_keys_total` | ключи, кумулятивно | сумма уникальных ключей по измеренным флашам | `<= duckdb_cdc_stage_rows`; среднее - `/ duckdb_cdc_flushes` |
+| `duckdb_cdc_flush_stage_rows` | строки | строки stage, которые поглотил последний merge | гейдж; делитель для схлопывания |
+
+Согласованность:
+
+| Счётчик | Единица | Что означает | Инвариант |
+|---|---|---|---|
+| `duckdb_cdc_status_epoch` | шт, кумулятивно | эпоха публикации блока статуса: растёт на каждой завершённой публикации под тем же мьютексом | строго растёт; равные значения до и после чтения означают целый блок |
+| `duckdb_cdc_backlog_records` | записи спула | `received - applied`, пересчитывается там же, где двигаются оба, под тем же мьютексом | гейдж; `>= 0`; `0` при полном применении |
+
+Где считается:
+
+* `cdc/events.cc` (`BuildRowShape`, `CountRowImages`) - `row_events`, `row_changes`,
+  `row_events_unknown`. Проход идёт по table map и row events ещё раз, поверх декодирования;
+  ширина значения берётся из типа колонки, поэтому событие, геометрию которого пройти не удалось,
+  попадает в `unknown`, а не в сумму.
+* `cdc/plugin.cc` (`append`, `publish_timings`, `publish_applied`, `State`) -
+  `src_transactions`, `payload_bytes`, `framed_bytes`, `status_epoch`, `backlog_records` и
+  публикация всего блока.
+* `cdc/applier.cc` (`Apply`, `ApplyStaged`, `Launch`, `Commit`) - `staged_statement_bytes`,
+  `clear_us`, `commit_calls`, `commit_failures`.
+* `runtime/duckdb_context.h` (`flush_appenders`) - `flush_only_us`, `merge_us` и их `last_*`.
+* `runtime/cdc_native_stage.cc` (`NativeBatch::Inject`) и `runtime/delta_appender.cc`
+  (`Register`, `PrepareRows`, `ApplyRows`, `MergeStage`) - `stage_rows`, `rows_deleted`,
+  `rows_inserted`, `flush_keys`, `flush_keys_total`, `flush_stage_rows`. Строки считаются
+  одинаково на обоих путях, ключи - только там, где победители отбираются в памяти: merge
+  материализованных stage-таблиц отбирает их в SQL и счётчика ключей не даёт, поэтому гейджи
+  `flush_keys`/`flush_keys_total` при таком merge не двигаются.
+
+Ограничения, которые надо читать вместе с числами. Движковые счётчики считают по процессу, а не
+по потоку CDC: запись в DuckDB с другого соединения (аналитический INSERT, восстановление DDL,
+копирование при компакции) добавит строки в `stage_rows`/`rows_*` и время в `flush_only_us`.
+`row_events` и `row_changes` описывают то, что пришло в спуле: при включённом фильтре таблиц
+исключённые события в них не входят, но payload/framed bytes входят, потому что считаются до
+фильтрации. Счётчик `row_events_unknown` при нормальной работе нулевой; его рост означает тип
+колонки, который walker не знает, - тогда изменения этого события не измерены, и подставлять
+вместо них число образов нельзя.
+
+Цена инструментализации. На строку не добавлено ни одного чтения часов: часы стоят вокруг
+вызова на батч - два чтения на `flush_all`, два на `Merge`, два на Clear. Второй проход по row
+events в декодере - единственная плата за строку: `duckdb_cdc_row_counts_test` печатает её
+замером на 5000-строчном payload (12 декабря 2026, homelab, машина была занята чужими стендами,
+поэтому цифры - лучшие из трёх прогонов):
+
+* один проход `CountRows` - около 4,3 нс на образ строки (под нагрузкой до 50 нс);
+* `DecodeEffects` с проходом - около 4,9 нс на строку;
+* одно чтение `steady_clock` - около 21 нс, то есть пара чтений на флаш - около 45 нс при
+  периоде флаша в сотни микросекунд (сотые доли процента).
+
+При 600 тыс. образов строк в секунду проход стоит около 2,6 мс процессорного времени в секунду
+(0,3% одного ядра), на строку stage в native inject - одно сложение, в staged-fallback - один
+атомарный инкремент.
 
 ### Фильтрация таблиц: DML, DDL и recovery, этапы 1–3
 

@@ -191,8 +191,11 @@ struct Link
     Require(sql.size() < packet && sql.size() <= std::numeric_limits<unsigned long>::max(),
             "statement exceeds target max_allowed_packet");
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))
+      // the error text is the only thing that says which statement and why; without
+      // it every failure reads as "errno 1296" and the statement is lost
       throw std::runtime_error("CDC applier: local SQL failed (errno " +
-                               std::to_string(mysql_errno(mysql)) + ")");
+                               std::to_string(mysql_errno(mysql)) + ": " + mysql_error(mysql) +
+                               ") while running: " + sql.substr(0, 300));
     MYSQL_RES *raw = mysql_store_result(mysql);
     std::unique_ptr<MYSQL_RES, void (*)(MYSQL_RES *)> result(raw,
         [](MYSQL_RES *r) { if (r) mysql_free_result(r); });
@@ -355,6 +358,12 @@ std::atomic<uint64_t> committer_target{0};
 // publishes the difference since the previous call.
 std::atomic<uint64_t> committer_checkpoint_us_total{0};
 std::atomic<uint64_t> committer_commit_us_total{0};
+std::atomic<uint64_t> committer_clear_us_total{0};
+// Successful COMMITs and the ones that threw. Both the applier thread (the synchronous and the
+// DDL path) and the committer thread count here, and Timings() publishes the difference since the
+// previous call, so the figure is a window and not a lifetime one.
+std::atomic<uint64_t> commit_calls_total{0};
+std::atomic<uint64_t> commit_failures_total{0};
 
 struct Applier::Impl : Link
 {
@@ -380,6 +389,9 @@ struct Applier::Impl : Link
   std::atomic<uint64_t> position_writes{PositionCompactWrites() - 1};
   uint64_t published_committer_checkpoint_us = committer_checkpoint_us_total.load();
   uint64_t published_committer_commit_us = committer_commit_us_total.load();
+  uint64_t published_committer_clear_us = committer_clear_us_total.load();
+  uint64_t published_commits = commit_calls_total.load();
+  uint64_t published_commit_failures = commit_failures_total.load();
   FlushCounters flushes;
   std::unique_ptr<Worker> committer;
   std::vector<std::unique_ptr<Worker>> workers;
@@ -609,7 +621,16 @@ struct Applier::Impl : Link
   void Commit()
   {
     Duration duration{timings.commit_us};
-    Sql("COMMIT");
+    try
+    {
+      Sql("COMMIT");
+    }
+    catch (...)
+    {
+      commit_failures_total.fetch_add(1, std::memory_order_relaxed);
+      throw;
+    }
+    commit_calls_total.fetch_add(1, std::memory_order_relaxed);
   }
   void FinishDdl(const SpoolRecord &record)
   {
@@ -770,11 +791,22 @@ struct Applier::Impl : Link
       committer_phase = "COMMITTING";
       const auto commit_started = std::chrono::steady_clock::now();
       CommitHook();
-      link.Sql("COMMIT");
+      try
+      {
+        link.Sql("COMMIT");
+      }
+      catch (...)
+      {
+        commit_failures_total.fetch_add(1, std::memory_order_relaxed);
+        throw;
+      }
+      commit_calls_total.fetch_add(1, std::memory_order_relaxed);
       committer_commit_us_total+= elapsed_us(commit_started);
       committer_phase = "CLEARING";
       std::string error;
+      const auto clear_started = std::chrono::steady_clock::now();
       bool failed = EngineStage::Clear(first, last, error);
+      committer_clear_us_total+= elapsed_us(clear_started);
       if (failed)
         throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
     };
@@ -881,6 +913,7 @@ struct Applier::Impl : Link
     uint64_t total = 0;
     for (const auto &effect : effects)
       for (const auto &statement : effect.statements) total += statement.size();
+    timings.staged_statement_bytes+= total;
     while (workers.size() < inject_count) workers.push_back(std::make_unique<Worker>());
     auto &slices = inflight_slices;
     slices.clear();
@@ -974,6 +1007,9 @@ struct Applier::Impl : Link
       Require(record.source_file.size() <= 4096 && record.source_position >= 4,
               "invalid checkpoint coordinates");
       auto effect = DecodeEffects(record.payload, database, selection.get());
+      timings.row_events+= effect.rows.images;
+      timings.row_changes+= effect.rows.changes;
+      timings.row_events_unknown+= effect.rows.unknown;
       Require(!selection || effect.transaction_end || record.payload == effect.format,
               "incomplete filtered transaction payload");
       Require(!selection || static_cast<unsigned char>(effect.format[effect.format.size() - 5]) == 1,
@@ -1017,6 +1053,7 @@ struct Applier::Impl : Link
     {
       for (const auto &statement : effect.statements)
       {
+        timings.staged_statement_bytes+= statement.size();
         if (statement.size() > budget - chunk.size())
         {
           Binlog(chunk);
@@ -1103,10 +1140,19 @@ ApplyTimings Applier::Timings()
   // difference of its running totals so that nothing is lost or counted twice.
   const auto flush_total = committer_checkpoint_us_total.load();
   const auto commit_total = committer_commit_us_total.load();
+  const auto clear_total = committer_clear_us_total.load();
+  const auto commits_total = commit_calls_total.load();
+  const auto failures_total = commit_failures_total.load();
   timings.committer_checkpoint_us = flush_total - impl_->published_committer_checkpoint_us;
   timings.committer_commit_us = commit_total - impl_->published_committer_commit_us;
+  timings.committer_clear_us = clear_total - impl_->published_committer_clear_us;
+  timings.commits = commits_total - impl_->published_commits;
+  timings.commit_failures = failures_total - impl_->published_commit_failures;
   impl_->published_committer_checkpoint_us = flush_total;
   impl_->published_committer_commit_us = commit_total;
+  impl_->published_committer_clear_us = clear_total;
+  impl_->published_commits = commits_total;
+  impl_->published_commit_failures = failures_total;
   return timings;
 }
 void Applier::Recover()
