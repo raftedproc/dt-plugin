@@ -28,6 +28,11 @@ public:
   uint64_t AppendBatch(const std::vector<SpoolRecord> &records);
   std::vector<SpoolRecord> ReadAfter(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr);
   uint64_t PendingBytes(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr) const;
+  // Resident bytes of the in-memory index. It is charged to the process but to no spool
+  // budget, because the budget covers the files only. Entries are released only when a whole
+  // segment is discarded, so the figure can stay high while the disk bytes are already small.
+  uint64_t IndexBytes() const;
+  uint64_t Records() const;
   void DiscardThrough(uint64_t sequence);
   uint64_t Bytes() const;
   uint64_t LastSequence() const;

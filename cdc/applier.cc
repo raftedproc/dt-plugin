@@ -756,11 +756,10 @@ struct Applier::Impl : Link
     if (accumulate && pipeline && commit_pending && committer->Busy() && open_bytes < accumulate_bytes) return;
     Collect();
     Launch();
-    if (!pipeline)
-    {
-      Duration duration{timings.checkpoint_us};
-      Collect();
-    }
+    // Without the pipeline the commit runs right here, and the committer worker times its own
+    // flush and COMMIT. Wrapping the wait in another Duration would count both twice: once as
+    // checkpoint_us for the whole wait and again as the committer's two parts.
+    if (!pipeline) Collect();
   }
   void ApplyStaged(const std::vector<SpoolRecord> &records, size_t end,
                    std::vector<Effects> &&batch_effects)

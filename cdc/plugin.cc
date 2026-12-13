@@ -123,6 +123,8 @@ struct Statistics
   ulonglong flushes= 0;
   ulonglong flushed_batches= 0;
   ulonglong max_flush_batches= 0;
+  ulonglong spool_index_bytes= 0;
+  ulonglong spool_records= 0;
   ulonglong background_checkpoints= 0;
   ulonglong vacuum_checkpoints= 0;
   ulonglong vacuum_checkpoint_failures= 0;
@@ -333,12 +335,6 @@ private:
 
 static void Run()
 {
-  // The mirror atomics are what the reader and apply threads read. Take the values the
-  // sysvars hold now so that a setting from the configuration file is visible even when no
-  // update callback ran for it.
-  apply_hold_now.store(apply_hold, std::memory_order_relaxed);
-  native_decode_now.store(native_decode, std::memory_order_relaxed);
-  reader_max_tps_now.store(reader_max_tps, std::memory_order_relaxed);
   // A batch is read from the spool into memory in one piece, so a batch budget close to the
   // spool budget multiplies the memory the applier needs without making applying faster.
   if (batch_bytes * 4 > spool_bytes)
@@ -435,6 +431,22 @@ static void Run()
   std::string reader_error;
   std::mutex reader_lock;
   std::mutex publication_lock;
+  // The spool's disk bytes and its resident index are reported together, and the index is not
+  // part of any budget: it grows with the record count, not with the payload.
+  struct SpoolFigures
+  {
+    uint64_t bytes;
+    uint64_t index_bytes;
+    uint64_t records;
+  };
+  auto spool_figures= [&] {
+    return SpoolFigures{spool.Bytes(), spool.IndexBytes(), spool.Records()};
+  };
+  auto publish_spool= [&](const SpoolFigures &figures) {
+    statistics.retained= figures.bytes;
+    statistics.spool_index_bytes= figures.index_bytes;
+    statistics.spool_records= figures.records;
+  };
   auto retained= spool.Bytes();
   uint64_t reader_retained= retained;
   const uint64_t reader_reserve= max_transaction + spool_group_bytes + 1024 * 1024;
@@ -456,7 +468,7 @@ static void Run()
     PendingSnapshot(pending_metrics);
     statistics.metrics_ready= filtered ? 0 : 1;
     statistics.apply_stage= filtered ? "RECOVERING" : "IDLE";
-    statistics.retained= retained;
+    publish_spool(spool_figures());
     statistics.buffered_records= 0;
     statistics.buffered_bytes= 0;
     statistics.error.clear();
@@ -477,26 +489,33 @@ static void Run()
     auto last_sequence= spool.AppendBatch(receive_group);
     auto us= std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started).count();
-    auto bytes= spool.Bytes();
-    reader_retained= bytes;
     std::lock_guard<std::mutex> publication(publication_lock);
+    // Read the spool figures under the lock: the applier publishes its own, smaller figures from
+    // reclaim() under the same lock, and a snapshot taken earlier would overwrite them with a
+    // stale value.
+    auto figures= spool_figures();
+    reader_retained= figures.bytes;
     {
       std::lock_guard<std::mutex> guard(lock);
       // The applier may have read and applied this group before it is published here, because
-      // the append no longer excludes it. Such records are already out of the pending queue.
-      uint64_t applied= statistics.applied;
+      // the append no longer excludes it. The records still go through the queue so that their
+      // commit timestamp is not lost, and the queue is pruned immediately afterwards.
       uint64_t sequence= last_sequence - receive_group.size() + 1;
       for (size_t i= 0; i < receive_group.size(); ++i, ++sequence)
       {
-        if (sequence > applied)
-          pending_metrics.Add(sequence, receive_group[i].payload.size(), times[i]);
+        pending_metrics.Add(sequence, receive_group[i].payload.size(), times[i]);
         if (times[i].commit) statistics.received_commit_timestamp= times[i].commit;
       }
-      statistics.received= last_sequence;
+      const uint64_t commit= pending_metrics.AppliedThrough(statistics.applied);
+      if (commit) statistics.applied_commit_timestamp= commit;
+      // received must never fall below applied: a monitor that subtracts them would otherwise
+      // see a nonsense number while this group is being published.
+      statistics.received=
+          std::max<ulonglong>(statistics.received, std::max<ulonglong>(statistics.applied, last_sequence));
       statistics.received_file= receive_group.back().source_file;
       statistics.received_position= receive_group.back().source_position;
       PendingSnapshot(pending_metrics);
-      statistics.retained= bytes;
+      publish_spool(figures);
       statistics.buffered_records= 0;
       statistics.buffered_bytes= 0;
       ++statistics.spool_groups;
@@ -711,6 +730,19 @@ static void Run()
     auto pending_since= std::chrono::steady_clock::now();
     bool recovery_ready= !filtered;
     bool pending= false;
+    // Flushes() belongs to this Applier and starts at zero, so the status counters are published
+    // as deltas against the values already reported from it: disabling and enabling CDC must not
+    // make them fall. The state has to live outside the loop, or every pass would add the whole
+    // accumulated count again.
+    FlushCounters published_flushes;
+    auto publish_flushes= [&] {
+      auto counters= applier.Flushes();
+      statistics.flushes+= counters.flushes - published_flushes.flushes;
+      statistics.flushed_batches+= counters.batches - published_flushes.batches;
+      statistics.max_flush_batches=
+          std::max<ulonglong>(statistics.max_flush_batches, counters.max_batches);
+      published_flushes= counters;
+    };
     while (Active())
     {
       {
@@ -746,9 +778,9 @@ static void Run()
         spool.DiscardThrough(checkpoint.sequence);
         {
           std::lock_guard<std::mutex> publication(publication_lock);
-          auto bytes= spool.Bytes();
+          auto figures= spool_figures();
           std::lock_guard<std::mutex> guard(lock);
-          statistics.retained= bytes;
+          publish_spool(figures);
           statistics.metrics_ready= 1;
           statistics.apply_stage= "IDLE";
         }
@@ -757,17 +789,6 @@ static void Run()
       }
       bool batch_full= false;
       auto pending_bytes= spool.PendingBytes(applier.Staged().sequence, batch_bytes, &batch_full);
-      // Flushes() belongs to this Applier and starts at zero, so the counters are published as
-      // deltas: disabling and enabling CDC must not make them fall.
-      FlushCounters published_flushes;
-      auto publish_flushes= [&] {
-        auto counters= applier.Flushes();
-        statistics.flushes+= counters.flushes - published_flushes.flushes;
-        statistics.flushed_batches+= counters.batches - published_flushes.batches;
-        statistics.max_flush_batches=
-            std::max<ulonglong>(statistics.max_flush_batches, counters.max_batches);
-        published_flushes= counters;
-      };
       auto reclaim= [&] {
         {
           std::lock_guard<std::mutex> guard(lock);
@@ -778,9 +799,9 @@ static void Run()
         publish_applied();
         spool.DiscardThrough(checkpoint.sequence);
         std::lock_guard<std::mutex> publication(publication_lock);
-        auto retained= spool.Bytes();
+        auto figures= spool_figures();
         std::lock_guard<std::mutex> guard(lock);
-        statistics.retained= retained;
+        publish_spool(figures);
       };
       if (!pending_bytes)
       {
@@ -865,9 +886,9 @@ static void Run()
       pending= false;
       {
         std::lock_guard<std::mutex> publication(publication_lock);
-        auto bytes= spool.Bytes();
+        auto figures= spool_figures();
         std::lock_guard<std::mutex> guard(lock);
-        statistics.retained= bytes;
+        publish_spool(figures);
         statistics.apply_stage= "IDLE";
         ++statistics.batches;
         publish_flushes();
@@ -1038,6 +1059,14 @@ int Init(void *)
     return 1;
   }
   engine_api= api;
+  // The mirror atomics are what the reader and apply threads read, and the update callbacks are
+  // their only writers once the server runs. Seeding them here, before any of those threads
+  // exists, is what makes a setting from the configuration file visible when no callback ran for
+  // it: copying them again at the start of every Run() races with a concurrent SET, which would
+  // then be overwritten by the value read before it.
+  apply_hold_now.store(apply_hold, std::memory_order_relaxed);
+  native_decode_now.store(native_decode, std::memory_order_relaxed);
+  reader_max_tps_now.store(reader_max_tps, std::memory_order_relaxed);
   terminating.store(false);
   requested.store(enabled);
   generation.store(1);
@@ -1281,6 +1310,8 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_received", reinterpret_cast<char *>(ShowCounter<&Statistics::received>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied", reinterpret_cast<char *>(ShowCounter<&Statistics::applied>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::retained>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_spool_index_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_index_bytes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_spool_records", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_records>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_buffered_records", reinterpret_cast<char *>(ShowCounter<&Statistics::buffered_records>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_buffered_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::buffered_bytes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_groups", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_groups>), SHOW_SIMPLE_FUNC},

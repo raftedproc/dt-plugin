@@ -264,6 +264,7 @@ SELECT * FROM _duckdb_cdc.checkpoints;
 | `Duckdb_cdc_applied_file/position` | Применённые координаты |
 | `Duckdb_cdc_pending_records/bytes` | Известная неприменённая очередь |
 | `Duckdb_cdc_buffered_records/bytes` | RAM-буфер, ещё не durable spool |
+| `Duckdb_cdc_spool_index_bytes`, `Duckdb_cdc_spool_records` | RAM-индекс spool'а: стоимость одной записи индекса на каждую запись очереди, вне бюджета `duckdb_cdc_spool_bytes`. Не убывает, пока сегмент не ротировался, поэтому может быть высоким при малом `Duckdb_cdc_spool_bytes` |
 | `Duckdb_cdc_apply_lag_seconds` | Приблизительная задержка по известным событиям |
 
 Lag не гарантирует точную дистанцию до текущего source head; UNKNOWN при отсутствии подключения ожидаем. Равенство received/applied само по себе не доказывает достижение актуального source head.

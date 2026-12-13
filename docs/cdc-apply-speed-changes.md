@@ -158,7 +158,7 @@ The first six rows and the "All of the above" row come from one session, each bu
 Other local checks:
 
 - Memory of in-memory rows (`memory` scenario in `mysql-test/duckdb/cdc_staged_apply_integration.py`: 20 tables of 500 rows, `duckdb_cdc_accumulate_bytes` 64 KiB, three rounds): peak RSS 217-219 MB, no growth between rounds.
-- Unit targets, the integration scripts and fifteen staged-apply scenarios under AddressSanitizer and UndefinedBehaviorSanitizer pass.
+- The nine standalone unit targets pass in a Debug build under AddressSanitizer and UndefinedBehaviorSanitizer. The CDC module can also be built that way on its own and loaded into an ordinary engine with `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libasan.so.8`; with it, `cdc_batch_ready_integration.py`, `cdc_plugin_integration.py` and eleven staged-apply scenarios (`rows`, `bound`, `accumulate`, `nativekeys`, `snapshot`, `holder`, `workerfail`, `flip`, `mergefail`, `race`, `window`) pass without a sanitizer report. The engine is not instrumented in that run, so it covers the module only, and it is not the full default set of 64 scenarios. A ThreadSanitizer build of the module works the same way (`LD_PRELOAD=libtsan.so.2`, plus `--innodb-buffer-pool-size-max=1G` after `--no-defaults`, because TSan's shadow mapping leaves no room for InnoDB's default reservation), but every report it produced came from `mariadbd` itself, whose own synchronisation is invisible to TSan here: it can only show that no race was reported with a CDC frame, not that the module is race-free.
 
 ## Recommended settings
 
@@ -260,7 +260,7 @@ This is the one place where measured bottlenecks and ideas for the next speed-up
 - The position is never written with UPDATE.
 - A spool record is visible to the applier only after it is durable.
 - Engine and CDC plugin check each other's API version and refuse a mismatch; build them together.
-- Test hooks (`DUCKDB_CDC_TEST_HOOKS`) are off in product builds.
+- Test hooks (`DUCKDB_CDC_TEST_HOOKS`) are off in product builds. Scenarios that wait for a paused compaction (`race`, `window`, `flip`, `mergefail`) only mean something when **both** modules are built with `-DDUCKDB_CDC_TEST_HOOKS=ON`: the pause lives in the engine's checkpointer and in the applier, so a hooks-enabled `duckdb_cdc.so` against a plain `ha_duckdb.so` fails them with 'position compaction did not start' rather than skipping the check.
 - No compactions back to back: ordinary checkpoints must run between them.
 
 ## How to measure
@@ -280,6 +280,8 @@ Drain the backlog, 5 interleaved runs per variant; table hashes are compared wit
 ```
 sudo python3 mysql-test/duckdb/speed-bench/drain.py drain --root /data/perf --runs 5 --variants 'base|/path/to/base/ha_duckdb.so|/path/to/base/duckdb_cdc.so,new'
 ```
+
+A smaller fixture is enough to check that a change is not a regression, not to place it on the curve. On a 16-core box with a 32 GB tmpfs `/tmp`, 4 tables of 200,000 rows and a 20 s backlog drain in 1.4 to 2.5 s. Ten runs of `cdc-apply-speed` and twelve of this branch both reach 204,000 tx/s at best (204,952 and 204,370 against 204,244 and 204,360), and the slower runs of either variant reach 110,000 to 170,000. The slower runs are the ones where `mariadbd` shows kernel time in the per-process sample (0.3 to 0.5 s of system time against 0.0 s in the fast runs), which is page-cache writeback, not the plugin: read them as noise, not as a difference between the variants. This fixture can show that a change does not stall the drain; it cannot resolve a few percent, and it says nothing about 80 million rows or the 2,000 tx/s ceiling.
 
 Live load of 15,000 tx/s for 60 s to a replica that has applied the backlog:
 
