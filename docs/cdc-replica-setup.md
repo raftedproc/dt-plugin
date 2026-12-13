@@ -144,6 +144,8 @@ duckdb-cdc-source-tls-key=/etc/mysql/tls/cdc-client-key.pem
 
 Уже действующий legacy stream нельзя перевести в filtered-режим простой заменой этой строки: его checkpoint/spool имеют другой binding, автоматической миграции нет.
 
+Компакция в filtered-режиме недоступна: `duckdb-cdc-vacuum-swap` компактит таблицы базы `duckdb-cdc-database`, которой в этом режиме нет. Если вместе с `include_tables` задать `vacuum-swap`, `vacuum-every` и `checkpoint-wal-bytes` выше нуля, плагин откажется стартовать с сообщением «compacts the tables of duckdb_cdc_database and cannot be used with include_tables»; если `checkpoint-wal-bytes` равен нулю, компакция просто не запускается и плагин пишет предупреждение в error log.
+
 Выберите **один** из следующих вариантов. Это альтернативные настройки одного stream, а не несколько одновременно работающих readers.
 
 #### Все таблицы одной базы

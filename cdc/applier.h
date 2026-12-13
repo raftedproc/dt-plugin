@@ -22,6 +22,11 @@ struct ApplyTimings
   uint64_t injection_us = 0;
   uint64_t checkpoint_us = 0;
   uint64_t commit_us = 0;
+  // With duckdb_cdc_apply_pipeline or more than one inject worker the checkpoint UPDATE and
+  // the COMMIT run on the committer thread. They are published here as deltas of that
+  // thread's running totals, so one flush that covers several batches is counted once.
+  uint64_t committer_checkpoint_us = 0;
+  uint64_t committer_commit_us = 0;
   uint64_t ddl_us = 0;
 };
 
