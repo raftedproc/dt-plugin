@@ -1,0 +1,57 @@
+---
+# sysbench wrappers: prepare, run, live, paced and the drain harness.
+# Every action is guarded by a result marker, so a repeated invocation with
+# the same label is a no-op unless bench_force=true.
+bench_action: setup
+bench_install_packages: true
+bench_force: false
+
+bench_root: /srv/cdc-bench
+bench_workdir: "{{ bench_root }}/bench"
+bench_results_root: "{{ bench_root }}/results"
+bench_controller_results: "{{ repo_root }}/results"
+
+bench_db: cdc_bench
+bench_tables: 8
+bench_table_size: 10000000
+bench_threads: 16
+bench_rate: 0
+bench_seconds: 300
+bench_run_label: manual
+bench_lua: workload.lua
+bench_rand_seed: "{{ 42299 }}"
+bench_queries: 0
+bench_query_sql: >-
+  SELECT k % 1000 AS b, COUNT(*), SUM(id), MAX(LENGTH(c))
+  FROM sbtest1 GROUP BY b ORDER BY 2 DESC LIMIT 5
+bench_catchup_timeout: 900
+
+bench_source_host: "{{ source_private_ip }}"
+bench_source_port: "{{ source_port | default(3306) }}"
+bench_replica_host: "{{ replica_private_ip }}"
+bench_replica_port: "{{ replica_port | default(3306) }}"
+bench_use_proxysql: false
+bench_target_host: "{{ '127.0.0.1' if bench_use_proxysql | bool else bench_source_host }}"
+bench_target_port: "{{ proxysql_mysql_port | default(6033) if bench_use_proxysql | bool else bench_source_port }}"
+bench_target_user: "{{ app_user if bench_use_proxysql | bool else bench_user }}"
+bench_user: bench
+bench_replica_user: app
+
+# Drain harness.
+bench_drain_tx: 3000000
+bench_drain_runs: 3
+bench_drain_label: drain
+bench_drain_threads: 128
+bench_drain_seed: 777
+bench_drain_extra_cnf: ""
+bench_drain_snapshot_dir: "{{ bench_root }}/drain_snapshot"
+bench_drain_timeout: 3600
+
+# Paced replay.
+bench_paced_max_threads: 0
+bench_paced_tps: 60000
+bench_paced_fill_seconds: 120
+bench_paced_measure_seconds: 300
+bench_paced_queries: 0
+bench_paced_spool_bytes: 34359738368
+bench_socket: /run/mysqld/mysqld.sock

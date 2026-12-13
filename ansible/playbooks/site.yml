@@ -1,0 +1,98 @@
+---
+# Full stand: common tools, MariaDB source and replica, DuckDB engine,
+# CDC plugin, ProxySQL and (optionally) the sysbench fixture plus the
+# initial snapshot and CDC catch-up.
+#
+#   ansible-playbook -i ansible/inventories/aws/hosts.yml ansible/playbooks/site.yml -e @ansible/secrets.yml
+#
+# Provision only (no 80M-row sysbench prepare): add
+#   -e site_prepare_data=false
+#
+# Tags: common, mariadb, engine, cdc, proxysql, bench, collect
+- import_playbook: _secrets.yml  # noqa: name[play]
+
+- name: Common packages, certificates and build dependencies
+  hosts: source:replica:client
+  tags: [common]
+  roles:
+    - role: common
+
+- name: MariaDB source
+  hosts: source
+  tags: [mariadb]
+  roles:
+    - role: mariadb
+      vars:
+        mariadb_mode: source
+
+- name: MariaDB replica with the DuckDB engine
+  hosts: replica
+  tags: [mariadb, engine, cdc]
+  roles:
+    - role: mariadb
+      vars:
+        mariadb_mode: replica
+    - role: duckdb_engine
+    - role: cdc_plugin
+      vars:
+        cdc_plugin_enable: false
+
+- name: Client sysbench fixture
+  hosts: client
+  tags: [bench]
+  roles:
+    - role: bench
+      vars:
+        bench_action: "{{ 'prepare' if site_prepare_data | bool else 'setup' }}"
+
+- name: Initial snapshot and CDC catch-up
+  hosts: replica
+  tags: [cdc, bench]
+  roles:
+    - role: cdc_plugin
+      vars:
+        cdc_plugin_bootstrap_snapshot: true
+        cdc_plugin_enable: true
+      when: site_prepare_data | bool
+
+- name: ProxySQL routing and report-rule verification
+  hosts: client
+  tags: [proxysql]
+  roles:
+    - role: proxysql
+      vars:
+        proxysql_verify_report_rule: "{{ site_prepare_data | bool }}"
+
+- name: Optional live run right after deployment
+  hosts: source:replica:client
+  tags: [bench, collect]
+  roles:
+    - role: collect
+      vars:
+        collect_action: start
+        collect_run_label: "{{ bench_run_label }}"
+        collect_seconds: "{{ bench_seconds | int + 120 }}"
+      when: site_run_bench | bool
+
+- name: Optional live bench
+  hosts: client
+  tags: [bench]
+  roles:
+    - role: bench
+      vars:
+        bench_action: live
+      when: site_run_bench | bool
+
+- name: Fetch bench collectors
+  hosts: source:replica:client
+  tags: [bench, collect]
+  roles:
+    - role: collect
+      vars:
+        collect_action: stop
+      when: site_run_bench | bool
+    - role: collect
+      vars:
+        collect_action: fetch
+        collect_run_label: "{{ bench_run_label }}"
+      when: site_run_bench | bool

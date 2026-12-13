@@ -1,0 +1,79 @@
+# Cheap, offline gate: no AWS credentials, no terraform apply, no network
+# calls except the action downloads themselves.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: secrets and repo checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NO_COLOR: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Ensure PyYAML
+        run: |
+          if python3 -c "import yaml" 2>/dev/null; then
+            echo 'PyYAML already present'
+            exit 0
+          fi
+          python3 -m pip install --quiet --disable-pip-version-check pyyaml \
+            --break-system-packages 2>/dev/null \
+            || python3 -m pip install --quiet --disable-pip-version-check pyyaml \
+            || echo 'INFO: PyYAML unavailable, the yaml check will be skipped'
+
+      - name: Scripts are executable
+        run: |
+          status=0
+          for script in scripts/*.sh; do
+            if [ ! -x "$script" ]; then
+              echo "not executable: $script"
+              status=1
+            fi
+          done
+          exit $status
+
+      - name: Shellcheck
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo "SKIP shellcheck: no scripts/*.sh"
+            exit 0
+          fi
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            echo "SKIP shellcheck: shellcheck is not installed"
+            exit 0
+          fi
+          shellcheck --version | head -3
+          shellcheck --shell=bash --external-sources "${scripts[@]}"
+
+      - name: Secret scan (tree + git index)
+        run: ./scripts/check-secrets.sh
+
+      - name: Repository checks
+        run: ./scripts/check-repo.sh

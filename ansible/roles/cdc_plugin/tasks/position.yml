@@ -1,0 +1,99 @@
+---
+- name: Read the existing CDC configuration
+  ansible.builtin.slurp:
+    src: "{{ cdc_plugin_config_dir }}/{{ cdc_plugin_config_file }}"
+  register: cdc_plugin_existing_config
+  failed_when: false
+  no_log: true
+
+- name: Extract the existing binlog file
+  ansible.builtin.set_fact:
+    cdc_plugin_existing_file: >-
+      {{ (cdc_plugin_existing_config.content | default('') | b64decode
+          | regex_search('(?m)^duckdb-cdc-source-file=(\\S+)', '\\1')
+          | default([]) | first) | default('', true) }}
+    cdc_plugin_existing_position: >-
+      {{ (cdc_plugin_existing_config.content | default('') | b64decode
+          | regex_search('(?m)^duckdb-cdc-source-position=(\\S+)', '\\1')
+          | default([]) | first) | default('', true) }}
+  no_log: true
+
+- name: Start from explicitly supplied values
+  ansible.builtin.set_fact:
+    cdc_plugin_effective_file: "{{ cdc_plugin_source_file }}"
+    cdc_plugin_effective_position: "{{ cdc_plugin_source_position }}"
+
+- name: Reuse the position already written in the configuration
+  ansible.builtin.set_fact:
+    cdc_plugin_effective_file: "{{ cdc_plugin_existing_file }}"
+    cdc_plugin_effective_position: "{{ cdc_plugin_existing_position }}"
+  when:
+    - cdc_plugin_effective_file | length == 0
+    - cdc_plugin_existing_file | length > 0
+    - cdc_plugin_existing_position | length > 0
+
+- name: Capture the source binlog position (first sample)
+  ansible.mysql.mysql_query:
+    query: "SHOW MASTER STATUS"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  delegate_to: "{{ source_host }}"
+  register: cdc_plugin_position_first
+  changed_when: false
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode
+
+- name: Wait before the second binlog sample
+  ansible.builtin.pause:
+    seconds: 5
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode
+
+- name: Capture the source binlog position (second sample)
+  ansible.mysql.mysql_query:
+    query: "SHOW MASTER STATUS"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  delegate_to: "{{ source_host }}"
+  register: cdc_plugin_position_second
+  changed_when: false
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode
+
+- name: Require a quiet source for the snapshot position
+  ansible.builtin.assert:
+    that:
+      - cdc_plugin_position_first.query_result[0][0].File == cdc_plugin_position_second.query_result[0][0].File
+      - cdc_plugin_position_first.query_result[0][0].Position == cdc_plugin_position_second.query_result[0][0].Position
+    fail_msg: >-
+      The source binlog moved while the snapshot position was sampled
+      ({{ cdc_plugin_position_first.query_result[0][0].File }}:{{ cdc_plugin_position_first.query_result[0][0].Position }} ->
+      {{ cdc_plugin_position_second.query_result[0][0].File }}:{{ cdc_plugin_position_second.query_result[0][0].Position }}). Stop the writers
+      or pass the position explicitly.
+    quiet: true
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode
+
+- name: Use the captured binlog position
+  ansible.builtin.set_fact:
+    cdc_plugin_effective_file: "{{ cdc_plugin_position_first.query_result[0][0].File }}"
+    cdc_plugin_effective_position: "{{ cdc_plugin_position_first.query_result[0][0].Position }}"
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode

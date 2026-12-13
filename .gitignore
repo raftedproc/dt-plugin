@@ -1,10 +1,32 @@
+# Terraform
 *.tfstate
 *.tfstate.*
 .terraform/
 terraform.tfstate.d/
 *.plan
-*.log
+.terraform.lock.hcl.bak
+
+# Secrets and generated configs
 secrets.env
-*.cnf
+.env
+*.env
+client_env.sh
 env.sh
+*.cnf
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
 hosts*.json
+inventory.ini
+inventory.yml
+
+# Logs and artifacts
+*.log
+artifacts/
+runs/
+
+# Editor/OS
+.DS_Store
+*.swp

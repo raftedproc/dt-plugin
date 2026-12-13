@@ -1,0 +1,42 @@
+---
+# ProxySQL for the HTAP stand: writes to the source (hostgroup 10), heavy
+# analytical SELECTs to the DuckDB replica (hostgroup 30).
+proxysql_version: "3.0.13"
+proxysql_deb_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}"
+proxysql_deb_url: >-
+  {{ 'https://github.com/sysown/proxysql/releases/download/v' ~ proxysql_version ~
+     '/proxysql_' ~ proxysql_version ~ '-ubuntu24_' ~ proxysql_deb_arch ~ '.deb' }}
+proxysql_deb_sha256: ""
+proxysql_config_file: /etc/proxysql.cnf
+proxysql_datadir: /var/lib/proxysql
+proxysql_admin_user: admin
+proxysql_admin_port: 6032
+proxysql_mysql_port: 6033
+proxysql_threads: 4
+proxysql_max_connections: 4000
+proxysql_have_ssl: false
+proxysql_manage_service: true
+proxysql_service_name: proxysql
+proxysql_container_name: ""
+
+# Backends and users come from the inventory / shared variables.
+proxysql_source_host: "{{ source_private_ip }}"
+proxysql_replica_host: "{{ replica_private_ip }}"
+proxysql_source_port: 3306
+proxysql_replica_port: 3306
+proxysql_source_hostgroup: 10
+proxysql_replica_hostgroup: 30
+proxysql_monitor_user: "{{ monitor_user | default('monitor') }}"
+proxysql_monitor_password: "{{ monitor_password | default('') }}"
+proxysql_app_user: "{{ app_user | default('app') }}"
+proxysql_app_password: "{{ bench_password | default('') }}"
+
+proxysql_enable_report_rules: true
+# ProxySQL matches digest_text, where spaces after commas are removed.
+# Keep the patterns in the normalized form; sbtest3 is the report table.
+proxysql_report_pattern: '^SELECT (k % 100 AS bucket|k % 1000 AS b,|id,k FROM sbtest[0-9]+ ORDER BY k)'
+proxysql_force_apply: false
+proxysql_verify_report_rule: true
+proxysql_verify_query: "SELECT id,k FROM sbtest3 ORDER BY k"
+proxysql_verify_database: "{{ bench_database | default('cdc_bench') }}"
+proxysql_verify_wait_seconds: 2

@@ -1,0 +1,48 @@
+---
+# Bench wrappers. The role is idempotent: setup, prepare and every run
+# create a result directory once and skip it on a repeated invocation unless
+# -e bench_force=true is passed.
+#
+#   ansible-playbook -i ansible/inventories/aws/hosts.yml ansible/playbooks/bench.yml \
+#     -e bench_action=prepare
+#   ansible-playbook ... -e bench_action=run -e bench_run_label=r1 -e bench_rate=5000 -e bench_seconds=300
+#   ansible-playbook ... -e bench_action=live -e bench_run_label=live10k -e bench_rate=10000
+#   ansible-playbook ... -e bench_action=paced -e bench_run_label=paced60k -e bench_paced_tps=60000
+#   ansible-playbook ... -e bench_action=drain -e bench_drain_label=drain3m -e bench_drain_tx=3000000
+#
+# live and paced runs start the collect role on all three nodes and fetch
+# the metrics after the run. prepare/run/drain only use the client.
+- import_playbook: _secrets.yml  # noqa: name[play]
+
+- name: Start collectors for throughput runs
+  hosts: source:replica:client
+  gather_facts: true
+  tags: [collect]
+  roles:
+    - role: collect
+      vars:
+        collect_action: start
+        collect_run_label: "{{ bench_run_label }}"
+        collect_seconds: "{{ bench_seconds | int + 120 }}"
+      when: bench_action in ['live', 'paced']
+
+- name: Bench driver on the client
+  hosts: client
+  gather_facts: true
+  tags: [bench]
+  roles:
+    - role: bench
+
+- name: Stop and fetch collectors
+  hosts: source:replica:client
+  tags: [collect]
+  roles:
+    - role: collect
+      vars:
+        collect_action: stop
+      when: bench_action in ['live', 'paced']
+    - role: collect
+      vars:
+        collect_action: fetch
+        collect_run_label: "{{ bench_run_label }}"
+      when: bench_action in ['live', 'paced']

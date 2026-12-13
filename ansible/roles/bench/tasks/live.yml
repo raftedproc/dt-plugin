@@ -1,0 +1,124 @@
+---
+- name: Check whether the live run already has results
+  ansible.builtin.stat:
+    path: "{{ bench_results_root }}/{{ bench_run_label }}/summary.json"
+  register: bench_live_marker
+
+- name: Run sysbench live while CDC catches up
+  when: bench_force | bool or not bench_live_marker.stat.exists
+  block:
+    - name: Create the result directory
+      ansible.builtin.file:
+        path: "{{ bench_results_root }}/{{ bench_run_label }}"
+        state: directory
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0755"
+
+    - name: Start the analytical query streams
+      ansible.builtin.command:
+        argv:
+          - bash
+          - "{{ bench_workdir }}/query_stream.sh"
+          - "{{ bench_results_root }}/{{ bench_run_label }}"
+          - "{{ bench_seconds | string }}"
+          - "{{ bench_workdir }}/replica.cnf"
+          - "{{ bench_query_sql }}"
+          - "{{ item | string }}"
+      loop: "{{ range(1, bench_queries | int + 1) | list }}"
+      async: "{{ bench_seconds | int + 120 }}"
+      poll: 0
+      register: bench_live_jobs
+      changed_when: true
+      when: bench_queries | int > 0
+
+    - name: Record the load start
+      ansible.builtin.command:
+        argv: [date, +%s]
+      register: bench_live_start
+      changed_when: false
+
+    - name: Run sysbench
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          ulimit -n 1048576
+          sysbench {{ bench_workdir }}/{{ bench_lua }} \
+            --db-driver=mysql \
+            --mysql-host={{ bench_target_host }} --mysql-port={{ bench_target_port }} \
+            --mysql-user={{ bench_target_user }} --mysql-password={{ bench_password }} \
+            --mysql-db={{ bench_db }} --mysql-ssl=off --mysql-ignore-errors=1213,1020,1205,1062 \
+            --tables={{ bench_tables }} --table-size={{ bench_table_size }} --auto-inc=off \
+            --point-selects=0 --simple-ranges=0 --sum-ranges=0 --order-ranges=0 --distinct-ranges=0 \
+            --threads={{ bench_threads }} --rate={{ bench_rate }} --time={{ bench_seconds }} \
+            --report-interval=10 --percentile=95 --histogram=off \
+            --rand-seed={{ bench_rand_seed }} run > {{ bench_results_root }}/{{ bench_run_label }}/sysbench.txt 2>&1
+        executable: /bin/bash
+        chdir: "{{ bench_workdir }}"
+      no_log: true
+      changed_when: true
+
+    - name: Record the load end
+      ansible.builtin.command:
+        argv: [date, +%s]
+      register: bench_live_end
+      changed_when: false
+
+    - name: Wait for the CDC backlog to reach zero
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_PENDING_RECORDS'"
+        login_host: "{{ bench_replica_host }}"
+        login_port: "{{ bench_replica_port }}"
+        login_user: "{{ bench_replica_user }}"
+        login_password: "{{ bench_password }}"
+        login_db: "{{ bench_db }}"
+        config_file: ""
+      register: bench_live_pending
+      until: bench_live_pending.query_result[0][0].value | int == 0
+      retries: "{{ (bench_catchup_timeout | int / 5) | int }}"
+      delay: 5
+      changed_when: false
+      no_log: true
+
+    - name: Record the catch-up end
+      ansible.builtin.command:
+        argv: [date, +%s]
+      register: bench_live_caught
+      changed_when: false
+
+    - name: Wait for the query streams to finish
+      ansible.builtin.async_status:
+        jid: "{{ item.ansible_job_id }}"
+      loop: "{{ bench_live_jobs.results | default([]) }}"
+      register: bench_live_query_status
+      until: bench_live_query_status.finished
+      retries: "{{ ((bench_seconds | int + 300) / 10) | int }}"
+      delay: 10
+      when: bench_queries | int > 0
+
+    - name: Write the run metadata
+      ansible.builtin.copy:
+        dest: "{{ bench_results_root }}/{{ bench_run_label }}/meta.txt"
+        mode: "0644"
+        content: |
+          label={{ bench_run_label }}
+          mode=live
+          rate={{ bench_rate }}
+          threads={{ bench_threads }}
+          seconds={{ bench_seconds }}
+          queries={{ bench_queries }}
+          target={{ bench_target_host }}:{{ bench_target_port }}
+          load_start={{ bench_live_start.stdout | trim }}
+          load_end={{ bench_live_end.stdout | trim }}
+          catchup_s={{ (bench_live_caught.stdout | int - bench_live_end.stdout | int) }}
+
+    - name: Summarize the live run on the client
+      ansible.builtin.command:
+        argv: [python3, "{{ bench_workdir }}/summarize.py", "{{ bench_results_root }}/{{ bench_run_label }}"]
+      register: bench_live_summary
+      changed_when: false
+
+    - name: Publish the run directory to the control host
+      ansible.builtin.import_tasks: publish.yml
+      vars:
+        bench_publish_label: "{{ bench_run_label }}"

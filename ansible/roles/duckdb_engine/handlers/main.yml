@@ -1,0 +1,4 @@
+---
+# The restart handlers live in the mariadb role; this role notifies
+# `mariadb restart` so a play with engine or CDC changes restarts the server
+# exactly once.

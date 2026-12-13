@@ -1,0 +1,38 @@
+# Local hooks. Install once:  pip install pre-commit && pre-commit install
+# Run on demand:             pre-commit run --all-files
+#
+# The two upstream fixers rewrite files: on the legacy deploy/ and measure/
+# trees the first --all-files run may touch many lines. That is expected;
+# review the diff or run `pre-commit run --files <path>` instead.
+minimum_pre_commit_version: "2.20.0"
+fail_fast: false
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+
+  - repo: local
+    hooks:
+      - id: check-secrets
+        name: secret scan (tree + index)
+        entry: scripts/check-secrets.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: terraform-fmt
+        name: terraform fmt
+        entry: "bash -c 'command -v terraform >/dev/null 2>&1 || exit 0; terraform fmt \"$@\"' --"
+        language: system
+        files: \.(tf|tfvars)$
+
+      - id: yaml-parse
+        name: yaml parse
+        entry: scripts/check-repo.sh --only yaml
+        language: system
+        files: \.(yml|yaml)$

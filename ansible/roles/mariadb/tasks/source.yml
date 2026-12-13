@@ -1,0 +1,53 @@
+---
+- name: Require the source TLS material
+  ansible.builtin.stat:
+    path: "{{ mariadb_tls_dir }}/{{ item }}"
+  loop:
+    - ca.pem
+    - server-cert.pem
+    - server-key.pem
+  register: mariadb_source_tls
+  when: not ansible_check_mode
+
+- name: Fail when source TLS material is missing
+  ansible.builtin.assert:
+    that:
+      - mariadb_source_tls.results | selectattr('stat.exists') | list | length == 3
+    fail_msg: >-
+      TLS material is missing under {{ mariadb_tls_dir }}. Run the common
+      role first (common_tls_mode) or set common_tls_mode=generate.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Render the source configuration
+  ansible.builtin.template:
+    src: 99-cdc-source.cnf.j2
+    dest: "{{ mariadb_config_dir }}/99-cdc-source.cnf"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: mariadb restart
+
+- name: Validate the source configuration
+  ansible.builtin.command:
+    argv:
+      - "{{ mariadb_server_binary }}"
+      - --defaults-file=/etc/mysql/my.cnf
+      - --help
+  register: mariadb_source_config_check
+  changed_when: false
+  failed_when: (mariadb_source_config_check.rc | default(1) | int) != 0
+  when:
+    - mariadb_validate_config | bool
+    - not ansible_check_mode
+
+- name: Apply the source configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for the source to accept connections
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 3306
+    timeout: 180
+    delay: 1
+  when: not ansible_check_mode

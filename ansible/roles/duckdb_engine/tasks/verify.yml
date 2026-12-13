@@ -1,0 +1,23 @@
+---
+- name: Read the DuckDB engine support flag
+  ansible.mysql.mysql_query:
+    query: "SELECT SUPPORT AS support FROM information_schema.ENGINES WHERE ENGINE = 'DuckDB'"
+    login_user: root
+    login_unix_socket: "{{ duckdb_engine_socket }}"
+    config_file: ""
+  register: duckdb_engine_support
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Require DuckDB YES
+  ansible.builtin.assert:
+    that:
+      - duckdb_engine_support.query_result | default([]) | length == 1
+      - duckdb_engine_support.query_result[0][0].support == 'YES'
+    fail_msg: >-
+      SHOW ENGINES has no DuckDB=YES (got {{ duckdb_engine_support.query_result | default('nothing') }}).
+      Check that libatomic1 is installed, that ha_duckdb.so is in
+      {{ duckdb_engine_plugin_dir }} and that the server log has no plugin load error.
+    quiet: true
+  when: not ansible_check_mode

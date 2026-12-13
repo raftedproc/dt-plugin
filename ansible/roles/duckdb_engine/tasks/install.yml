@@ -1,0 +1,100 @@
+---
+- name: Require libatomic1 (the plugin does not load without it)
+  ansible.builtin.apt:
+    name: libatomic1
+    state: present
+  when: duckdb_engine_install_packages | bool
+
+- name: Install the engine from the MariaDB archive repository
+  ansible.builtin.apt:
+    name: "{{ duckdb_engine_package }}={{ duckdb_engine_package_version }}"
+    state: present
+    update_cache: true
+  when:
+    - duckdb_engine_install_mode == 'repo'
+    - duckdb_engine_install_packages | bool
+
+- name: Install the engine from a local .deb
+  when: duckdb_engine_install_mode == 'deb'
+  block:
+    - name: Require a .deb source
+      ansible.builtin.assert:
+        that:
+          - duckdb_engine_deb_src | length > 0 or duckdb_engine_deb_url | length > 0
+        fail_msg: "Set duckdb_engine_deb_src or duckdb_engine_deb_url for install_mode=deb."
+        quiet: true
+
+    - name: Copy the .deb to the host
+      ansible.builtin.copy:
+        src: "{{ duckdb_engine_deb_src }}"
+        dest: /var/tmp/mariadb-plugin-duckdb.deb
+        mode: "0644"
+      when: duckdb_engine_deb_src | length > 0
+
+    - name: Download the .deb
+      ansible.builtin.get_url:
+        url: "{{ duckdb_engine_deb_url }}"
+        dest: /var/tmp/mariadb-plugin-duckdb.deb
+        checksum: "{{ ('sha256:' + duckdb_engine_deb_sha256) if duckdb_engine_deb_sha256 | length > 0 else omit }}"
+        mode: "0644"
+      when: duckdb_engine_deb_src | length == 0
+
+    - name: Install the .deb with apt
+      ansible.builtin.apt:
+        deb: /var/tmp/mariadb-plugin-duckdb.deb
+        state: present
+
+- name: Copy the bare ha_duckdb.so
+  when: duckdb_engine_install_mode == 'so'
+  block:
+    - name: Require the .so path
+      ansible.builtin.assert:
+        that:
+          - duckdb_engine_so_src | length > 0
+        fail_msg: "Set duckdb_engine_so_src for install_mode=so."
+        quiet: true
+
+    - name: Check the .so on the controller
+      ansible.builtin.stat:
+        path: "{{ duckdb_engine_so_src }}"
+      delegate_to: localhost
+      become: false
+      register: duckdb_engine_so_local
+      when: not ansible_check_mode
+
+    - name: Fail when the .so is missing on the controller
+      ansible.builtin.assert:
+        that:
+          - duckdb_engine_so_local.stat.exists
+        fail_msg: >-
+          {{ duckdb_engine_so_src }} does not exist on the control host.
+          Put the engine binary there or use install_mode=repo/deb.
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Install ha_duckdb.so
+      ansible.builtin.copy:
+        src: "{{ duckdb_engine_so_src }}"
+        dest: "{{ duckdb_engine_plugin_dir }}/{{ duckdb_engine_plugin_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: mariadb restart
+
+- name: Check that the packaged duckdb.cnf exists
+  ansible.builtin.stat:
+    path: "{{ duckdb_engine_config_dir }}/duckdb.cnf"
+  register: duckdb_engine_packaged_config
+  when: duckdb_engine_install_mode in ['repo', 'deb']
+
+- name: Fail when the package did not install duckdb.cnf
+  ansible.builtin.assert:
+    that:
+      - duckdb_engine_packaged_config.stat.exists
+    fail_msg: >-
+      The plugin package is installed but {{ duckdb_engine_config_dir }}/duckdb.cnf
+      is missing; the engine will not load. Reinstall mariadb-plugin-duckdb.
+    quiet: true
+  when:
+    - duckdb_engine_install_mode in ['repo', 'deb']
+    - not ansible_check_mode

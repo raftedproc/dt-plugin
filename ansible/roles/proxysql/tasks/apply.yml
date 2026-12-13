@@ -1,0 +1,40 @@
+---
+- name: Render the ProxySQL admin client credentials
+  ansible.builtin.template:
+    src: admin.cnf.j2
+    dest: /root/.cdc-bench-proxysql.cnf
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Render the idempotent admin SQL
+  ansible.builtin.template:
+    src: apply.sql.j2
+    dest: /var/lib/cdc-bench-proxysql-apply.sql
+    owner: root
+    group: root
+    mode: "0600"
+  register: proxysql_apply_sql
+  no_log: true
+
+- name: Read the rendered SQL from the target
+  ansible.builtin.slurp:
+    src: /var/lib/cdc-bench-proxysql-apply.sql
+  register: proxysql_apply_sql_content
+  no_log: true
+  when:
+    - not ansible_check_mode
+    - proxysql_apply_sql.changed or proxysql_force_apply | bool
+
+- name: Apply servers, users and query rules
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --defaults-extra-file=/root/.cdc-bench-proxysql.cnf
+    stdin: "{{ proxysql_apply_sql_content.content | b64decode }}"
+  no_log: true
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - proxysql_apply_sql.changed or proxysql_force_apply | bool

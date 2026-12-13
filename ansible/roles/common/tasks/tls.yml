@@ -1,0 +1,222 @@
+---
+- name: Ensure the TLS directory exists
+  ansible.builtin.file:
+    path: "{{ common_tls_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: common_stage_tls | bool
+
+- name: Use the certificates shipped in mariadb-test/std_data
+  when:
+    - common_stage_tls | bool
+    - common_tls_mode == 'mariadb_test'
+  block:
+    - name: Find the mariadb-test certificates
+      ansible.builtin.stat:
+        path: "{{ common_tls_mariadb_test_dir }}/{{ item }}"
+      loop:
+        - "{{ common_tls_ca_source }}"
+        - "{{ common_tls_cert_source }}"
+        - "{{ common_tls_key_source }}"
+      register: common_tls_test_material
+
+    - name: Require the mariadb-test certificates
+      ansible.builtin.assert:
+        that:
+          - common_tls_test_material.results | selectattr('stat.exists') | list | length == 3
+        fail_msg: >-
+          mariadb-test data is missing. Install the mariadb-test package or
+          switch common_tls_mode to generate/provided.
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Install the test CA certificate
+      ansible.builtin.copy:
+        src: "{{ common_tls_mariadb_test_dir }}/{{ common_tls_ca_source }}"
+        dest: "{{ common_tls_dir }}/ca.pem"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the test server certificate and key on the source
+      ansible.builtin.copy:
+        src: "{{ common_tls_mariadb_test_dir }}/{{ item.src }}"
+        dest: "{{ common_tls_dir }}/{{ item.dest }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - src: "{{ common_tls_cert_source }}"
+          dest: server-cert.pem
+          mode: "0644"
+        - src: "{{ common_tls_key_source }}"
+          dest: server-key.pem
+          mode: "0600"
+      loop_control:
+        label: "{{ item.dest }}"
+      when: cdc_node_role | default('') == 'source'
+
+- name: Generate a private CA and a server certificate on the source
+  when:
+    - common_stage_tls | bool
+    - common_tls_mode == 'generate'
+    - cdc_node_role | default('') == 'source'
+  block:
+    - name: Create the CA private key
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - genrsa
+          - -out
+          - "{{ common_tls_dir }}/ca-key.pem"
+          - "4096"
+        creates: "{{ common_tls_dir }}/ca-key.pem"
+      no_log: true
+
+    - name: Create the CA certificate
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -new
+          - -nodes
+          - -key
+          - "{{ common_tls_dir }}/ca-key.pem"
+          - -sha256
+          - -days
+          - "{{ common_tls_days }}"
+          - -subj
+          - "/CN={{ common_tls_ca_cn }}"
+          - -out
+          - "{{ common_tls_dir }}/ca.pem"
+        creates: "{{ common_tls_dir }}/ca.pem"
+
+    - name: Create the server private key
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - genrsa
+          - -out
+          - "{{ common_tls_dir }}/server-key.pem"
+          - "2048"
+        creates: "{{ common_tls_dir }}/server-key.pem"
+      no_log: true
+
+    - name: Create the server certificate request
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -new
+          - -key
+          - "{{ common_tls_dir }}/server-key.pem"
+          - -subj
+          - "/CN={{ cdc_source_hostname }}"
+          - -out
+          - "{{ common_tls_dir }}/server.csr"
+        creates: "{{ common_tls_dir }}/server.csr"
+
+    - name: Write the certificate SAN extension
+      ansible.builtin.copy:
+        dest: "{{ common_tls_dir }}/san.ext"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          subjectAltName=DNS:{{ cdc_source_hostname }}{% if source_private_ip | default('') | length > 0 %},IP:{{ source_private_ip }}{% endif %}
+      register: common_tls_san
+
+    - name: Stat the generated server certificate
+      ansible.builtin.stat:
+        path: "{{ common_tls_dir }}/server-cert.pem"
+      register: common_tls_server_cert
+
+    - name: Sign the server certificate
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - x509
+          - -req
+          - -in
+          - "{{ common_tls_dir }}/server.csr"
+          - -CA
+          - "{{ common_tls_dir }}/ca.pem"
+          - -CAkey
+          - "{{ common_tls_dir }}/ca-key.pem"
+          - -CAcreateserial
+          - -out
+          - "{{ common_tls_dir }}/server-cert.pem"
+          - -days
+          - "{{ common_tls_days }}"
+          - -sha256
+          - -extfile
+          - "{{ common_tls_dir }}/san.ext"
+      when: common_tls_san.changed or not common_tls_server_cert.stat.exists
+      changed_when: common_tls_san.changed or not common_tls_server_cert.stat.exists
+
+    - name: Restrict the private keys
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: file
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - "{{ common_tls_dir }}/ca-key.pem"
+        - "{{ common_tls_dir }}/server-key.pem"
+
+    - name: Publish the CA certificate to the replica plays
+      ansible.builtin.slurp:
+        src: "{{ common_tls_dir }}/ca.pem"
+      register: common_tls_ca
+      no_log: true
+
+    - name: Remember the CA certificate
+      ansible.builtin.set_fact:
+        common_tls_ca_b64: "{{ common_tls_ca.content }}"
+      no_log: true
+      when: not ansible_check_mode
+
+- name: Install the generated CA certificate on the replica
+  ansible.builtin.copy:
+    content: "{{ hostvars[source_host].common_tls_ca_b64 | b64decode }}"
+    dest: "{{ common_tls_dir }}/ca.pem"
+    owner: root
+    group: root
+    mode: "0644"
+  no_log: true
+  when:
+    - common_stage_tls | bool
+    - common_tls_mode == 'generate'
+    - cdc_node_role | default('') == 'replica'
+    - source_host | default('') | length > 0
+    - hostvars[source_host].common_tls_ca_b64 is defined
+
+- name: Verify that provided TLS files exist
+  when:
+    - common_stage_tls | bool
+    - common_tls_mode == 'provided'
+  block:
+    - name: Stat the provided TLS files
+      ansible.builtin.stat:
+        path: "{{ common_tls_dir }}/{{ item }}"
+      loop:
+        - ca.pem
+        - server-cert.pem
+        - server-key.pem
+      register: common_tls_provided
+
+    - name: Require the provided TLS files
+      ansible.builtin.assert:
+        that:
+          - common_tls_provided.results | selectattr('stat.exists') | list | length == 3
+        fail_msg: >-
+          common_tls_mode=provided but {{ common_tls_dir }} is incomplete.
+          Run local/up.sh (it generates the certificates) or switch the mode.
+        quiet: true
+      when: not ansible_check_mode

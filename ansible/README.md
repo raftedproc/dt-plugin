@@ -1,0 +1,162 @@
+# Ansible: стенд CDC / MariaDB 13.2.1 / DuckDB
+
+Роли описывают один и тот же стенд для AWS и для homelab:
+
+* `source` — MariaDB 13.2.1 с ROW/FULL/CRC32 binlog;
+* `replica` — MariaDB 13.2.1 + DuckDB engine + `duckdb_cdc.so`;
+* `client` — sysbench, mariadb-client, ProxySQL и сбор метрик.
+
+Один и тот же набор ролей применяется к EC2 (SSH) и к Docker-контейнерам
+homelab (плагин `community.docker.docker`). Отличаются только инвентарь и
+переменные группы `local`.
+
+## Структура
+
+```
+ansible/
+  ansible.cfg
+  requirements.yml
+  .ansible-lint
+  group_vars/all.yml          # общие версии и параметры
+  group_vars/{source,replica,client,local}.yml
+  inventories/aws/            # hosts.yml создаётся из terraform output
+  inventories/local/          # Docker-контейнеры, создаются local/up.sh
+  inventories/test/           # только для --syntax-check, не для запуска
+  inventory/from_terraform.py # генератор инвентаря
+  playbooks/                  # реальные плейбуки
+  site.yml, engine.yml, ...   # тонкие обёртки для запуска из корня
+  roles/
+```
+
+`playbooks/roles` и `playbooks/group_vars` — симлинки на `../roles` и
+`../group_vars`: так плейбуки находят роли и переменные и при запуске из
+корня репозитория, и из каталога `ansible/`.
+
+## Быстрый старт
+
+```bash
+# один раз на control-хосте
+ansible-galaxy collection install -r ansible/requirements.yml
+
+# локальный Docker-стенд (см. local/README.md)
+./local/up.sh
+
+ANSIBLE_CONFIG=ansible/ansible.cfg \
+  ansible-playbook -i ansible/inventories/local/hosts.yml \
+  ansible/playbooks/local.yml
+
+# AWS: сгенерировать инвентарь из terraform output
+python3 ansible/inventory/from_terraform.py --env one-node
+
+ANSIBLE_CONFIG=ansible/ansible.cfg \
+  ansible-playbook -i ansible/inventories/aws/hosts.yml \
+  ansible/playbooks/site.yml -e @ansible/secrets.yml
+```
+
+`ANSIBLE_CONFIG` нужен, чтобы подхватились `roles_path`, `stdout_callback`
+и настройки SSH из `ansible/ansible.cfg`. Без него работают обёртки в
+корне `ansible/`, потому что роли находятся через симлинк.
+
+## Секреты
+
+Паролей по умолчанию в ролях нет. `playbooks/_secrets.yml` либо спрашивает
+их интерактивно (`vars_prompt`), либо принимает из `-e @ansible/secrets.yml`
+или из ansible-vault. Пример: `ansible/secrets.example.yml`; реальные файлы
+(`secrets.yml`, `*.vault.yml`, `*.pem`, `*.key`, `.env`) в `.gitignore`.
+
+Пароли нужны как минимум: `bench_password`, `cdc_password`,
+`monitor_password`, `proxy_admin_password`. В `--check` режиме prompts
+пропускаются, чтобы проверка была неинтерактивной.
+
+## Инвентарь
+
+`inventory/from_terraform.py` запускается из корня репозитория и вызывает
+`terraform -chdir=terraform/envs/<env> output -raw ...` (или `--workspace`).
+Он предпочитает выход `ansible_hosts_yml` и пишет
+`ansible/inventories/aws/hosts.yml`; `--stdout` печатает YAML, не записывая
+файл. Если output ещё не появился, скрипт падает с понятной ошибкой, а не
+создаёт пустой инвентарь.
+
+Группы: `source` (один хост), `replica` (один), `client` (один).
+IP-адреса нигде не захардкожены: `group_vars/all.yml` берёт
+`private_ip`/`ansible_host` из `hostvars`.
+
+## Плейбуки и теги
+
+| Плейбук | Что делает | Теги |
+|---|---|---|
+| `site.yml` | common + source + replica + engine + CDC + fixture + snapshot + ProxySQL | `common,mariadb,engine,cdc,bench,proxysql,collect` |
+| `engine.yml` | только replica: common, MariaDB, DuckDB engine | `common,mariadb,engine` |
+| `cdc.yml` | source/replica + CDC, snapshot и enable | `common,mariadb,cdc` |
+| `bench.yml` | подготовка/прогон sysbench, live/paced/drain, сбор | `bench,collect` |
+| `teardown.yml` | остановить CDC/сервисы и удалить конфиги | `teardown` |
+| `local.yml` | те же роли для Docker-контейнеров | `common,mariadb,engine,cdc,bench` |
+
+Порядок `site.yml`: common → source → replica (mariadb, engine, cdc) →
+sysbench fixture → initial snapshot/CDC → ProxySQL с проверкой правила →
+опциональный live. ProxySQL проверяется после snapshot, иначе отчётный
+запрос уходит на пустую реплику.
+
+`site_prepare_data=false` пропускает 80M-строчную фикстуру, snapshot и
+проверку правила (ProxySQL всё равно ставится). `site_run_bench=true`
+включает live-прогон и сбор метрик.
+
+## Идемпотентность и check mode
+
+Роли common/mariadb/duckdb_engine/cdc_plugin/proxysql спроектированы так,
+что повторный прогон на настроенном хосте даёт `changed=0`. Проверено на
+локальном стенде:
+
+```
+client  : ok=19 changed=0 failed=0
+replica : ok=27 changed=0 failed=0
+source  : ok=19 changed=0 failed=0
+```
+
+`--check` поддержан на уже подготовленных хостах: команды, которым нужен
+запущенный MariaDB, пропускаются (`not ansible_check_mode`), поэтому
+проверка не падает на пустом/работающем стенде. На совершенно новом хосте
+`--check` не проверит установку пакетов и пользователей — это ограничение
+модулей, а не ролей.
+
+## Артефакты
+
+`duckdb_cdc.so` не входит в GitHub release и не скачивается ролью. Его
+нужно положить на control-хост:
+
+```
+ansible/artifacts/duckdb/duckdb_cdc.so          # AWS
+local/artifacts/duckdb_cdc.so                   # homelab
+```
+
+Для AWS путь задаётся `cdc_plugin_so_src` (по умолчанию
+`{{ cdc_bench_artifacts_dir }}/duckdb/duckdb_cdc.so`); checksum
+рекомендуется передавать через `cdc_plugin_so_sha256`. Без артефакта
+`engine.yml`/`local.yml` работают в режиме «только движок», а `cdc.yml`
+честно падает на отсутствии файла.
+
+## Проверки и линт
+
+```bash
+# YAML/синтаксис всех плейбуков
+for pb in site engine cdc bench teardown local; do
+  ANSIBLE_CONFIG=ansible/ansible.cfg \
+    ansible-playbook -i ansible/inventories/test/hosts.yml \
+    ansible/playbooks/$pb.yml --syntax-check;
+done
+
+# production-профиль; ansible-lint не ставится глобально
+cd ansible && uvx --from ansible-lint ansible-lint
+```
+
+Локальный стенд проверяет также ProxySQL: `local/up.sh` применяет runtime
+SQL и требует, чтобы `SELECT id,k FROM sbtest3 ORDER BY k` попал в
+`stats_mysql_query_digest` с `hostgroup=30`.
+
+## Ограничения
+
+* AWS-прогон не выполнялся в этом окружении (нет EC2/платных ресурсов).
+* Проверен локальный Docker-стенд на arm64: MariaDB 13.2.1, DuckDB YES,
+  ProxySQL 3.0.13, идемпотентный повтор и `--check`.
+* Для локального Docker-плагина нужны Python-пакеты `requests` и `docker`
+  в окружении Ansible (например, `pipx inject ansible-core requests docker`).

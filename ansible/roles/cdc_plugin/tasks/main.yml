@@ -1,0 +1,21 @@
+---
+- name: Install the CDC module
+  ansible.builtin.import_tasks: install.yml
+  tags: [cdc]
+
+- name: Resolve the snapshot binlog position
+  ansible.builtin.import_tasks: position.yml
+  tags: [cdc]
+
+- name: Create the initial snapshot
+  ansible.builtin.import_tasks: snapshot.yml
+  when: cdc_plugin_bootstrap_snapshot | bool
+  tags: [cdc, snapshot]
+
+- name: Render the CDC configuration
+  ansible.builtin.import_tasks: configure.yml
+  tags: [cdc]
+
+- name: Enable the CDC stream
+  ansible.builtin.import_tasks: enable.yml
+  tags: [cdc, verify]

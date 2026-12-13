@@ -1,0 +1,75 @@
+---
+- name: Install the bench client packages
+  ansible.builtin.apt:
+    name:
+      - mariadb-client
+      - sysbench
+      - bc
+      - python3
+    state: present
+    update_cache: true
+  when: bench_install_packages | bool
+
+- name: Ensure the bench directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ cdc_bench_user }}"
+    group: "{{ cdc_bench_group }}"
+    mode: "0755"
+  loop:
+    - "{{ bench_root }}"
+    - "{{ bench_workdir }}"
+    - "{{ bench_results_root }}"
+    - "{{ bench_results_root }}/{{ bench_run_label }}"
+
+- name: Install the sysbench workloads and helper scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ bench_workdir }}/{{ item }}"
+    owner: "{{ cdc_bench_user }}"
+    group: "{{ cdc_bench_group }}"
+    mode: "0755"
+  loop:
+    - workload.lua
+    - rowupd.lua
+    - insert.lua
+    - query_stream.sh
+    - sample_cdc.sh
+    - summarize.py
+    - drain_node.py
+  no_log: false
+
+- name: Write the source credentials
+  ansible.builtin.template:
+    src: source.cnf.j2
+    dest: "{{ bench_workdir }}/source.cnf"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Write the replica credentials
+  ansible.builtin.template:
+    src: replica.cnf.j2
+    dest: "{{ bench_workdir }}/replica.cnf"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Read the sysbench version
+  ansible.builtin.command:
+    argv: [sysbench, --version]
+  register: bench_sysbench_version
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Require sysbench 1.0.20
+  ansible.builtin.assert:
+    that:
+      - bench_sysbench_version.stdout is search('1.0.20')
+    fail_msg: "sysbench 1.0.20 is required, found: {{ bench_sysbench_version.stdout | default('nothing') }}"
+    quiet: true
+  when: not ansible_check_mode

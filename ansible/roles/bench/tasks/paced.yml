@@ -1,0 +1,220 @@
+---
+- name: Check whether the paced run already has results
+  ansible.builtin.stat:
+    path: "{{ bench_results_root }}/{{ bench_run_label }}/summary.json"
+  register: bench_paced_marker
+
+- name: Run a paced replay
+  when: bench_force | bool or not bench_paced_marker.stat.exists
+  block:
+    - name: Configure the replica for the paced run
+      ansible.mysql.mysql_variables:
+        variable: "{{ item.name }}"
+        value: "{{ item.value }}"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      loop:
+        - name: duckdb_cdc_apply_hold
+          value: "ON"
+        - name: duckdb_cdc_reader_max_tps
+          value: "0"
+      loop_control:
+        label: "{{ item.name }}={{ item.value }}"
+      delegate_to: "{{ replica_host }}"
+
+    - name: Set duckdb_max_threads for the experiment
+      ansible.mysql.mysql_variables:
+        variable: duckdb_max_threads
+        value: "{{ bench_paced_max_threads }}"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      when: bench_paced_max_threads | int >= 0
+
+    - name: Create the result directory on the replica
+      ansible.builtin.file:
+        path: "{{ bench_results_root }}/{{ bench_run_label }}"
+        state: directory
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0755"
+      delegate_to: "{{ replica_host }}"
+
+    - name: Copy the CDC sampler to the replica
+      ansible.builtin.copy:
+        src: sample_cdc.sh
+        dest: "{{ bench_workdir }}/sample_cdc.sh"
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0755"
+      delegate_to: "{{ replica_host }}"
+
+    - name: Create the result directory on the client
+      ansible.builtin.file:
+        path: "{{ bench_results_root }}/{{ bench_run_label }}"
+        state: directory
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0755"
+
+    - name: Fill the CDC backlog with write-only load
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          ulimit -n 1048576
+          CDC_N=10 sysbench {{ bench_workdir }}/rowupd.lua \
+            --db-driver=mysql --mysql-host={{ bench_source_host }} --mysql-port={{ bench_source_port }} \
+            --mysql-user={{ bench_user }} --mysql-password={{ bench_password }} \
+            --mysql-db={{ bench_db }} --mysql-ssl=off --mysql-ignore-errors=1213,1020,1205,1062 \
+            --tables={{ bench_tables }} --table-size={{ bench_table_size }} --auto-inc=off \
+            --threads={{ bench_drain_threads }} --rate=0 --time={{ bench_paced_fill_seconds }} \
+            --report-interval=10 run > {{ bench_results_root }}/{{ bench_run_label }}/fill.txt 2>&1
+        executable: /bin/bash
+        chdir: "{{ bench_workdir }}"
+      no_log: true
+      changed_when: true
+
+    - name: Record the backlog before the replay
+      ansible.mysql.mysql_query:
+        query: >-
+          SELECT VARIABLE_NAME, VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS
+          WHERE UPPER(VARIABLE_NAME) IN
+          ('DUCKDB_CDC_PENDING_RECORDS','DUCKDB_CDC_PENDING_BYTES','DUCKDB_CDC_STATE')
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_paced_backlog
+      changed_when: false
+
+    - name: Start the CDC sampler on the replica
+      ansible.builtin.command:
+        argv: [bash, "{{ bench_workdir }}/sample_cdc.sh", "{{ bench_results_root }}/{{ bench_run_label }}", "{{ bench_paced_measure_seconds | int + 20 }}"]
+      async: "{{ bench_paced_measure_seconds | int + 180 }}"
+      poll: 0
+      register: bench_paced_sampler
+      delegate_to: "{{ replica_host }}"
+      changed_when: true
+
+    - name: Start the analytical query streams
+      ansible.builtin.command:
+        argv:
+          - bash
+          - "{{ bench_workdir }}/query_stream.sh"
+          - "{{ bench_results_root }}/{{ bench_run_label }}"
+          - "{{ bench_paced_measure_seconds | string }}"
+          - "{{ bench_workdir }}/replica.cnf"
+          - "{{ bench_query_sql }}"
+          - "{{ item | string }}"
+      loop: "{{ range(1, bench_paced_queries | int + 1) | list }}"
+      async: "{{ bench_paced_measure_seconds | int + 120 }}"
+      poll: 0
+      register: bench_paced_jobs
+      changed_when: true
+      when: bench_paced_queries | int > 0
+
+    - name: Release the CDC reader at the paced rate
+      ansible.mysql.mysql_variables:
+        variable: "{{ item.name }}"
+        value: "{{ item.value }}"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      loop:
+        - name: duckdb_cdc_reader_max_tps
+          value: "{{ bench_paced_tps }}"
+        - name: duckdb_cdc_apply_hold
+          value: "OFF"
+      loop_control:
+        label: "{{ item.name }}={{ item.value }}"
+      delegate_to: "{{ replica_host }}"
+
+    - name: Wait for the sampler
+      ansible.builtin.async_status:
+        jid: "{{ bench_paced_sampler.ansible_job_id }}"
+      register: bench_paced_sampler_status
+      until: bench_paced_sampler_status.finished
+      retries: "{{ ((bench_paced_measure_seconds | int + 300) / 10) | int }}"
+      delay: 10
+      delegate_to: "{{ replica_host }}"
+
+    - name: Wait for the query streams
+      ansible.builtin.async_status:
+        jid: "{{ item.ansible_job_id }}"
+      loop: "{{ bench_paced_jobs.results | default([]) }}"
+      register: bench_paced_query_status
+      until: bench_paced_query_status.finished
+      retries: "{{ ((bench_paced_measure_seconds | int + 300) / 10) | int }}"
+      delay: 10
+      when: bench_paced_queries | int > 0
+
+    - name: Write the paced run metadata
+      ansible.builtin.copy:
+        dest: "{{ bench_results_root }}/{{ bench_run_label }}/meta.txt"
+        mode: "0644"
+        content: |
+          label={{ bench_run_label }}
+          mode=paced
+          max_threads={{ bench_paced_max_threads }}
+          reader_max_tps={{ bench_paced_tps }}
+          fill_seconds={{ bench_paced_fill_seconds }}
+          measure_seconds={{ bench_paced_measure_seconds }}
+          queries={{ bench_paced_queries }}
+
+    - name: Reset the replica pacing
+      ansible.mysql.mysql_variables:
+        variable: "{{ item.name }}"
+        value: "{{ item.value }}"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      loop:
+        - name: duckdb_cdc_reader_max_tps
+          value: "0"
+        - name: duckdb_cdc_apply_hold
+          value: "OFF"
+      loop_control:
+        label: "{{ item.name }}={{ item.value }}"
+      delegate_to: "{{ replica_host }}"
+
+    - name: Ensure the local result directory exists
+      ansible.builtin.file:
+        path: "{{ bench_controller_results }}/{{ bench_run_label }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      become: false
+
+    - name: Fetch the CDC samples from the replica
+      ansible.builtin.fetch:
+        src: "{{ bench_results_root }}/{{ bench_run_label }}/cdc.raw"
+        dest: "{{ bench_controller_results }}/{{ bench_run_label }}/cdc.raw"
+        flat: true
+      delegate_to: "{{ replica_host }}"
+
+    - name: Fetch the query latency files from the client
+      ansible.builtin.fetch:
+        src: "{{ bench_results_root }}/{{ bench_run_label }}/q.{{ item }}"
+        dest: "{{ bench_controller_results }}/{{ bench_run_label }}/q.{{ item }}"
+        flat: true
+      loop: "{{ range(1, bench_paced_queries | int + 1) | list }}"
+      when: bench_paced_queries | int > 0
+
+    - name: Summarize the paced run on the control host
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ role_path }}/files/summarize.py", "{{ bench_controller_results }}/{{ bench_run_label }}"]
+      delegate_to: localhost
+      become: false
+      register: bench_paced_summary
+      changed_when: false
+
+    - name: Publish the run directory to the control host
+      ansible.builtin.import_tasks: publish.yml
+      vars:
+        bench_publish_label: "{{ bench_run_label }}"

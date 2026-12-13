@@ -1,0 +1,11 @@
+---
+# Per-node metric collection: mpstat, iostat, vmstat, sar -n DEV, pidstat -t,
+# mariadbd RSS and (on the replica) the Duckdb_cdc_* counters once a second.
+collect_action: start
+collect_install_packages: true
+collect_root: /srv/cdc-bench/collect
+collect_run_label: manual
+collect_seconds: 300
+collect_interval: 1
+collect_role: "{{ cdc_node_role | default('client') }}"
+collect_controller_results: "{{ repo_root }}/results"

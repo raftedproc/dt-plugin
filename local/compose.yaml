@@ -1,0 +1,96 @@
+name: cdc-bench
+
+x-mariadb-healthcheck: &mariadb-healthcheck
+  test: ["CMD-SHELL", "mariadb-admin ping --silent >/dev/null 2>&1 || exit 1"]
+  interval: 5s
+  timeout: 5s
+  retries: 40
+  start_period: 30s
+
+x-mariadb-env: &mariadb-env
+  MARIADB_VERSION: "${MARIADB_VERSION:-13.2.1}"
+  MARIADB_PACKAGE_VERSION: "${MARIADB_PACKAGE_VERSION:-1:13.2.1+maria~ubu2404}"
+
+services:
+  source:
+    build:
+      context: .
+      dockerfile: images/mariadb/Dockerfile
+      target: base
+      args: *mariadb-env
+    image: cdc-bench/mariadb:${MARIADB_VERSION:-13.2.1}
+    container_name: cdc-bench-source
+    hostname: source
+    restart: unless-stopped
+    ports:
+      - "13306:3306"
+    volumes:
+      - source-data:/var/lib/mysql
+      - ./runtime/config/99-local-source.cnf:/etc/mysql/mariadb.conf.d/99-local.cnf:ro
+      - ./runtime/tls:/opt/local-tls:ro
+    healthcheck: *mariadb-healthcheck
+    networks: [cdc-bench]
+
+  replica:
+    build:
+      context: .
+      dockerfile: images/mariadb/Dockerfile
+      target: analytics
+      args:
+        MARIADB_VERSION: "${MARIADB_VERSION:-13.2.1}"
+        MARIADB_PACKAGE_VERSION: "${MARIADB_PACKAGE_VERSION:-1:13.2.1+maria~ubu2404}"
+        DUCKDB_PLUGIN_PACKAGE_VERSION: "${DUCKDB_PLUGIN_PACKAGE_VERSION:-1:13.2.1-2.0.1+maria~ubu2404}"
+    image: cdc-bench/mariadb:${MARIADB_VERSION:-13.2.1}-duckdb
+    container_name: cdc-bench-replica
+    hostname: replica
+    restart: unless-stopped
+    ports:
+      - "13307:3306"
+    volumes:
+      - replica-data:/var/lib/mysql
+      - ./runtime/config/99-local-replica.cnf:/etc/mysql/mariadb.conf.d/99-local.cnf:ro
+      - ./runtime/tls:/opt/local-tls:ro
+      - ./artifacts:/opt/cdc-artifacts:ro
+    healthcheck: *mariadb-healthcheck
+    networks: [cdc-bench]
+
+  client:
+    build:
+      context: .
+      dockerfile: images/client/Dockerfile
+    image: cdc-bench/client:local
+    container_name: cdc-bench-client
+    hostname: client
+    restart: unless-stopped
+    volumes:
+      - ./runtime/client-work:/srv/cdc-bench
+    networks: [cdc-bench]
+
+  proxysql:
+    image: proxysql/proxysql:3.0.13
+    container_name: cdc-bench-proxysql
+    hostname: proxysql
+    restart: unless-stopped
+    entrypoint: ["proxysql"]
+    command: ["-f", "-c", "/etc/proxysql.cnf"]
+    ports:
+      - "16032:6032"
+      - "16033:6033"
+    volumes:
+      - ./runtime/proxysql/proxysql.cnf:/etc/proxysql.cnf:ro
+      - proxysql-data:/var/lib/proxysql
+    depends_on:
+      source:
+        condition: service_healthy
+      replica:
+        condition: service_healthy
+    networks: [cdc-bench]
+
+volumes:
+  source-data:
+  replica-data:
+  proxysql-data:
+
+networks:
+  cdc-bench:
+    name: cdc-bench-net

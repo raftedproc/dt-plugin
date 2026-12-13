@@ -1,0 +1,16 @@
+---
+- name: Install ProxySQL
+  ansible.builtin.import_tasks: install.yml
+  tags: [proxysql]
+
+- name: Render the ProxySQL configuration
+  ansible.builtin.import_tasks: configure.yml
+  tags: [proxysql]
+
+- name: Apply the ProxySQL runtime configuration
+  ansible.builtin.import_tasks: apply.yml
+  tags: [proxysql]
+
+- name: Verify ProxySQL
+  ansible.builtin.import_tasks: verify.yml
+  tags: [proxysql, verify]

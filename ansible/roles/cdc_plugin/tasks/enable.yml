@@ -1,0 +1,117 @@
+---
+- name: Read the current CDC switch
+  ansible.mysql.mysql_query:
+    query: "SELECT @@global.duckdb_cdc_enabled AS cdc_enabled"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  register: cdc_plugin_switch
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Require that the CDC plugin loaded
+  ansible.builtin.assert:
+    that:
+      - not (cdc_plugin_switch.failed | default(false) | bool)
+      - cdc_plugin_switch.query_result | default([]) | length == 1
+    fail_msg: >-
+      The CDC module is not loaded (SELECT @@global.duckdb_cdc_enabled failed:
+      {{ cdc_plugin_switch.msg | default('no details') }}). Check that
+      duckdb_cdc.so is installed and the server log has no plugin load error.
+    quiet: true
+  when:
+    - cdc_plugin_enable | bool
+    - not ansible_check_mode
+
+- name: Require a binlog position before enabling CDC
+  ansible.builtin.assert:
+    that:
+      - cdc_plugin_effective_file | length > 0
+      - cdc_plugin_effective_position | length > 0
+    fail_msg: >-
+      CDC cannot start without duckdb-cdc-source-file/position.
+      Run the role with -e cdc_plugin_bootstrap_snapshot=true
+      (and cdc_plugin_capture_position=true) or pass the position explicitly.
+    quiet: true
+  when:
+    - cdc_plugin_enable | bool
+    - not ansible_check_mode
+
+- name: Enable CDC
+  ansible.mysql.mysql_variables:
+    variable: duckdb_cdc_enabled
+    value: "ON"
+    mode: global
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  when:
+    - cdc_plugin_enable | bool
+    - not ansible_check_mode
+    - cdc_plugin_switch.query_result[0][0].cdc_enabled | int != 1
+
+- name: Disable CDC when the role asks for a stopped plugin
+  ansible.mysql.mysql_variables:
+    variable: duckdb_cdc_enabled
+    value: "OFF"
+    mode: global
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  when:
+    - not cdc_plugin_enable | bool
+    - not ansible_check_mode
+    - cdc_plugin_switch.query_result[0][0].cdc_enabled | int == 1
+
+- name: Wait for the CDC state
+  ansible.mysql.mysql_query:
+    query: "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  register: cdc_plugin_state
+  changed_when: false
+  failed_when: false
+  until: "(cdc_plugin_state.query_result | default([]) | flatten | join(' ')) is search('RUNNING|ERROR|STOPPED')"
+  retries: "{{ (cdc_plugin_wait_running_seconds | int // 2) }}"
+  delay: 2
+  when:
+    - cdc_plugin_enable | bool
+    - not ansible_check_mode
+
+- name: Fail when the CDC plugin reported an error
+  ansible.builtin.assert:
+    that:
+      - (cdc_plugin_state.query_result | default([]) | flatten | join(' ')) is not search('ERROR')
+    fail_msg: >-
+      CDC reported an error: {{ cdc_plugin_state.query_result | default('no status') }}.
+      Check the source TLS path, the duckdb_cdc account (REQUIRE SSL), the
+      binlog position and /var/log/mysql/error.log.
+    quiet: true
+  when:
+    - cdc_plugin_enable | bool
+    - not ansible_check_mode
+
+- name: Read the loaded DuckDB plugins
+  ansible.mysql.mysql_query:
+    query: "SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME LIKE 'DUCKDB%'"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  register: cdc_plugin_plugins
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Require the CDC module to be active
+  ansible.builtin.assert:
+    that:
+      - (cdc_plugin_plugins.query_result | default([]) | flatten | join(' ')) is search('DUCKDB_CDC')
+      - (cdc_plugin_plugins.query_result | default([]) | flatten | join(' ')) is search('ACTIVE')
+    fail_msg: >-
+      DUCKDB_CDC is not ACTIVE ({{ cdc_plugin_plugins.query_result | default('nothing') }}).
+      Check that duckdb_cdc.so is in {{ cdc_plugin_plugin_dir }} and that
+      the server log has no plugin load error.
+    quiet: true
+  when: not ansible_check_mode

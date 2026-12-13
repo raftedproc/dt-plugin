@@ -1,0 +1,168 @@
+---
+# Shared variables for every stand: AWS and the homelab compose stand.
+# No passwords here. Secrets arrive through playbooks/_secrets.yml
+# (vars_prompt) or an ignored secrets file passed with -e @... .
+
+# --- version pins ---------------------------------------------------------
+# MariaDB 13.2.1 is the only server version the plugin and the previous
+# measurements are tied to. 13.2.2 does not exist; 12.3.4 is only a demo
+# fallback and must be selected explicitly.
+mariadb_version: "13.2.1"
+mariadb_package_version: "1:13.2.1+maria~ubu2404"
+mariadb_repo_url: "https://archive.mariadb.org/mariadb-{{ mariadb_version }}/repo/ubuntu"
+mariadb_repo_suite: noble
+mariadb_repo_component: main
+mariadb_key_url: "https://mariadb.org/mariadb_release_signing_key.pgp"
+mariadb_keyring: /etc/apt/keyrings/mariadb.gpg
+
+# --- privileges -----------------------------------------------------------
+# Ubuntu AMIs connect as `ubuntu`; every role needs sudo for apt, /etc/mysql
+# and service management. The Docker inventory overrides this with false.
+ansible_become: true
+ansible_become_method: sudo
+
+# --- filesystem layout ----------------------------------------------------
+cdc_bench_root: /srv/cdc-bench
+cdc_bench_user: ubuntu
+cdc_bench_group: ubuntu
+ansible_root: "{{ playbook_dir | regex_replace('/playbooks$', '') }}"
+repo_root: "{{ ansible_root | dirname }}"
+cdc_bench_artifacts_dir: "{{ ansible_root }}/artifacts"
+
+# --- object names ---------------------------------------------------------
+bench_database: cdc_bench
+bench_user: bench
+loader_user: loader
+app_user: app
+monitor_user: monitor
+cdc_user: duckdb_cdc
+
+# --- hosts from the inventory (never hardcode addresses) ------------------
+source_host: "{{ groups['source'][0] if groups['source'] is defined and groups['source'] | length > 0 else '' }}"
+replica_host: "{{ groups['replica'][0] if groups['replica'] is defined and groups['replica'] | length > 0 else '' }}"
+source_private_ip: >-
+  {{ hostvars[groups['source'][0]]['private_ip']
+     | default(hostvars[groups['source'][0]]['ansible_host'])
+     if groups['source'] is defined and groups['source'] | length > 0 else '' }}
+replica_private_ip: >-
+  {{ hostvars[groups['replica'][0]]['private_ip']
+     | default(hostvars[groups['replica'][0]]['ansible_host'])
+     if groups['replica'] is defined and groups['replica'] | length > 0 else '' }}
+client_private_ip: >-
+  {{ hostvars[groups['client'][0]]['private_ip']
+     | default(hostvars[groups['client'][0]]['ansible_host'])
+     if groups['client'] is defined and groups['client'] | length > 0 else '' }}
+client_host: "{{ groups['client'][0] if groups['client'] is defined and groups['client'] | length > 0 else '' }}"
+
+# The source is also reachable under a stable TLS name. The replica gets an
+# /etc/hosts entry for it, exactly like the old deploy scripts did.
+cdc_source_hostname: cdc-src
+cdc_source_address: "{{ source_private_ip }}"
+cdc_source_port: 3306
+cdc_database: "{{ bench_database }}"
+cdc_stream: cdc-bench
+
+# --- bench endpoints ------------------------------------------------------
+bench_source_host: "{{ source_private_ip }}"
+bench_replica_host: "{{ replica_private_ip }}"
+bench_source_port: 3306
+bench_replica_port: 3306
+bench_use_proxysql: false
+
+# --- common role ----------------------------------------------------------
+common_install_packages: true
+common_install_perf: true
+common_install_mariadb_test: true
+common_tls_mode: mariadb_test
+common_tls_dir: /etc/mysql/tls
+common_sysctl_settings:
+  kernel.perf_event_paranoid: "-1"
+  kernel.kptr_restrict: "0"
+
+# --- MariaDB role ---------------------------------------------------------
+mariadb_packages:
+  - mariadb-server
+  - mariadb-client
+mariadb_test_package: mariadb-test
+mariadb_datadir: /var/lib/mysql
+mariadb_tls_dir: "{{ common_tls_dir }}"
+mariadb_replica_buffer_pool_size: 1G
+mariadb_replica_max_connections: 500
+mariadb_source_server_id: 101
+mariadb_replica_server_id: 3
+mariadb_cdc_user_host: "%"
+mariadb_manage_users: true
+mariadb_manage_service: true
+
+# --- DuckDB engine role ---------------------------------------------------
+duckdb_engine_install_mode: repo
+duckdb_engine_package_version: "1:13.2.1-2.0.1+maria~ubu2404"
+duckdb_engine_package: mariadb-plugin-duckdb
+duckdb_engine_plugin_dir: /usr/lib/mysql/plugin
+duckdb_engine_manage_tuning: true
+duckdb_engine_dml_in_batch: true
+duckdb_engine_memory_limit: 17179869184
+duckdb_engine_checkpoint_threshold: 17179869184
+duckdb_engine_disabled_compression_methods: dict_fsst,fsst
+
+# --- CDC plugin role ------------------------------------------------------
+cdc_plugin_install_mode: so
+cdc_plugin_version: "2.0.2"
+cdc_plugin_so_src: "{{ cdc_bench_artifacts_dir }}/duckdb/duckdb_cdc.so"
+cdc_plugin_so_sha256: ""
+cdc_plugin_plugin_dir: /usr/lib/mysql/plugin
+cdc_plugin_server_id: 112405
+cdc_plugin_source_user: "{{ cdc_user }}"
+cdc_plugin_source_tls_ca: "{{ mariadb_tls_dir }}/source-ca.pem"
+cdc_plugin_spool_directory: "{{ mariadb_datadir }}/duckdb_cdc"
+cdc_plugin_spool_bytes: 8589934592
+cdc_plugin_apply_hold: false
+cdc_plugin_reader_max_tps: 0
+cdc_plugin_bootstrap_snapshot: false
+cdc_plugin_verify_snapshot: true
+
+# --- ProxySQL role --------------------------------------------------------
+proxysql_version: "3.0.13"
+proxysql_source_host: "{{ source_private_ip }}"
+proxysql_replica_host: "{{ replica_private_ip }}"
+proxysql_source_port: 3306
+proxysql_replica_port: 3306
+proxysql_source_hostgroup: 10
+proxysql_replica_hostgroup: 30
+proxysql_admin_port: 6032
+proxysql_mysql_port: 6033
+proxysql_manage_service: true
+proxysql_enable_report_rules: true
+
+# --- bench role -----------------------------------------------------------
+bench_root: "{{ cdc_bench_root }}"
+bench_workdir: "{{ bench_root }}/bench"
+bench_results_root: "{{ bench_root }}/results"
+bench_controller_results: "{{ repo_root }}/results"
+bench_tables: 8
+bench_table_size: 10000000
+bench_threads: 16
+bench_rate: 0
+bench_seconds: 300
+bench_run_label: manual
+bench_lua: workload.lua
+bench_force: false
+bench_install_packages: true
+bench_drain_tx: 3000000
+bench_drain_runs: 3
+bench_drain_label: drain
+bench_paced_max_threads: 0
+bench_paced_tps: 60000
+bench_paced_fill_seconds: 120
+bench_paced_measure_seconds: 300
+bench_paced_queries: 0
+
+# --- collect role ---------------------------------------------------------
+collect_root: "{{ cdc_bench_root }}/collect"
+collect_run_label: manual
+collect_seconds: 300
+collect_interval: 1
+
+# --- site orchestration ---------------------------------------------------
+site_prepare_data: true
+site_run_bench: false

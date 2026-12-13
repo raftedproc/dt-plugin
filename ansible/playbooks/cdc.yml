@@ -1,0 +1,34 @@
+---
+# CDC plugin only: source-side TLS and the duckdb_cdc user, then
+# duckdb_cdc.so and z90-duckdb-cdc.cnf on the replica.
+#
+#   ansible-playbook -i ansible/inventories/aws/hosts.yml ansible/playbooks/cdc.yml -e @ansible/secrets.yml
+#
+# With an empty replica (no DuckDB tables and no loaded fixture) add
+#   -e cdc_plugin_bootstrap_snapshot=true
+# to create the DuckDB tables, copy the rows and enable CDC at the captured
+# binlog position.
+- import_playbook: _secrets.yml  # noqa: name[play]
+
+- name: Source TLS, binlog settings and CDC account
+  hosts: source
+  tags: [common, mariadb, cdc]
+  roles:
+    - role: common
+    - role: mariadb
+      vars:
+        mariadb_mode: source
+
+- name: Replica engine and CDC plugin
+  hosts: replica
+  tags: [common, mariadb, engine, cdc]
+  roles:
+    - role: common
+    - role: mariadb
+      vars:
+        mariadb_mode: replica
+    - role: duckdb_engine
+    - role: cdc_plugin
+      vars:
+        cdc_plugin_bootstrap_snapshot: "{{ cdc_plugin_bootstrap_snapshot | default(false) }}"
+        cdc_plugin_enable: true

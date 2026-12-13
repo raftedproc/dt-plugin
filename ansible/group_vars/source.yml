@@ -1,0 +1,9 @@
+---
+cdc_node_role: source
+mariadb_mode: source
+# The CDC user is restricted to the replica's private address on AWS.
+# Inside the local Docker network there is no private_ip routing, so the
+# account must accept the replica's container address.
+mariadb_cdc_user_host: >-
+  {{ '%' if ansible_connection | default('') == 'community.docker.docker'
+     else replica_private_ip }}

@@ -1,0 +1,33 @@
+---
+- name: Render the replica base configuration
+  ansible.builtin.template:
+    src: 97-replica-base.cnf.j2
+    dest: "{{ mariadb_config_dir }}/97-replica-base.cnf"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: mariadb restart
+
+- name: Validate the replica configuration
+  ansible.builtin.command:
+    argv:
+      - "{{ mariadb_server_binary }}"
+      - --defaults-file=/etc/mysql/my.cnf
+      - --help
+  register: mariadb_replica_config_check
+  changed_when: false
+  failed_when: (mariadb_replica_config_check.rc | default(1) | int) != 0
+  when:
+    - mariadb_validate_config | bool
+    - not ansible_check_mode
+
+- name: Apply the replica configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for the replica to accept connections
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 3306
+    timeout: 180
+    delay: 1
+  when: not ansible_check_mode

@@ -1,0 +1,9 @@
+# Roles allowed to miss ansible/roles/<role>/defaults/main.yml or
+# ansible/roles/<role>/meta/main.yml.
+#
+# Format: <role>/<path>  # <reason>
+# tests/ansible.sh reports such a role as SKIP with the reason instead of
+# FAIL. Delete the line once the file appears.
+#
+# Example:
+#   legacy_helper/defaults  # no tunables yet, values are inline

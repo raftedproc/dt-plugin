@@ -1,0 +1,33 @@
+---
+- name: Read the installed ProxySQL version
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - "-f=${Version}"
+      - proxysql
+  register: proxysql_installed_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Download the ProxySQL package
+  ansible.builtin.get_url:
+    url: "{{ proxysql_deb_url }}"
+    dest: /var/tmp/proxysql_{{ proxysql_version }}.deb
+    checksum: "{{ ('sha256:' + proxysql_deb_sha256) if proxysql_deb_sha256 | length > 0 else omit }}"
+    mode: "0644"
+  when: not (proxysql_installed_version.stdout | default('') | trim).startswith(proxysql_version)
+
+- name: Install ProxySQL
+  ansible.builtin.apt:
+    deb: /var/tmp/proxysql_{{ proxysql_version }}.deb
+    state: present
+  when: not (proxysql_installed_version.stdout | default('') | trim).startswith(proxysql_version)
+
+- name: Start and enable ProxySQL
+  ansible.builtin.service:
+    name: "{{ proxysql_service_name }}"
+    state: started
+    enabled: true
+  when: proxysql_manage_service | bool

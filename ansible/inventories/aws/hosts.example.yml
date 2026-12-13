@@ -1,0 +1,31 @@
+---
+# Example shape only. Do not edit and do not commit real addresses:
+# regenerate with `ansible/inventory/from_terraform.py --env arm-article`.
+all:
+  vars:
+    cluster: htap-cdc4
+    region: us-east-1
+    az: us-east-1c
+    ansible_user: ubuntu
+  children:
+    source:
+      hosts:
+        src:
+          ansible_host: 203.0.113.10
+          private_ip: 10.0.0.10
+          instance_id: i-0123456789abcdef0
+          role: source
+    replica:
+      hosts:
+        rep:
+          ansible_host: 203.0.113.11
+          private_ip: 10.0.0.11
+          instance_id: i-0123456789abcdef1
+          role: replica
+    client:
+      hosts:
+        cli:
+          ansible_host: 203.0.113.12
+          private_ip: 10.0.0.12
+          instance_id: i-0123456789abcdef2
+          role: client

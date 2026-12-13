@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: cdc-bench-infra
+  role_name: proxysql
+  description: Install ProxySQL and route HTAP reads to the replica.
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions: [noble]
+dependencies: []

@@ -1,0 +1,34 @@
+---
+- name: Render the CDC configuration
+  ansible.builtin.template:
+    src: z90-duckdb-cdc.cnf.j2
+    dest: "{{ cdc_plugin_config_dir }}/{{ cdc_plugin_config_file }}"
+    owner: root
+    group: mysql
+    mode: "0640"
+  no_log: true
+  notify: mariadb restart
+
+- name: Validate the CDC configuration
+  ansible.builtin.command:
+    argv:
+      - "{{ cdc_plugin_server_binary }}"
+      - --defaults-file=/etc/mysql/my.cnf
+      - --help
+  register: cdc_plugin_config_check
+  changed_when: false
+  failed_when: (cdc_plugin_config_check.rc | default(1) | int) != 0
+  when:
+    - cdc_plugin_validate_config | bool
+    - not ansible_check_mode
+
+- name: Apply the CDC configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for MariaDB with the CDC module
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 3306
+    timeout: 180
+    delay: 1
+  when: not ansible_check_mode

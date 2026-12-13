@@ -1,0 +1,55 @@
+---
+- name: Read the source variables
+  ansible.mysql.mysql_query:
+    query: >-
+      SELECT @@version AS version, @@log_bin AS log_bin,
+      @@binlog_format AS binlog_format, @@binlog_row_image AS binlog_row_image,
+      @@binlog_checksum AS binlog_checksum, @@have_ssl AS have_ssl
+    login_user: root
+    login_unix_socket: "{{ mariadb_socket }}"
+    config_file: ""
+  register: mariadb_source_variables
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - mariadb_mode == 'source'
+
+- name: Check the source binlog settings
+  ansible.builtin.assert:
+    that:
+      - mariadb_source_variables.query_result[0][0].version is search('13.2.1')
+      - mariadb_source_variables.query_result[0][0].log_bin | int == 1
+      - mariadb_source_variables.query_result[0][0].binlog_format == 'ROW'
+      - mariadb_source_variables.query_result[0][0].binlog_row_image == 'FULL'
+      - mariadb_source_variables.query_result[0][0].binlog_checksum == 'CRC32'
+      - mariadb_source_variables.query_result[0][0].have_ssl == 'YES'
+    fail_msg: >-
+      Source is not ready for CDC: {{ mariadb_source_variables.query_result[0][0] }}
+      (need 13.2.1, log_bin=1, ROW, FULL, CRC32, have_ssl=YES).
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - mariadb_mode == 'source'
+
+- name: Read the replica variables
+  ansible.mysql.mysql_query:
+    query: "SELECT @@version AS version, @@server_id AS server_id, @@plugin_maturity AS plugin_maturity"
+    login_user: root
+    login_unix_socket: "{{ mariadb_socket }}"
+    config_file: ""
+  register: mariadb_replica_variables
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - mariadb_mode == 'replica'
+
+- name: Check the replica base settings
+  ansible.builtin.assert:
+    that:
+      - mariadb_replica_variables.query_result[0][0].version is search('13.2.1')
+      - mariadb_replica_variables.query_result[0][0].server_id | int == mariadb_replica_server_id | int
+    fail_msg: "Replica base settings are wrong: {{ mariadb_replica_variables.query_result[0][0] }}"
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - mariadb_mode == 'replica'

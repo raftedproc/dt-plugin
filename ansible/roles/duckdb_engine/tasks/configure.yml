@@ -1,0 +1,44 @@
+---
+- name: Write duckdb.cnf when installing a bare .so
+  ansible.builtin.template:
+    src: duckdb.cnf.j2
+    dest: "{{ duckdb_engine_config_dir }}/{{ duckdb_engine_config_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: mariadb restart
+  when: duckdb_engine_manage_config | bool
+
+- name: Write the shared DuckDB tuning drop-in
+  ansible.builtin.template:
+    src: 99-duckdb-tuning.cnf.j2
+    dest: "{{ duckdb_engine_config_dir }}/{{ duckdb_engine_tuning_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: mariadb restart
+  when: duckdb_engine_manage_tuning | bool
+
+- name: Validate the engine configuration
+  ansible.builtin.command:
+    argv:
+      - "{{ duckdb_engine_server_binary }}"
+      - --defaults-file=/etc/mysql/my.cnf
+      - --help
+  register: duckdb_engine_config_check
+  changed_when: false
+  failed_when: (duckdb_engine_config_check.rc | default(1) | int) != 0
+  when:
+    - duckdb_engine_validate_config | bool
+    - not ansible_check_mode
+
+- name: Apply the engine configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for MariaDB with the engine
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 3306
+    timeout: 180
+    delay: 1
+  when: not ansible_check_mode

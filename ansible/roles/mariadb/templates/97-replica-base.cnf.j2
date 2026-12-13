@@ -1,0 +1,10 @@
+# Managed by Ansible (role mariadb). Do not edit on the host.
+[mariadbd]
+bind-address=0.0.0.0
+server-id={{ mariadb_replica_server_id }}
+innodb-buffer-pool-size={{ mariadb_replica_buffer_pool_size }}
+max-connections={{ mariadb_replica_max_connections }}
+character-set-server={{ mariadb_character_set_server }}
+collation-server={{ mariadb_collation_server }}
+skip-name-resolve
+plugin-maturity={{ mariadb_plugin_maturity }}

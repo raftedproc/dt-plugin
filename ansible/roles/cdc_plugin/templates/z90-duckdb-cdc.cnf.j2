@@ -1,0 +1,32 @@
+# Managed by Ansible (role cdc_plugin). Contains the CDC password: 0640 root:mysql.
+[mariadbd]
+plugin-maturity=gamma
+plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
+duckdb-cdc-enabled=OFF
+duckdb-cdc-source-host={{ cdc_plugin_source_host }}
+duckdb-cdc-source-port={{ cdc_plugin_source_port }}
+duckdb-cdc-source-user={{ cdc_plugin_source_user }}
+duckdb-cdc-source-password="{{ cdc_password | replace('"', '\\"') }}"
+duckdb-cdc-source-tls-ca={{ cdc_plugin_source_tls_ca }}
+duckdb-cdc-server-id={{ cdc_plugin_server_id }}
+duckdb-cdc-database={{ cdc_plugin_database }}
+duckdb-cdc-stream={{ cdc_plugin_stream }}
+{% if cdc_plugin_effective_file | length > 0 %}duckdb-cdc-source-file={{ cdc_plugin_effective_file }}
+{% endif %}
+{% if cdc_plugin_effective_position | length > 0 %}duckdb-cdc-source-position={{ cdc_plugin_effective_position }}
+{% endif %}
+duckdb-cdc-spool-directory={{ cdc_plugin_spool_directory }}
+duckdb-cdc-spool-bytes={{ cdc_plugin_spool_bytes }}
+duckdb-cdc-spool-group-timeout-ms={{ cdc_plugin_spool_group_timeout_ms }}
+duckdb-cdc-spool-group-bytes={{ cdc_plugin_spool_group_bytes }}
+duckdb-cdc-batch-timeout-ms={{ cdc_plugin_batch_timeout_ms }}
+duckdb-cdc-batch-bytes={{ cdc_plugin_batch_bytes }}
+duckdb-cdc-inject-workers={{ cdc_plugin_inject_workers }}
+duckdb-cdc-apply-pipeline={{ 'ON' if cdc_plugin_apply_pipeline | bool else 'OFF' }}
+duckdb-cdc-apply-accumulate={{ 'ON' if cdc_plugin_apply_accumulate | bool else 'OFF' }}
+duckdb-cdc-native-decode={{ 'ON' if cdc_plugin_native_decode | bool else 'OFF' }}
+duckdb-cdc-checkpoint-wal-bytes={{ cdc_plugin_checkpoint_wal_bytes }}
+duckdb-cdc-vacuum-swap={{ 'ON' if cdc_plugin_vacuum_swap | bool else 'OFF' }}
+duckdb-cdc-vacuum-every={{ cdc_plugin_vacuum_every }}
+duckdb-cdc-vacuum-online={{ 'ON' if cdc_plugin_vacuum_online | bool else 'OFF' }}
+{{ cdc_plugin_extra_cnf }}

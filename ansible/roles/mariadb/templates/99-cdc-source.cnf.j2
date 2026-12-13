@@ -1,0 +1,28 @@
+# Managed by Ansible (role mariadb). Do not edit on the host.
+[mariadbd]
+bind-address=0.0.0.0
+server-id={{ mariadb_source_server_id }}
+log-bin={{ mariadb_datadir }}/{{ mariadb_source_binlog_basename }}
+binlog-format=ROW
+binlog-row-image=FULL
+binlog-checksum=CRC32
+max-binlog-size={{ mariadb_source_max_binlog_size }}
+binlog-expire-logs-seconds={{ mariadb_source_binlog_expire_seconds }}
+binlog-space-limit={{ mariadb_source_binlog_space_limit }}
+binlog-commit-wait-count={{ mariadb_source_binlog_commit_wait_count }}
+binlog-commit-wait-usec={{ mariadb_source_binlog_commit_wait_usec }}
+sync-binlog={{ mariadb_source_sync_binlog }}
+innodb-flush-log-at-trx-commit={{ mariadb_source_flush_log_at_trx_commit }}
+innodb-buffer-pool-size={{ mariadb_source_tuning.innodb_buffer_pool_size }}
+innodb-log-file-size={{ mariadb_source_tuning.innodb_log_file_size }}
+innodb-io-capacity={{ mariadb_source_tuning.innodb_io_capacity }}
+innodb-io-capacity-max={{ mariadb_source_tuning.innodb_io_capacity_max }}
+innodb-flush-neighbors={{ mariadb_source_innodb_flush_neighbors }}
+max-connections={{ mariadb_source_max_connections }}
+max-prepared-stmt-count={{ mariadb_source_max_prepared_stmt_count }}
+character-set-server={{ mariadb_character_set_server }}
+collation-server={{ mariadb_collation_server }}
+skip-name-resolve
+ssl-cert={{ mariadb_tls_dir }}/server-cert.pem
+ssl-key={{ mariadb_tls_dir }}/server-key.pem
+ssl-ca={{ mariadb_tls_dir }}/ca.pem

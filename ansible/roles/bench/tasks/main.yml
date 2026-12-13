@@ -1,0 +1,18 @@
+---
+- name: Require a known bench action
+  ansible.builtin.assert:
+    that:
+      - bench_action in ['setup', 'prepare', 'run', 'live', 'paced', 'drain']
+    fail_msg: "bench_action must be one of setup, prepare, run, live, paced, drain."
+    quiet: true
+
+- name: Prepare the client tools and helper scripts
+  ansible.builtin.import_tasks: setup.yml
+  tags: [bench]
+
+- name: Run the requested bench action
+  ansible.builtin.include_tasks: "{{ bench_action }}.yml"
+  when:
+    - bench_action != 'setup'
+    - not ansible_check_mode
+  tags: [bench, bench-action]

@@ -1,0 +1,88 @@
+---
+# Stop a stand without touching terraform state or AWS.
+#
+#   ansible-playbook -i ansible/inventories/aws/hosts.yml ansible/playbooks/teardown.yml \
+#     -e teardown_confirm=yes
+#
+# By default this stops MariaDB/ProxySQL and removes only the CDC/engine
+# configuration written by the roles. Packages, /var/lib/mysql and the
+# sysbench fixture stay on the hosts. Data removal requires both
+# teardown_remove_data=true and teardown_confirm=REMOVE_DATA.
+- name: Teardown safety check
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Refuse to continue without an explicit confirmation
+      ansible.builtin.assert:
+        that:
+          - teardown_confirm | default('') == 'yes'
+        fail_msg: "Pass -e teardown_confirm=yes to stop the stand."
+        quiet: true
+
+    - name: Refuse data removal without the second confirmation
+      ansible.builtin.assert:
+        that:
+          - teardown_confirm == 'REMOVE_DATA'
+        fail_msg: "Data removal also needs -e teardown_confirm=REMOVE_DATA."
+        quiet: true
+      when: teardown_remove_data | default(false) | bool
+
+- name: Stop replica CDC and services
+  hosts: replica
+  tags: [teardown]
+  tasks:
+    - name: Disable CDC before shutdown
+      ansible.builtin.command:
+        argv: [mariadb, -N, -B, -e, "SET GLOBAL duckdb_cdc_enabled=OFF"]
+      become: true
+      failed_when: false
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Remove CDC and engine configuration
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/z90-duckdb-cdc.cnf"
+        - "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/99-duckdb-tuning.cnf"
+        - "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/98-duckdb.cnf"
+        - /etc/mysql/tls/source-ca.pem
+
+    - name: Remove the CDC spool
+      ansible.builtin.file:
+        path: "{{ cdc_plugin_spool_directory | default('/var/lib/mysql/duckdb_cdc') }}"
+        state: absent
+      when: teardown_remove_data | default(false) | bool
+
+    - name: Stop MariaDB on the replica
+      ansible.builtin.service:
+        name: "{{ mariadb_service_name | default('mariadb') }}"
+        state: stopped
+      when: mariadb_manage_service | default(true) | bool
+
+- name: Stop source MariaDB
+  hosts: source
+  tags: [teardown]
+  tasks:
+    - name: Remove source configuration
+      ansible.builtin.file:
+        path: "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/99-cdc-source.cnf"
+        state: absent
+
+    - name: Stop MariaDB on the source
+      ansible.builtin.service:
+        name: "{{ mariadb_service_name | default('mariadb') }}"
+        state: stopped
+      when: mariadb_manage_service | default(true) | bool
+
+- name: Stop client ProxySQL
+  hosts: client
+  tags: [teardown]
+  tasks:
+    - name: Stop ProxySQL
+      ansible.builtin.service:
+        name: proxysql
+        state: stopped
+      failed_when: false
+      when: proxysql_manage_service | default(true) | bool

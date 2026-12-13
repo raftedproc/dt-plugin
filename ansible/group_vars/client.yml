@@ -1,0 +1,4 @@
+---
+cdc_node_role: client
+mariadb_mode: none
+bench_use_proxysql: true

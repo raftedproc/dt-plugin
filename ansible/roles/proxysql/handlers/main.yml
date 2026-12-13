@@ -1,0 +1,19 @@
+---
+- name: Restart ProxySQL
+  ansible.builtin.service:
+    name: "{{ proxysql_service_name }}"
+    state: restarted
+  when: proxysql_manage_service | bool
+  listen: proxysql restart
+
+- name: Restart ProxySQL container
+  community.docker.docker_container:
+    name: "{{ proxysql_container_name }}"
+    state: started
+    restart: true
+  delegate_to: localhost
+  become: false
+  when:
+    - not proxysql_manage_service | bool
+    - proxysql_container_name | length > 0
+  listen: proxysql restart
