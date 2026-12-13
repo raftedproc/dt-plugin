@@ -281,6 +281,10 @@ private:
 std::atomic<const char *> committer_phase{"IDLE"};
 std::atomic<uint64_t> committer_batches{0};
 std::atomic<uint64_t> committer_target{0};
+// Running totals of the committer thread's checkpoint UPDATE and COMMIT time; Timings()
+// publishes the difference since the previous call.
+std::atomic<uint64_t> committer_checkpoint_us_total{0};
+std::atomic<uint64_t> committer_commit_us_total{0};
 
 struct Applier::Impl : Link
 {
@@ -301,6 +305,8 @@ struct Applier::Impl : Link
   uint64_t open_first = 0, open_batches = 0, open_bytes = 0;
   Checkpoint staged, pending_checkpoint, open_target;
   std::atomic<uint64_t> position_writes{PositionCompactWrites() - 1};
+  uint64_t published_committer_checkpoint_us = committer_checkpoint_us_total.load();
+  uint64_t published_committer_commit_us = committer_commit_us_total.load();
   FlushCounters flushes;
   std::unique_ptr<Worker> committer;
   std::vector<std::unique_ptr<Worker>> workers;
@@ -658,6 +664,11 @@ struct Applier::Impl : Link
       } phase_reset;
       committer_batches = batches;
       committer_target = target;
+      const auto flush_started = std::chrono::steady_clock::now();
+      auto elapsed_us = [](std::chrono::steady_clock::time_point since) {
+        return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - since).count());
+      };
       committer_phase = "FLUSHING";
       CompactPosition(*writes);
       link.Sql("BEGIN");
@@ -668,12 +679,16 @@ struct Applier::Impl : Link
       }
       catch (...)
       {
+        committer_checkpoint_us_total+= elapsed_us(flush_started);
         uint64_t ignored_first, ignored_last;
         EngineStage::TakeMerge(ignored_first, ignored_last);
         throw;
       }
+      committer_checkpoint_us_total+= elapsed_us(flush_started);
       committer_phase = "COMMITTING";
+      const auto commit_started = std::chrono::steady_clock::now();
       link.Sql("COMMIT");
+      committer_commit_us_total+= elapsed_us(commit_started);
       committer_phase = "CLEARING";
       std::string error;
       bool failed = EngineStage::Clear(first, last, error);
@@ -964,6 +979,14 @@ ApplyTimings Applier::Timings()
 {
   auto timings = impl_->timings;
   impl_->timings = {};
+  // The committer thread owns the flush and the COMMIT in the staged modes; take the
+  // difference of its running totals so that nothing is lost or counted twice.
+  const auto flush_total = committer_checkpoint_us_total.load();
+  const auto commit_total = committer_commit_us_total.load();
+  timings.committer_checkpoint_us = flush_total - impl_->published_committer_checkpoint_us;
+  timings.committer_commit_us = commit_total - impl_->published_committer_commit_us;
+  impl_->published_committer_checkpoint_us = flush_total;
+  impl_->published_committer_commit_us = commit_total;
   return timings;
 }
 void Applier::Recover()
