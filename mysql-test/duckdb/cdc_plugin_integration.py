@@ -116,7 +116,7 @@ def wait_state(expected, allow_error=False):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         values = status(allow_error)
-        if values.get('duckdb_cdc_state') == expected:
+        if values.get('duckdb_cdc_state') == expected and (expected != 'ERROR' or values.get('duckdb_cdc_error')):
             return values
         time.sleep(0.1)
     raise TimeoutError('waiting for CDC ' + expected + ': ' + repr(values))
