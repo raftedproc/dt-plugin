@@ -7,13 +7,15 @@
 |---|---|---|
 | `bench_action` | `setup` | `setup`, `prepare`, `run`, `live`, `paced`, `drain` |
 | `bench_tables` | `8` | число таблиц sbtest |
-| `bench_table_size` | `8000000` | строк на таблицу |
+| `bench_table_size` | `10000000` | строк на таблицу |
 | `bench_threads` | `16` | потоки sysbench |
+| `bench_rate` | `0` | tx/s (0 — максимум) |
 | `bench_seconds` | `300` | длительность прогона |
 | `bench_lua` | `workload.lua` | lua-сценарий из `files/` |
+| `bench_rand_seed` | `42299` | seed sysbench |
+| `bench_queries` / `bench_query_sql` | `0` / аналитический SELECT | поток отчётных запросов рядом с OLTP |
 | `bench_use_proxysql` | `false` | направлять клиента в ProxySQL |
 | `bench_proxysql_host` / `_port` | `127.0.0.1` / `6033` | адрес ProxySQL, когда `bench_use_proxysql=true` (homelab: отдельный контейнер) |
-| `bench_query_sql` | аналитический SELECT | запрос query stream |
 | `bench_force` | `false` | пересоздать фикстуру |
 
 `prepare` идемпотентен: при полной фикстуре пропускается, при частичной
@@ -27,3 +29,43 @@
 `inventories/local/host_vars/client.yml` выключает флаг: прогоны идут в
 `source`, а в ProxySQL можно пойти, задав `bench_use_proxysql=true` и
 `bench_proxysql_host=proxysql`.
+
+## drain: дельты, а не накопительные пороги
+
+Счётчики `Duckdb_cdc_received` и `Duckdb_cdc_applied` кумулятивные с момента
+старта сервера, поэтому `drain.yml` и `files/drain_node.py` работают с
+**дельтой**:
+
+- перед заливкой роль читает `received` (baseline), после заливки считает
+  `получено = received - baseline`;
+- `drain_node.py --target-records N` — это число записей, которое должна дать
+  **эта** заливка (дельта), а не накопительный порог: скрипт сам запоминает
+  baseline после старта с восстановленным datadir и ждёт
+  `received - baseline >= N`.
+
+Сделка «транзакция = одна запись» не выполняется: одно событие binlog может
+дать несколько записей, поэтому оба порога заданы долями от заливки, а не
+равенством:
+
+| Переменная | По умолчанию | Что проверяет |
+|---|---|---|
+| `bench_drain_transactions` | из `transactions:` в `fill.txt` | сколько транзакций дала заливка |
+| `bench_drain_received_ratio` | `0.99` | какую долю `bench_drain_transactions` считать «читатель забрал бэклог» |
+| `bench_drain_hold_ratio` | `0.05` | какую долю заливки применение вправе разобрать, пока `duckdb_cdc_apply_hold=ON`; больше — hold не сработал, прогон `partial` |
+
+Остальные параметры: `bench_drain_tx` (по умолчанию 3 000 000),
+`bench_drain_runs` (3), `bench_drain_threads` (128), `bench_drain_seed` (777),
+`bench_drain_snapshot_dir`, `bench_drain_timeout` (3600 с),
+`bench_drain_extra_cnf` (дописывается в конфиг реплики на время серии).
+
+Сценарий (см. `docs/bench-methodology.md`, §3): реплика догоняется до пустого
+бэклога, `apply_hold=ON`, источник заливается нагрузкой, датадир копируется,
+затем `drain_node.py` для каждого прогона поднимает сервер с копии, ждёт
+`received` (дельту) и снимает hold. Числа `records_per_s` считаются по
+`applied` за окно, а `hold_effective` — по тому, сколько применилось, пока
+hold был включён.
+
+`paced` отличается тем, что `duckdb_cdc_reader_max_tps` ставится до заливки и
+действует всё время накопления; `bench_paced_tps` — целевой темп,
+`bench_paced_fill_seconds`/`bench_paced_measure_seconds` — окна,
+`bench_paced_max_threads` — `duckdb_max_threads` на время прогона.

@@ -1,5 +1,11 @@
 # Cheap, offline gate: no AWS credentials, no terraform apply, no network
 # calls except the action downloads themselves.
+#
+# jobs:
+#   checks - secret scan, repository checks and the repository smoke suite;
+#   bench  - the bench harness smoke and the bench statistics unit tests.
+#            They need only bash and python3 (standard library), so they run
+#            apart from terraform/ansible and fail on their own.
 name: ci
 
 on:
@@ -15,14 +21,15 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  NO_COLOR: "1"
+  PYTHONUNBUFFERED: "1"
+
 jobs:
   checks:
     name: secrets and repo checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      NO_COLOR: "1"
-      PYTHONUNBUFFERED: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,6 +42,11 @@ jobs:
         with:
           terraform_wrapper: false
 
+      - name: Tool versions
+        run: |
+          python3 --version
+          bash --version | head -1
+
       - name: Ensure PyYAML
         run: |
           if python3 -c "import yaml" 2>/dev/null; then
@@ -46,16 +58,24 @@ jobs:
             || python3 -m pip install --quiet --disable-pip-version-check pyyaml \
             || echo 'INFO: PyYAML unavailable, the yaml check will be skipped'
 
-      - name: Scripts are executable
+      - name: Scripts are executable and parse
         run: |
           status=0
-          for script in scripts/*.sh; do
+          for script in scripts/*.sh tests/*.sh bench/tests/*.sh; do
+            [ -e "$script" ] || continue
             if [ ! -x "$script" ]; then
               echo "not executable: $script"
               status=1
             fi
+            if ! bash -n "$script"; then
+              echo "syntax error: $script"
+              status=1
+            fi
           done
           exit $status
+
+      - name: Workflow calls existing scripts
+        run: bash tests/ci-workflow.sh
 
       - name: Shellcheck
         run: |
@@ -77,3 +97,32 @@ jobs:
 
       - name: Repository checks
         run: ./scripts/check-repo.sh
+
+      - name: Smoke suite (offline)
+        # The smoke suite is the aggregate gate: tf fmt, ansible syntax, yaml,
+        # compose, secrets, the bench statistics tests and this workflow check.
+        # terraform init/validate is the only network step and it is skipped
+        # here to keep the gate cheap and offline.
+        env:
+          SMOKE_TF_SKIP_INIT: "1"
+        run: bash tests/smoke.sh
+
+  bench:
+    name: bench harness and statistics
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Tool versions
+        run: python3 --version
+
+      - name: Bench harness smoke (no stand, no load)
+        run: bash bench/tests/smoke.sh
+
+      - name: Bench statistics unit tests
+        run: bash tests/bench_python.sh

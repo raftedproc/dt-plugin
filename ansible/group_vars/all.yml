@@ -93,6 +93,10 @@ mariadb_replica_server_id: 3
 mariadb_cdc_user_host: "%"
 mariadb_manage_users: true
 mariadb_manage_service: true
+# The account mariadbd runs as. The configuration checks in the roles run as
+# this user, so a file that root can read but the server cannot is caught
+# before the restart instead of after it (R15).
+mariadb_server_user: mysql
 
 # --- DuckDB engine role ---------------------------------------------------
 duckdb_engine_install_mode: repo

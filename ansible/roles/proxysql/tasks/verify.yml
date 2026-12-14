@@ -24,6 +24,44 @@
     quiet: true
   when: not ansible_check_mode
 
+# R10: the settings that used to live only in /etc/proxysql.cnf are applied
+# through apply.sql.j2 now. Check the running values, otherwise "the task
+# succeeded" would again be the only evidence.
+- name: Read the runtime settings ProxySQL was given
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --defaults-extra-file=/root/.cdc-bench-proxysql.cnf
+      - -N
+      - -B
+      - -e
+      - >-
+        SELECT variable_name, variable_value FROM runtime_global_variables
+        WHERE variable_name IN ('mysql-threads', 'mysql-max_connections', 'mysql-monitor_history')
+        ORDER BY variable_name
+  register: proxysql_runtime_settings
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Require the runtime settings that the cnf cannot apply
+  ansible.builtin.assert:
+    that:
+      - >-
+        (proxysql_runtime_settings.stdout_lines | map('regex_replace', '\t', '=') | sort)
+        == (['mysql-max_connections=' ~ (proxysql_max_connections | string),
+             'mysql-monitor_history=' ~ (proxysql_monitor_history | string),
+             'mysql-threads=' ~ (proxysql_threads | string)] | sort)
+    fail_msg: >-
+      ProxySQL runs with {{ proxysql_runtime_settings.stdout_lines | default('nothing') }},
+      but the role asked for mysql-threads={{ proxysql_threads }},
+      mysql-max_connections={{ proxysql_max_connections }},
+      mysql-monitor_history={{ proxysql_monitor_history }}.
+      /etc/proxysql.cnf is read only on an empty datadir; apply.sql.j2 must
+      carry every setting and mysql-threads needs the restart in apply.yml.
+    quiet: true
+  when: not ansible_check_mode
+
 - name: Query through ProxySQL as the application user
   ansible.builtin.command:
     argv:

@@ -1,4 +1,9 @@
-# Managed by Ansible (role proxysql). Contains passwords: 0640 root.
+# Managed by Ansible (role proxysql). Contains passwords: 0640 root:{{ proxysql_config_group }}.
+#
+# R10: ProxySQL reads this file only when {{ proxysql_datadir }} has no
+# proxysql.db. On a datadir that already exists it starts from the database
+# and the values below are ignored, so everything the role manages is applied
+# through apply.sql.j2 as well; keep the two files in step.
 datadir="{{ proxysql_datadir }}"
 
 admin_variables=
@@ -13,7 +18,7 @@ mysql_variables=
   max_connections={{ proxysql_max_connections }}
   monitor_username="{{ proxysql_monitor_user }}"
   monitor_password="{{ proxysql_monitor_password }}"
-  monitor_history=600000
+  monitor_history={{ proxysql_monitor_history }}
   have_ssl={{ 'true' if proxysql_have_ssl | bool else 'false' }}
 }
 

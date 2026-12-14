@@ -7,7 +7,8 @@
     config_file: ""
   register: duckdb_engine_support
   changed_when: false
-  failed_when: false
+  # R15: a query that did not run must fail the play, not be reported as
+  # "the engine is not there" by the assert below.
   when: not ansible_check_mode
 
 - name: Require DuckDB YES

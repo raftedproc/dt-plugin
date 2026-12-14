@@ -28,6 +28,15 @@
     cdc_plugin_effective_file: "{{ cdc_plugin_source_file }}"
     cdc_plugin_effective_position: "{{ cdc_plugin_source_position }}"
 
+# R14: snapshot.yml checks the same marker before it reloads the tables, but it
+# is imported after this file and is skipped when cdc_plugin_bootstrap_snapshot
+# is false. It keeps its own stat so that --tags snapshot still works.
+- name: Check whether the snapshot marker survives this run
+  ansible.builtin.stat:
+    path: "{{ cdc_plugin_snapshot_done_file }}"
+  register: cdc_plugin_position_marker
+  when: cdc_plugin_bootstrap_snapshot | bool
+
 - name: Reuse the position already written in the configuration
   ansible.builtin.set_fact:
     cdc_plugin_effective_file: "{{ cdc_plugin_existing_file }}"
@@ -36,6 +45,13 @@
     - cdc_plugin_effective_file | length == 0
     - cdc_plugin_existing_file | length > 0
     - cdc_plugin_existing_position | length > 0
+    # ...unless this run takes a new snapshot (force, or no marker): the
+    # tables are reloaded as of T1, so the old position T0 < T1 would replay
+    # everything that is already in the load.
+    - >-
+      not (cdc_plugin_bootstrap_snapshot | bool)
+      or ((cdc_plugin_position_marker.stat | default({'exists': false})).exists | bool
+          and not (cdc_plugin_force_snapshot | bool))
 
 - name: Capture the source binlog position (first sample)
   ansible.mysql.mysql_query:

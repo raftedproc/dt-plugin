@@ -38,3 +38,50 @@
   when:
     - not ansible_check_mode
     - proxysql_apply_sql.changed or proxysql_force_apply | bool
+
+# R10: mysql-threads cannot be loaded at runtime (LOAD would reset it), so a
+# changed value only takes effect on the next start. Read what is running and
+# restart once when it differs from the role.
+- name: Read the running ProxySQL thread count
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --defaults-extra-file=/root/.cdc-bench-proxysql.cnf
+      - -N
+      - -B
+      - -e
+      - "SELECT variable_value FROM runtime_global_variables WHERE variable_name = 'mysql-threads'"
+  register: proxysql_runtime_threads
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Restart ProxySQL so the new thread count takes effect
+  when:
+    - not ansible_check_mode
+    - proxysql_runtime_threads.rc | default(1) | int == 0
+    - (proxysql_runtime_threads.stdout | default('') | trim) != (proxysql_threads | string)
+  block:
+    - name: Restart the ProxySQL service
+      ansible.builtin.service:
+        name: "{{ proxysql_service_name }}"
+        state: restarted
+      when: proxysql_manage_service | bool
+
+    - name: Restart the ProxySQL container
+      community.docker.docker_container:
+        name: "{{ proxysql_container_name }}"
+        state: started
+        restart: true
+      delegate_to: localhost
+      become: false
+      when:
+        - not proxysql_manage_service | bool
+        - proxysql_container_name | length > 0
+
+    - name: Wait for the ProxySQL admin interface after the restart
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ proxysql_admin_port }}"
+        timeout: 120
+        delay: 1

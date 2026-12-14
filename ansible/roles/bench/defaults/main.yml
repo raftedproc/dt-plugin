@@ -52,6 +52,12 @@ bench_drain_seed: 777
 bench_drain_extra_cnf: ""
 bench_drain_snapshot_dir: "{{ bench_root }}/drain_snapshot"
 bench_drain_timeout: 3600
+# R12: DuckDB's CDC counters are cumulative, so the harness works with deltas.
+# A transaction does not always produce exactly one record; accept this share
+# of the fill as "the reader consumed it". The second value is the maximum
+# share of the fill apply may consume while duckdb_cdc_apply_hold is ON.
+bench_drain_received_ratio: 0.99
+bench_drain_hold_ratio: 0.05
 
 # Paced replay.
 bench_paced_max_threads: 0

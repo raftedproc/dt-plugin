@@ -1,9 +1,20 @@
 -- Managed by Ansible (role proxysql). Applied through the admin interface.
+-- R10: this file is the authoritative path. /etc/proxysql.cnf is only read
+-- when the datadir has no proxysql.db, so threads, max_connections,
+-- monitor_history and the monitor credentials have to be applied here too.
 DELETE FROM stats_mysql_query_digest;
 UPDATE global_variables SET variable_value='{{ proxysql_monitor_user }}' WHERE variable_name='mysql-monitor_username';
 UPDATE global_variables SET variable_value='{{ proxysql_monitor_password }}' WHERE variable_name='mysql-monitor_password';
 UPDATE global_variables SET variable_value='{{ 'true' if proxysql_have_ssl | bool else 'false' }}' WHERE variable_name='mysql-have_ssl';
+UPDATE global_variables SET variable_value='{{ proxysql_max_connections }}' WHERE variable_name='mysql-max_connections';
+UPDATE global_variables SET variable_value='{{ proxysql_monitor_history }}' WHERE variable_name='mysql-monitor_history';
 LOAD MYSQL VARIABLES TO RUNTIME;
+SAVE MYSQL VARIABLES TO DISK;
+
+-- mysql-threads is not dynamic: LOAD MYSQL VARIABLES TO RUNTIME would reset
+-- it, so it is written after the load and persisted for the next start.
+-- apply.yml restarts ProxySQL when the running value differs.
+UPDATE global_variables SET variable_value='{{ proxysql_threads }}' WHERE variable_name='mysql-threads';
 SAVE MYSQL VARIABLES TO DISK;
 
 DELETE FROM mysql_servers;

@@ -5,9 +5,16 @@
 #     -e teardown_confirm=yes
 #
 # By default this stops MariaDB/ProxySQL and removes only the CDC/engine
-# configuration written by the roles. Packages, /var/lib/mysql and the
-# sysbench fixture stay on the hosts. Data removal requires both
-# teardown_remove_data=true and teardown_confirm=REMOVE_DATA.
+# configuration written by the roles. Packages, /var/lib/mysql, the plugin
+# .so files and the sysbench fixture stay on the hosts. Data removal requires
+# both teardown_remove_data=true and teardown_confirm=REMOVE_DATA.
+#
+# R6: the file list is built from the role defaults (spelled out with their
+# fallbacks, because teardown runs no roles). It covers every drop-in the
+# roles write, including duckdb.cnf and 97-replica-base.cnf. Removing
+# duckdb.cnf also removes the loader file the plugin package ships: a later
+# deploy reinstalls it in install_mode=repo/deb, and
+# duckdb_engine/tasks/install.yml fails loudly when it is missing.
 - name: Teardown safety check
   hosts: all
   gather_facts: false
@@ -39,24 +46,40 @@
 - name: Stop replica CDC and services
   hosts: replica
   tags: [teardown]
+  vars:
+    # Role defaults, repeated with fallbacks: teardown does not load the roles.
+    teardown_mysql_config_dir: "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}"
+    teardown_mysql_tls_dir: "{{ mariadb_tls_dir | default('/etc/mysql/tls') }}"
   tasks:
     - name: Disable CDC before shutdown
       ansible.builtin.command:
         argv: [mariadb, -N, -B, -e, "SET GLOBAL duckdb_cdc_enabled=OFF"]
-      become: true
+      # R9: no task-level become. The play inherits ansible_become (true on
+      # AWS); the Docker stand runs as root and has no sudo at all.
       failed_when: false
       changed_when: false
       when: not ansible_check_mode
 
-    - name: Remove CDC and engine configuration
+    - name: Remove the CDC and engine configuration
       ansible.builtin.file:
         path: "{{ item }}"
         state: absent
       loop:
-        - "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/z90-duckdb-cdc.cnf"
-        - "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/99-duckdb-tuning.cnf"
-        - "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/98-duckdb.cnf"
-        - /etc/mysql/tls/source-ca.pem
+        # cdc_plugin/tasks/configure.yml
+        - "{{ teardown_mysql_config_dir }}/{{ cdc_plugin_config_file | default('z90-duckdb-cdc.cnf') }}"
+        # duckdb_engine/tasks/configure.yml (tuning drop-in)
+        - "{{ teardown_mysql_config_dir }}/{{ duckdb_engine_tuning_file | default('99-duckdb-tuning.cnf') }}"
+        # duckdb_engine/tasks/configure.yml (install_mode=so) and the loader
+        # file the release package ships. Either one makes the engine load on
+        # the next start.
+        - "{{ teardown_mysql_config_dir }}/{{ duckdb_engine_config_file | default('duckdb.cnf') }}"
+        - "{{ teardown_mysql_config_dir }}/50-duckdb.cnf"
+        # mariadb/tasks/replica.yml
+        - "{{ teardown_mysql_config_dir }}/97-replica-base.cnf"
+        # The replica's copy of the source CA (cdc_plugin_source_tls_ca).
+        - "{{ teardown_mysql_tls_dir }}/source-ca.pem"
+      # 98-duckdb.cnf is gone from this list: no role writes it, it was the
+      # retired deploy/*.sh path. Keeping it only hid the files above.
 
     - name: Remove the CDC spool
       ansible.builtin.file:

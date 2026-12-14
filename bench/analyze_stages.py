@@ -40,7 +40,11 @@ def profile(run_dir):
     if len(rows) < 3:
         return None
     first, last = rows[0], rows[-1]
-    applied = number(last, 'Duckdb_cdc_applied') - number(first, 'Duckdb_cdc_applied')
+    first_applied = number(first, 'Duckdb_cdc_applied')
+    last_applied = number(last, 'Duckdb_cdc_applied')
+    if first_applied is None or last_applied is None:
+        return None
+    applied = last_applied - first_applied
     if not applied or applied <= 0:
         return None
     out = {'applied': applied, 'seconds': len(rows)}

@@ -32,12 +32,37 @@ STAGES = [
 def run_once(label, toggle, args):
     cmd = ['bash', str(HERE / 'run_cdc_apply.sh'), '--scenario', 'drain',
            '--runs', '1', '--fill-seconds', str(args.fill_seconds),
-           '--table-size', str(args.table_size), '--label', label]
+           '--table-size', str(args.table_size), '--artifacts', args.artifacts,
+           '--label', label]
     if toggle:
         cmd += ['--set', toggle + '=ON']
-    subprocess.run(cmd, cwd=REPO, check=False, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.STDOUT)
-    return REPO / args.artifacts / label
+    rc = subprocess.run(cmd, cwd=REPO, check=False, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.STDOUT).returncode
+    return REPO / args.artifacts / label, rc
+
+
+def run_status(run_dir):
+    """Read meta.json of run-1; None when the run is missing or not ok."""
+    meta = run_dir / 'run-1' / 'meta.json'
+    if not meta.exists():
+        return {'status': 'missing'}
+    try:
+        data = json.loads(meta.read_text(encoding='utf-8'))
+    except ValueError:
+        return {'status': 'unparsable'}
+    return data
+
+
+def usable(run_dir, rc):
+    """A pair arm counts only when the harness exited 0 and the run is ok."""
+    if rc != 0:
+        return False
+    meta = run_status(run_dir)
+    if meta.get('status') != 'ok':
+        return False
+    if str(meta.get('hold_effective', '1')) == '0':
+        return False
+    return True
 
 
 def read_tps(run_dir):
@@ -55,7 +80,9 @@ def read_tps(run_dir):
 
 
 def read_stages(run_dir):
-    samples = run_dir / 'samples.csv'
+    samples = run_dir / 'run-1' / 'samples.csv'
+    if not samples.exists():
+        samples = run_dir / 'samples.csv'
     if not samples.exists():
         return {}
     with samples.open(newline='', encoding='utf-8') as handle:
@@ -111,6 +138,8 @@ def summarise(base, on):
     if len(base) < 3 or len(base) != len(on):
         return {'error': 'not enough pairs'}
     ratios = [o / b for b, o in zip(base, on) if b]
+    if not ratios:
+        return {'error': 'all baseline values are zero'}
     lo, hi = bootstrap_ci(ratios)
     return {
         'base': [round(x, 3) for x in base],
@@ -138,7 +167,9 @@ def main():
     gen = random.Random(a.seed)
     out_dir = REPO / a.artifacts / a.label
     out_dir.mkdir(parents=True, exist_ok=True)
-    report = {'label': a.label, 'pairs': a.pairs, 'seed': a.seed, 'toggles': {}}
+    report = {'label': a.label, 'pairs': a.pairs, 'seed': a.seed, 'toggles': {},
+              'skipped': []}
+    skipped = report['skipped']
 
     for raw in a.toggles.split(','):
         toggle = raw.strip()
@@ -149,19 +180,35 @@ def main():
         for pair in range(1, a.pairs + 1):
             order = ['base', 'on']
             gen.shuffle(order)
+            arms = {}
             for arm in order:
                 label = '%s-%s-%s-%d' % (a.label, toggle, arm, pair)
-                run_dir = run_once(label, None if arm == 'base' else toggle, a)
-                tps = read_tps(run_dir)
-                stages = read_stages(run_dir)
-                if arm == 'base':
-                    base_tps.append(tps or 0.0)
-                    for k, v in stages.items():
-                        base_stage.setdefault(k, []).append(v)
-                else:
-                    on_tps.append(tps or 0.0)
-                    for k, v in stages.items():
-                        on_stage.setdefault(k, []).append(v)
+                run_dir, rc = run_once(label, None if arm == 'base' else toggle, a)
+                # A failed or partial run must never enter the sample: the old
+                # version stored 0.0 for it, which produced a ratio of 0.0 and a
+                # confident 'effect' out of nothing.
+                if not usable(run_dir, rc):
+                    skipped.append({'toggle': toggle, 'pair': pair, 'arm': arm,
+                                    'reason': 'run failed or not ok'})
+                    arms = {}
+                    break
+                arms[arm] = (read_tps(run_dir), read_stages(run_dir))
+            if not arms:
+                print('[%s] %s pair %d skipped' % (time.strftime('%H:%M:%S'), toggle, pair),
+                      flush=True)
+                continue
+            btps, bstages = arms['base']
+            otps, ostages = arms['on']
+            if btps is None or otps is None:
+                skipped.append({'toggle': toggle, 'pair': pair, 'arm': 'both',
+                                'reason': 'no tps in summary'})
+                continue
+            base_tps.append(btps)
+            on_tps.append(otps)
+            for k, v in bstages.items():
+                base_stage.setdefault(k, []).append(v)
+            for k, v in ostages.items():
+                on_stage.setdefault(k, []).append(v)
             print('[%s] %s pair %d done' % (time.strftime('%H:%M:%S'), toggle, pair), flush=True)
         entry = {'tps': summarise(base_tps, on_tps), 'stages': {}}
         for stage in base_stage:

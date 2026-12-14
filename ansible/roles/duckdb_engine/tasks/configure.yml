@@ -27,7 +27,43 @@
       - --help
   register: duckdb_engine_config_check
   changed_when: false
-  failed_when: (duckdb_engine_config_check.rc | default(1) | int) != 0
+  # R15: the validation runs as the account the server runs as. --help still
+  # cannot see the plugin variables (duckdb-*), so the real check for those is
+  # the SHOW ENGINES assert in verify.yml after the restart.
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - duckdb_engine_validate_config | bool
+    - not ansible_check_mode
+
+- name: Check the engine files the server account must be able to read
+  ansible.builtin.command:
+    argv:
+      - test
+      - -r
+      - "{{ item }}"
+  loop:
+    - "{{ duckdb_engine_plugin_dir }}/{{ duckdb_engine_plugin_file }}"
+    - "{{ mariadb_datadir | default('/var/lib/mysql') }}"
+  register: duckdb_engine_access
+  changed_when: false
+  failed_when: false
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - duckdb_engine_validate_config | bool
+    - not ansible_check_mode
+
+- name: Require the server account to be able to read the engine files
+  ansible.builtin.assert:
+    that:
+      - duckdb_engine_access.results | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      {{ mariadb_server_user | default('mysql') }} cannot read
+      {{ duckdb_engine_access.results | selectattr('rc', 'ne', 0)
+         | map(attribute='item') | join(', ') }}.
+      Root can read these paths, mariadbd cannot: the engine would not load.
+    quiet: true
   when:
     - duckdb_engine_validate_config | bool
     - not ansible_check_mode

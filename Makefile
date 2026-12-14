@@ -20,8 +20,13 @@ help: ## show this help
 lint: lint-yaml lint-sh lint-tf lint-md ## run every static check
 
 .PHONY: lint-yaml
-lint-yaml: ## check YAML syntax
-	@python3 -c "import sys,yaml,pathlib; [yaml.safe_load(p.read_text()) for p in pathlib.Path('.').rglob('*.yml') if '.git' not in p.parts]; print('yaml ok')"
+lint-yaml: ## check YAML syntax (skips when no interpreter has PyYAML)
+	@python=$$(for candidate in python3 python3.13 python3.12 python3.11 python3.10 /usr/bin/python3; do \
+	   command -v "$$candidate" >/dev/null 2>&1 || continue; \
+	   "$$candidate" -c 'import yaml' >/dev/null 2>&1 && { printf '%s' "$$candidate"; break; }; \
+	 done); \
+	 if [ -z "$$python" ]; then echo 'yaml check: SKIP (no python3 with PyYAML)'; exit 0; fi; \
+	 "$$python" -c "import sys,yaml,pathlib; [yaml.safe_load(p.read_text()) for p in pathlib.Path('.').rglob('*.yml') if '.git' not in p.parts]; print('yaml ok')"
 
 .PHONY: lint-sh
 lint-sh: ## shellcheck every script (skips when shellcheck is missing)
@@ -41,15 +46,32 @@ lint-md: ## check for unbalanced backticks in markdown
 secrets: ## scan the tree for leaked keys and passwords
 	@bash scripts/check-secrets.sh
 
+.PHONY: repo-check
+repo-check: ## offline repository checks (fmt, ansible, yaml, compose, markdown)
+	@bash scripts/check-repo.sh
+
+.PHONY: ci-check
+ci-check: ## check .github/workflows/ci.yml and every script it calls
+	@bash tests/ci-workflow.sh
+
 .PHONY: test
-test: ## run the smoke suite
+test: ## run the repository smoke suite
 	@bash tests/smoke.sh
 
-.PHONY: check
-pre-run: ## gate before a measurement campaign (see docs/pre-run-gate.md)
-	bash bench/prerun_gate.sh
+.PHONY: bench-test
+bench-test: ## run the bench harness checks (no stand, no load)
+	@bash bench/tests/smoke.sh
 
-check: secrets lint test ## everything a CI run does
+.PHONY: bench-stats-test
+bench-stats-test: ## unit tests for bench/analyze_stages.py and bench/paired_ab.py
+	@bash tests/bench_python.sh
+
+.PHONY: pre-run
+pre-run: ## gate before a measurement campaign (see docs/pre-run-gate.md)
+	@bash bench/prerun_gate.sh
+
+.PHONY: check
+check: ci-check repo-check secrets lint test bench-test bench-stats-test ## everything a CI run does
 
 # --- AWS -------------------------------------------------------------------
 

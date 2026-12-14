@@ -38,6 +38,19 @@
       register: bench_drain_applied_before
       changed_when: false
 
+    # R12: Duckdb_cdc_received is cumulative since the plugin started, so the
+    # wait below compares deltas against this baseline instead of comparing the
+    # running total with one fill's transaction count.
+    - name: Read the received counter before the fill
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_RECEIVED'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_received_before
+      changed_when: false
+
     - name: Hold CDC before the fill
       ansible.mysql.mysql_variables:
         variable: duckdb_cdc_apply_hold
@@ -79,6 +92,13 @@
               | default('transactions: 0'))
              | regex_replace('^transactions:[ ]+', '') }}
 
+    # R12: one transaction does not always produce exactly one CDC record, so
+    # accept bench_drain_received_ratio of the fill as "the reader consumed it".
+    - name: Compute the number of records this fill should produce
+      ansible.builtin.set_fact:
+        bench_drain_expected_records: >-
+          {{ (bench_drain_transactions | int * (bench_drain_received_ratio | float)) | int }}
+
     - name: Wait until the reader consumed the backlog
       ansible.mysql.mysql_query:
         query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_RECEIVED'"
@@ -87,10 +107,47 @@
         config_file: ""
       delegate_to: "{{ replica_host }}"
       register: bench_drain_received
-      until: bench_drain_received.query_result[0][0].value | int >= bench_drain_transactions | int
+      # R12: the delta of this fill, not the cumulative counter: on the second
+      # and third session the total is already in the tens of millions and the
+      # old condition was true on the first poll.
+      until: >-
+        (bench_drain_received.query_result[0][0].value | int)
+        - (bench_drain_received_before.query_result[0][0].value | int)
+        >= (bench_drain_expected_records | int)
       retries: "{{ (bench_catchup_timeout | int / 2) | int }}"
       delay: 2
       changed_when: false
+
+    - name: Read the applied sequence while apply was held
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_APPLIED'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_applied_held
+      changed_when: false
+
+    # R12: bench_drain_applied_before was read and never used. It is what makes
+    # "the backlog is real" checkable: if apply consumed the fill anyway, the
+    # drain measurement below measures nothing.
+    - name: Require apply to have stayed held during the fill
+      ansible.builtin.assert:
+        that:
+          - >-
+            (bench_drain_applied_held.query_result[0][0].value | int)
+            - (bench_drain_applied_before.query_result[0][0].value | int)
+            <= ((bench_drain_expected_records | int * (bench_drain_hold_ratio | float)) | int)
+        fail_msg: >-
+          CDC applied
+          {{ (bench_drain_applied_held.query_result[0][0].value | int
+              - bench_drain_applied_before.query_result[0][0].value | int) }}
+          records while duckdb_cdc_apply_hold was ON (allowed:
+          {{ (bench_drain_expected_records | int * (bench_drain_hold_ratio | float)) | int }}).
+          The drain throughput only means something when the backlog is held;
+          check duckdb_cdc_apply_hold and raise bench_drain_hold_ratio only if
+          this build finishes an in-flight batch after the switch.
+        quiet: true
 
     - name: Stop CDC before taking the snapshot
       ansible.mysql.mysql_variables:
@@ -155,8 +212,10 @@
           - "{{ bench_workdir }}/drain_node.py"
           - --name
           - "{{ bench_drain_label }}_r{{ item }}"
+          # R12: the number of records this fill produced; drain_node.py waits
+          # for the delta, not for the cumulative counter.
           - --target-records
-          - "{{ bench_drain_transactions }}"
+          - "{{ bench_drain_expected_records }}"
           - --snapshot
           - "{{ bench_drain_snapshot_dir }}"
           - --extra-cnf

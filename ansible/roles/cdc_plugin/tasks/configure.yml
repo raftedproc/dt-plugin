@@ -17,7 +17,48 @@
       - --help
   register: cdc_plugin_config_check
   changed_when: false
-  failed_when: (cdc_plugin_config_check.rc | default(1) | int) != 0
+  # R15: the validation runs as the account the server runs as, so a drop-in
+  # that root can read but mysql cannot is caught before the restart. The
+  # duckdb-cdc-* variables are only registered once the plugin loads, so the
+  # real check for them stays the DUCKDB_CDC ACTIVE assert in enable.yml.
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - cdc_plugin_validate_config | bool
+    - not ansible_check_mode
+
+- name: Check the CDC files the server account must be able to use
+  ansible.builtin.command:
+    argv:
+      - test
+      - "{{ item.flag }}"
+      - "{{ item.path }}"
+  loop:
+    - { path: "{{ cdc_plugin_config_dir }}/{{ cdc_plugin_config_file }}", flag: "-r" }
+    - { path: "{{ cdc_plugin_source_tls_ca }}", flag: "-r" }
+    - { path: "{{ cdc_plugin_spool_directory }}", flag: "-w" }
+  loop_control:
+    label: "{{ item.flag }} {{ item.path }}"
+  register: cdc_plugin_access
+  changed_when: false
+  failed_when: false
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - cdc_plugin_validate_config | bool
+    - not ansible_check_mode
+
+- name: Require the server account to be able to use the CDC files
+  ansible.builtin.assert:
+    that:
+      - cdc_plugin_access.results | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      {{ mariadb_server_user | default('mysql') }} cannot access
+      {{ cdc_plugin_access.results | selectattr('rc', 'ne', 0)
+         | map(attribute='item.path') | join(', ') }}.
+      Root can access these paths, mariadbd cannot: the CDC module would fail
+      to start.
+    quiet: true
   when:
     - cdc_plugin_validate_config | bool
     - not ansible_check_mode

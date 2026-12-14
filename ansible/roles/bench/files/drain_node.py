@@ -11,6 +11,11 @@ then the staging copy is renamed into place. Any failure -- a full disk, a read
 error, SIGTERM from the Ansible timeout -- restores the previous datadir, so an
 interrupted drain cannot destroy the replica the way the old
 `rmtree(datadir)` + `copytree()` sequence did.
+
+R12: the DuckDB CDC counters are cumulative, so every wait below compares the
+delta against the value read right after the server started with the restored
+datadir. --target-records is the number of records this fill produced, not a
+cumulative threshold.
 """
 
 from __future__ import annotations
@@ -153,7 +158,12 @@ def drop_datadir_backup(backup):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", required=True)
-    parser.add_argument("--target-records", type=int, required=True)
+    parser.add_argument(
+        "--target-records",
+        type=int,
+        required=True,
+        help="records this fill should produce (a delta, not a cumulative threshold)",
+    )
     parser.add_argument("--snapshot", required=True, help="directory with mysql/ inside")
     parser.add_argument("--datadir", default="/var/lib/mysql")
     parser.add_argument("--config-dir", default="/etc/mysql/mariadb.conf.d")
@@ -183,6 +193,13 @@ def main():
         backup = ""
         query("SET GLOBAL duckdb_cdc_enabled=ON")
 
+        # R12: baseline for the delta waits. The counters are cumulative; with
+        # the old "received >= target" comparison a replica that had been
+        # running for a while satisfied it immediately.
+        baseline = status()
+        received0 = int(baseline.get("Duckdb_cdc_received", 0) or 0)
+        applied0 = int(baseline.get("Duckdb_cdc_applied", 0) or 0)
+
         deadline = time.time() + args.timeout
         last_received = -1
         stable = 0
@@ -192,7 +209,7 @@ def main():
             if state.get("Duckdb_cdc_state") == "ERROR":
                 raise RuntimeError(state.get("Duckdb_cdc_error", "CDC error"))
             received = int(state.get("Duckdb_cdc_received", 0) or 0)
-            if received >= args.target_records and received == last_received:
+            if received - received0 >= args.target_records and received == last_received:
                 stable += 1
                 if stable >= 10:
                     break
@@ -201,11 +218,13 @@ def main():
             last_received = received
             time.sleep(1)
         else:
-            raise RuntimeError(f"reader did not reach {args.target_records} records in {args.timeout}s")
+            raise RuntimeError(
+                f"reader did not reach {args.target_records} records "
+                f"(delta since start: {last_received - received0}) in {args.timeout}s"
+            )
 
         pid = run(["pidof", "mariadbd"]).stdout.split()[0]
         received = int(state.get("Duckdb_cdc_received", 0) or 0)
-        applied0 = int(state.get("Duckdb_cdc_applied", 0) or 0)
         cpu0 = cpu_seconds(pid)
         started = time.monotonic()
         query("SET GLOBAL duckdb_cdc_apply_hold=OFF")

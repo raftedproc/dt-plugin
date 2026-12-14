@@ -28,6 +28,24 @@
     mode: "0644"
   notify: mariadb restart
 
+# A2: the key was root:root 0600 - readable by the account that ran the old
+# validation (root) and not by mariadbd, which runs as mysql and therefore
+# could not read ssl-key at startup.
+- name: Make the TLS key readable by the server account
+  ansible.builtin.file:
+    path: "{{ mariadb_tls_dir }}/server-key.pem"
+    state: file
+    owner: root
+    group: "{{ mariadb_server_user | default('mysql') }}"
+    mode: "0640"
+  when: not ansible_check_mode
+
+# R15: --help parses the options; it does not open the files the server opens
+# at startup, and it says nothing about the account the server runs as. It is
+# run as that account (the global ansible_become makes that possible on AWS;
+# the root-only Docker stand keeps become off) and the readable paths are
+# checked separately right below. Plugin variables are outside its reach: the
+# real check for those is the assert after the restart (verify.yml).
 - name: Validate the source configuration
   ansible.builtin.command:
     argv:
@@ -36,7 +54,50 @@
       - --help
   register: mariadb_source_config_check
   changed_when: false
-  failed_when: (mariadb_source_config_check.rc | default(1) | int) != 0
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - mariadb_validate_config | bool
+    - not ansible_check_mode
+
+- name: Check the files the server account must be able to read
+  ansible.builtin.command:
+    argv:
+      - test
+      - "{{ item.flag }}"
+      - "{{ item.path }}"
+  loop:
+    - { path: "{{ mariadb_config_dir }}/99-cdc-source.cnf", flag: "-r" }
+    - { path: "{{ mariadb_tls_dir }}/ca.pem", flag: "-r" }
+    - { path: "{{ mariadb_tls_dir }}/server-cert.pem", flag: "-r" }
+    - { path: "{{ mariadb_tls_dir }}/server-key.pem", flag: "-r" }
+    - { path: "{{ mariadb_datadir }}", flag: "-r" }
+    - { path: "{{ mariadb_socket | dirname }}", flag: "-w" }
+  loop_control:
+    label: "{{ item.flag }} {{ item.path }}"
+  register: mariadb_source_access
+  changed_when: false
+  failed_when: false
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  # In the Docker stand Ansible is root and there is no sudo, so the check
+  # runs as root there and cannot see the mysql view; the image entrypoint
+  # sets the key modes itself.
+  when:
+    - mariadb_validate_config | bool
+    - not ansible_check_mode
+
+- name: Require the server account to be able to read the source configuration
+  ansible.builtin.assert:
+    that:
+      - mariadb_source_access.results | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      {{ mariadb_server_user | default('mysql') }} cannot access
+      {{ mariadb_source_access.results | selectattr('rc', 'ne', 0)
+         | map(attribute='item.path') | join(', ') }}.
+      Root can read these files, mariadbd cannot: the server would fail when
+      the configuration is applied.
+    quiet: true
   when:
     - mariadb_validate_config | bool
     - not ansible_check_mode

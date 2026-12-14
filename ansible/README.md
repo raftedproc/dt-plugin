@@ -65,8 +65,12 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
 (`secrets.yml`, `*.vault.yml`, `*.pem`, `*.key`, `.env`) в `.gitignore`.
 
 Пароли нужны как минимум: `bench_password`, `cdc_password`,
-`monitor_password`, `proxy_admin_password`. В `--check` режиме prompts
-пропускаются, чтобы проверка была неинтерактивной.
+`monitor_password`, `proxy_admin_password`. `--check` **не** отключает
+`vars_prompt`: Ansible спрашивает пароли и в check mode (проверено на
+ansible-core 2.20.5), а при неинтерактивном stdin подставляет пустой
+`default` и пишет «Not prompting as we are not in interactive mode».
+Поэтому для `--check` в терминале секреты передавайте файлом:
+`-e @ansible/secrets.yml` — assert на длину пароля в check mode пропускается.
 
 ## Инвентарь
 
@@ -93,8 +97,14 @@ IP-адреса нигде не захардкожены: `group_vars/all.yml` �
 | `engine.yml` | только replica: common, MariaDB, DuckDB engine | `common,mariadb,engine` |
 | `cdc.yml` | source/replica + CDC, snapshot и enable | `common,mariadb,cdc` |
 | `bench.yml` | подготовка/прогон sysbench, live/paced/drain, сбор | `bench,collect` |
-| `teardown.yml` | остановить CDC/сервисы и удалить конфиги | `teardown` |
-| `local.yml` | те же роли для Docker-контейнеров | `common,mariadb,engine,cdc,bench` |
+| `teardown.yml` | остановить CDC/сервисы и удалить конфиги стенда | `teardown` |
+| `local.yml` | те же роли для Docker-контейнеров | `common,mariadb,engine,cdc,bench` (на задачах ролей) |
+
+У `local.yml` тегов на плейях нет: они стоят на задачах ролей
+(`common`, `mariadb`, `engine`, `cdc`, `bench`), поэтому `--tags cdc`
+отрабатывает CDC-задачи, но не гейт первого плея — его три задачи помечены
+`always` и выполняются при любой выборке тегов. `ansible-playbook … local.yml
+--list-tags` показывает фактический набор.
 
 Порядок `site.yml`: common → source → replica (mariadb, engine, cdc) →
 sysbench fixture → initial snapshot/CDC → ProxySQL с проверкой правила →
@@ -128,6 +138,12 @@ source  : ok=19 changed=0 failed=0
 проверка не падает на пустом/работающем стенде. На совершенно новом хосте
 `--check` не проверит установку пакетов и пользователей — это ограничение
 модулей, а не ролей.
+
+`teardown.yml` удаляет то, что пишут роли: `99-cdc-source.cnf`,
+`97-replica-base.cnf`, `z90-duckdb-cdc.cnf`, `99-duckdb-tuning.cnf`,
+`duckdb.cnf` (и лежащий рядом `50-duckdb.cnf`, который ставит пакет),
+`source-ca.pem` на реплике и каталог спула CDC. `98-duckdb.cnf` из списка
+убран: его не пишет ни одна роль.
 
 ## Артефакты
 
@@ -173,7 +189,11 @@ SQL и требует, чтобы `SELECT id,k FROM sbtest3 ORDER BY k` попа
 ## Ограничения
 
 * AWS-прогон не выполнялся в этом окружении (нет EC2/платных ресурсов).
-* Проверен локальный Docker-стенд на arm64: MariaDB 13.2.1, DuckDB YES,
-  ProxySQL 3.0.13, идемпотентный повтор и `--check`.
+* Проверен локальный Docker-стенд на arm64 (macOS, Docker Desktop):
+  MariaDB 13.2.1, DuckDB YES, ProxySQL 3.0.13, идемпотентный повтор и
+  `--check`. Движок брался из пакета архива MariaDB, у которого есть
+  arm64-сборки; релизный `.deb` движка из GitHub release — только amd64,
+  поэтому CDC-пара на arm64 собирается на homelab и запускается через
+  Docker-контекст (см. «Ограничения» в [local/README.md](../local/README.md)).
 * Для локального Docker-плагина нужны Python-пакеты `requests` и `docker`
   в окружении Ansible (например, `pipx inject ansible-core requests docker`).

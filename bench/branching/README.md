@@ -306,6 +306,126 @@ sudo bash bench/branching/run_raw_branch.sh --size-gib 1 --runs 3 --label raw-bt
   чек-лист — те же пункты раздела 9, что и для branchctl, плюс `--check` и
   `--dry-run`.
 
+### 5.5 Плечо XFS: стоимость reflink-копии
+
+Вопрос «сколько стоит вторая база на XFS» снапшотом не решается: у XFS нет
+снапшотов. С `reflink=1` файловая система умеет делить экстенты, и
+`cp --reflink=always` делает CoW-копию **по файлам** (по одному `FICLONE` на
+файл). Это не снапшот ФС, а копия дерева файлов:
+
+- копия пофайловая и **неатомарная**: `cp` обходит дерево и клонирует файлы
+  по одному, поэтому копия с живого сервера получается рваной (часть файлов
+  старше остальных). Ветка на XFS возможна только offline, с остановленным
+  источником — как и в 5.4;
+- стоимость — метаданные и обход на каждый файл, O(число файлов), а не O(1),
+  как у Btrfs-subvolume; зато результат сразу независимое записываемое
+  дерево, отдельного шага «клонировать снапшот» нет;
+- `du` для такой копии бесполезен: он считает `st_blocks` на inode, поэтому у
+  reflink-пары обе стороны показывают полный размер, хотя блоки общие. Место
+  надо мерить по `statvfs`: `(f_blocks - f_bfree) * f_frsize`.
+
+Поэтому `run_xfs_branch.sh` — **отдельное плечо «стоимость reflink-копии»**,
+и его числа **не сравниваются лоб в лоб** с Btrfs-снапшотом из 5.4: разная
+атомарность (атомарный снапшот subvolume против обхода дерева), разная
+единица работы (корень ФС против файла), разные режимы отказа. Совпадает
+только вопрос «сколько стоит появление второй базы и её запись на этом
+хосте», а не природа операции: атомарного снапшота на XFS этим скриптом не
+появляется, и `snapshot_cmd_ms` из 5.4 с ним не сопоставляется. У branchctl
+путь всегда Btrfs (внутри образа), поэтому XFS-плечо — единственный способ
+посмотреть именно XFS-ветку, но ценой другой операции.
+
+Что делает сценарий:
+
+1. `fallocate` + `mkfs.xfs -m reflink=1` + `losetup` + `mount` под `--root`
+   (по умолчанию `/var/tmp/branch-xfs`) и **отказ**, если `xfs_info` на точке
+   монтирования не показывает `reflink=1`: без reflink мерить нечего.
+2. Останавливает `cdc-bench-replica`, копирует датадир через `docker cp` в
+   `main`, поднимает контейнер обратно; простой реплики пишется в
+   `prepare.stand_downtime_ms`.
+3. Один раз поднимает копию хостовым `mariadbd`, создаёт InnoDB-фикстуру
+   sysbench и пустую `fixed_rows`, штатно останавливает. Дальше `main/` —
+   неизменяемый источник копий.
+4. На каждый прогон: `cp -a --reflink=always main branches/<label>-run-N` с
+   замером времени; `filefrag -v` на самом большом файле источника и копии
+   (первый экстент должен оказаться на том же физическом блоке — это и есть
+   доказательство, что копия CoW, а не полная); дельта `statvfs` до и после
+   копии (порядка метаданных, а не датадира — иначе скрипт падает, чтобы не
+   опубликовать число от полной копии); второй `mariadbd` на копии и опрос
+   сокета; вставка `--space-rows` строк; sysbench по unix-сокету; дельты
+   `statvfs` вокруг каждой записи.
+5. Во время sysbench — `docker exec ... SELECT 1` на живом контейнере, p50/p95
+   до нагрузки и под нагрузкой (`degradation.main_probe_*`). Это грубая оценка
+   просадки по round-trip, а не TPS основного инстанса.
+6. Удаляет копию и меряет обе половины пофайловой модели: сам `rm -rf`
+   (`cleanup.branch_delete_ms`) и сколько места вернулось
+   (`cleanup.space_reclaimed_bytes`). С `--keep` копии остаются.
+
+Требования: Linux, root, `xfsprogs` >= 5.1 (`mkfs.xfs -m reflink=1`,
+`xfs_info`), GNU coreutils `cp` с `--reflink`, `docker` с запущенным
+`cdc-bench-replica`, `sysbench` и хостовые `mariadbd`/`mariadb` 13.2.1 — те же
+бинарники, что в 5.1. `filefrag` (e2fsprogs) нужен только для доказательства
+общих экстентов: без него прогон идёт, но `copy.copy_reflink_proof=0`, а
+причина записана в `note` строки CSV.
+
+```bash
+# план без изменений
+bash bench/branching/run_xfs_branch.sh --size-gib 1 --runs 3 --dry-run
+# проверки (read-only)
+sudo bash bench/branching/run_xfs_branch.sh --size-gib 1 --check
+# прогон
+sudo bash bench/branching/run_xfs_branch.sh --size-gib 20 --runs 3 --label xfs-branch-20g
+```
+
+Флаги: `--size-gib`, `--runs`, `--label`, `--root`, `--keep`, `--dry-run`,
+`--check`, `--force-label`, `--verbose` и те же стендовые, что у
+`run_raw_branch.sh`: `--container`, `--server`, `--client`, `--mariadb-user`,
+`--tables`, `--table-size`, `--space-rows`, `--write-workload`,
+`--write-seconds`, `--write-threads`, `--probe-seconds`, `--ready-timeout`.
+
+Артефакты — `bench/branching/artifacts/<label>/`: `metrics.csv` в том же
+long-format с `fs=xfs`, `summary.md` с медианой/min/max и явной оговоркой о
+несравнимости, `meta.env`/`meta.json` (в них записаны `copy_method` и
+`atomicity`, чтобы число нельзя было оторвать от метода), `run.log` и `run-N/`
+с логами sysbench, probe и второго сервера.
+
+Что ограничивает числа:
+
+- копия снимается при остановленной реплике; это стоимость пофайловой
+  CoW-копии, а не ветвление под нагрузкой;
+- копия неатомарна по построению: даже offline у неё нет общего «момента»;
+  это следствие модели XFS, а не дефект замера, и именно поэтому числа не
+  ставятся рядом с `snapshot_cmd_ms`;
+- `du` не используется для места: `space_*` — дельты `statvfs` внутри образа,
+  а не размер дерева. `copy_space_bytes` около нуля и есть честный ответ
+  «копия почти бесплатна по месту»;
+- второй сервер запускается с минимальным конфигом (`skip-networking`,
+  `skip-log-bin`, буферный пул 128M), а не с конфигом контейнера: TPS ветки с
+  контейнером не сравнивать;
+- `space_branch_bytes` аддитивен по записи одной ветки, но не по числу
+  одновременных веток; `--keep` копит копии и упирается в размер образа, а
+  `--runs 3` без `--keep` удаляет копию после каждого прогона;
+- сценарий проверен статически (`bash -n`, `shellcheck -S style`,
+  `tests/smoke.sh`, `--help`, `--dry-run` и юнит-проверки хелперов на
+  синтетике: `space_delta`, `statvfs`, `filefrag`-доказательство) и **не
+  запускался на Linux с XFS**; живой чек-лист — ниже.
+
+Что проверить на живой машине перед публикацией чисел:
+
+1. `--check` зелёный: `mkfs.xfs` >= 5.1, `cp` с `--reflink`, `filefrag`.
+2. Первый прогон доходит до монтирования, `xfs_info` показывает `reflink=1`;
+   если нет — скрипт падает с понятным сообщением, а не копирует молча.
+3. `copy.copy_reflink_proof=1`, а `copy.copy_space_bytes` в разы меньше
+   `prepare.datadir_bytes` (на datadir реплики ~156 МиБ ожидаемы единицы МиБ).
+4. `copy.copy_files` совпадает с `prepare.datadir_files`, а `copy_cmd_ms`
+   растёт примерно по числу файлов, а не по байтам — это и есть отличие от
+   снапшота.
+5. `space.space_rows_bytes > 0` и `space.space_sysbench_bytes > 0`: запись в
+   копию действительно аллоцирует новые экстенты.
+6. `cleanup.space_reclaimed_bytes` ~ `space.space_branch_bytes`,
+   `cleanup.space_residual_bytes` близко к нулю.
+7. `--keep` оставляет копии и монтирование; повторный запуск с той же меткой
+   без `--force-label` отказывается перезаписывать артефакты.
+
 ## 6. Быстрый старт
 
 ```bash
@@ -464,6 +584,7 @@ bench/branching/
   prepare_fs.sh          loop-образ, mkfs, монтирование, состояние
   run_branch_bench.sh    сценарий: fill, snapshot, branch, restart, write
   run_raw_branch.sh      без branchctl: CoW-снапшот, старт второй базы, место, sysbench
+  run_xfs_branch.sh      XFS-плечо: reflink-копия датадира, старт второй базы, место, sysbench
   measure.py             метрики: probe, sample, watch, backup-stage, sysbench, lab, versions, meta
   summarize.py           сводка «размер × ФС × метрика», медиана/IQR
   check_env.sh           предусловия с подсказками

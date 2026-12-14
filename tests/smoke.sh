@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib/common.sh
 . "$HERE/lib/common.sh"
 
-ALL_SUITES="tf ansible yaml compose secrets"
+ALL_SUITES="tf ansible yaml compose secrets bench_python ci-workflow"
 
 SUITES=""
 for arg in "$@"; do

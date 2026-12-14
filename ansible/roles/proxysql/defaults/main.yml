@@ -14,10 +14,17 @@ proxysql_admin_port: 6032
 proxysql_mysql_port: 6033
 proxysql_threads: 4
 proxysql_max_connections: 4000
+proxysql_monitor_history: 600000
 proxysql_have_ssl: false
 proxysql_manage_service: true
 proxysql_service_name: proxysql
 proxysql_container_name: ""
+
+# /etc/proxysql.cnf holds the admin password and is read by a daemon that the
+# deb runs as user proxysql (systemd/proxysql.service: User=proxysql,
+# Group=proxysql). 0640 root:proxysql is readable for both that unit and root.
+proxysql_config_owner: root
+proxysql_config_group: proxysql
 
 # Backends and users come from the inventory / shared variables.
 proxysql_source_host: "{{ source_private_ip }}"

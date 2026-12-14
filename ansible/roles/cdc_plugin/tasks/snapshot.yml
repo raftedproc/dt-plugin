@@ -15,9 +15,14 @@
           - cdc_plugin_effective_file | length > 0
           - cdc_plugin_effective_position | length > 0
         fail_msg: >-
-          cdc_plugin_bootstrap_snapshot needs a binlog position. Pass
-          -e cdc_plugin_source_file=... -e cdc_plugin_source_position=... or
-          -e cdc_plugin_capture_position=true (the source must be idle).
+          cdc_plugin_bootstrap_snapshot takes a fresh snapshot, so the position
+          left in the previous z90-duckdb-cdc.cnf is deliberately not reused
+          (R14: the tables are reloaded as of T1, and a position T0 < T1 would
+          replay every change between the two). Pass
+          -e cdc_plugin_source_file=... -e cdc_plugin_source_position=..., or
+          -e cdc_plugin_capture_position=true (the source must be idle), or run
+          without cdc_plugin_force_snapshot while the cdc-snapshot.done marker
+          is still in place to keep the old position.
         quiet: true
 
     - name: Require a table list and a client
@@ -39,7 +44,10 @@
           - -e
           - "SHOW CREATE TABLE `{{ cdc_plugin_database }}`.`{{ item }}`"
       delegate_to: "{{ source_host }}"
-      become: true
+      # R9: no task-level become. Repeating it here overrode
+      # ansible_become=false in the Docker stand, which has no sudo, so the
+      # DDL read failed with "sudo: command not found". The play-level
+      # ansible_become already covers AWS.
       register: cdc_snapshot_ddl
       changed_when: false
       loop: "{{ cdc_plugin_tables }}"
