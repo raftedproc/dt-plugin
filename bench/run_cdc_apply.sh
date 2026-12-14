@@ -35,6 +35,7 @@ TABLE_SIZE=100000
 FILL_SECONDS=60
 FILL_RATE=0
 PACE=20000
+STEADY_RATE=800
 CATCHUP_TIMEOUT=900
 PREPARE_TIMEOUT=300
 DRAIN_TIMEOUT=1800
@@ -61,7 +62,7 @@ Run one or more CDC apply-speed scenarios and write raw artifacts plus a
 summary to local/artifacts/bench/<label>/.
 
 Scenarios:
-  --scenario NAME     live | drain | paced | all (repeatable, default: live)
+  --scenario NAME     live | drain | paced | steady | all (repeatable, default: live)
   --runs N            repetitions of each scenario (default: 1)
   --label NAME        artifact label, letters/digits/._- only
                       (default: cdc-<timestamp>); with several scenarios each
@@ -81,6 +82,7 @@ Load parameters:
   --fill-seconds SEC  backlog fill time for drain/paced (default: 60)
   --fill-rate N       fill rate, 0 = max (default: 0)
   --pace N            duckdb_cdc_reader_max_tps for paced (default: 20000)
+  --steady-rate N     source rate for steady; must stay below the reader limit (default: 800)
   --seed N            sysbench rand seed (default: timestamp + run number)
 
 Timeouts and safety:
@@ -139,6 +141,8 @@ while [ $# -gt 0 ]; do
     --fill-seconds) [ $# -ge 2 ] || bench_usage_error '--fill-seconds needs a value'; FILL_SECONDS=$2; shift ;;
     --fill-rate) [ $# -ge 2 ] || bench_usage_error '--fill-rate needs a value'; FILL_RATE=$2; shift ;;
     --pace) [ $# -ge 2 ] || bench_usage_error '--pace needs a value'; PACE=$2; shift ;;
+    --steady-rate) [ $# -ge 2 ] || bench_usage_error '--steady-rate needs a value'; STEADY_RATE=$2; shift ;;
+    --steady-rate=*) STEADY_RATE="${1#*=}" ;;
     --seed) [ $# -ge 2 ] || bench_usage_error '--seed needs a value'; SEED=$2; shift ;;
     --workload) [ $# -ge 2 ] || bench_usage_error '--workload needs a value'; LIVE_WORKLOAD=$2; shift ;;
     --fill-workload) [ $# -ge 2 ] || bench_usage_error '--fill-workload needs a value'; FILL_WORKLOAD=$2; shift ;;
@@ -189,8 +193,8 @@ if [ -n "$SEED" ]; then bench_require_uint "$SEED" --seed; fi
 add_scenario() {
   local candidate=$1 existing
   case $candidate in
-    live|drain|paced) ;;
-    *) bench_usage_error "unknown scenario: $candidate (expected live, drain, paced or all)" ;;
+    live|drain|paced|steady) ;;
+    *) bench_usage_error "unknown scenario: $candidate (expected live, drain, paced, steady or all)" ;;
   esac
   for existing in ${SCENARIOS[@]+"${SCENARIOS[@]}"}; do
     if [ "$existing" = "$candidate" ]; then return 0; fi
@@ -231,6 +235,7 @@ EOF
       live) echo "  live:  prepare (CDC idle) -> warmup ${WARMUP}s sysbench ${LIVE_WORKLOAD} @ ${RATE} tx/s -> measure ${DURATION}s -> catch-up (<= ${CATCHUP_TIMEOUT}s) -> collect" ;;
       drain) echo "  drain: prepare -> fill ${FILL_SECONDS}s at rate ${FILL_RATE} with duckdb_cdc_apply_hold=ON -> release -> drain (<= ${DRAIN_TIMEOUT}s) -> collect" ;;
       paced) echo "  paced: prepare -> fill ${FILL_SECONDS}s at rate ${FILL_RATE} -> release at duckdb_cdc_reader_max_tps=${PACE} -> drain (<= ${DRAIN_TIMEOUT}s) -> collect" ;;
+      steady) echo "  steady: prepare -> hold the reader at ${STEADY_RATE}*2 tx/s -> sysbench ${DURATION}s at rate ${STEADY_RATE} -> backlog must stay flat -> collect" ;;
     esac
   done
   if [ ${#SCENARIOS[@]} -eq 1 ]; then
@@ -526,6 +531,58 @@ run_drain() {
   bench_stop_sampler
 }
 
+
+run_steady() {
+  # Steady state: the source generates below the reader limit, so the backlog
+  # should stay flat and the apply path runs continuously. This is the scenario
+  # that answers "does rate T hold", unlike paced, which drains a backlog.
+  local sampler_seconds seed reader_limit backlog_first backlog_last peak
+  sampler_seconds=$((WARMUP + DURATION + 180))
+  reader_limit=$((STEADY_RATE * 2))
+  seed=${SEED:-$(( $(date +%s) + RUN_INDEX ))}
+  bench_meta_set seed "$seed"
+  bench_meta_set steady_rate "$STEADY_RATE"
+  bench_meta_set reader_limit "$reader_limit"
+  bench_cdc_set duckdb_cdc_reader_max_tps "$reader_limit"
+  bench_cdc_set duckdb_cdc_apply_hold OFF
+  bench_sysbench_target source "$BENCH_SOURCE_PORT" bench
+  if [ "$WARMUP" -gt 0 ]; then
+    bench_event warmup_start
+    bench_sysbench_run "$RUN_DIR/sysbench-warmup.txt" "$WARMUP" "$STEADY_RATE" "$THREADS" "$LIVE_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
+    bench_event warmup_end
+  fi
+  backlog_first=$(bench_cdc_backlog)
+  seed=${SEED:-$seed}
+  bench_start_sampler "$sampler_seconds" 1
+  bench_event measure_start
+  bench_sysbench_run "$RUN_DIR/sysbench-measure.txt" "$DURATION" "$STEADY_RATE" "$THREADS" "$LIVE_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
+  bench_event load_end
+  backlog_last=$(bench_cdc_backlog)
+  peak=$(python3 - "$RUN_DIR/samples.csv" <<'PY' 2>/dev/null || echo 0
+import csv, sys
+peak = 0
+with open(sys.argv[1], newline='', encoding='utf-8') as handle:
+    for row in csv.DictReader(handle):
+        try:
+            peak = max(peak, int(float(row.get('Duckdb_cdc_backlog_records') or 0)))
+        except ValueError:
+            pass
+print(peak)
+PY
+  )
+  bench_meta_set backlog_first "${backlog_first:-0}"
+  bench_meta_set backlog_last "${backlog_last:-0}"
+  bench_meta_set backlog_peak "${peak:-0}"
+  bench_stop_sampler
+  if [ "${backlog_last:-0}" -gt "$((STEADY_RATE * 5))" ]; then
+    bench_warn 'the backlog grew during the steady window: the source rate is above what the replica applies at the set reader limit'
+    bench_meta_set steady_flat 0
+  else
+    bench_meta_set steady_flat 1
+  fi
+  bench_cdc_set duckdb_cdc_reader_max_tps 0
+}
+
 run_paced() {
   local sampler_seconds applied_before applied_after backlog delta
   sampler_seconds=$((FILL_SECONDS + DRAIN_TIMEOUT + 180))
@@ -630,6 +687,7 @@ run_one() { # scenario run_index label_dir
     live) run_live ;;
     drain) run_drain ;;
     paced) run_paced ;;
+    steady) run_steady ;;
   esac
   bench_event collect_start
   record_status "$RUN_DIR/status-end.txt"
