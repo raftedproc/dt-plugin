@@ -54,6 +54,11 @@
 - name: Initial snapshot and CDC catch-up
   hosts: replica
   tags: [cdc, bench]
+  # The pre_task below runs before the role, so it cannot see role-level vars
+  # (they are applied only inside the role). Keep the switch here, at play level,
+  # and let the role inherit it.
+  vars:
+    cdc_plugin_capture_position: true
   pre_tasks:
     # R2: fail once, at the entrance of the play, instead of in the middle of
     # roles/cdc_plugin (snapshot.yml assert). The snapshot and the enable step

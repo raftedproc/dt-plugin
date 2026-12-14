@@ -1,0 +1,51 @@
+---
+# Demo snapshot of the stand: the OLTP database as a mariadb-dump and the
+# analytics tables as Parquet, with a manifest (versions, sizes, checksums).
+#
+# The role is read-only for the stand: it runs SELECTs, SHOW CREATE TABLE,
+# mariadb-dump --single-transaction and a DuckDB COPY .. TO parquet. The only
+# writes are the files under /opt/snapshot. Restore writes exclusively into
+# the scratch names below and refuses to touch cdc_bench itself.
+snapshot_action: snapshot
+snapshot_label: "demo-{{ ansible_date_time.iso8601_basic_short }}"
+snapshot_root: /opt/snapshot
+snapshot_run_dir: "{{ snapshot_root }}/{{ snapshot_label }}"
+snapshot_parquet_dir: "{{ snapshot_run_dir }}/analytics"
+snapshot_oltp_dir: "{{ snapshot_run_dir }}/oltp"
+snapshot_manifest_name: manifest.json
+snapshot_readme_name: README.txt
+snapshot_min_free_mb: 2048
+snapshot_db_user: mysql
+snapshot_db_group: mysql
+
+# --- analytics side -------------------------------------------------------
+snapshot_analytics_host: "{{ analytics_host | default(replica_private_ip, true) }}"
+snapshot_analytics_port: 3306
+snapshot_analytics_database: "{{ bench_database }}"
+snapshot_analytics_socket: "{{ mariadb_socket | default('/run/mysqld/mysqld.sock') }}"
+snapshot_tables: >-
+  {{ cdc_plugin_tables | default(range(1, (bench_tables | default(8) | int) + 1)
+     | map('string') | map('regex_replace', '^', 'sbtest') | list) }}
+snapshot_parquet_enabled: true
+snapshot_parquet_required: true
+snapshot_parquet_compression: zstd
+
+# --- OLTP side ------------------------------------------------------------
+snapshot_oltp_enabled: true
+snapshot_oltp_host: "{{ oltp_host | default(source_private_ip, true) }}"
+snapshot_oltp_port: 3306
+snapshot_oltp_user: "{{ bench_user | default('bench') }}"
+snapshot_oltp_password: "{{ bench_password | default('') }}"
+snapshot_oltp_defaults_file: /etc/cdc-demo/oltp-dump.cnf
+snapshot_oltp_dump_args: "--single-transaction --quick --skip-lock-tables --default-character-set=utf8mb4"
+snapshot_oltp_collect_row_counts: true
+snapshot_oltp_dump_name: "{{ snapshot_analytics_database }}.sql.gz"
+
+# --- restore --------------------------------------------------------------
+# Restore is opt-in and always lands in scratch names: a <db>_restore
+# database on the analytics server and <table>_restore DuckDB tables.
+snapshot_restore_confirm: false
+snapshot_restore_database: "{{ bench_database }}_restore"
+snapshot_restore_table_suffix: _restore
+snapshot_restore_oltp: true
+snapshot_restore_duckdb: true

@@ -1,0 +1,75 @@
+---
+- name: Compute the scratch table name for {{ snapshot_table_entry.key }}
+  ansible.builtin.set_fact:
+    snapshot_restore_table: "{{ snapshot_table_entry.key }}{{ snapshot_restore_table_suffix }}"
+
+- name: Read the saved DDL of {{ snapshot_table_entry.key }}
+  ansible.builtin.slurp:
+    src: "{{ snapshot_run_dir }}/{{ snapshot_table_entry.value.schema }}"
+  register: snapshot_restore_schema_file
+
+- name: Rename the saved DDL to {{ snapshot_restore_table }}
+  ansible.builtin.set_fact:
+    snapshot_restore_ddl: >-
+      {{ snapshot_restore_schema_file.content | b64decode
+         | replace('CREATE TABLE `' ~ snapshot_table_entry.key ~ '`',
+                   'CREATE TABLE `' ~ snapshot_restore_table ~ '`') }}
+
+- name: Require the renamed DDL
+  ansible.builtin.assert:
+    that:
+      - snapshot_restore_table in snapshot_restore_ddl
+    fail_msg: >-
+      Could not rename {{ snapshot_table_entry.key }} in its saved DDL;
+      the schema file does not start with the expected CREATE TABLE line.
+    quiet: true
+
+- name: Drop the scratch table {{ snapshot_restore_table }}
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "DROP TABLE IF EXISTS `{{ snapshot_analytics_database }}`.`{{ snapshot_restore_table }}`"
+  changed_when: false
+
+- name: Create the scratch table {{ snapshot_restore_table }}
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "{{ snapshot_restore_ddl }}"
+  changed_when: false
+
+- name: Load the Parquet rows into {{ snapshot_restore_table }}
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - "--socket={{ snapshot_analytics_socket }}"
+      - -N
+      - -B
+      - -e
+      - >-
+        SELECT run_in_duckdb('INSERT INTO `{{ snapshot_analytics_database }}`.`{{ snapshot_restore_table }}`
+        SELECT * FROM read_parquet(''{{ snapshot_run_dir }}/{{ snapshot_table_entry.value.parquet }}'')')
+  changed_when: true
+
+- name: Count the rows restored into {{ snapshot_restore_table }}
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - "--socket={{ snapshot_analytics_socket }}"
+      - -N
+      - -B
+      - -e
+      - "SELECT COUNT(*) FROM `{{ snapshot_analytics_database }}`.`{{ snapshot_restore_table }}`"
+  register: snapshot_restore_table_rows
+  changed_when: false
+
+- name: Require the restored row count to match the snapshot
+  ansible.builtin.assert:
+    that:
+      - snapshot_restore_table_rows.stdout | trim | int == snapshot_table_entry.value.parquet_rows | int
+    fail_msg: >-
+      {{ snapshot_restore_table }}: restored {{ snapshot_restore_table_rows.stdout | trim }}
+      rows, the Parquet file has {{ snapshot_table_entry.value.parquet_rows }}.
+    quiet: true

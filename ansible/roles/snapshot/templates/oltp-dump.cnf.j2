@@ -1,0 +1,7 @@
+# Managed by Ansible (role snapshot). Contains a password: 0600.
+# Read-only account: mariadb-dump runs with --single-transaction.
+[client]
+host={{ snapshot_oltp_host }}
+port={{ snapshot_oltp_port }}
+user={{ snapshot_oltp_user }}
+password={{ snapshot_oltp_password }}

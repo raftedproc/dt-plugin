@@ -1,0 +1,28 @@
+---
+# snapshot: take a demo snapshot, verify it or restore it into scratch names.
+#
+#   -e snapshot_action=snapshot              (default)
+#   -e snapshot_action=verify   -e snapshot_label=demo-...
+#   -e snapshot_action=restore  -e snapshot_label=demo-... \
+#      -e snapshot_restore_confirm=true
+#
+# The role runs on the analytics host: Parquet is written in process by the
+# DuckDB engine, and mariadb-dump reads the OLTP host over the network.
+- name: Validate the snapshot request
+  ansible.builtin.import_tasks: assert.yml
+  tags: [snapshot, always]
+
+- name: Take the demo snapshot
+  ansible.builtin.import_tasks: snapshot.yml
+  when: snapshot_action == 'snapshot'
+  tags: [snapshot]
+
+- name: Verify a demo snapshot
+  ansible.builtin.import_tasks: verify.yml
+  when: snapshot_action == 'verify'
+  tags: [snapshot]
+
+- name: Restore a demo snapshot into scratch names
+  ansible.builtin.import_tasks: restore.yml
+  when: snapshot_action == 'restore'
+  tags: [snapshot]

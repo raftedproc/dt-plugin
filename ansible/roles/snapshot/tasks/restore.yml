@@ -1,0 +1,21 @@
+---
+# Restore never touches cdc_bench or the working DuckDB tables: the SQL dump
+# goes into <db>_restore and every Parquet file into <table>_restore.
+- name: Verify the snapshot before restoring it
+  ansible.builtin.import_tasks: verify.yml
+
+- name: Restore the OLTP dump into a scratch database
+  ansible.builtin.import_tasks: restore_oltp.yml
+  when: snapshot_restore_oltp | bool
+
+- name: Restore the Parquet tables into scratch DuckDB tables
+  ansible.builtin.import_tasks: restore_duckdb.yml
+  when: snapshot_restore_duckdb | bool
+
+- name: Report the restored objects
+  ansible.builtin.debug:
+    msg: >-
+      Restore of {{ snapshot_label }} finished: OLTP data in
+      {{ snapshot_restore_database }} and DuckDB data in
+      <table>{{ snapshot_restore_table_suffix }} on {{ inventory_hostname }}.
+      The working schema {{ snapshot_analytics_database }} was not modified.

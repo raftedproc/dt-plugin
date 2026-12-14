@@ -1,0 +1,28 @@
+---
+# The Parquet files are loaded through run_in_duckdb() into tables whose names
+# carry the restore suffix. The saved SHOW CREATE TABLE text is the schema.
+- name: Read the run_in_duckdb switch
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "SELECT @@global.duckdb_allow_run_in_duckdb AS allowed"
+  register: snapshot_restore_allow
+  changed_when: false
+
+- name: Require run_in_duckdb for the Parquet restore
+  ansible.builtin.assert:
+    that:
+      - snapshot_restore_allow.query_result[0][0].allowed | int == 1
+    fail_msg: >-
+      run_in_duckdb() is disabled on the analytics server. Enable
+      duckdb-allow-run-in-duckdb=ON and restart MariaDB.
+    quiet: true
+
+- name: Restore every Parquet table into a scratch DuckDB table
+  ansible.builtin.include_tasks: restore_table.yml
+  loop: "{{ snapshot_manifest.tables | default({}) | dict2items }}"
+  loop_control:
+    loop_var: snapshot_table_entry
+    label: "{{ snapshot_table_entry.key }}"
+  when: snapshot_table_entry.value.parquet | default('') | length > 0

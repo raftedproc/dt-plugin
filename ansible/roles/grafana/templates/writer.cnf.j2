@@ -1,0 +1,7 @@
+# Managed by Ansible (role grafana). Contains a password: 0600.
+# Writes one row per sample into cdc_demo.metrics on the analytics host.
+[client]
+host={{ demo_analytics_host }}
+port={{ demo_analytics_port }}
+user={{ grafana_writer_user }}
+password={{ demo_password }}

@@ -1,0 +1,57 @@
+---
+# Read-only check of an existing snapshot: every file must still hash to the
+# value recorded in the manifest.
+- name: Load the snapshot manifest
+  ansible.builtin.include_vars:
+    file: "{{ snapshot_run_dir }}/{{ snapshot_manifest_name }}"
+    name: snapshot_manifest
+
+- name: Require a supported manifest schema
+  ansible.builtin.assert:
+    that:
+      - snapshot_manifest.schema_version | int == 1
+    fail_msg: >-
+      {{ snapshot_run_dir }}/{{ snapshot_manifest_name }} has schema_version
+      {{ snapshot_manifest.schema_version | default('missing') }}; this role
+      understands version 1.
+    quiet: true
+
+- name: Hash every snapshot file again
+  ansible.builtin.stat:
+    path: "{{ snapshot_run_dir }}/{{ item.path }}"
+    checksum_algorithm: sha256
+  loop: "{{ snapshot_manifest.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: snapshot_verify_stat
+
+- name: Initialise the failure list
+  ansible.builtin.set_fact:
+    snapshot_verify_failures: []
+
+- name: Compare the snapshot checksums
+  ansible.builtin.set_fact:
+    snapshot_verify_failures: >-
+      {{ snapshot_verify_failures + ([item.item.path] if
+         (not item.stat.exists) or
+         ((item.stat.checksum | default('')) != (item.item.sha256 | default('')))
+         else []) }}
+  loop: "{{ snapshot_verify_stat.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+
+- name: Require every snapshot file to match its checksum
+  ansible.builtin.assert:
+    that:
+      - snapshot_verify_failures | length == 0
+    fail_msg: >-
+      Snapshot {{ snapshot_label }} is incomplete or changed:
+      {{ snapshot_verify_failures | join(', ') }}.
+      Take a new snapshot instead of restoring this one.
+    quiet: true
+
+- name: Show the verification result
+  ansible.builtin.debug:
+    msg: >-
+      Snapshot {{ snapshot_label }} verified: {{ snapshot_manifest.files | length }}
+      files, {{ (snapshot_manifest.totals.bytes / 1048576) | round(1) }} MiB.

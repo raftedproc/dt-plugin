@@ -1,0 +1,92 @@
+---
+# The client sampler reads OLTP counters from the source and ProxySQL stats
+# from the local admin interface, then writes one row into the analytics
+# database as the cdc_demo_writer account. Credentials stay in root-only
+# files; nothing is passed on a command line.
+- name: Ensure the demo configuration directory exists
+  ansible.builtin.file:
+    path: "{{ grafana_metrics_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Render the OLTP client credentials
+  ansible.builtin.template:
+    src: oltp.cnf.j2
+    dest: "{{ grafana_metrics_config_dir }}/oltp.cnf"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Render the ProxySQL admin credentials
+  ansible.builtin.template:
+    src: proxysql-admin.cnf.j2
+    dest: "{{ grafana_metrics_config_dir }}/proxysql-admin.cnf"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  when: grafana_proxy_enabled | bool
+
+- name: Render the metrics writer credentials
+  ansible.builtin.template:
+    src: writer.cnf.j2
+    dest: "{{ grafana_metrics_config_dir }}/writer.cnf"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Install the demo metrics sampler
+  ansible.builtin.copy:
+    src: cdc-demo-metrics.py
+    dest: "{{ grafana_metrics_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render the demo metrics service
+  ansible.builtin.template:
+    src: cdc-demo-metrics.service.j2
+    dest: "/etc/systemd/system/{{ grafana_metrics_service }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - grafana metrics reload
+    - grafana metrics restart
+
+- name: Render the demo metrics timer
+  ansible.builtin.template:
+    src: cdc-demo-metrics.timer.j2
+    dest: "/etc/systemd/system/{{ grafana_metrics_service }}.timer"
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - grafana metrics reload
+    - grafana metrics restart
+
+- name: Enable and start the demo metrics timer
+  ansible.builtin.systemd_service:
+    name: "{{ grafana_metrics_service }}.timer"
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Take the first client sample now
+  vars:
+    grafana_client_sample_argv: >-
+      {{ [grafana_python, grafana_metrics_script, '--scope', 'client',
+          '--database', grafana_metrics_database, '--table', grafana_metrics_table,
+          '--oltp-defaults', grafana_metrics_config_dir ~ '/oltp.cnf',
+          '--writer-defaults', grafana_metrics_config_dir ~ '/writer.cnf',
+          '--retention-hours', grafana_metrics_retention_hours | int]
+         + (['--proxy-defaults', grafana_metrics_config_dir ~ '/proxysql-admin.cnf']
+            if grafana_proxy_enabled | bool else []) }}
+  ansible.builtin.command:
+    argv: "{{ grafana_client_sample_argv }}"
+  changed_when: false
+  when: not ansible_check_mode

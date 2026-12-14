@@ -1,0 +1,105 @@
+---
+- name: Require an OLTP dump in the snapshot
+  ansible.builtin.assert:
+    that:
+      - snapshot_manifest.oltp.dump | default('') | length > 0
+    fail_msg: >-
+      Snapshot {{ snapshot_label }} has no OLTP dump; take it with
+      snapshot_oltp_enabled=true or restore only the DuckDB part with
+      -e snapshot_restore_oltp=false.
+    quiet: true
+
+- name: Remember the OLTP dump path
+  ansible.builtin.set_fact:
+    snapshot_restore_dump: "{{ snapshot_run_dir }}/{{ snapshot_manifest.oltp.dump }}"
+
+- name: Check the OLTP dump file
+  ansible.builtin.stat:
+    path: "{{ snapshot_restore_dump }}"
+    checksum_algorithm: sha256
+  register: snapshot_restore_dump_stat
+
+- name: Require the OLTP dump from the manifest
+  ansible.builtin.assert:
+    that:
+      - snapshot_restore_dump_stat.stat.exists | bool
+      - snapshot_restore_dump_stat.stat.checksum == (snapshot_manifest.files
+           | selectattr('path', 'equalto', snapshot_manifest.oltp.dump)
+           | map(attribute='sha256') | first | default(''))
+    fail_msg: >-
+      {{ snapshot_restore_dump }} is missing or does not match the manifest.
+    quiet: true
+
+- name: Test the gzip stream
+  ansible.builtin.command:
+    argv: [gzip, -t, "{{ snapshot_restore_dump }}"]
+  changed_when: false
+
+- name: Look for schema switches in the dump
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      zcat {{ snapshot_restore_dump }} | grep -E '^(USE |CREATE DATABASE|DROP DATABASE)' | head -5
+    executable: /bin/bash
+  register: snapshot_restore_schema_scan
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a dump that switches schemas
+  ansible.builtin.assert:
+    that:
+      - snapshot_restore_schema_scan.stdout | trim | length == 0
+    fail_msg: >-
+      The dump contains USE/CREATE DATABASE/DROP DATABASE statements:
+      {{ snapshot_restore_schema_scan.stdout | trim }}.
+      Restoring it could escape the scratch schema; refusing.
+    quiet: true
+
+- name: Recreate the scratch restore database
+  ansible.mysql.mysql_db:
+    name: "{{ snapshot_restore_database }}"
+    state: absent
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+
+- name: Create the scratch restore database
+  ansible.mysql.mysql_db:
+    name: "{{ snapshot_restore_database }}"
+    state: present
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+
+- name: Load the OLTP dump into the scratch database
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      zcat {{ snapshot_restore_dump }} | mariadb --socket={{ snapshot_analytics_socket }} -u root {{ snapshot_restore_database }}
+    executable: /bin/bash
+  changed_when: true
+
+- name: Read the restored row counts
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "SELECT COUNT(*) AS rows_count FROM `{{ snapshot_restore_database }}`.`{{ item.key }}`"
+  loop: "{{ snapshot_manifest.oltp.row_counts | default({}) | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: snapshot_restore_counts
+  changed_when: false
+  when: snapshot_manifest.oltp.row_counts | default({}) | length > 0
+
+- name: Require the restored row counts to match the snapshot
+  ansible.builtin.assert:
+    that:
+      - item.query_result[0][0].rows_count | int == item.item.value | int
+    fail_msg: >-
+      {{ item.item.key }}: restored {{ item.query_result[0][0].rows_count | default('?') }}
+      rows, the snapshot has {{ item.item.value }}.
+    quiet: true
+  loop: "{{ snapshot_restore_counts.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.key }}"

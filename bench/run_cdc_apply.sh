@@ -585,6 +585,15 @@ run_one() { # scenario run_index label_dir
   bench_meta_set label "$BASE_LABEL"
   bench_meta_set scenario "$scenario"
   bench_meta_set run "$run_index"
+  # The --set overrides are part of the measurement: without them in meta.json a
+  # reader cannot tell a baseline run from a run with a plugin toggle enabled.
+  if [ ${#SET_OVERRIDES[@]} -gt 0 ]; then
+    local joined='' item
+    for item in "${SET_OVERRIDES[@]}"; do
+      joined="${joined:+$joined }$item"
+    done
+    bench_meta_set set_overrides "$joined"
+  fi
   bench_meta_set started_at "$(bench_iso_utc)"
   bench_meta_set bench_harness "bench/run_cdc_apply.sh"
   bench_meta_set rate "$RATE"

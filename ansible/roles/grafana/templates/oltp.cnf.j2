@@ -1,0 +1,7 @@
+# Managed by Ansible (role grafana). Contains a password: 0600.
+# Read-only account used to sample the OLTP commit counters.
+[client]
+host={{ demo_oltp_host }}
+port={{ demo_oltp_port }}
+user={{ bench_user | default('bench') }}
+password={{ bench_password | default('') }}

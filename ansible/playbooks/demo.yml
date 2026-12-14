@@ -1,0 +1,202 @@
+---
+# Demo stand for Alexander: the CDC stack from site.yml plus the Grafana
+# dashboard stack and a demo snapshot. Contract: docs/demo-contract.md.
+#
+#   ansible-playbook -i inventories/magento/hosts.yml playbooks/demo.yml \
+#     -e @ansible/secrets.yml
+#
+# Useful partial runs:
+#   --tags grafana                 Grafana and the two samplers only
+#   --tags snapshot                snapshot, verify or restore only
+#   -e demo_deploy_stand=false     add-ons on an already provisioned stand
+#   -e demo_prepare_data=false     no fixture and no initial CDC snapshot
+#   -e demo_mode=direct            no ProxySQL, direct ports
+#
+# The playbook mirrors site.yml on purpose: the demo is one self-contained
+# file that can be read top to bottom, and nothing here is AWS-specific.
+- import_playbook: _secrets.yml  # noqa: name[play]
+- import_playbook: _demo_secrets.yml  # noqa: name[play]
+
+- name: Demo preflight
+  hosts: all
+  gather_facts: false
+  tags: [always, demo]
+  tasks:
+    - name: Require a supported demo mode
+      ansible.builtin.assert:
+        that:
+          - (demo_mode | default('proxied')) in ['direct', 'proxied']
+        fail_msg: >-
+          demo_mode must be direct or proxied, got
+          '{{ demo_mode | default('proxied') }}'.
+        quiet: true
+
+    - name: Require one host per demo group
+      ansible.builtin.assert:
+        that:
+          - groups['source'] | default([]) | length == 1
+          - groups['replica'] | default([]) | length == 1
+          - groups['client'] | default([]) | length == 1
+        fail_msg: >-
+          The demo playbook needs exactly one source (OLTP), one replica
+          (analytics) and one client host. See inventories/magento.
+        quiet: true
+
+- name: Common packages on the demo hosts
+  hosts: source:replica:client
+  tags: [common, demo]
+  roles:
+    - role: common
+      when: demo_deploy_stand | bool
+
+- name: OLTP server (MariaDB)
+  hosts: source
+  tags: [mariadb, demo]
+  roles:
+    - role: mariadb
+      vars:
+        mariadb_mode: source
+      when: demo_deploy_stand | bool
+
+- name: Analytics server with the DuckDB engine and the CDC module
+  hosts: replica
+  tags: [mariadb, engine, cdc, demo]
+  roles:
+    - role: mariadb
+      vars:
+        mariadb_mode: replica
+      when: demo_deploy_stand | bool
+    - role: duckdb_engine
+      when: demo_deploy_stand | bool
+    # Provisioning only renders the CDC config; the snapshot play below owns
+    # the runtime switch, exactly like site.yml does.
+    - role: cdc_plugin
+      vars:
+        cdc_plugin_manage_switch: false
+      when: demo_deploy_stand | bool
+
+- name: Demo fixture on the client (sysbench prepare)
+  hosts: client
+  tags: [bench, demo]
+  roles:
+    - role: bench
+      vars:
+        bench_action: prepare
+        bench_tables: "{{ demo_bench_tables | default(8) | int }}"
+        bench_table_size: "{{ demo_bench_table_size | default(1000000) | int }}"
+        bench_threads: "{{ demo_bench_threads | default(8) | int }}"
+      when:
+        - demo_deploy_stand | bool
+        - demo_prepare_data | bool
+
+- name: Initial CDC snapshot and stream on the analytics server
+  hosts: replica
+  tags: [cdc, demo]
+  pre_tasks:
+    - name: Require a binlog position for the snapshot and the CDC stream
+      ansible.builtin.assert:
+        that:
+          - >-
+            (cdc_plugin_source_file | default('') | length > 0 and
+             cdc_plugin_source_position | default('') | length > 0) or
+            cdc_plugin_capture_position | default(false) | bool
+        fail_msg: >-
+          demo.yml takes the initial snapshot and enables CDC, but has no
+          binlog position: pass -e cdc_plugin_source_file=... and
+          -e cdc_plugin_source_position=..., or allow the role to sample
+          the idle source with -e cdc_plugin_capture_position=true.
+        quiet: true
+      when:
+        - demo_deploy_stand | bool
+        - demo_prepare_data | bool
+  roles:
+    - role: cdc_plugin
+      vars:
+        cdc_plugin_bootstrap_snapshot: true
+        cdc_plugin_capture_position: true
+        cdc_plugin_enable: true
+      when:
+        - demo_deploy_stand | bool
+        - demo_prepare_data | bool
+
+- name: ProxySQL routing on the client
+  hosts: client
+  tags: [proxysql, demo]
+  roles:
+    - role: proxysql
+      vars:
+        proxysql_verify_report_rule: "{{ (demo_mode | default('proxied')) == 'proxied' }}"
+      when:
+        - demo_deploy_stand | bool
+        - (demo_mode | default('proxied')) == 'proxied'
+
+- name: Demo metrics store and analytics sampler
+  hosts: replica
+  tags: [grafana, demo]
+  roles:
+    - role: grafana
+      vars:
+        grafana_ui_enabled: false
+        grafana_sampler_scope: analytics
+      when: demo_grafana_enabled | bool
+
+- name: Grafana and the client sampler
+  hosts: client
+  tags: [grafana, demo]
+  roles:
+    - role: grafana
+      vars:
+        grafana_ui_enabled: true
+        grafana_sampler_scope: client
+      when: demo_grafana_enabled | bool
+
+- name: Demo snapshot
+  hosts: replica
+  tags: [snapshot, demo]
+  roles:
+    - role: snapshot
+      when: demo_snapshot_enabled | bool
+
+- name: Demo verification
+  hosts: client
+  tags: [demo_verify, demo]
+  vars:
+    demo_dashboard_url: >-
+      {{ 'http://' ~ (proxysql_host | default(client_private_ip | default(''), true))
+         ~ ':' ~ (grafana_http_port | default(3000))
+         ~ '/d/' ~ (grafana_dashboard_uid | default('cdc-demo')) }}
+  tasks:
+    - name: Read the age of the newest metrics sample
+      ansible.builtin.command:
+        argv:
+          - mariadb
+          - --defaults-file=/etc/cdc-demo/writer.cnf
+          - -N
+          - -B
+          - -e
+          - "SELECT TIMESTAMPDIFF(SECOND, MAX(sample_ts), UTC_TIMESTAMP()) FROM cdc_demo.metrics"
+      register: demo_metrics_age
+      changed_when: false
+      failed_when: false
+      when: demo_grafana_enabled | bool
+
+    - name: Require a fresh metrics sample
+      ansible.builtin.assert:
+        that:
+          - demo_metrics_age.rc | default(1) | int == 0
+          - demo_metrics_age.stdout | default('') | trim | length > 0
+          - demo_metrics_age.stdout | trim | int <= demo_metrics_fresh_seconds | int
+        fail_msg: >-
+          The metrics sampler has no fresh row ({{ demo_metrics_age.stderr | default('no output') | trim }}).
+          Check: systemctl status cdc-demo-metrics.timer && journalctl -u cdc-demo-metrics -n 50
+          on the client and on the analytics host.
+        quiet: true
+      when: demo_grafana_enabled | bool
+
+    - name: Show the demo entry points
+      ansible.builtin.debug:
+        msg:
+          - "Dashboard: {{ demo_dashboard_url }}"
+          - "Mode: {{ demo_mode | default('proxied') }}"
+          - "Snapshot: /opt/snapshot on the analytics host (sudo)"
+          - "Metrics: cdc_demo.metrics on the analytics host"

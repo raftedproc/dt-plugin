@@ -1,0 +1,12 @@
+# Managed by Ansible (role grafana).
+[Unit]
+Description=Run the CDC demo metrics sampler every {{ grafana_metrics_interval | int }} seconds
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec={{ grafana_metrics_interval | int }}s
+AccuracySec=1s
+Unit={{ grafana_metrics_service }}.service
+
+[Install]
+WantedBy=timers.target

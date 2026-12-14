@@ -1,0 +1,787 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": false,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "CDC applied, records/s",
+      "description": "Duckdb_cdc_applied delta divided by the sample interval. The counter is the applied spool sequence, not SQL transactions.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, applied_rate AS \"applied records/s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND applied_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "CDC received, records/s",
+      "description": "Duckdb_cdc_received delta: records read from the binlog by the CDC module.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, received_rate AS \"received records/s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND received_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "CDC apply lag, s",
+      "description": "Duckdb_cdc_apply_lag_seconds: how far behind the source the apply is.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, lag_seconds AS \"lag, s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND lag_seconds IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "CDC backlog, records",
+      "description": "Duckdb_cdc_pending_records: records queued in the spool, not applied yet.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, pending_records AS \"pending records\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND pending_records IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "CDC backlog, bytes",
+      "description": "Duckdb_cdc_pending_bytes: size of the queued spool data.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, pending_bytes AS \"pending bytes\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND pending_bytes IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "DuckDB memory",
+      "description": "DuckDB runs inside mariadbd. memory_usage and memory_limit come from pragma_database_size() through run_in_duckdb(); mariadbd RSS is the whole server process.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, duckdb_memory_usage AS \"DuckDB memory\", duckdb_memory_limit AS \"DuckDB limit\", mariadb_rss_bytes AS \"mariadbd RSS\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND duckdb_memory_usage IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "DuckDB database size",
+      "description": "Size of the shared DuckDB database file reported by pragma_database_size().",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, duckdb_database_bytes AS \"duckdb.db\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND duckdb_database_bytes IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "CDC state",
+      "description": "Last Duckdb_cdc_state value: RUNNING is the healthy state, STOPPED and ERROR need attention.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT cdc_state FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` ORDER BY sample_ts DESC LIMIT 1",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "RUNNING": {
+                  "color": "green",
+                  "index": 0
+                },
+                "STOPPED": {
+                  "color": "orange",
+                  "index": 1
+                },
+                "ERROR": {
+                  "color": "red",
+                  "index": 2
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "OLTP TPS (commits + rollbacks)",
+      "description": "Com_commit + Com_rollback delta on the OLTP host, sampled by the client sampler.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 23
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, oltp_tps AS \"TPS\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND oltp_tps IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "ProxySQL questions/s",
+      "description": "Questions counter delta from the ProxySQL stats_mysql_global table (proxied mode only).",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 23
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, proxy_questions_rate AS \"questions/s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND proxy_questions_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "ProxySQL client connections",
+      "description": "Client_Connections_connected from ProxySQL (proxied mode only).",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 23
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, proxy_connections AS connections FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND proxy_connections IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "ProxySQL routed queries/s by hostgroup",
+      "description": "Query counter delta per hostgroup from stats_mysql_query_digest: reports go to 30, writes stay on 10 (proxied mode only).",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 30
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, proxy_hg10_rate AS \"hostgroup 10 (OLTP)\", proxy_hg30_rate AS \"hostgroup 30 (analytics)\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND proxy_hg10_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Backlog now",
+      "description": "Latest Duckdb_cdc_pending_records value.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 12,
+        "y": 30
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT pending_records FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE pending_records IS NOT NULL ORDER BY sample_ts DESC LIMIT 1",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 14,
+      "type": "table",
+      "title": "Last samples",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 30
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts, captured_by, cdc_state, applied_rate, lag_seconds, pending_records, oltp_tps, proxy_questions_rate FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` ORDER BY sample_ts DESC LIMIT 10",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ]
+        }
+      }
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": [
+    "cdc",
+    "duckdb",
+    "demo"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "{{ grafana_dashboard_title }}",
+  "uid": "{{ grafana_dashboard_uid }}",
+  "version": 1
+}

@@ -1,4 +1,25 @@
 ---
+- name: Make sure a previous interruption did not leave the apply path frozen
+  # Ansible does not run the always block when the user interrupts the play, so
+  # a Ctrl-C during the fill leaves duckdb_cdc_apply_hold=ON. Reset before the
+  # block instead of relying on always alone; both values are safe when the
+  # stand is already clean.
+  ansible.mysql.mysql_variables:
+    variable: "{{ item.name }}"
+    value: "{{ item.value }}"
+    mode: global
+    login_user: root
+    login_unix_socket: "{{ bench_socket }}"
+    config_file: ""
+  loop:
+    - name: duckdb_cdc_apply_hold
+      value: "OFF"
+    - name: duckdb_cdc_reader_max_tps
+      value: "0"
+  loop_control:
+    label: "{{ item.name }}={{ item.value }}"
+  delegate_to: "{{ replica_host }}"
+
 - name: Check whether the paced run already has results
   ansible.builtin.stat:
     path: "{{ bench_results_root }}/{{ bench_run_label }}/summary.json"

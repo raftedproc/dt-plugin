@@ -50,8 +50,8 @@
     name: "{{ mariadb_container_name }}"
   register: duckdb_engine_container_state
   until: >-
-    cdc_plugin_container_state.container.State.Status == 'running' and
-    (cdc_plugin_container_state.container.State.Health.Status | default('healthy')) == 'healthy'
+    duckdb_engine_container_state.container.State.Status == 'running' and
+    (duckdb_engine_container_state.container.State.Health.Status | default('healthy')) == 'healthy'
   retries: 90
   delay: 2
   delegate_to: localhost

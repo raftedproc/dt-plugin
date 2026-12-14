@@ -163,6 +163,16 @@ collect_run_label: manual
 collect_seconds: 300
 collect_interval: 1
 
+
+# --- demo stand (playbooks/demo.yml) -------------------------------------
+# The demo playbook is a self-contained stand: it deploys the same roles as
+# site.yml, then the demo Grafana stack and the demo snapshot. Switch whole
+# stages off on a stand that is already provisioned.
+demo_deploy_stand: true
+demo_prepare_data: true
+demo_grafana_enabled: true
+demo_snapshot_enabled: true
+demo_metrics_fresh_seconds: 120
 # --- site orchestration ---------------------------------------------------
 site_prepare_data: true
 site_run_bench: false

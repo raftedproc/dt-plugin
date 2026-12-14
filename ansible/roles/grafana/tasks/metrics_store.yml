@@ -1,0 +1,97 @@
+---
+# cdc_demo.metrics on the analytics host. The database is separate from
+# cdc_bench, so the demo never writes into the replicated schema and the
+# snapshot role can keep dumping only cdc_bench.
+- name: Ensure the demo metrics database exists
+  ansible.mysql.mysql_db:
+    name: "{{ grafana_metrics_database }}"
+    state: present
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+  when: not ansible_check_mode
+
+- name: Look for the metrics table
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+    query: >-
+      SELECT COUNT(*) AS tables_found
+      FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA = '{{ grafana_metrics_database }}'
+      AND TABLE_NAME = '{{ grafana_metrics_table }}'
+  register: grafana_metrics_table_lookup
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Create the metrics table
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+    query: |
+      CREATE TABLE IF NOT EXISTS `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` (
+        `sample_ts` datetime NOT NULL,
+        `captured_by` varchar(16) NOT NULL,
+        `cdc_state` varchar(16) DEFAULT NULL,
+        `cdc_error` varchar(255) DEFAULT NULL,
+        `source_connected` tinyint(1) DEFAULT NULL,
+        `applied` bigint DEFAULT NULL,
+        `received` bigint DEFAULT NULL,
+        `pending_records` bigint DEFAULT NULL,
+        `pending_bytes` bigint DEFAULT NULL,
+        `buffered_records` bigint DEFAULT NULL,
+        `lag_seconds` double DEFAULT NULL,
+        `pending_age_seconds` double DEFAULT NULL,
+        `applied_rate` double DEFAULT NULL,
+        `received_rate` double DEFAULT NULL,
+        `duckdb_memory_usage` bigint DEFAULT NULL,
+        `duckdb_memory_limit` bigint DEFAULT NULL,
+        `duckdb_database_bytes` bigint DEFAULT NULL,
+        `mariadb_rss_bytes` bigint DEFAULT NULL,
+        `duckdb_version` varchar(64) DEFAULT NULL,
+        `oltp_commits` bigint DEFAULT NULL,
+        `oltp_rollbacks` bigint DEFAULT NULL,
+        `oltp_tps` double DEFAULT NULL,
+        `proxy_questions` bigint DEFAULT NULL,
+        `proxy_connections` bigint DEFAULT NULL,
+        `proxy_hg10_queries` bigint DEFAULT NULL,
+        `proxy_hg30_queries` bigint DEFAULT NULL,
+        `proxy_questions_rate` double DEFAULT NULL,
+        `proxy_hg10_rate` double DEFAULT NULL,
+        `proxy_hg30_rate` double DEFAULT NULL,
+        KEY `sample_ts` (`sample_ts`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - grafana_metrics_table_lookup.query_result[0][0].tables_found | int == 0
+
+- name: Create the Grafana read-only account
+  ansible.mysql.mysql_user:
+    name: "{{ grafana_db_user }}"
+    host: "%"
+    password: "{{ demo_password }}"
+    priv: "{{ grafana_metrics_database }}.*:SELECT"
+    state: present
+    update_password: always
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+  no_log: true
+  when: not ansible_check_mode
+
+- name: Create the metrics writer account
+  ansible.mysql.mysql_user:
+    name: "{{ grafana_writer_user }}"
+    host: "%"
+    password: "{{ demo_password }}"
+    priv: "{{ grafana_metrics_database }}.*:SELECT,INSERT,DELETE"
+    state: present
+    update_password: always
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+  no_log: true
+  when: not ansible_check_mode
