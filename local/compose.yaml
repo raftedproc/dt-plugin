@@ -1,11 +1,35 @@
-name: cdc-bench
+# The project name is the stand identity on one Docker daemon: the container
+# names, the network and the data volumes are derived from it. The default
+# keeps the historical names (ansible/inventories/local and bench/ rely on
+# cdc-bench-*); a second clone on the same daemon has to pick its own name:
+#
+#   COMPOSE_PROJECT_NAME=cdc-bench-clone2 ./local/up.sh
+#
+# up.sh refuses to take over a project that was created from another clone.
+#
+# Bind-mount sources are resolved by the Docker daemon, not by this host (the
+# build context is different: the CLI sends it). STAND_ROOT is the local/
+# directory as the daemon sees it; up.sh requires it when --context selects
+# another daemon and checks it through a probe file before starting anything.
+name: ${COMPOSE_PROJECT_NAME:-cdc-bench}
 
 x-mariadb-healthcheck: &mariadb-healthcheck
-  test: ["CMD-SHELL", "mariadb-admin ping --silent >/dev/null 2>&1 || exit 1"]
+  # Readiness, not liveness: an authenticated session that reads the catalog
+  # (and the role-specific requirement) in images/mariadb/healthcheck.sh.
+  # "mariadb-admin ping" returned 0 even for a wrong password.
+  test: ["CMD", "/usr/local/bin/healthcheck.sh"]
   interval: 5s
   timeout: 5s
   retries: 40
   start_period: 30s
+
+x-proxysql-healthcheck: &proxysql-healthcheck
+  # Admin session plus both backends ONLINE, see config/proxysql-healthcheck.sh.
+  test: ["CMD", "/bin/sh", "/usr/local/bin/proxysql-healthcheck.sh"]
+  interval: 5s
+  timeout: 5s
+  retries: 20
+  start_period: 15s
 
 x-mariadb-env: &mariadb-env
   MARIADB_VERSION: "${MARIADB_VERSION:-13.2.1}"
@@ -19,9 +43,11 @@ services:
       target: base
       args: *mariadb-env
     image: cdc-bench/mariadb:${MARIADB_VERSION:-13.2.1}
-    container_name: cdc-bench-source
+    container_name: "${COMPOSE_PROJECT_NAME:-cdc-bench}-source"
     hostname: source
     restart: unless-stopped
+    environment:
+      STAND_ROLE: source
     ports:
       # Loopback only: access goes through the containers (ansible, bench
       # client, compose exec). Set LOCAL_BIND_ADDR=0.0.0.0 only when the stand
@@ -29,8 +55,8 @@ services:
       - "${LOCAL_BIND_ADDR:-127.0.0.1}:13306:3306"
     volumes:
       - source-data:/var/lib/mysql
-      - ./runtime/config/99-local-source.cnf:/etc/mysql/mariadb.conf.d/99-local.cnf:ro
-      - ./runtime/tls:/opt/local-tls:ro
+      - "${STAND_ROOT:-.}/runtime/config/99-local-source.cnf:/etc/mysql/mariadb.conf.d/99-local.cnf:ro"
+      - "${STAND_ROOT:-.}/runtime/tls:/opt/local-tls:ro"
     healthcheck: *mariadb-healthcheck
     networks: [cdc-bench]
 
@@ -47,16 +73,18 @@ services:
         MARIADB_PACKAGE_VERSION: "${MARIADB_PACKAGE_VERSION:-1:13.2.1+maria~ubu2404}"
         DUCKDB_PLUGIN_PACKAGE_VERSION: "${DUCKDB_PLUGIN_PACKAGE_VERSION:-1:13.2.1-2.0.1+maria~ubu2404}"
     image: cdc-bench/mariadb:${MARIADB_VERSION:-13.2.1}-duckdb
-    container_name: cdc-bench-replica
+    container_name: "${COMPOSE_PROJECT_NAME:-cdc-bench}-replica"
     hostname: replica
     restart: unless-stopped
+    environment:
+      STAND_ROLE: replica
     ports:
       - "${LOCAL_BIND_ADDR:-127.0.0.1}:13307:3306"
     volumes:
       - replica-data:/var/lib/mysql
-      - ./runtime/config/99-local-replica.cnf:/etc/mysql/mariadb.conf.d/99-local.cnf:ro
-      - ./runtime/tls:/opt/local-tls:ro
-      - ./artifacts:/opt/cdc-artifacts:ro
+      - "${STAND_ROOT:-.}/runtime/config/99-local-replica.cnf:/etc/mysql/mariadb.conf.d/99-local.cnf:ro"
+      - "${STAND_ROOT:-.}/runtime/tls:/opt/local-tls:ro"
+      - "${STAND_ROOT:-.}/artifacts:/opt/cdc-artifacts:ro"
     healthcheck: *mariadb-healthcheck
     networks: [cdc-bench]
 
@@ -65,16 +93,16 @@ services:
       context: .
       dockerfile: images/client/Dockerfile
     image: cdc-bench/client:local
-    container_name: cdc-bench-client
+    container_name: "${COMPOSE_PROJECT_NAME:-cdc-bench}-client"
     hostname: client
     restart: unless-stopped
     volumes:
-      - ./runtime/client-work:/srv/cdc-bench
+      - "${STAND_ROOT:-.}/runtime/client-work:/srv/cdc-bench"
     networks: [cdc-bench]
 
   proxysql:
     image: proxysql/proxysql:3.0.13
-    container_name: cdc-bench-proxysql
+    container_name: "${COMPOSE_PROJECT_NAME:-cdc-bench}-proxysql"
     hostname: proxysql
     restart: unless-stopped
     entrypoint: ["proxysql"]
@@ -84,8 +112,13 @@ services:
       - "${LOCAL_BIND_ADDR:-127.0.0.1}:16032:6032"
       - "${LOCAL_BIND_ADDR:-127.0.0.1}:16033:6033"
     volumes:
-      - ./runtime/proxysql/proxysql.cnf:/etc/proxysql.cnf:ro
+      - "${STAND_ROOT:-.}/runtime/proxysql/proxysql.cnf:/etc/proxysql.cnf:ro"
+      # Credentials for the health probe, so the password never goes into argv
+      # or into the healthcheck command line.
+      - "${STAND_ROOT:-.}/runtime/proxysql/health.cnf:/etc/proxysql-health.cnf:ro"
+      - "${STAND_ROOT:-.}/config/proxysql-healthcheck.sh:/usr/local/bin/proxysql-healthcheck.sh:ro"
       - proxysql-data:/var/lib/proxysql
+    healthcheck: *proxysql-healthcheck
     depends_on:
       source:
         condition: service_healthy
@@ -100,4 +133,5 @@ volumes:
 
 networks:
   cdc-bench:
-    name: cdc-bench-net
+    # Project-scoped: a second stand (COMPOSE_PROJECT_NAME) gets its own network.
+    name: "${COMPOSE_PROJECT_NAME:-cdc-bench}-net"

@@ -7,6 +7,8 @@
 .env
 .env.*
 secrets.yml
+.secrets.yml.*
+.reset-backup-*/
 *.key
 *.pem
 *.p12

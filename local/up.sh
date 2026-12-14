@@ -5,6 +5,17 @@
 #   analytics       the release DuckDB engine package: engine only, no CDC
 #   analytics-pair  a locally built ha_duckdb.so + duckdb_cdc.so from one tree
 # --pair and --analytics switch the mode; see "Режим пары" in local/README.md.
+#
+# The stand identity is COMPOSE_PROJECT_NAME (default cdc-bench). It names the
+# containers, the network and the data volumes, and up.sh refuses to take over
+# a project that was created from another clone: two clones sharing one project
+# share containers and volumes, and "down --volumes" from either hits both.
+# A second clone on the same daemon has to run with its own name (--name).
+#
+# Bind-mount sources are resolved by the Docker daemon, not by this host (the
+# build context is the opposite: the CLI sends it). STAND_ROOT is local/ as the
+# daemon sees it; with --context it is required, and it is verified through a
+# probe file before anything starts.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -12,12 +23,19 @@ ROOT=$(cd "$DIR/.." && pwd)
 NO_BUILD=0
 MODE_REQUEST=''
 RESET_STATS=0
+FORCE=0
+NAME_REQUEST=''
 DOCKER_CONTEXT=$(printenv DOCKER_CONTEXT 2>/dev/null || true)
+STAND_ROOT_REQUEST=${STAND_ROOT:-}
+PAIR_DIR="$DIR/images/mariadb/duckdb-pair"
+PLUGIN_DIR=/usr/lib/mysql/plugin
+ENV_FILE="$DIR/.env"
+SECRETS_FILE="$DIR/secrets.yml"
 
 usage() {
   cat <<'EOF'
 Usage: local/up.sh [--pair | --analytics] [--no-build] [--reset-stats]
-                   [--context NAME]
+                   [--force] [--name PROJECT] [--context NAME]
 
   --pair        Build and start the replica from the locally built engine and
                 CDC pair in local/images/mariadb/duckdb-pair, so both modules
@@ -29,16 +47,30 @@ Usage: local/up.sh [--pair | --analytics] [--no-build] [--reset-stats]
   --reset-stats Also clear the ProxySQL query digest before the routing check.
                 Without it a plain run keeps the statistics that a benchmark
                 has already collected.
+  --force       Adopt a compose project that was created from another clone.
+                Without it up.sh refuses (see COMPOSE_PROJECT_NAME below).
+  --name PROJECT
+                Stand name (lowercase letters, digits, '-' and '_'), same as
+                COMPOSE_PROJECT_NAME=PROJECT. The name
+                decides the container names, the network and the volume names;
+                it is saved in local/.env so later scripts find the stand.
   --context NAME
-                Use a Docker context, for example the homelab daemon.
+                Use a Docker context, for example the homelab daemon. Bind
+                mounts are resolved on that daemon, so STAND_ROOT=/path there
+                is required; see local/README.md for the remote-daemon setup.
   -h, --help    Show this help.
 
 The selected mode is written to local/.env as REPLICA_TARGET, which docker
 compose also reads, so later runs keep the mode until it is switched.
 
+local/.env is written atomically, validated on every start (all passwords are
+present, long enough and renderer-safe) and migrated: missing keys are added
+without touching the existing passwords. Both init SQL files run CREATE USER
+IF NOT EXISTS plus ALTER USER, so an existing account follows a changed .env.
+
 A plain run is idempotent for ProxySQL: the container is restarted only when a
 backend container was recreated, and the runtime configuration is reapplied
-only when local/.env or local/config/proxysql* changed.
+after every restart and whenever local/.env or local/config/proxysql* changed.
 EOF
 }
 
@@ -48,23 +80,45 @@ while [ $# -gt 0 ]; do
     --analytics|--engine-only) MODE_REQUEST=analytics ;;
     --no-build) NO_BUILD=1 ;;
     --reset-stats) RESET_STATS=1 ;;
+    --force) FORCE=1 ;;
+    --name)
+      shift
+      if [ -z "${1:-}" ]; then echo '--name needs a project name' >&2; exit 2; fi
+      NAME_REQUEST=$1
+      ;;
+    --name=*)
+      NAME_REQUEST=${1#--name=}
+      if [ -z "$NAME_REQUEST" ]; then echo '--name needs a project name' >&2; exit 2; fi
+      ;;
     --context)
       shift
-      if [ -z "$1" ]; then echo '--context needs a name' >&2; exit 2; fi
+      if [ -z "${1:-}" ]; then echo '--context needs a name' >&2; exit 2; fi
       DOCKER_CONTEXT=$1
-      export DOCKER_CONTEXT
+      ;;
+    --context=*)
+      DOCKER_CONTEXT=${1#--context=}
+      if [ -z "$DOCKER_CONTEXT" ]; then echo '--context needs a name' >&2; exit 2; fi
       ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
+if [ -n "$DOCKER_CONTEXT" ]; then
+  export DOCKER_CONTEXT
+fi
 
 command -v openssl >/dev/null || { echo 'openssl is required' >&2; exit 1; }
 command -v docker >/dev/null || { echo 'docker is required' >&2; exit 1; }
 
+STAND_DIR=$DIR
+# shellcheck source=lib.sh
+. "$DIR/lib.sh"
+stand_trap_install
+
 # Plain functions instead of docker/compose arrays: no array expansion, so the
 # script stays bash 3.2 compatible and quote-safe.
+cd "$DIR"
 dk() {
   if [ -n "$DOCKER_CONTEXT" ]; then
     docker --context "$DOCKER_CONTEXT" "$@"
@@ -72,14 +126,9 @@ dk() {
     docker "$@"
   fi
 }
-
-cd "$DIR"
 compose() {
   dk compose -f compose.yaml "$@"
 }
-
-PAIR_DIR="$DIR/images/mariadb/duckdb-pair"
-PLUGIN_DIR=/usr/lib/mysql/plugin
 
 stream_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -95,17 +144,20 @@ file_sha256() {
   stream_sha256 < "$1"
 }
 
+# Atomic update of one key in local/.env (temporary file plus rename).
 set_env_value() {
   local key=$1 value=$2 tmp
-  tmp=$(mktemp "$DIR/.env.XXXXXX") || return 1
-  if grep -q "^$key=" .env; then
-    sed "s|^$key=.*|$key=$value|" .env > "$tmp"
+  stand_tmp "$DIR" .env
+  tmp=$STAND_TMP_FILE
+  if grep -q "^$key=" "$ENV_FILE"; then
+    sed "s|^$key=.*|$key=$value|" "$ENV_FILE" > "$tmp"
   else
-    cat .env > "$tmp"
+    cat "$ENV_FILE" > "$tmp"
     printf '%s=%s\n' "$key" "$value" >> "$tmp"
   fi
   chmod 600 "$tmp"
-  mv "$tmp" .env
+  mv "$tmp" "$ENV_FILE"
+  stand_tmp_done "$tmp"
 }
 
 require_pair_files() {
@@ -173,33 +225,210 @@ warn_artifact_overrides() {
   done
 }
 
-# One up.sh at a time. flock is Linux-only; macOS falls back to a lock dir.
-LOCKFILE="$DIR/.up.lock"
-exec 9>"$LOCKFILE"
-if command -v flock >/dev/null 2>&1; then
-  flock -n 9 || { echo "another local/up.sh is running" >&2; exit 1; }
-else
-  LOCKDIR="$DIR/.up.lock.d"
-  if ! mkdir "$LOCKDIR" 2>/dev/null; then
-    echo "another local/up.sh is running" >&2
+# Bind-mount sources, as paths relative to STAND_ROOT. The probe file inside
+# runtime/ tells whether the daemon sees this clone and not another copy.
+BIND_FILES=(
+  compose.yaml
+  runtime/config/99-local-source.cnf
+  runtime/config/99-local-replica.cnf
+  runtime/init/source.sql
+  runtime/init/replica.sql
+  runtime/proxysql/proxysql.cnf
+  runtime/proxysql/apply.sql
+  runtime/proxysql/health.cnf
+  runtime/tls/ca.pem
+  runtime/tls/server-cert.pem
+  runtime/tls/server-key.pem
+  config/proxysql-healthcheck.sh
+)
+BIND_DIRS=(
+  runtime/client-work
+  artifacts
+  runtime/tls
+)
+
+# --context is only special when it selects a daemon other than the current
+# one: the usual run (no context, or the same context as "docker context show")
+# still uses this machine's file system.
+foreign_context() {
+  local current
+  [ -n "$DOCKER_CONTEXT" ] || return 1
+  current=$(dk context show 2>/dev/null || true)
+  [ -n "$current" ] || return 0
+  [ "$current" != "$DOCKER_CONTEXT" ]
+}
+
+# Where local/ lives for the daemon. With --context the daemon's file system is
+# what counts, so a guessed path would mount empty directories instead of the
+# rendered configuration; make the operator spell it out.
+resolve_stand_root() {
+  local input=$STAND_ROOT_REQUEST
+  STAND_ROOT_EXPLICIT=0
+  if [ -z "$input" ]; then
+    # local/.env may carry the path too (it is read by compose as well), so an
+    # operator does not have to repeat STAND_ROOT on every --context run.
+    input=$(stand_env_value STAND_ROOT)
+  fi
+  if [ -n "$input" ]; then
+    STAND_ROOT_EXPLICIT=1
+  fi
+  if [ -z "$input" ]; then
+    if foreign_context; then
+      cat >&2 <<'EOF'
+--context selects another Docker daemon. The build context is sent to it, but
+bind mounts are resolved on its file system, so this clone's local/ directory
+has to exist there. Point STAND_ROOT at it explicitly:
+
+  STAND_ROOT=/path/on/that/host/cdc-bench-infra/local ./local/up.sh --context homelab
+
+or put the same line into local/.env.
+
+The usual setup needs no --context: run ./local/up.sh from the clone that lives
+on the target host. See local/README.md for the remote-daemon setup.
+EOF
+      exit 2
+    fi
+    STAND_ROOT=$(cd "$DIR" && pwd -P)
+    return 0
+  fi
+  case "$input" in
+    /*) STAND_ROOT=$input ;;
+    *)
+      if foreign_context; then
+        echo "STAND_ROOT must be an absolute path on the Docker daemon (got '$input')" >&2
+        exit 2
+      fi
+      STAND_ROOT=$(cd "$DIR/$input" 2>/dev/null && pwd -P) || {
+        echo "STAND_ROOT=$input does not exist under $DIR" >&2
+        exit 2
+      }
+      ;;
+  esac
+}
+resolve_stand_root
+
+# The project name is the stand identity. --name wins over the environment, the
+# environment wins over local/.env, and the stored name is what later scripts
+# use, so a name given once is remembered.
+if [ -n "$NAME_REQUEST" ]; then
+  COMPOSE_PROJECT_NAME=$NAME_REQUEST
+  export COMPOSE_PROJECT_NAME
+fi
+PROJECT_EXPLICIT=0
+if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+  PROJECT_EXPLICIT=1
+fi
+PROJECT=$(stand_project_name)
+COMPOSE_PROJECT_NAME=$PROJECT
+export COMPOSE_PROJECT_NAME
+stand_lock "$PROJECT" up.sh
+
+# --- local/.env: atomic generation, migration and validation ---------------
+ENV_CHANGED=0
+
+env_ensure_key() {
+  local file=$1 key=$2 default=$3 value
+  value=$(sed -n "s|^${key}=||p" "$file" 2>/dev/null | head -1)
+  if [ -n "$value" ]; then
+    return 0
+  fi
+  if [ "$default" = RANDOM ]; then
+    default=$(openssl rand -hex 16)
+  fi
+  printf '%s=%s\n' "$key" "$default" >> "$file"
+  echo "local/.env: added $key" >&2
+  ENV_CHANGED=1
+}
+
+env_require_key() {
+  local file=$1 key=$2 kind=$3 value
+  value=$(sed -n "s|^${key}=||p" "$file" 2>/dev/null | head -1)
+  if [ -z "$value" ]; then
+    echo "local/.env: $key is empty; delete the line and re-run ./local/up.sh to regenerate it" >&2
     exit 1
   fi
-  trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT
-fi
+  case "$kind" in
+    password)
+      if [ "${#value}" -lt 8 ]; then
+        echo "local/.env: $key is shorter than 8 characters" >&2
+        exit 1
+      fi
+      case "$value" in
+        *[!A-Za-z0-9._+~-]*)
+          echo "local/.env: $key contains characters the SQL/ProxySQL renderer cannot handle" >&2
+          echo "           (allowed: letters, digits, . _ + ~ -)" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    version)
+      case "$value" in
+        *[!A-Za-z0-9.:+~_=-]*)
+          echo "local/.env: $key contains unexpected characters" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+  esac
+}
 
-if [ ! -f .env ]; then
-  umask 077
-  {
-    echo 'MARIADB_VERSION=13.2.1'
-    echo 'MARIADB_PACKAGE_VERSION=1:13.2.1+maria~ubu2404'
-    echo 'DUCKDB_PLUGIN_PACKAGE_VERSION=1:13.2.1-2.0.1+maria~ubu2404'
-    echo "BENCH_PASSWORD=$(openssl rand -hex 16)"
-    echo "CDC_PASSWORD=$(openssl rand -hex 16)"
-    echo "MONITOR_PASSWORD=$(openssl rand -hex 16)"
-    echo "PROXYSQL_ADMIN_PASSWORD=$(openssl rand -hex 16)"
-  } > .env
-  chmod 600 .env
-  echo "generated $DIR/.env"
+env_check_duplicates() {
+  local file=$1 key count
+  for key in MARIADB_VERSION MARIADB_PACKAGE_VERSION DUCKDB_PLUGIN_PACKAGE_VERSION \
+             BENCH_PASSWORD CDC_PASSWORD MONITOR_PASSWORD PROXYSQL_ADMIN_PASSWORD; do
+    count=$(grep -c "^${key}=" "$file" 2>/dev/null || true)
+    if [ "${count:-0}" -gt 1 ]; then
+      echo "local/.env: $key appears $count times; keep one line" >&2
+      exit 1
+    fi
+  done
+}
+
+prepare_env() {
+  local tmp key
+  stand_tmp "$DIR" .env
+  tmp=$STAND_TMP_FILE
+  if [ -f "$ENV_FILE" ]; then
+    cp "$ENV_FILE" "$tmp"
+  else
+    : > "$tmp"
+  fi
+  chmod 600 "$tmp"
+  env_ensure_key "$tmp" MARIADB_VERSION 13.2.1
+  env_ensure_key "$tmp" MARIADB_PACKAGE_VERSION '1:13.2.1+maria~ubu2404'
+  env_ensure_key "$tmp" DUCKDB_PLUGIN_PACKAGE_VERSION '1:13.2.1-2.0.1+maria~ubu2404'
+  env_ensure_key "$tmp" BENCH_PASSWORD RANDOM
+  env_ensure_key "$tmp" CDC_PASSWORD RANDOM
+  env_ensure_key "$tmp" MONITOR_PASSWORD RANDOM
+  env_ensure_key "$tmp" PROXYSQL_ADMIN_PASSWORD RANDOM
+  env_ensure_key "$tmp" LOCAL_BIND_ADDR 127.0.0.1
+  env_check_duplicates "$tmp"
+  for key in MARIADB_VERSION MARIADB_PACKAGE_VERSION DUCKDB_PLUGIN_PACKAGE_VERSION; do
+    env_require_key "$tmp" "$key" version
+  done
+  for key in BENCH_PASSWORD CDC_PASSWORD MONITOR_PASSWORD PROXYSQL_ADMIN_PASSWORD; do
+    env_require_key "$tmp" "$key" password
+  done
+  if [ "$ENV_CHANGED" -eq 0 ] && [ -f "$ENV_FILE" ] && cmp -s "$tmp" "$ENV_FILE"; then
+    stand_tmp_done "$tmp"
+    rm -f "$tmp"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+    return 0
+  fi
+  mv "$tmp" "$ENV_FILE"
+  stand_tmp_done "$tmp"
+  chmod 600 "$ENV_FILE"
+  echo "wrote $ENV_FILE (mode 600)"
+}
+prepare_env
+
+stored_project=$(stand_env_value COMPOSE_PROJECT_NAME)
+# Remember a non-default name in local/.env (reset --full archives the file, so
+# this is also what makes the stand findable after a reset). The default name
+# needs no line: compose and the scripts already default to it.
+if [ "$PROJECT_EXPLICIT" -eq 1 ] && [ "$PROJECT" != cdc-bench ] && [ "$stored_project" != "$PROJECT" ]; then
+  stand_env_upsert COMPOSE_PROJECT_NAME "$PROJECT"
+  echo "local/.env: COMPOSE_PROJECT_NAME=$PROJECT"
 fi
 
 # Defaults before local/.env: the file overrides them and may also carry
@@ -207,7 +436,29 @@ fi
 MARIADB_VERSION=13.2.1
 MARIADB_PACKAGE_VERSION=1:13.2.1+maria~ubu2404
 REPLICA_TARGET=''
-set -a; . ./.env; set +a
+set -a
+# shellcheck source=/dev/null
+. "$ENV_FILE"
+set +a
+# The environment decides these two, not a stray line in local/.env.
+COMPOSE_PROJECT_NAME=$PROJECT
+export COMPOSE_PROJECT_NAME
+export STAND_ROOT
+
+# An explicit STAND_ROOT is part of the stand configuration (the daemon path of
+# this local/ directory), so keep it in local/.env: a later reset --full
+# archives that file and the next run must not lose the path.
+if [ "$STAND_ROOT_EXPLICIT" -eq 1 ] && [ "$(stand_env_value STAND_ROOT)" != "$STAND_ROOT" ]; then
+  case "$STAND_ROOT" in
+    *[[:space:]]*)
+      stand_warn "STAND_ROOT contains whitespace; not saving it to local/.env (pass it in the environment instead)"
+      ;;
+    *)
+      stand_env_upsert STAND_ROOT "$STAND_ROOT"
+      echo "local/.env: STAND_ROOT=$STAND_ROOT"
+      ;;
+  esac
+fi
 
 # The replica mode lives in REPLICA_TARGET: --pair/--analytics switch it, and
 # without a flag the stored value wins, so a plain restart keeps the mode.
@@ -240,6 +491,10 @@ if [ "$PAIR" -eq 1 ]; then
   require_pair_files
 fi
 
+# One project per daemon: another clone with the same name would share the
+# containers and the volumes, so refuse before touching anything.
+stand_assert_owner "$PROJECT" "$FORCE" "./local/up.sh"
+
 if [ -n "$MODE_REQUEST" ]; then
   if [ "$REPLICA_TARGET" != "$STORED_TARGET" ]; then
     set_env_value REPLICA_TARGET "$REPLICA_TARGET"
@@ -259,7 +514,7 @@ if [ "$PAIR" -eq 1 ]; then
   warn_artifact_overrides
 fi
 
-mkdir -p runtime/config runtime/tls runtime/init runtime/proxysql runtime/client-work
+mkdir -p runtime/config runtime/tls runtime/init runtime/proxysql runtime/client-work artifacts
 chmod 700 runtime runtime/tls
 
 # First-boot configuration (the Ansible roles write the full files later).
@@ -296,6 +551,14 @@ render config/source-init.sql.tmpl runtime/init/source.sql
 render config/replica-init.sql.tmpl runtime/init/replica.sql
 render config/proxysql.cnf.tmpl runtime/proxysql/proxysql.cnf
 render config/proxysql-apply.sql.tmpl runtime/proxysql/apply.sql
+render config/proxysql-health.cnf.tmpl runtime/proxysql/health.cnf
+
+# The probe proves that STAND_ROOT on the daemon is this clone: a path that
+# exists but belongs to another copy of the repository would otherwise mount
+# that copy's configuration and passwords.
+STAND_PROBE=$(openssl rand -hex 16)
+printf '%s\n' "$STAND_PROBE" > runtime/.stand-probe
+chmod 600 runtime/.stand-probe
 
 if [ "$NO_BUILD" -eq 0 ]; then
   if [ "$PAIR" -eq 1 ]; then
@@ -318,6 +581,79 @@ if [ "$NO_BUILD" -eq 0 ]; then
     compose build
   fi
 fi
+
+# Bind sources on the machine that really mounts them. A local run can check
+# them directly; with --context only the daemon can answer, through a container
+# that has the same path mounted.
+check_bind_sources_local() {
+  local f missing=0
+  for f in "${BIND_FILES[@]}"; do
+    if [ ! -f "$STAND_ROOT/$f" ]; then
+      echo "missing bind-mount source: $STAND_ROOT/$f" >&2
+      missing=1
+    fi
+  done
+  for f in "${BIND_DIRS[@]}"; do
+    if [ ! -d "$STAND_ROOT/$f" ]; then
+      echo "missing bind-mount directory: $STAND_ROOT/$f" >&2
+      missing=1
+    fi
+  done
+  probe=$(cat "$STAND_ROOT/runtime/.stand-probe" 2>/dev/null || true)
+  if [ "$probe" != "$STAND_PROBE" ]; then
+    echo "STAND_ROOT=$STAND_ROOT is not this clone: runtime/.stand-probe differs" >&2
+    missing=1
+  fi
+  [ "$missing" -eq 0 ]
+}
+
+check_bind_sources_remote() {
+  local image=$1 args
+  if ! dk image inspect "$image" >/dev/null 2>&1; then
+    echo "image $image is not on the Docker daemon: run ./local/up.sh without --no-build" >&2
+    return 1
+  fi
+  args=("${BIND_FILES[@]}")
+  for f in "${BIND_DIRS[@]}"; do
+    args+=("d:$f")
+  done
+  # shellcheck disable=SC2016  # the code runs in the container, not here
+  dk run --rm --network none --entrypoint /bin/sh \
+    -e "STAND_PROBE=$STAND_PROBE" \
+    -v "$STAND_ROOT:/stand:ro" "$image" -c '
+      probe=${STAND_PROBE:-}
+      got=$(cat /stand/runtime/.stand-probe 2>/dev/null || true)
+      if [ -z "$probe" ] || [ "$got" != "$probe" ]; then
+        echo "STAND_ROOT is not this clone on the Docker daemon: runtime/.stand-probe differs or is missing" >&2
+        exit 1
+      fi
+      rc=0
+      for f in "$@"; do
+        case "$f" in
+          d:*)
+            if [ ! -d "/stand/${f#d:}" ]; then
+              echo "missing on the Docker daemon: /stand/${f#d:}" >&2
+              rc=1
+            fi
+            ;;
+          *)
+            if [ ! -f "/stand/$f" ]; then
+              echo "missing on the Docker daemon: /stand/$f" >&2
+              rc=1
+            fi
+            ;;
+        esac
+      done
+      exit "$rc"
+    ' sh "${args[@]}"
+}
+
+if foreign_context; then
+  check_bind_sources_remote "$REPLICA_IMAGE" || exit 1
+else
+  check_bind_sources_local || exit 1
+fi
+
 start_services() {
   if [ "$NO_BUILD" -eq 1 ]; then
     compose up -d --no-build "$@"
@@ -340,20 +676,32 @@ if [ "$PAIR" -eq 1 ]; then
   start_services --force-recreate --no-deps replica
 fi
 
-wait_for() {
-  local service=$1 i
-  for i in $(seq 1 120); do
-    if compose exec -T "$service" mariadb-admin ping --silent >/dev/null 2>&1; then
-      return 0
+# Wait for the readiness probe, not for "the process answers": the healthcheck
+# is the same authenticated read that docker health uses, so a stand whose
+# grants, catalog or DuckDB plugin is broken fails here instead of looking up.
+wait_healthy() {
+  local service=$1 id status i
+  for i in $(seq 1 150); do
+    id=$(container_id "$service")
+    if [ -n "$id" ]; then
+      status=$(dk inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2>/dev/null || true)
+      case "$status" in
+        healthy) return 0 ;;
+        none)
+          echo "$service has no healthcheck: the image predates the readiness probe" >&2
+          echo 'rebuild it with ./local/up.sh (without --no-build)' >&2
+          return 1
+          ;;
+      esac
     fi
     sleep 2
   done
-  echo "$service did not become ready" >&2
+  echo "$service did not become healthy" >&2
   compose logs --tail 50 "$service" >&2 || true
   return 1
 }
-wait_for source
-wait_for replica
+wait_healthy source
+wait_healthy replica
 
 # ProxySQL caches the Docker DNS address of its backends, so a restart is only
 # needed when a backend container was recreated. A restart drops every client
@@ -366,22 +714,51 @@ if [ -z "$PROXY_ID" ]; then
   compose logs --tail 50 proxysql >&2 || true
   exit 1
 fi
+PROXY_STATE_FILE="$DIR/runtime/proxysql/.applied"
+PROXY_RESTARTED=0
 if [ -n "$PROXY_ID_BEFORE" ] && [ "$PROXY_ID" = "$PROXY_ID_BEFORE" ] &&
    { [ "$SOURCE_ID" != "$SOURCE_ID_BEFORE" ] || [ "$REPLICA_ID" != "$REPLICA_ID_BEFORE" ]; }; then
   echo 'restarting proxysql: a backend container was recreated'
   compose restart proxysql >/dev/null
+  PROXY_RESTARTED=1
   PROXY_ID=$(container_id proxysql)
+  # A restart keeps the container id but drops the runtime state. Drop the
+  # record of the last successful apply as well: if the apply below fails, the
+  # next run has to see an invalidated state instead of a stale "applied".
+  rm -f "$PROXY_STATE_FILE"
 fi
 
 echo 'applying the idempotent init SQL'
 compose exec -T source mariadb < runtime/init/source.sql
 compose exec -T replica mariadb < runtime/init/replica.sql
 
+# secrets.yml is a derivative of local/.env, and the init SQL above has just
+# brought the database accounts in line with it. Write it before the routing
+# gate: a failing gate must not leave Ansible with the previous passwords.
+write_secrets() {
+  local tmp
+  stand_tmp "$DIR" .secrets.yml
+  tmp=$STAND_TMP_FILE
+  umask 077
+  {
+    echo "bench_password: \"$BENCH_PASSWORD\""
+    echo "cdc_password: \"$CDC_PASSWORD\""
+    echo "monitor_password: \"$MONITOR_PASSWORD\""
+    echo "proxy_admin_password: \"$PROXYSQL_ADMIN_PASSWORD\""
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$SECRETS_FILE"
+  stand_tmp_done "$tmp"
+  chmod 600 "$SECRETS_FILE"
+}
+write_secrets
+
 wait_for_proxysql() {
   local i
   for i in $(seq 1 60); do
-    if compose exec -T -e MYSQL_PWD="$PROXYSQL_ADMIN_PASSWORD" proxysql \
-         mariadb --skip-ssl -h127.0.0.1 -P6032 -uadmin -N -B -e 'SELECT 1' >/dev/null 2>&1; then
+    if compose exec -T proxysql \
+         mariadb --defaults-extra-file=/etc/proxysql-health.cnf --connect-timeout=2 \
+         -N -B -e 'SELECT 1' >/dev/null 2>&1; then
       return 0
     fi
     sleep 2
@@ -394,9 +771,11 @@ wait_for_proxysql
 
 # The admin SQL deletes and reinserts servers, users and rules and used to run
 # on every start, which also cleared the digest counters of a running
-# benchmark. Reapply it only when the rendered configuration changed or the
-# ProxySQL container is new (the state file records both).
-PROXY_STATE_FILE="$DIR/runtime/proxysql/.applied"
+# benchmark. Reapply it only when the rendered configuration changed, when the
+# ProxySQL container is new, or when it was restarted in this run: a restart
+# keeps the container id but drops the runtime state, so the saved sha/id pair
+# alone cannot prove that the SQL is still applied. The restart above removes
+# the state file for exactly that reason.
 proxy_fingerprint() {
   { cat runtime/proxysql/proxysql.cnf; printf '\n'; cat runtime/proxysql/apply.sql; } | stream_sha256
 }
@@ -406,15 +785,36 @@ PROXY_APPLIED_ID=''
 if [ -f "$PROXY_STATE_FILE" ]; then
   read -r PROXY_APPLIED_SHA PROXY_APPLIED_ID < "$PROXY_STATE_FILE" || true
 fi
-if [ "$PROXY_SHA" = "$PROXY_APPLIED_SHA" ] && [ "$PROXY_ID" = "$PROXY_APPLIED_ID" ]; then
+if [ "$PROXY_RESTARTED" -eq 0 ] &&
+   [ "$PROXY_SHA" = "$PROXY_APPLIED_SHA" ] && [ "$PROXY_ID" = "$PROXY_APPLIED_ID" ]; then
   echo 'ProxySQL runtime configuration is unchanged, not reapplied'
 else
   echo 'applying the ProxySQL runtime configuration'
-  compose exec -T -e MYSQL_PWD="$PROXYSQL_ADMIN_PASSWORD" proxysql \
-    mariadb --skip-ssl -h127.0.0.1 -P6032 -uadmin < runtime/proxysql/apply.sql
+  compose exec -T proxysql \
+    mariadb --defaults-extra-file=/etc/proxysql-health.cnf -N -B < runtime/proxysql/apply.sql
   umask 077
   printf '%s %s\n' "$PROXY_SHA" "$PROXY_ID" > "$PROXY_STATE_FILE"
 fi
+
+# The routing probe needs both backends ONLINE (the monitor user exists only
+# after the init SQL above), otherwise a client query can be shed.
+wait_proxy_backends() {
+  local i online
+  for i in $(seq 1 30); do
+    online=$(compose exec -T proxysql \
+      mariadb --defaults-extra-file=/etc/proxysql-health.cnf -N -B \
+      -e "SELECT COUNT(*) FROM runtime_mysql_servers WHERE status='ONLINE'" 2>/dev/null || true)
+    if [ "$online" = 2 ]; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo 'the ProxySQL backends did not become ONLINE (expected 2)' >&2
+  compose exec -T proxysql mariadb --defaults-extra-file=/etc/proxysql-health.cnf -N -B \
+    -e 'SELECT hostgroup_id, hostname, status FROM runtime_mysql_servers' >&2 || true
+  return 1
+}
+wait_proxy_backends
 
 echo
 echo 'verifying the ProxySQL routes (report query -> hostgroup 30, OLTP -> 10)'
@@ -505,20 +905,12 @@ ENGINE_VERSION=$(compose exec -T replica mariadb -N -B -e \
 CDC_STATUS=$(compose exec -T replica mariadb -N -B -e \
   "SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME='DUCKDB_CDC'" 2>/dev/null | head -1 || true)
 
-umask 077
-{
-  echo "bench_password: \"$BENCH_PASSWORD\""
-  echo "cdc_password: \"$CDC_PASSWORD\""
-  echo "monitor_password: \"$MONITOR_PASSWORD\""
-  echo "proxy_admin_password: \"$PROXYSQL_ADMIN_PASSWORD\""
-} > secrets.yml
-chmod 600 secrets.yml
-
 echo
 echo 'local stand is up:'
-echo '  OLTP MariaDB 13.2.1     127.0.0.1:13306  (container cdc-bench-source)'
-echo '  DuckDB MariaDB 13.2.1   127.0.0.1:13307  (container cdc-bench-replica)'
-echo '  ProxySQL 3.0.13         127.0.0.1:16033  admin 16032 (admin/admin from local/.env)'
+echo "  project: $PROJECT   (bind root on the Docker daemon: $STAND_ROOT)"
+echo "  OLTP MariaDB 13.2.1     127.0.0.1:13306  (container $PROJECT-source)"
+echo "  DuckDB MariaDB 13.2.1   127.0.0.1:13307  (container $PROJECT-replica)"
+echo "  ProxySQL 3.0.13         127.0.0.1:16033  admin 16032 (user admin, password PROXYSQL_ADMIN_PASSWORD from local/.env)"
 echo
 if [ "$MODE" = pair ]; then
   echo '  replica mode: pair — ha_duckdb.so and duckdb_cdc.so from one local build'
@@ -541,6 +933,11 @@ elif [ -n "$CDC_STATUS" ]; then
   echo "  DUCKDB_CDC: $CDC_STATUS (module from local/artifacts, enable switch comes from local.yml)"
 fi
 echo
+if [ "$PROJECT" != cdc-bench ]; then
+  echo "note: this stand is project '$PROJECT'; ansible/inventories/local and bench/"
+  echo '      address the default cdc-bench-* containers.'
+  echo
+fi
 echo 'next: provider the containers with the same roles as AWS:'
 echo "  cd $ROOT && ansible-playbook -i ansible/inventories/local/hosts.yml ansible/playbooks/local.yml"
 echo

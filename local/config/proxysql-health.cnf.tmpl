@@ -1,0 +1,11 @@
+# Rendered by local/up.sh: credentials for the ProxySQL readiness probe.
+# Mounted into the proxysql container as /etc/proxysql-health.cnf (mode 600 on
+# the host), so the admin password stays out of the healthcheck argv and out of
+# docker inspect output.
+[client]
+host=127.0.0.1
+port=6032
+protocol=tcp
+user=admin
+password=__PROXYSQL_ADMIN_PASSWORD__
+skip-ssl

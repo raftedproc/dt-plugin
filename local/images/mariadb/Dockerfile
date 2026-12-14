@@ -40,8 +40,10 @@ RUN mkdir -p /run/mysqld /var/lib/mysql \
  && test -d /var/lib/mysql/mysql \
  && rm -f /usr/sbin/policy-rc.d
 
+# Readiness probe (see healthcheck.sh): an authenticated read, not a ping.
+COPY images/mariadb/healthcheck.sh /usr/local/bin/healthcheck.sh
 COPY images/mariadb/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["mariadbd", "--user=mysql", "--bind-address=0.0.0.0"]
