@@ -2,8 +2,51 @@
 # Show the replica mode, the DuckDB engine and CDC status, ProxySQL routes
 # and the CDC progress (state, applied position, lag).
 set -euo pipefail
-DIR=$(cd "$(dirname "$BASH_SOURCE")" && pwd)
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DOCKER_CONTEXT=$(printenv DOCKER_CONTEXT 2>/dev/null || true)
+
+usage() {
+  cat <<'EOF'
+Usage: local/status.sh [--context NAME]
+
+  Shows the replica mode, the DuckDB engine and CDC status, the ProxySQL
+  routes and the CDC progress (state, applied position, lag).
+
+  --context NAME  Use a Docker context, for example the homelab daemon.
+  -h, --help      Show this help.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --context)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo '--context needs a name' >&2
+        exit 2
+      fi
+      DOCKER_CONTEXT=$2
+      shift
+      ;;
+    --context=*)
+      DOCKER_CONTEXT=${1#--context=}
+      if [ -z "$DOCKER_CONTEXT" ]; then
+        echo '--context needs a name' >&2
+        exit 2
+      fi
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
 cd "$DIR"
 [ -f .env ] || { echo 'run local/up.sh first' >&2; exit 1; }
 set -a; . ./.env; set +a

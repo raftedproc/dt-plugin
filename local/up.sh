@@ -7,15 +7,17 @@
 # --pair and --analytics switch the mode; see "Режим пары" in local/README.md.
 set -euo pipefail
 
-DIR=$(cd "$(dirname "$BASH_SOURCE")" && pwd)
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$DIR/.." && pwd)
 NO_BUILD=0
 MODE_REQUEST=''
+RESET_STATS=0
 DOCKER_CONTEXT=$(printenv DOCKER_CONTEXT 2>/dev/null || true)
 
 usage() {
   cat <<'EOF'
-Usage: local/up.sh [--pair | --analytics] [--no-build] [--context NAME]
+Usage: local/up.sh [--pair | --analytics] [--no-build] [--reset-stats]
+                   [--context NAME]
 
   --pair        Build and start the replica from the locally built engine and
                 CDC pair in local/images/mariadb/duckdb-pair, so both modules
@@ -24,12 +26,19 @@ Usage: local/up.sh [--pair | --analytics] [--no-build] [--context NAME]
                 z90-duckdb-cdc.cnf in that directory.
   --analytics   Use the release DuckDB engine package (engine only, no CDC).
   --no-build    Do not rebuild images; only (re)start and reconfigure.
+  --reset-stats Also clear the ProxySQL query digest before the routing check.
+                Without it a plain run keeps the statistics that a benchmark
+                has already collected.
   --context NAME
                 Use a Docker context, for example the homelab daemon.
   -h, --help    Show this help.
 
 The selected mode is written to local/.env as REPLICA_TARGET, which docker
 compose also reads, so later runs keep the mode until it is switched.
+
+A plain run is idempotent for ProxySQL: the container is restarted only when a
+backend container was recreated, and the runtime configuration is reapplied
+only when local/.env or local/config/proxysql* changed.
 EOF
 }
 
@@ -38,6 +47,7 @@ while [ $# -gt 0 ]; do
     --pair) MODE_REQUEST=pair ;;
     --analytics|--engine-only) MODE_REQUEST=analytics ;;
     --no-build) NO_BUILD=1 ;;
+    --reset-stats) RESET_STATS=1 ;;
     --context)
       shift
       if [ -z "$1" ]; then echo '--context needs a name' >&2; exit 2; fi
@@ -71,14 +81,18 @@ compose() {
 PAIR_DIR="$DIR/images/mariadb/duckdb-pair"
 PLUGIN_DIR=/usr/lib/mysql/plugin
 
-file_sha256() {
+stream_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
+    sha256sum | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
+    shasum -a 256 | awk '{print $1}'
   else
-    openssl dgst -sha256 "$1" | awk '{print $NF}'
+    openssl dgst -sha256 | awk '{print $NF}'
   fi
+}
+
+file_sha256() {
+  stream_sha256 < "$1"
 }
 
 set_env_value() {
@@ -130,6 +144,10 @@ rendered by ansible/roles/cdc_plugin on local.yml):
 
 Both modules must be built against MariaDB 13.2.1 and report the same
 ";duckdb-api=N" version tag. Details: local/README.md, section "Режим пары".
+
+The release engine mode does not need the pair: drop --pair from the command
+line (or run ./local/up.sh --analytics if local/.env already stores
+REPLICA_TARGET=analytics-pair). local/.env is not changed on this failure.
 EOF
   exit 1
 }
@@ -208,6 +226,21 @@ if [ -n "$MODE_REQUEST" ]; then
   else
     REPLICA_TARGET=analytics
   fi
+fi
+
+PAIR=0
+if [ "$REPLICA_TARGET" = analytics-pair ]; then
+  PAIR=1
+fi
+
+# Validate the pair artifacts before REPLICA_TARGET is written to local/.env:
+# a failed --pair must not leave the stand stuck in the pair mode for every
+# later plain up.sh.
+if [ "$PAIR" -eq 1 ]; then
+  require_pair_files
+fi
+
+if [ -n "$MODE_REQUEST" ]; then
   if [ "$REPLICA_TARGET" != "$STORED_TARGET" ]; then
     set_env_value REPLICA_TARGET "$REPLICA_TARGET"
     echo "stand mode -> $REPLICA_TARGET (saved in local/.env)"
@@ -219,16 +252,10 @@ else
 fi
 export REPLICA_TARGET
 
-PAIR=0
-if [ "$REPLICA_TARGET" = analytics-pair ]; then
-  PAIR=1
-fi
-
 REPLICA_IMAGE="cdc-bench/mariadb:$MARIADB_VERSION-duckdb"
 PAIR_IMAGE="cdc-bench/mariadb:$MARIADB_VERSION-pair"
 
 if [ "$PAIR" -eq 1 ]; then
-  require_pair_files
   warn_artifact_overrides
 fi
 
@@ -298,6 +325,14 @@ start_services() {
     compose up -d "$@"
   fi
 }
+container_id() {
+  compose ps -q "$1" 2>/dev/null | head -1 || true
+}
+# Container ids tell later whether a backend was recreated (ProxySQL caches
+# the Docker DNS address of its backends) or whether ProxySQL itself is new.
+PROXY_ID_BEFORE=$(container_id proxysql)
+SOURCE_ID_BEFORE=$(container_id source)
+REPLICA_ID_BEFORE=$(container_id replica)
 start_services
 if [ "$PAIR" -eq 1 ]; then
   # The plugin files live inside the image layer; recreate the replica so a
@@ -319,8 +354,24 @@ wait_for() {
 }
 wait_for source
 wait_for replica
-# Recreated backends get new Docker DNS addresses; ProxySQL caches them.
-compose restart proxysql >/dev/null
+
+# ProxySQL caches the Docker DNS address of its backends, so a restart is only
+# needed when a backend container was recreated. A restart drops every client
+# connection, so it must not happen on every up.sh: that broke measurements.
+SOURCE_ID=$(container_id source)
+REPLICA_ID=$(container_id replica)
+PROXY_ID=$(container_id proxysql)
+if [ -z "$PROXY_ID" ]; then
+  echo 'the proxysql container is not running' >&2
+  compose logs --tail 50 proxysql >&2 || true
+  exit 1
+fi
+if [ -n "$PROXY_ID_BEFORE" ] && [ "$PROXY_ID" = "$PROXY_ID_BEFORE" ] &&
+   { [ "$SOURCE_ID" != "$SOURCE_ID_BEFORE" ] || [ "$REPLICA_ID" != "$REPLICA_ID_BEFORE" ]; }; then
+  echo 'restarting proxysql: a backend container was recreated'
+  compose restart proxysql >/dev/null
+  PROXY_ID=$(container_id proxysql)
+fi
 
 echo 'applying the idempotent init SQL'
 compose exec -T source mariadb < runtime/init/source.sql
@@ -341,13 +392,41 @@ wait_for_proxysql() {
 }
 wait_for_proxysql
 
-echo 'applying the ProxySQL runtime configuration'
-compose exec -T -e MYSQL_PWD="$PROXYSQL_ADMIN_PASSWORD" proxysql \
-  mariadb --skip-ssl -h127.0.0.1 -P6032 -uadmin < runtime/proxysql/apply.sql
+# The admin SQL deletes and reinserts servers, users and rules and used to run
+# on every start, which also cleared the digest counters of a running
+# benchmark. Reapply it only when the rendered configuration changed or the
+# ProxySQL container is new (the state file records both).
+PROXY_STATE_FILE="$DIR/runtime/proxysql/.applied"
+proxy_fingerprint() {
+  { cat runtime/proxysql/proxysql.cnf; printf '\n'; cat runtime/proxysql/apply.sql; } | stream_sha256
+}
+PROXY_SHA=$(proxy_fingerprint)
+PROXY_APPLIED_SHA=''
+PROXY_APPLIED_ID=''
+if [ -f "$PROXY_STATE_FILE" ]; then
+  read -r PROXY_APPLIED_SHA PROXY_APPLIED_ID < "$PROXY_STATE_FILE" || true
+fi
+if [ "$PROXY_SHA" = "$PROXY_APPLIED_SHA" ] && [ "$PROXY_ID" = "$PROXY_APPLIED_ID" ]; then
+  echo 'ProxySQL runtime configuration is unchanged, not reapplied'
+else
+  echo 'applying the ProxySQL runtime configuration'
+  compose exec -T -e MYSQL_PWD="$PROXYSQL_ADMIN_PASSWORD" proxysql \
+    mariadb --skip-ssl -h127.0.0.1 -P6032 -uadmin < runtime/proxysql/apply.sql
+  umask 077
+  printf '%s %s\n' "$PROXY_SHA" "$PROXY_ID" > "$PROXY_STATE_FILE"
+fi
 
 echo
 echo 'verifying the ProxySQL routes (report query -> hostgroup 30, OLTP -> 10)'
-"$DIR/check-routing.sh"
+ROUTING_ARGS=''
+if [ -n "$DOCKER_CONTEXT" ]; then
+  ROUTING_ARGS="--context $DOCKER_CONTEXT"
+fi
+if [ "$RESET_STATS" -eq 1 ]; then
+  ROUTING_ARGS="$ROUTING_ARGS --reset-stats"
+fi
+# shellcheck disable=SC2086  # a fixed set of space-free flags built just above
+"$DIR/check-routing.sh" $ROUTING_ARGS
 
 # The mode is not taken on trust: compare the modules the replica actually
 # loads with the files that were built, so a stale image or an artifacts

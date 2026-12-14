@@ -3,6 +3,14 @@
 
 Runs on the replica as root. The Ansible drain action creates the snapshot
 with apply_hold=ON, then calls this script once per run.
+
+R11: the datadir is replaced without ever leaving the replica without one.
+The snapshot is copied to a staging directory first, the running server is
+stopped, the old datadir is renamed aside (atomic, same filesystem) and only
+then the staging copy is renamed into place. Any failure -- a full disk, a read
+error, SIGTERM from the Ansible timeout -- restores the previous datadir, so an
+interrupted drain cannot destroy the replica the way the old
+`rmtree(datadir)` + `copytree()` sequence did.
 """
 
 from __future__ import annotations
@@ -14,6 +22,10 @@ import shutil
 import subprocess
 import sys
 import time
+
+STAGING_SUFFIX = ".cdc-drain-new"
+BACKUP_SUFFIX = ".cdc-drain-backup"
+SPACE_MARGIN = 1 << 30  # 1 GiB of headroom on top of the snapshot size
 
 
 def run(argv, check=True, stdin=None):
@@ -51,6 +63,93 @@ def wait_service(timeout):
     raise RuntimeError("MariaDB did not start")
 
 
+def dir_size(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def free_bytes(path):
+    probe = os.path.abspath(path)
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return shutil.disk_usage(probe).free
+
+
+def stage_datadir(snapshot, datadir):
+    """Copy the snapshot datadir to <datadir>.cdc-drain-new and return its path.
+
+    Runs while MariaDB is still up: the source of the copy is the snapshot, so
+    the live datadir is not touched. Leftovers of an interrupted run are pruned
+    first; a backup left behind by a run that died between the two renames is
+    put back before anything else happens.
+    """
+    source = os.path.join(snapshot, "mysql")
+    if not os.path.isdir(source) or not os.listdir(source):
+        raise RuntimeError(f"snapshot datadir is missing or empty: {source}")
+    staging = datadir + STAGING_SUFFIX
+    backup = datadir + BACKUP_SUFFIX
+    if os.path.exists(backup):
+        if os.path.exists(datadir):
+            shutil.rmtree(backup)
+        else:
+            os.rename(backup, datadir)
+    if os.path.exists(staging):
+        shutil.rmtree(staging)
+    needed = dir_size(source)
+    free = free_bytes(datadir)
+    if free < needed + SPACE_MARGIN:
+        raise RuntimeError(
+            f"not enough free space for the snapshot: need {needed + SPACE_MARGIN} bytes, "
+            f"{free} available on {os.path.dirname(datadir) or '/'}"
+        )
+    shutil.copytree(source, staging, symlinks=True)
+    return staging
+
+
+def install_datadir(datadir, staging):
+    """Swap the staged copy in and return the path of the previous datadir.
+
+    `os.rename` on the same filesystem is atomic, so the datadir path never
+    points at a half-written tree.
+    """
+    backup = datadir + BACKUP_SUFFIX
+    if os.path.exists(backup):
+        shutil.rmtree(backup)
+    if os.path.exists(datadir):
+        os.rename(datadir, backup)
+    else:
+        backup = ""
+    try:
+        os.rename(staging, datadir)
+    except OSError:
+        if backup:
+            os.rename(backup, datadir)
+        raise
+    return backup
+
+
+def restore_datadir(datadir, backup):
+    if not backup or not os.path.exists(backup):
+        return
+    if os.path.exists(datadir):
+        shutil.rmtree(datadir)
+    os.rename(backup, datadir)
+
+
+def drop_datadir_backup(backup):
+    if backup and os.path.exists(backup):
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", required=True)
@@ -64,11 +163,11 @@ def main():
     args = parser.parse_args()
 
     result = {"name": args.name}
+    backup = ""
     try:
+        staging = stage_datadir(args.snapshot, args.datadir)
         run(["systemctl", "stop", args.service])
-        if os.path.exists(args.datadir):
-            shutil.rmtree(args.datadir)
-        shutil.copytree(os.path.join(args.snapshot, "mysql"), args.datadir, symlinks=True)
+        backup = install_datadir(args.datadir, staging)
 
         cnf_lines = ["[mariadbd]", "duckdb-cdc-apply-hold=ON"]
         cnf_lines.extend(line for line in args.extra_cnf.split(";") if line)
@@ -80,6 +179,8 @@ def main():
         run(["sh", "-c", "cat " + args.datadir + "/__duckdb.db* " + args.datadir + "/duckdb_cdc/* > /dev/null 2>&1"], check=False)
         run(["systemctl", "start", args.service])
         wait_service(180)
+        drop_datadir_backup(backup)
+        backup = ""
         query("SET GLOBAL duckdb_cdc_enabled=ON")
 
         deadline = time.time() + args.timeout
@@ -149,6 +250,16 @@ def main():
             "state": state.get("Duckdb_cdc_state"),
         })
     except Exception as exc:  # noqa: BLE001 - the JSON error is the contract
+        if backup:
+            # Put the previous datadir back before reporting: the next run (and
+            # the always: block in drain.yml) must find a working replica.
+            run(["systemctl", "stop", args.service], check=False)
+            try:
+                restore_datadir(args.datadir, backup)
+                result["restored_datadir"] = True
+            except Exception as restore_exc:  # noqa: BLE001 - report both failures
+                result["restored_datadir"] = False
+                exc = RuntimeError(f"{exc}; restoring the previous datadir failed: {restore_exc}")
         result["error"] = str(exc)
         print(json.dumps(result))
         return 1

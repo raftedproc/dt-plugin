@@ -10,6 +10,10 @@ inventory in `ansible_hosts_yml` / `ansible_inventory`; the script uses it as
 is. The legacy `hosts`/`nodes` output shape of the old main.tf is converted
 too, so the same command works with both trees.
 
+`yamlencode` quotes every key in `ansible_hosts_yml` ("source":), so the
+required groups are read from the parsed YAML (PyYAML when it is available)
+and only fall back to a textual search when the output cannot be parsed.
+
 Examples:
     ansible/inventory/from_terraform.py --env arm-article
     ansible/inventory/from_terraform.py --env fast-x86 --workspace htap-cdc2
@@ -26,6 +30,11 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+try:  # PyYAML is optional: without it the group check falls back to text
+    import yaml
+except ImportError:  # pragma: no cover - depends on the interpreter
+    yaml = None
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REQUIRED_GROUPS = ("source", "replica", "client")
@@ -192,6 +201,42 @@ def groups_in(inventory: dict[str, Any]) -> dict[str, Any]:
     return children if isinstance(children, dict) else {}
 
 
+def parse_inventory(raw_yaml: str) -> dict[str, Any]:
+    """Parse the `ansible_hosts_yml` output into an inventory mapping.
+
+    Terraform's `yamlencode` quotes every key ("source":), so a textual search
+    for unquoted group names misses a perfectly valid inventory. An empty dict
+    means "not parseable here" and the caller falls back to missing_groups()
+    with no inventory.
+    """
+    if yaml is None:
+        return {}
+    try:
+        parsed = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def missing_groups(yaml_text: str, inventory: dict[str, Any]) -> list[str]:
+    """Return the required groups that are absent from the inventory.
+
+    The parsed inventory is authoritative: the group must be an all.children
+    key, so a host named like a group does not satisfy the check. The textual
+    fallback (no PyYAML, or an output that is not valid YAML) accepts quoted
+    and unquoted keys, which covers `yamlencode` as well.
+    """
+    groups = groups_in(inventory)
+    if groups:
+        return [group for group in REQUIRED_GROUPS if group not in groups]
+    missing = []
+    for group in REQUIRED_GROUPS:
+        pattern = rf"""^\s+(?:"|')?{re.escape(group)}(?:"|')?:[ \t]*$"""
+        if not re.search(pattern, yaml_text, re.MULTILINE):
+            missing.append(group)
+    return missing
+
+
 def main() -> int:
     args = build_parser().parse_args()
     if args.tf_dir is None:
@@ -207,14 +252,22 @@ def main() -> int:
 
     if isinstance(raw_yaml, str) and raw_yaml.strip():
         yaml_text = raw_yaml if raw_yaml.endswith("\n") else raw_yaml + "\n"
-        inventory = {}
-        for group in REQUIRED_GROUPS:
-            if not re.search(rf"^\s+{group}:\s*$", yaml_text, re.MULTILINE):
-                if not args.allow_missing_groups:
-                    raise SystemExit(
-                        f"inventory from terraform has no {group!r} group; "
-                        "check the roles in terraform/envs/<env>/terraform.tfvars"
-                    )
+        inventory = parse_inventory(yaml_text)
+        groups = groups_in(inventory)
+        missing = missing_groups(yaml_text, inventory)
+        if missing and not args.allow_missing_groups:
+            if groups:
+                found = "found: " + ", ".join(groups)
+            elif yaml is None:
+                found = "install PyYAML to list the groups that are present"
+            else:
+                found = "the output did not parse as an inventory"
+            raise SystemExit(
+                "inventory from terraform is missing the group(s) "
+                f"{', '.join(missing)}; {found}. Check the roles in "
+                f"terraform/envs/{tf_dir.name}/terraform.tfvars, or pass "
+                "--allow-missing-groups for an environment with fewer nodes."
+            )
         source = "ansible_hosts_yml"
     else:
         if isinstance(inventory_obj, dict) and inventory_obj:

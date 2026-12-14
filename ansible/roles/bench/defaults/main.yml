@@ -31,8 +31,14 @@ bench_source_port: "{{ source_port | default(3306) }}"
 bench_replica_host: "{{ replica_private_ip }}"
 bench_replica_port: "{{ replica_port | default(3306) }}"
 bench_use_proxysql: false
-bench_target_host: "{{ '127.0.0.1' if bench_use_proxysql | bool else bench_source_host }}"
-bench_target_port: "{{ proxysql_mysql_port | default(6033) if bench_use_proxysql | bool else bench_source_port }}"
+# R7: ProxySQL is not always on the client host. On AWS the role installs it
+# there, so 127.0.0.1:6033 is right; on the homelab stand it is a separate
+# container, so the endpoint is spelled out per group (bench_proxysql_host) and
+# the stand turns bench_use_proxysql off in group_vars/local.yml.
+bench_proxysql_host: 127.0.0.1
+bench_proxysql_port: "{{ proxysql_mysql_port | default(6033) }}"
+bench_target_host: "{{ bench_proxysql_host if bench_use_proxysql | bool else bench_source_host }}"
+bench_target_port: "{{ bench_proxysql_port if bench_use_proxysql | bool else bench_source_port }}"
 bench_target_user: "{{ app_user if bench_use_proxysql | bool else bench_user }}"
 bench_user: bench
 bench_replica_user: app

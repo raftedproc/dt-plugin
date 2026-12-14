@@ -14,6 +14,10 @@ cdc_plugin_so_name: duckdb_cdc.so
 cdc_plugin_config_dir: /etc/mysql/mariadb.conf.d
 cdc_plugin_config_file: z90-duckdb-cdc.cnf
 cdc_plugin_enable: true
+# Whether the role may change the runtime switch (SET GLOBAL
+# duckdb_cdc_enabled). A play that only renders the configuration sets this to
+# false, so a provisioning run cannot stop a stream that is already running.
+cdc_plugin_manage_switch: true
 cdc_plugin_manage_etc_hosts: true
 
 # Source connection (the source name is resolved through /etc/hosts on AWS,

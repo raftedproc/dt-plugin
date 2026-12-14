@@ -9,8 +9,11 @@
 | client | cdc-bench-client | — | sysbench 1.0.20, mariadb-client, Python |
 | proxysql | cdc-bench-proxysql | 6033 (MySQL), 6032 (admin) | ProxySQL 3.0.13 |
 
-Порты наружу: 13306, 13307, 16033 (MySQL) и 16032 (admin).
-Пароли генерируются в local/.env при первом up.sh.
+Порты наружу: 13306, 13307, 16033 (MySQL) и 16032 (admin), по умолчанию
+только на 127.0.0.1. `LOCAL_BIND_ADDR` в local/.env (или в окружении) меняет
+адрес прослушивания: `LOCAL_BIND_ADDR=0.0.0.0` открывает стенд в LAN, но
+вместе с ним открывается и admin-порт ProxySQL 16032, поэтому это осознанное
+временное действие. Пароли генерируются в local/.env при первом up.sh.
 
 У реплики два режима; режим хранится в REPLICA_TARGET (local/.env):
 
@@ -42,6 +45,7 @@ datadir, шаг нужен только если его нет.
 ./local/up.sh --pair       # то же, но реплика из локально собранной пары
 ./local/up.sh --analytics  # вернуть релизный движок без CDC
 ./local/up.sh --no-build   # только перезапустить/переконфигурировать
+./local/up.sh --reset-stats # + сбросить digest ProxySQL перед проверкой маршрутов
 ./local/up.sh --context homelab   # удалённый DOCKER_CONTEXT
 
 ./local/status.sh          # режим, версии, DuckDB/CDC, ProxySQL
@@ -49,7 +53,16 @@ datadir, шаг нужен только если его нет.
 ./local/down.sh            # остановить, данные сохранить
 ./local/down.sh --volumes  # остановить и удалить данные
 ./local/reset.sh           # down --volumes + up
+
+./local/status.sh --context homelab
+./local/check-routing.sh --context homelab
+./local/down.sh --context homelab
+./local/reset.sh --context homelab   # тома и старт на одном и том же демоне
 ```
+
+`--context` понимают все скрипты. `reset.sh` передаёт его и в `down.sh`, и в
+`up.sh`, поэтому `reset.sh --context homelab` сносит тома удалённого демона,
+а не локального (раньше `down` шёл без контекста).
 
 up.sh делает всё одной командой:
 
@@ -61,15 +74,34 @@ up.sh делает всё одной командой:
    cdc-bench/mariadb:<ver>-pair, перетегирует её в
    cdc-bench/mariadb:<ver>-duckdb (это имя стартует compose) и
    пересоздаёт replica, чтобы модули точно взялись из нового образа;
-5. применяет init SQL и runtime-конфигурацию ProxySQL;
+5. применяет init SQL; runtime-конфигурацию ProxySQL — только если изменились
+   отрендеренные proxysql.cnf/apply.sql (sha256 в runtime/proxysql/.applied)
+   или пересоздан контейнер proxysql; сам ProxySQL перезапускается только
+   когда пересоздан бэкенд (он кэширует Docker DNS), поэтому повторный
+   up.sh не рвёт соединения и не обнуляет статистику;
 6. запускает check-routing.sh: отчётный запрос должен уйти в hostgroup 30,
-   а обычный OLTP — остаться в 10;
+   а обычный OLTP — остаться в 10; статистику digest скрипт не очищает, он
+   сравнивает только строки, обновлённые его же пробами, а полная очистка
+   включается флагом `--reset-stats`;
 7. сверяет sha256 модулей в контейнере с файлами сборки и печатает, в
    каком режиме поднят стенд (расхождение — ошибка, а не молчание);
 8. пишет local/secrets.yml (chmod 600) для Ansible.
 
 Параллельный запуск защищён flock (на macOS — fallback на lock-каталог).
 rm -rf в скриптах нет.
+
+Повторный up.sh теперь идемпотентен для ProxySQL, но посреди замера его
+всё равно не запускайте: init SQL и пересоздание контейнеров (--pair)
+относятся к простою стенда.
+
+## Что уходит в build-контекст
+
+`local/.dockerignore` оставляет в контексте только то, что нужно Dockerfile'ам
+(`images/`). Исключены `.env`, `secrets.yml`, `runtime/` (init SQL и
+proxysql.cnf с паролями, TLS-ключи), `artifacts/`, `*.key`, `*.pem`,
+`__pycache__` и служебные файлы замка. Поэтому пароли и приватные ключи не
+уезжают на Docker-демон (и по сети при `--context homelab`), а контекст не
+растёт от bench-результатов и pair-артефактов.
 
 ## Ansible на локальном стенде
 
@@ -287,7 +319,11 @@ ProxySQL матчит не исходный SQL, а нормализованны
 
 up.sh применяет его не только в proxysql.cnf, но и через admin SQL
 (local/config/proxysql-apply.sql.tmpl), иначе ProxySQL после рестарта
-может оставить старое правило из /var/lib/proxysql. Проверка
+может оставить старое правило из /var/lib/proxysql. SQL применяется только
+когда отрендеренные файлы изменились (sha256 в runtime/proxysql/.applied)
+или контейнер proxysql пересоздан; ProxySQL перезапускается только при
+пересоздании бэкенда, а статистику digest этот SQL больше не трогает.
+Проверка
 (local/check-routing.sh, её же вызывает up.sh) идёт в обе стороны:
 
 * отчётный запрос `SELECT id,k FROM sbtest3 ORDER BY k LIMIT 1` должен
@@ -296,8 +332,11 @@ up.sh применяет его не только в proxysql.cnf, но и че�
   source — ещё и точечный `SELECT id,k FROM sbtest3 WHERE id=1`) должен
   остаться в hostgroup 10: правило не должно ловить лишнее.
 
-Перед пробами скрипт очищает stats_mysql_query_digest, поэтому видит
-только свои запросы. Ожидаемый вывод:
+Статистику скрипт не очищает: он запоминает время перед пробами и смотрит
+только строки stats_mysql_query_digest с last_seen не старше этой отметки,
+поэтому запущенный замер сохраняет свои счётчики. Полная очистка —
+только по явному флагу `./local/check-routing.sh --reset-stats` (up.sh
+прокидывает его, если сам вызван с `--reset-stats`). Ожидаемый вывод:
 
 ```
 report query -> hostgroup 30 (count 1)
@@ -337,5 +376,8 @@ cdc_bench.sbtest3 (1 строка), если её ещё нет; snapshot поз
   images/mariadb/duckdb-pair/) должны существовать на той машине;
   запускайте up.sh из клона репозитория на homelab или через
   DOCKER_CONTEXT (build context передаётся с хоста).
+* `--context` понимают up.sh, down.sh, status.sh и check-routing.sh;
+  reset.sh передаёт контекст в оба шага, поэтому тома удаляются на том же
+  демоне, на котором стенд затем поднимается.
 * local/ не запускает сбор метрик и live-прогон; это делают AWS-плейбуки
   или отдельные команды bench.

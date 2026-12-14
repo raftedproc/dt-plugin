@@ -18,4 +18,5 @@
 
 - name: Enable the CDC stream
   ansible.builtin.import_tasks: enable.yml
+  when: cdc_plugin_manage_switch | bool
   tags: [cdc, verify]

@@ -71,7 +71,9 @@
     - role: duckdb_engine
     - role: cdc_plugin
       vars:
-        cdc_plugin_enable: false
+        # R4: do not stop a running stream from the provisioning play; the
+        # snapshot play below owns the runtime switch.
+        cdc_plugin_manage_switch: false
       when: hostvars['localhost'].local_cdc_available | default(false) | bool
 
 - name: Prepare a small sysbench fixture on the local source

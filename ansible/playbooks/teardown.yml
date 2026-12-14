@@ -12,18 +12,27 @@
   hosts: all
   gather_facts: false
   tasks:
+    # R5: 'REMOVE_DATA' is the stronger form of 'yes', so the first assert
+    # accepts both. It used to require exactly 'yes' while the second one
+    # required exactly 'REMOVE_DATA', so no single value could satisfy both and
+    # teardown_remove_data=true was unreachable.
     - name: Refuse to continue without an explicit confirmation
       ansible.builtin.assert:
         that:
-          - teardown_confirm | default('') == 'yes'
-        fail_msg: "Pass -e teardown_confirm=yes to stop the stand."
+          - teardown_confirm | default('') in ['yes', 'REMOVE_DATA']
+        fail_msg: >-
+          Pass -e teardown_confirm=yes to stop the stand, or
+          -e teardown_remove_data=true -e teardown_confirm=REMOVE_DATA to
+          delete the data as well.
         quiet: true
 
     - name: Refuse data removal without the second confirmation
       ansible.builtin.assert:
         that:
-          - teardown_confirm == 'REMOVE_DATA'
-        fail_msg: "Data removal also needs -e teardown_confirm=REMOVE_DATA."
+          - teardown_confirm | default('') == 'REMOVE_DATA'
+        fail_msg: >-
+          Data removal also needs -e teardown_confirm=REMOVE_DATA;
+          teardown_confirm=yes only stops the services and removes the configs.
         quiet: true
       when: teardown_remove_data | default(false) | bool
 

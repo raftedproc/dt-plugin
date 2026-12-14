@@ -35,7 +35,13 @@
     - role: duckdb_engine
     - role: cdc_plugin
       vars:
-        cdc_plugin_enable: false
+        # R4: this play only renders the CDC configuration; it must not touch
+        # the runtime switch. enable.yml used to SET duckdb_cdc_enabled=OFF
+        # here on every run, so a repeated site.yml always reported changes,
+        # --tags engine/mariadb stopped a running stream, and
+        # site_prepare_data=false left CDC switched off for good.
+        # The snapshot play below is the only place that manages the switch.
+        cdc_plugin_manage_switch: false
 
 - name: Client sysbench fixture
   hosts: client
@@ -48,10 +54,33 @@
 - name: Initial snapshot and CDC catch-up
   hosts: replica
   tags: [cdc, bench]
+  pre_tasks:
+    # R2: fail once, at the entrance of the play, instead of in the middle of
+    # roles/cdc_plugin (snapshot.yml assert). The snapshot and the enable step
+    # both need a binlog position: either pass both values or allow the role to
+    # sample SHOW MASTER STATUS from the idle source.
+    - name: Require a binlog position for the snapshot and the CDC stream
+      ansible.builtin.assert:
+        that:
+          - >-
+            (cdc_plugin_source_file | default('') | length > 0 and
+             cdc_plugin_source_position | default('') | length > 0) or
+            cdc_plugin_capture_position | default(false) | bool
+        fail_msg: >-
+          site.yml takes the initial snapshot and enables CDC, but has no binlog
+          position: pass -e cdc_plugin_source_file=... -e cdc_plugin_source_position=...
+          or -e cdc_plugin_capture_position=true (the source must be idle while
+          the position is sampled; the fixture is already loaded at this point).
+        quiet: true
+      when: site_prepare_data | bool
   roles:
     - role: cdc_plugin
       vars:
         cdc_plugin_bootstrap_snapshot: true
+        # R2: same switch as in playbooks/local.yml. Without it the snapshot
+        # assert aborts on a clean stand because the role has neither an
+        # explicit position nor permission to read one from the source.
+        cdc_plugin_capture_position: true
         cdc_plugin_enable: true
       when: site_prepare_data | bool
 
