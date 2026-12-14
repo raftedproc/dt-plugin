@@ -1,5 +1,5 @@
 ---
-- name: Look up on the analytics server: {{ snapshot_table }}
+- name: "Look up on the analytics server: {{ snapshot_table }}"
   ansible.mysql.mysql_query:
     login_user: root
     login_unix_socket: "{{ snapshot_analytics_socket }}"
@@ -11,7 +11,7 @@
   register: snapshot_table_lookup
   changed_when: false
 
-- name: Require a DuckDB table: {{ snapshot_table }}
+- name: "Require a DuckDB table: {{ snapshot_table }}"
   ansible.builtin.assert:
     that:
       - snapshot_table_lookup.query_result | default([]) | length == 1
@@ -22,7 +22,7 @@
       snapshot; the demo does not create tables from the OLTP dump.
     quiet: true
 
-- name: Read the schema: {{ snapshot_table }}
+- name: "Read the schema: {{ snapshot_table }}"
   ansible.mysql.mysql_query:
     login_user: root
     login_unix_socket: "{{ snapshot_analytics_socket }}"
@@ -31,7 +31,7 @@
   register: snapshot_table_schema
   changed_when: false
 
-- name: Store the schema: {{ snapshot_table }}
+- name: "Store the schema: {{ snapshot_table }}"
   ansible.builtin.copy:
     content: "{{ snapshot_table_schema.query_result[0][0]['Create Table'] }}\n"
     dest: "{{ snapshot_parquet_dir }}/{{ snapshot_table }}.schema.sql"
@@ -39,7 +39,7 @@
     group: root
     mode: "0640"
 
-- name: Count the live rows: {{ snapshot_table }}
+- name: "Count the live rows: {{ snapshot_table }}"
   ansible.mysql.mysql_query:
     login_user: root
     login_unix_socket: "{{ snapshot_analytics_socket }}"
@@ -48,7 +48,7 @@
   register: snapshot_table_rows
   changed_when: false
 
-- name: Export to Parquet: {{ snapshot_table }}
+- name: "Export to Parquet: {{ snapshot_table }}"
   ansible.builtin.command:
     argv:
       - mariadb
@@ -62,14 +62,14 @@
         (FORMAT parquet, COMPRESSION {{ snapshot_parquet_compression }})')
     creates: "{{ snapshot_parquet_dir }}/{{ snapshot_table }}.parquet"
 
-- name: Own the Parquet file as the database server: {{ snapshot_table }}
+- name: "Own the Parquet file as the database server: {{ snapshot_table }}"
   ansible.builtin.file:
     path: "{{ snapshot_parquet_dir }}/{{ snapshot_table }}.parquet"
     owner: "{{ snapshot_db_user }}"
     group: "{{ snapshot_db_group }}"
     mode: "0640"
 
-- name: Count the exported rows: {{ snapshot_table }}
+- name: "Count the exported rows: {{ snapshot_table }}"
   ansible.builtin.command:
     argv:
       - mariadb
@@ -83,11 +83,11 @@
   changed_when: false
   failed_when: false
 
-- name: Extract the exported row count: {{ snapshot_table }}
+- name: "Extract the exported row count: {{ snapshot_table }}"
   ansible.builtin.set_fact:
     snapshot_table_parquet_numbers: "{{ snapshot_table_parquet_rows.stdout | regex_findall('[0-9]+') }}"
 
-- name: Require a readable Parquet file: {{ snapshot_table }}
+- name: "Require a readable Parquet file: {{ snapshot_table }}"
   ansible.builtin.assert:
     that:
       - snapshot_table_parquet_numbers | length > 0
@@ -96,7 +96,7 @@
       {{ snapshot_table_parquet_rows.stderr | default(snapshot_table_parquet_rows.stdout) | default('no output') }}
     quiet: true
 
-- name: Remember the metadata: {{ snapshot_table }}
+- name: "Remember the metadata: {{ snapshot_table }}"
   ansible.builtin.set_fact:
     snapshot_tables_meta: >-
       {{ snapshot_tables_meta | combine({ snapshot_table: {

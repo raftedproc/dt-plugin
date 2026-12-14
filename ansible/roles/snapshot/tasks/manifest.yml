@@ -39,7 +39,7 @@
     snapshot_plugin_versions: >-
       {{ snapshot_plugin_versions | combine({ item.PLUGIN_NAME:
            {'version': item.PLUGIN_VERSION, 'status': item.PLUGIN_STATUS} }) }}
-  loop: "{{ snapshot_plugins.query_result[0] | default([]) }}"
+  loop: "{{ (snapshot_plugins.query_result | default([[]]) | first) | default([]) }}"
   loop_control:
     label: "{{ item.PLUGIN_NAME }}"
 

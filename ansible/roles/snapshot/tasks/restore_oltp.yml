@@ -22,8 +22,8 @@
 - name: Require the OLTP dump from the manifest
   ansible.builtin.assert:
     that:
-      - snapshot_restore_dump_stat.stat.exists | bool
-      - snapshot_restore_dump_stat.stat.checksum == (snapshot_manifest.files
+      - snapshot_restore_dump_stat.stat.exists | default(false) | bool
+      - (snapshot_restore_dump_stat.stat.checksum | default('')) == (snapshot_manifest.files
            | selectattr('path', 'equalto', snapshot_manifest.oltp.dump)
            | map(attribute='sha256') | first | default(''))
     fail_msg: >-

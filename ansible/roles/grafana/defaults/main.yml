@@ -33,7 +33,7 @@ grafana_metrics_socket: "{{ mariadb_socket | default('/run/mysqld/mysqld.sock') 
 grafana_metrics_config_dir: /etc/cdc-demo
 grafana_metrics_script: /usr/local/sbin/cdc-demo-metrics
 grafana_metrics_service: cdc-demo-metrics
-grafana_python: "{{ ansible_playbook_python | default('/usr/bin/python3') }}"
+grafana_python: /usr/bin/python3
 
 # Demo-only accounts. The password comes from playbooks/_demo_secrets.yml
 # (vars_prompt) or from -e @ansible/secrets.yml; the role asserts it below.

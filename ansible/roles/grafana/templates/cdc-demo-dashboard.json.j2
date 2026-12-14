@@ -391,7 +391,7 @@
           "refId": "A",
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "SELECT cdc_state FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` ORDER BY sample_ts DESC LIMIT 1",
+          "rawSql": "SELECT cdc_state FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE cdc_state IS NOT NULL ORDER BY sample_ts DESC LIMIT 1",
           "format": "table",
           "instant": true,
           "range": false

@@ -77,7 +77,7 @@ Provisioning-файлы принадлежат UID 472 (пользователь
 curl -fsS http://127.0.0.1:3000/api/health
 systemctl list-timers cdc-demo-metrics.timer
 mariadb --defaults-file=/etc/cdc-demo/writer.cnf -N -B \
-  -e 'SELECT cdc_state, pending_records, applied_rate FROM cdc_demo.metrics ORDER BY sample_ts DESC LIMIT 1'
+  -e 'SELECT cdc_state, pending_records, applied_rate FROM cdc_demo.metrics WHERE cdc_state IS NOT NULL ORDER BY sample_ts DESC LIMIT 1'
 ```
 
 Роль сама проверяет health, `/api/datasources/uid/cdc-analytics/health` и
@@ -88,7 +88,8 @@ mariadb --defaults-file=/etc/cdc-demo/writer.cnf -N -B \
 
 * Grafana 13 в официальном образе; тег фиксирован в `grafana_version`.
 * Docker ставится из Ubuntu (`docker.io`); если на хосте уже Docker CE,
-  поставьте `grafana_install_docker=false`.
+  поставьте `grafana_install_docker=false` (SDK `python3-docker` роль всё равно
+  поставит).
 * В `demo_mode=direct` сборщик не ходит в ProxySQL, и панели прокси остаются
   пустыми — это ожидаемо.
 * `run_in_duckdb()` требует `duckdb_allow_run_in_duckdb=ON` (роль

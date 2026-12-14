@@ -146,9 +146,13 @@ def sql_literal(value):
 
 
 def mariadbd_rss_bytes():
-    """Resident memory of the MariaDB server process."""
+    """Resident memory of the MariaDB server process (None off Linux)."""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
     total = 0
-    for entry in os.listdir("/proc"):
+    for entry in entries:
         if not entry.isdigit():
             continue
         try:

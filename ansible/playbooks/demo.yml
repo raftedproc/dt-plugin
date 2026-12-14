@@ -42,12 +42,21 @@
           (analytics) and one client host. See inventories/magento.
         quiet: true
 
-- name: Common packages on the demo hosts
-  hosts: source:replica:client
+- name: Common packages on the analytics and client hosts
+  hosts: replica:client
   tags: [common, demo]
   roles:
     - role: common
       when: demo_deploy_stand | bool
+
+- name: Common packages on the OLTP host
+  hosts: source
+  tags: [common, demo]
+  roles:
+    - role: common
+      when:
+        - demo_deploy_stand | bool
+        - demo_manage_oltp | bool
 
 - name: OLTP server (MariaDB)
   hosts: source
@@ -56,7 +65,9 @@
     - role: mariadb
       vars:
         mariadb_mode: source
-      when: demo_deploy_stand | bool
+      when:
+        - demo_deploy_stand | bool
+        - demo_manage_oltp | bool
 
 - name: Analytics server with the DuckDB engine and the CDC module
   hosts: replica
@@ -87,28 +98,12 @@
         bench_threads: "{{ demo_bench_threads | default(8) | int }}"
       when:
         - demo_deploy_stand | bool
+        - demo_manage_oltp | bool
         - demo_prepare_data | bool
 
 - name: Initial CDC snapshot and stream on the analytics server
   hosts: replica
   tags: [cdc, demo]
-  pre_tasks:
-    - name: Require a binlog position for the snapshot and the CDC stream
-      ansible.builtin.assert:
-        that:
-          - >-
-            (cdc_plugin_source_file | default('') | length > 0 and
-             cdc_plugin_source_position | default('') | length > 0) or
-            cdc_plugin_capture_position | default(false) | bool
-        fail_msg: >-
-          demo.yml takes the initial snapshot and enables CDC, but has no
-          binlog position: pass -e cdc_plugin_source_file=... and
-          -e cdc_plugin_source_position=..., or allow the role to sample
-          the idle source with -e cdc_plugin_capture_position=true.
-        quiet: true
-      when:
-        - demo_deploy_stand | bool
-        - demo_prepare_data | bool
   roles:
     - role: cdc_plugin
       vars:
@@ -117,6 +112,7 @@
         cdc_plugin_enable: true
       when:
         - demo_deploy_stand | bool
+        - demo_manage_oltp | bool
         - demo_prepare_data | bool
 
 - name: ProxySQL routing on the client

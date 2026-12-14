@@ -26,7 +26,6 @@
     state: present
     update_cache: true
     cache_valid_time: 3600
-  when: grafana_install_docker | bool
 
 - name: Start and enable Docker
   ansible.builtin.service:

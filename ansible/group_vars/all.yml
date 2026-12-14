@@ -169,6 +169,9 @@ collect_interval: 1
 # site.yml, then the demo Grafana stack and the demo snapshot. Switch whole
 # stages off on a stand that is already provisioned.
 demo_deploy_stand: true
+# false: leave the OLTP host alone (an existing MySQL/MariaDB keeps its own
+# configuration; the fixture and the initial CDC snapshot are skipped).
+demo_manage_oltp: true
 demo_prepare_data: true
 demo_grafana_enabled: true
 demo_snapshot_enabled: true
