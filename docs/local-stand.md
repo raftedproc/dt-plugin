@@ -20,10 +20,12 @@ hostgroup 30 и клиент с sysbench и mariadb-client. Стенд подн�
 
 ### 1.1 Четыре сервиса
 
-Источник истины — `local/compose.yaml` (проект `cdc-bench`, сеть
-`cdc-bench-net`). DNS-имена контейнеров равны именам сервисов, поэтому
-роли Ansible и конфиги ProxySQL работают с `source`, `replica`,
-`proxysql`, `client`, а не с адресами.
+Источник истины — `local/compose.yaml`. Идентичность стенда —
+`COMPOSE_PROJECT_NAME` (по умолчанию `cdc-bench`): из неё получаются
+контейнеры `<project>-source` и т. д., сеть `<project>-net` (по умолчанию
+`cdc-bench-net`) и тома `<project>_source-data`. DNS-имена контейнеров равны
+именам сервисов, поэтому роли Ansible и конфиги ProxySQL работают с
+`source`, `replica`, `proxysql`, `client`, а не с адресами.
 
 | Сервис | Контейнер | DNS | Порты на хосте | Данные и монтирования | Образ |
 |---|---|---|---|---|---|
@@ -32,9 +34,17 @@ hostgroup 30 и клиент с sysbench и mariadb-client. Стенд подн�
 | `client` | `cdc-bench-client` | `client` | нет | `runtime/client-work` → `/srv/cdc-bench` | `cdc-bench/client:local` (sysbench 1.0.20, mariadb-client, python3-pymysql) |
 | `proxysql` | `cdc-bench-proxysql` | `proxysql` | `127.0.0.1:16033` → 6033, `127.0.0.1:16032` → 6032 | том `proxysql-data` → `/var/lib/proxysql`; `runtime/proxysql/proxysql.cnf` | `proxysql/proxysql:3.0.13` |
 
-Тома: `source-data`, `replica-data`, `proxysql-data`. Healthcheck есть только у
-`source` и `replica` — `mariadb-admin ping` (интервал 5 с, 40 попыток, старт
-30 с); `proxysql` стартует после `service_healthy` обоих бэкендов.
+Имена в таблице — для дефолтного проекта; с `--name X` контейнеры
+становятся `X-source`…, тома `X_source-data`…, сеть `X-net`.
+
+Тома: `<project>_source-data`, `<project>_replica-data`,
+`<project>_proxysql-data`. Healthcheck — это **readiness**, а не
+`mariadb-admin ping`: у `source` и `replica` проба `healthcheck.sh` открывает
+аутентифицированную сессию, читает каталог и проверяет требование роли
+(ping возвращал 0 даже при неверном пароле); интервал 5 с, 40 попыток,
+старт 30 с. У `proxysql` своя проба `config/proxysql-healthcheck.sh`:
+admin-сессия и оба бэкенда в `ONLINE` (интервал 5 с, 20 попыток, старт
+15 с), и он стартует после `service_healthy` обоих бэкендов.
 `restart: unless-stopped` у всех четырёх.
 
 Порты публикуются на loopback: `${LOCAL_BIND_ADDR:-127.0.0.1}:13306:3306` и
@@ -79,38 +89,63 @@ hostgroup 30 и клиент с sysbench и mariadb-client. Стенд подн�
 
 Один запуск — весь стенд:
 
-1. Проверяет `openssl` и `docker`, берёт блокировку (`flock`, а на macOS —
-   каталог `.up.lock.d`), читает `--no-build` и `--context`.
-2. Создаёт `local/.env` с `umask 077`, если файла нет: `MARIADB_VERSION`,
-   `MARIADB_PACKAGE_VERSION`, `DUCKDB_PLUGIN_PACKAGE_VERSION` и четыре пароля
-   (`openssl rand -hex 16`): `BENCH_PASSWORD`, `CDC_PASSWORD`,
-   `MONITOR_PASSWORD`, `PROXYSQL_ADMIN_PASSWORD`.
+1. Проверяет `openssl` и `docker`, берёт блокировку и читает флаги:
+   `--pair`/`--analytics`, `--no-build`, `--reset-stats`, `--force`,
+   `--name`, `--context`. Лок лежит **вне клона** —
+   `${TMPDIR:-/tmp}/cdc-bench-stand-<project>-<context>.lock`; ключ включает
+   проект и демон, поэтому два клона с одним именем сериализуются, а с
+   разными — не мешают друг другу (старый per-clone `.up.lock.d` этого не
+   давал).
+2. Пишет `local/.env` **атомарно** (tmp + `mv`, `umask 077`):
+   `MARIADB_VERSION`, `MARIADB_PACKAGE_VERSION`, `DUCKDB_PLUGIN_PACKAGE_VERSION`
+   и четыре пароля (`openssl rand -hex 16`). Недостающие ключи добавляются,
+   существующие пароли не трогаются; значения проверяются на каждом старте
+   (все пароли есть, длинные и безопасны для `sed`).
 3. Создаёт `runtime/{config,tls,init,proxysql,client-work}`, копирует
    `config/99-local-*.cnf` в `runtime/config` (это конфиг первого запуска,
    дальше полные файлы пишет Ansible).
 4. Генерирует локальный CA (4096) и серверный сертификат (2048) с SAN
    `DNS:source,DNS:replica,DNS:cdc-src,DNS:localhost,IP:127.0.0.1` — именно
    поэтому CDC может подключаться к источнику по имени `source`.
-5. Рендерит четыре шаблона через `sed` (пароли подставляются, файлы `chmod 600`):
+5. Рендерит шаблоны через `sed` (пароли подставляются, файлы `chmod 600`):
    `runtime/init/source.sql`, `runtime/init/replica.sql`,
-   `runtime/proxysql/proxysql.cnf`, `runtime/proxysql/apply.sql`.
-6. Собирает образы (кроме `--no-build`) и делает `compose up -d`, ждёт
-   готовности `source` и `replica`, **перезапускает `proxysql`** (после
-   пересоздания бэкендов у них новые адреса в Docker DNS, а ProxySQL их
-   кэширует), применяет init SQL, ждёт админский интерфейс ProxySQL,
-   применяет `apply.sql`.
-7. Отправляет отчётный запрос `SELECT id,k FROM sbtest3 ORDER BY k LIMIT 1`
-   через `client → proxysql:6033` пользователем `app`, ждёт секунду и требует
-   в `stats_mysql_query_digest` `hostgroup=30`. Если нет — печатает фактическую
-   строку digest и падает.
+   `runtime/proxysql/proxysql.cnf`, `runtime/proxysql/apply.sql` и
+   `runtime/proxysql/health.cnf` (учётка для readiness-пробы ProxySQL).
+6. Собирает образы (кроме `--no-build`) и делает `compose up -d`, затем ждёт
+   **readiness** `source` и `replica` (`docker inspect` → `healthy`), а не
+   «процесс отвечает». Если пересоздан бэкенд, **перезапускает `proxysql`**
+   (у бэкендов новые адреса в Docker DNS, а ProxySQL их кэширует) и сбрасывает
+   отметку применённой конфигурации.
+7. Применяет init SQL на source и replica. Пользователи заводятся
+   `CREATE USER IF NOT EXISTS` + `ALTER USER`, поэтому смена пароля в `.env`
+   подхватывается существующей учётной записью.
 8. Пишет `local/secrets.yml` (ключи `bench_password`, `cdc_password`,
-   `monitor_password`, `proxy_admin_password`, `chmod 600`) для плейбуков.
+   `monitor_password`, `proxy_admin_password`, `chmod 600`) **до**
+   маршрутного гейта: упавший гейт не должен оставить Ansible со старыми
+   паролями.
+9. Ждёт админский интерфейс ProxySQL по `health.cnf`, применяет `apply.sql`
+   (переприменяется после каждого рестарта и при изменении `.env` или
+   `proxysql*`-файлов; sha256 — в `runtime/proxysql/.applied`), ждёт
+   `ONLINE` оба бэкенда и только затем запускает гейт: отчётный запрос
+   `SELECT id,k FROM sbtest3 ORDER BY k LIMIT 1` через
+   `client → proxysql:6033` пользователем `app` должен уйти в hostgroup 30, а
+   OLTP — остаться в 10. Если нет — печатает фактическую строку digest и
+   падает.
+10. Сверяет sha256 модулей в контейнере с файлами сборки и печатает
+    фактический режим (`analytics`/`pair`) — расхождение это ошибка.
 
 Init SQL идемпотентен и применяется при каждом запуске, поэтому `up.sh` можно
 повторять. Данные лежат в томах: `local/down.sh` их сохраняет,
 `local/down.sh --volumes` удаляет, `local/down.sh --purge` ещё и снимает
-образы стенда (точный список — в самом скрипте).
-`local/reset.sh` = `down.sh --volumes` + `up.sh`.
+образы стенда — оба тега, `<ver>-duckdb` и `<ver>-pair` (точный список — в
+самом скрипте).
+`local/reset.sh` = `down.sh --volumes` + `up.sh`; он **сохраняет** `.env`,
+`secrets.yml` и `runtime/` (пароли, TLS, отрендеренные конфиги), поэтому это
+пересоздание данных, а не «с нуля».
+`local/reset.sh --full` — «с нуля»: `.env`, `secrets.yml` и `runtime/`
+переносятся в `local/.reset-backup-<ts>/` и генерируются заново (новые
+пароли, новый CA и сертификаты). Это единственный способ сменить пароли/TLS
+и вылечиться от стенда, поднятого старым кодом.
 
 ### 1.4 Что нужно на хосте и на control-хосте
 
@@ -124,6 +159,23 @@ Init SQL идемпотентен и применяется при каждом 
 готовился документ, контекста `homelab` нет (`docker context ls` показывает
 только `default` и `desktop-linux`), поэтому `--context homelab` заработает
 только после `docker context create`.
+
+С `--context` нужен `STAND_ROOT` — путь к `local/` **на том демоне** (его
+разрешает демон, а не ваш хост):
+
+```bash
+STAND_ROOT=/srv/cdc-bench-infra/local ./local/up.sh --context homelab
+```
+
+up.sh проверяет его nonce-файлом `runtime/.stand-probe` и падает до запуска
+контейнеров, если на демоне это не тот клон. Build context, наоборот,
+передаёт CLI: он собирается на вашем хосте, поэтому `images/mariadb/duckdb-pair/`
+должна быть и локально.
+
+Стенд с нестандартным именем: `./local/up.sh --name cdc-bench-clone2`
+(имя сохраняется в `local/.env`); `--force` нужен, чтобы принять проект,
+поднятый из другого клона. Подробно — `local/README.md`, разделы «Два клона
+на одном демоне» и «reset: что сохраняется и что сбрасывается».
 
 Для Ansible: `ansible-core` и коллекции из `ansible/requirements.yml`
 (`ansible.posix`, `community.docker`, `community.general`, `community.mysql`,
@@ -461,10 +513,11 @@ source; `mariadb` + `duckdb_engine` + `cdc_plugin` (`cdc_plugin_enable: false`)
    ошибка с фактической строкой; иначе печатает `hostgroup=30` и строку
    digest целиком.
 
-Тот же смысл встроен в `local/up.sh` (но он печатает только hostgroup и
-падает раньше, ещё до записи `secrets.yml`). Таблица `sbtest3` для этой
-проверки создаётся идемпотентно в `local/config/replica-init.sql.tmpl`
-(1 строка, `ENGINE=DuckDB`), а snapshot позже пересоздаёт её из source.
+Тот же гейт вызывает `local/up.sh` — но печатает только hostgroup, а
+`secrets.yml` пишется **раньше** гейта, чтобы упавшая проверка не оставила
+Ansible со старыми паролями. Таблица `sbtest3` для этой проверки создаётся
+идемпотентно в `local/config/replica-init.sql.tmpl` (1 строка,
+`ENGINE=DuckDB`), а snapshot позже пересоздаёт её из source.
 
 ### 4.3 Что проверяют роли
 
@@ -627,6 +680,11 @@ CDC переносит строки, а не DDL. Всё, что сделано 
   «Ограничения»).
 - **`local/artifacts/` пустой по умолчанию**, поэтому свежий `local.yml`
   поднимает стенд «только движок» и честно об этом пишет.
+- **Старый образ — старая проба.** Readiness-проба MariaDB (`healthcheck.sh`)
+  запекается в образ: после обновления `local/images/*` нужен
+  `./local/up.sh` без `--no-build`. Проба ProxySQL
+  (`config/proxysql-healthcheck.sh`) монтируется в контейнер и пересборки не
+  требует.
 
 ## 7. Повторить с нуля
 
@@ -653,7 +711,10 @@ docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
 
 Остановка и уборка: `./local/down.sh` (данные в томах остаются),
 `./local/down.sh --volumes` (данные удаляются),
-`./local/down.sh --purge` (плюс образы), `./local/reset.sh` (down + up).
+`./local/down.sh --purge` (плюс образы, включая тег `-pair`),
+`./local/reset.sh` (down + up; `.env`, `secrets.yml` и `runtime/` с паролями
+и TLS сохраняются) и `./local/reset.sh --full` (они уходят в
+`local/.reset-backup-<ts>/` и генерируются заново — это и есть «с нуля»).
 
 ## 8. Что проверено, а что нет
 

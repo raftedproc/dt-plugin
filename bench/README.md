@@ -12,8 +12,13 @@ docker-стенда `local/` (MariaDB 13.2.1 + DuckDB + CDC) — CDC apply speed
 Весь трафик идёт по compose-сети `cdc-bench-net` (ключ сети в compose —
 `cdc-bench`): контроллер вызывает
 `docker exec` в контейнерах `cdc-bench-source`, `cdc-bench-replica`,
-`cdc-bench-client` и `cdc-bench-proxysql`. Наружу порты не используются,
-IP-адреса в коде не зашиты, пароли читаются из `local/.env`.
+`cdc-bench-client` и `cdc-bench-proxysql`. Это **дефолтные** имена проекта
+`cdc-bench`; для стенда, поднятого с `local/up.sh --name X`, контейнеры
+называются `X-source`…, и харнессу их передают переменными
+`BENCH_SOURCE_CONTAINER`, `BENCH_REPLICA_CONTAINER`, `BENCH_CLIENT_CONTAINER`,
+`BENCH_PROXYSQL_CONTAINER` (значения по умолчанию — `cdc-bench-*`). Наружу
+порты не используются, IP-адреса в коде не зашиты, пароли читаются из
+`local/.env`.
 
 ## Состав
 
@@ -98,7 +103,8 @@ CDC, бэкенды и правила ProxySQL. `--dry-run` не трогает 
 блокировку в `${TMPDIR:-/tmp}/cdc-bench-harness/locks/`. Имя лока — это не
 `--context`, а фактический docker-endpoint (хост/сокет, к которому пойдёт
 CLI; для контекста он берётся из `docker context inspect`) плюс имена
-контейнеров, поэтому один и тот же демон, адресованный через `--context` и
+контейнеров (для стенда с `--name` — свои, см. `BENCH_*_CONTAINER` выше),
+поэтому один и тот же демон, адресованный через `--context` и
 через `DOCKER_HOST`, даёт один лок, а не два разных. В `owner`-файле рядом
 лежат PID, host, время старта процесса, метка, команда и случайный токен
 владения.

@@ -427,7 +427,9 @@ sort, ключевая таблица, delete, insert), поэтому сумм�
 3. По желанию: `key_table_reuse_limit=1` при включённом KTR — цена постоянного пересоздания
    (в матрице это вариант `ktreuse-1`).
 
-Между блоками фикстура пересоздаётся: `./local/reset.sh`, затем
+Между блоками фикстура пересоздаётся: `./local/reset.sh` (данные и тома
+пересоздаются, а `local/.env`, `secrets.yml` и `runtime/` с паролями и TLS
+сохраняются; если нужен полный сброс — `./local/reset.sh --full`), затем
 `ansible-playbook -i ansible/inventories/local/hosts.yml ansible/playbooks/local.yml` с
 `-e local_cdc_available=true`, чтобы snapshot и позиция начались заново. Это минуты, но требует,
 чтобы артефакты пары были на месте. Без сброса таблицы копят удалённые строки и блоки становятся
@@ -681,7 +683,7 @@ for t in 1 2 3 4 5 6 7 8; do
   done
 done
 
-# 6. Сброс фикстуры между блоками
+# 6. Сброс фикстуры между блоками (--full, если нужны новые пароли/TLS)
 ./local/reset.sh
 ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventories/local/hosts.yml \
   ansible/playbooks/local.yml -e local_cdc_available=true

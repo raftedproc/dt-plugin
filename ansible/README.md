@@ -89,6 +89,19 @@ ansible-core 2.20.5), а при неинтерактивном stdin подст�
 IP-адреса нигде не захардкожены: `group_vars/all.yml` берёт
 `private_ip`/`ansible_host` из `hostvars`.
 
+Локальный инвентарь `inventories/local/hosts.yml` адресует **дефолтный**
+compose-проект: `ansible_host` и `mariadb_container_name` —
+`cdc-bench-source`, `cdc-bench-replica`, `cdc-bench-client`. Если стенд
+поднят с `local/up.sh --name X`, скопируйте инвентарь и замените эти имена
+на `X-source` и т. д. — иначе Ansible пойдёт в контейнеры чужого проекта или
+не найдёт их.
+
+Readiness-проба MariaDB (`healthcheck.sh`) запекается в свой образ, поэтому
+после выкатки новых `local/images/*` образ надо пересобрать (`./local/up.sh`
+без `--no-build`; с `--no-build` останется старая проба). Проба ProxySQL
+(`config/proxysql-healthcheck.sh`) не запекается: она монтируется в контейнер
+из `local/config/`, и достаточно обновить файл на демоне — пересборки нет.
+
 ## Плейбуки и теги
 
 | Плейбук | Что делает | Теги |

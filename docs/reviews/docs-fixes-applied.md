@@ -108,3 +108,39 @@
 7. Числа `docs/measurements-local.md` §2 и §4a-до не пересчитаны: сырых
    артефактов в дереве нет, а расхождение `backlog_at_release`/`Δapplied`
    задокументировано. После правок харнесса серию надо переснять.
+
+## Раунд 2: local-стенд после `fix-local2`
+
+Документация приведена к новому коду (коммит `local: readiness probes, atomic
+secrets, project scoping and reset --full`):
+
+- `local/README.md`: `--name`/`--force`/`--purge`/`--full` в блоке запуска;
+  `COMPOSE_PROJECT_NAME` как идентичность стенда (контейнеры `<project>-*`,
+  сеть `<project>-net`, тома `<project>_*`); `STAND_ROOT` и nonce-проверка
+  `runtime/.stand-probe` для `--context` (bind-mount'ы разрешает демон, build
+  context передаёт CLI); новые разделы «Два клона на одном демоне» и «reset:
+  что сохраняется и что сбрасывается»; шаги `up.sh` переписаны под readiness,
+  атомарный `.env` + `ALTER USER`, `secrets.yml` до гейта, переприменение
+  runtime-SQL; `.dockerignore` описан без «в контексте только `images/`»;
+  `down --purge` снимает оба тега (`-duckdb` и `-pair`); в Ansible-раздел
+  добавлено, что инвентарь адресует дефолтные `cdc-bench-*` и что для
+  `--name` нужен свой инвентарь.
+- `docs/local-stand.md` §1.1: readiness-пробы (MariaDB `healthcheck.sh`,
+  ProxySQL `proxysql-healthcheck.sh`, `depends_on: service_healthy`), тома
+  `<project>_*`, имена для дефолтного и именованного проекта; §1.3: лок вне
+  клона, атомарный `.env`, `ALTER USER`, `secrets.yml` до гейта, шаги 1–10;
+  §1.4: `--context`/`STAND_ROOT`/`--name`/`--force`; §4.2: `secrets.yml`
+  теперь пишется раньше гейта; §7: `reset` сохраняет `.env`/TLS, «с нуля» —
+  только `--full`.
+- `docs/features-local-bench.md` §5.5/приложение: сброс фикстуры
+  `./local/reset.sh` (данные пересоздаются, `.env`/TLS сохраняются; полный
+  сброс — `--full`).
+- `bench/README.md`: `cdc-bench-*` — имена дефолтного проекта; для `--name`
+  харнессу передаются `BENCH_*_CONTAINER`; это же учтено в описании лока.
+- `ansible/README.md`: локальный инвентарь адресует дефолтные
+  `cdc-bench-*`; для `--name` нужен свой инвентарь; после выкатки новых
+  `local/images/*` образы надо пересобрать: проба MariaDB (`healthcheck.sh`)
+  запекается в образ, а проба ProxySQL монтируется из `local/config/`.
+
+Проверка та же: `bash scripts/check-repo.sh --only markdown` — PASS,
+32/32 относительные ссылки существуют.
