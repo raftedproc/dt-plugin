@@ -46,6 +46,9 @@ test: ## run the smoke suite
 	@bash tests/smoke.sh
 
 .PHONY: check
+pre-run: ## gate before a measurement campaign (see docs/pre-run-gate.md)
+	bash bench/prerun_gate.sh
+
 check: secrets lint test ## everything a CI run does
 
 # --- AWS -------------------------------------------------------------------
