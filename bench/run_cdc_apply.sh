@@ -582,10 +582,17 @@ PY
   buffered_now=$(bench_cdc_buffered_optional 2>/dev/null || echo 0)
   bench_meta_set backlog_growth_tps "$growth_tps"
   bench_meta_set buffered_end "${buffered_now:-0}"
-  # A steady run holds when the backlog does not grow per second (10 % of the
-  # source rate is the tolerance) and nothing piles up in the spool.
-  budget=$(( STEADY_RATE / 10 ))
-  if [ "$growth_tps" -gt "$budget" ] || [ "${buffered_now:-0}" -gt 0 ]; then
+  # A steady run holds only when the backlog is effectively flat: a growth of
+  # even a few percent per second accumulates without bound over a long window, so
+  # the tolerance is 1 % of the rate (at least 25 tx/s) and the end-of-window
+  # backlog must stay small (a tenth of one second at the set rate, at least 1000).
+  budget=$(( STEADY_RATE / 100 ))
+  [ "$budget" -lt 25 ] && budget=25
+  end_budget=$(( STEADY_RATE / 10 ))
+  [ "$end_budget" -lt 1000 ] && end_budget=1000
+  bench_meta_set steady_growth_budget "$budget"
+  bench_meta_set steady_end_budget "$end_budget"
+  if [ "$growth_tps" -gt "$budget" ] || [ "${backlog_last:-0}" -gt "$end_budget" ] || [ "${buffered_now:-0}" -gt 0 ]; then
     bench_warn 'the backlog grew during the steady window: the source rate is above what the replica applies at the set reader limit'
     bench_meta_set steady_flat 0
     bench_partial 'the backlog grew during the steady window'
