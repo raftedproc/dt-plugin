@@ -67,7 +67,7 @@ bench-stats-test: ## unit tests for bench/analyze_stages.py and bench/paired_ab.
 	@bash tests/bench_python.sh
 
 .PHONY: pre-run
-pre-run: ## gate before a measurement campaign (see docs/pre-run-gate.md)
+pre-run: ## gate before a measurement campaign (see docs/bench.md, «Гейт перед замерами»)
 	@bash bench/prerun_gate.sh
 
 .PHONY: check
