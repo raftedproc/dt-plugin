@@ -7,7 +7,7 @@
 | source | cdc-bench-source | 127.0.0.1:13306 | MariaDB 13.2.1, ROW/FULL/CRC32 binlog |
 | replica | cdc-bench-replica | 127.0.0.1:13307 | MariaDB 13.2.1 + DuckDB engine; в режиме пары — локально собранные engine и CDC |
 | client | cdc-bench-client | — | sysbench 1.0.20, mariadb-client, Python |
-| proxysql | cdc-bench-proxysql | 6033 (MySQL), 6032 (admin) | ProxySQL 3.0.13 |
+| proxysql | cdc-bench-proxysql | 16033 → 6033 (MySQL), 16032 → 6032 (admin) | ProxySQL 3.0.13 |
 
 Порты наружу: 13306, 13307, 16033 (MySQL) и 16032 (admin), по умолчанию
 только на 127.0.0.1. `LOCAL_BIND_ADDR` в local/.env (или в окружении) меняет
@@ -156,7 +156,7 @@ entrypoint всё равно копирует `local/artifacts/*.so` повер�
 Релизный mariadb-plugin-duckdb для 13.2.1 содержит только движок
 (ha_duckdb.so); CDC (duckdb_cdc.so) в релиз не входит и собирается из
 ветки cdc-apply-speed. Это два модуля одного плагина: у них общая версия
-(2.0.2 из файла VERSIONS) и общий Plugin API, а движок проверяет API и
+(2.0.1-3 из файла VERSIONS) и общий Plugin API, а движок проверяет API и
 ABI CDC при инициализации. Если движок взять из релиза, а CDC собрать
 из другого дерева (или на другой версии SDK), пара может не загрузиться
 или отказаться работать. Режим пары кладёт в образ оба модуля из одной
@@ -219,14 +219,17 @@ cp cdc/duckdb-cdc.cnf.example local/images/mariadb/duckdb-pair/z90-duckdb-cdc.cn
 
 * MariaDB — ровно 13.2.1 и SDK той же сборки: плагин использует
   внутренности сервера и на другой версии или пакете не грузится.
-* Версия модулей — общая, из файла VERSIONS (сейчас 2.0.2); она видна
-  как PLUGIN_VERSION.
-* Plugin API — DUCKDB_PLUGIN_API_VERSION в duckdb_plugin_api.h. Оба
-  модуля встраивают его в версию плагина суффиксом `;duckdb-api=N`,
+* Версия модулей — общая, из файла VERSIONS (в ветке `cdc-apply-speed`
+  сейчас 2.0.1-3); она видна как PLUGIN_VERSION.
+* Plugin API — `DUCKDB_PLUGIN_API_VERSION` в `duckdb_plugin_api.h`.
+  Оба модуля встраивают его в версию плагина суффиксом `;duckdb-api=N`,
   а движок сверяет API/ABI CDC при инициализации.
-* В текущей сборке ветки cdc-apply-speed N = 10; фактическое значение
-  смотрите в information_schema.PLUGINS (ниже). У пары N должен
-  совпадать у обоих модулей.
+* В ветке `cdc-apply-speed` (HEAD `f32fc83`, «chore: release 2.0.1-3 for
+  plugin API 10») `VERSIONS` даёт `2.0.1-3`, а `duckdb_plugin_api.h` —
+  `DUCKDB_PLUGIN_API_VERSION 10U`, то есть рабочая пара печатает
+  `2.0.1-3;duckdb-api=10`. Фактическое значение всё равно смотрите в
+  `information_schema.PLUGINS` (ниже): у пары N должен совпадать у обоих
+  модулей.
 
 ### Как поднять и проверить
 
@@ -252,8 +255,8 @@ cp cdc/duckdb-cdc.cnf.example local/images/mariadb/duckdb-pair/z90-duckdb-cdc.cn
 == replica mode
   pair: ha_duckdb.so and duckdb_cdc.so match local/images/mariadb/duckdb-pair
 == replica plugins
-  engine  ACTIVE   2.0.2;duckdb-api=10
-  CDC     ACTIVE   2.0.2;duckdb-api=10
+  engine  ACTIVE   2.0.1-3;duckdb-api=10
+  CDC     ACTIVE   2.0.1-3;duckdb-api=10
   plugin API: 10
 ```
 
@@ -310,12 +313,20 @@ docker compose -f local/compose.yaml exec -T replica sha256sum \
 
 ## ProxySQL и правило маршрутизации
 
-ProxySQL матчит не исходный SQL, а нормализованный digest_text; пробелы
-после запятых в нём убираются. Поэтому правило записано как:
+Правило написано через `match_pattern` — это PCRE по **сырому тексту**
+запроса, а не по нормализованному digest. Поэтому оно записано без пробелов
+после запятых, ровно так, как уходит запрос (нормализация с заменой
+литералов на `?` действует только у `match_digest` и у `digest_text` в
+`stats_mysql_query_digest`, по которому проверяется маршрут). Правило:
 
 ```
 ^SELECT (k % 100 AS bucket|k % 1000 AS b,|id,k FROM sbtest[0-9]+ ORDER BY k)
 ```
+
+Для проверки маршрута в харнессе `bench/` скрипт `tools/sql_digest.py`
+приводит обе стороны к канонической форме (литералы → `?`, комментарии и лишние пробелы убраны),
+потому что сравнивать сырой SQL с `digest_text` нельзя; само правило от
+этого не меняется.
 
 up.sh применяет его не только в proxysql.cnf, но и через admin SQL
 (local/config/proxysql-apply.sql.tmpl), иначе ProxySQL после рестарта

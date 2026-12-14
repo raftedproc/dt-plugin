@@ -3,16 +3,18 @@
 Тот же стенд, что на AWS, но в Docker на одной машине: MariaDB 13.2.1 с
 ROW/FULL/CRC32 binlog, реплика с движком DuckDB (и, при наличии артефактов,
 CDC-плагином), ProxySQL 3.0.13 с маршрутизацией отчётных запросов в
-hostgroup 30 и клиент с sysbench и mariadb-client. По документу стенд
-поднимается с нуля, включается CDC и проверяется здоровье; методика
-замеров и границы применимости локальных чисел — в
-[bench-methodology.md](bench-methodology.md).
+hostgroup 30 и клиент с sysbench и mariadb-client. Стенд поднимается
+командой `./local/up.sh`, CDC включается плейбуком `local.yml`, здоровье
+проверяют `status.sh` и `check-routing.sh`; методика замеров и границы
+применимости локальных чисел — в [bench-methodology.md](bench-methodology.md).
 
-Документ описывает **рабочее дерево** на 2026-12-13: в `local/compose.yaml`
-и `local/images/mariadb/Dockerfile` уже есть цель сборки `analytics-pair`
-(изменения пока не закоммичены), а каталог
-`local/images/mariadb/duckdb-pair/` ещё не создан — его наполняют
-артефактами сборки пары. Всё остальное совпадает с `main`.
+Документ описывает состояние `main` на 2026-12-14: цель `analytics-pair` в
+`local/compose.yaml` и `local/images/mariadb/Dockerfile` и оба конфига
+`local/config/99-local-*.cnf` лежат в git, поэтому свежий клон поднимает
+стенд в режиме `analytics`. Каталог
+`local/images/mariadb/duckdb-pair/` в git не входит — это артефакты сборки
+пары, которые кладёт оператор (и `.gitignore` их пока не закрывает). Без
+них режим пары не поднимется; режим `analytics` работает сразу.
 
 ## 1. Что поднимается
 
@@ -25,20 +27,20 @@ hostgroup 30 и клиент с sysbench и mariadb-client. По докумен�
 
 | Сервис | Контейнер | DNS | Порты на хосте | Данные и монтирования | Образ |
 |---|---|---|---|---|---|
-| `source` | `cdc-bench-source` | `source` | 13306 → 3306 | том `source-data` → `/var/lib/mysql`; `runtime/config/99-local-source.cnf` → `99-local.cnf`; `runtime/tls` → `/opt/local-tls` | `cdc-bench/mariadb:13.2.1`, target `base` |
-| `replica` | `cdc-bench-replica` | `replica` | 13307 → 3306 | том `replica-data`; `runtime/config/99-local-replica.cnf` → `99-local.cnf`; `runtime/tls`; `./artifacts` → `/opt/cdc-artifacts` | `cdc-bench/mariadb:13.2.1-duckdb`, target `analytics` или `analytics-pair` |
+| `source` | `cdc-bench-source` | `source` | `127.0.0.1:13306` → 3306 | том `source-data` → `/var/lib/mysql`; `runtime/config/99-local-source.cnf` → `99-local.cnf`; `runtime/tls` → `/opt/local-tls` | `cdc-bench/mariadb:13.2.1`, target `base` |
+| `replica` | `cdc-bench-replica` | `replica` | `127.0.0.1:13307` → 3306 | том `replica-data`; `runtime/config/99-local-replica.cnf` → `99-local.cnf`; `runtime/tls`; `./artifacts` → `/opt/cdc-artifacts` | `cdc-bench/mariadb:13.2.1-duckdb`, target `analytics` или `analytics-pair` |
 | `client` | `cdc-bench-client` | `client` | нет | `runtime/client-work` → `/srv/cdc-bench` | `cdc-bench/client:local` (sysbench 1.0.20, mariadb-client, python3-pymysql) |
-| `proxysql` | `cdc-bench-proxysql` | `proxysql` | 16033 → 6033, 16032 → 6032 | том `proxysql-data` → `/var/lib/proxysql`; `runtime/proxysql/proxysql.cnf` | `proxysql/proxysql:3.0.13` |
+| `proxysql` | `cdc-bench-proxysql` | `proxysql` | `127.0.0.1:16033` → 6033, `127.0.0.1:16032` → 6032 | том `proxysql-data` → `/var/lib/proxysql`; `runtime/proxysql/proxysql.cnf` | `proxysql/proxysql:3.0.13` |
 
 Тома: `source-data`, `replica-data`, `proxysql-data`. Healthcheck есть только у
 `source` и `replica` — `mariadb-admin ping` (интервал 5 с, 40 попыток, старт
 30 с); `proxysql` стартует после `service_healthy` обоих бэкендов.
 `restart: unless-stopped` у всех четырёх.
 
-Важно: в compose порты опубликованы без адреса (`"13306:3306"`), то есть
-слушают **все интерфейсы хоста**, хотя `local/README.md` называет их
-`127.0.0.1:13306`. На homelab с публичным интерфейсом это надо закрывать
-файрволом или публиковать как `127.0.0.1:13306:3306` локально.
+Порты публикуются на loopback: `${LOCAL_BIND_ADDR:-127.0.0.1}:13306:3306` и
+так же для остальных. `LOCAL_BIND_ADDR=0.0.0.0` в `local/.env` (или в
+окружении) открывает стенд в LAN — вместе с admin-портом ProxySQL 16032,
+поэтому это осознанное временное действие.
 
 ### 1.2 Почему образ MariaDB собирается, а не берётся с Docker Hub
 
@@ -238,7 +240,7 @@ cp /path/to/duckdb_cdc.so local/artifacts/duckdb_cdc.so
 
 | Переменная | Значение локально | Что делает |
 |---|---|---|
-| `duckdb_engine_install_mode` | `repo` (из `ansible/group_vars/replica.yml`) | режим роли `duckdb_engine`; `repo`/`deb` требуют наличие `duckdb.cnf` от пакета — в образе `analytics-pair` он есть |
+| `duckdb_engine_install_mode` | `repo` (в `ansible/group_vars/{all,replica,local}.yml`) | режим роли `duckdb_engine`; `repo`/`deb` требуют наличия `duckdb.cnf` от пакета — в образе `analytics-pair` он есть |
 | `duckdb_engine_install_packages` | `false` | роль не ставит пакеты, только проверяет |
 | `cdc_plugin_install_mode` | `so` | режим установки CDC |
 | `cdc_plugin_install_artifact` | `false` | роль не копирует `.so`, а только требует, чтобы он уже лежал в каталоге плагинов (это и есть случай `analytics-pair`) |
@@ -332,7 +334,12 @@ source; `mariadb` + `duckdb_engine` + `cdc_plugin` (`cdc_plugin_enable: false`)
 `up.sh` генерирует CA и серверный сертификат, entrypoint раскладывает их в
 `/etc/mysql/tls` обоих контейнеров. Дальше:
 
-- source поднимает `ssl-cert`/`ssl-key`/`ssl-ca` и отвечает `have_ssl=YES`;
+- entrypoint раскладывает TLS с правами `root:mysql` (сертификат и CA
+  `0644`, ключ `0640`), поэтому `mariadbd` под пользователем `mysql` читает
+  ключ и source отвечает `have_ssl=YES`. В Ansible-роли
+  `common/tasks/tls.yml` ключ сейчас кладётся как `0600 root:root` — для AWS
+  это отдельный открытый вопрос (`docs/reviews/2026-12-13-pre-bench-review.md`,
+  A2), а не свойство Docker-стенда;
 - пользователь `duckdb_cdc` создан с `REQUIRE SSL`
   (`local/config/source-init.sql.tmpl`, та же политика в
   `ansible/roles/mariadb/defaults/main.yml`, `tls_requires: ssl: true`);
@@ -424,16 +431,22 @@ source; `mariadb` + `duckdb_engine` + `cdc_plugin` (`cdc_plugin_enable: false`)
   `@@binlog_row_image`, `@@binlog_checksum`, `@@have_ssl`;
 - **replica**: `@@version`, `@@have_ssl`; строка `DuckDB` из
   `information_schema.ENGINES`; плагины `DUCKDB%` из
-  `information_schema.PLUGINS`; `Duckdb_cdc_state`,
-  `Duckdb_cdc_pending_records`, `Duckdb_cdc_applied` из
-  `SHOW GLOBAL STATUS`;
+  `information_schema.PLUGINS` (статус, версия и вычисленный `plugin API: N`);
+  затем блок `== CDC state`: `Duckdb_cdc_state`, `Duckdb_cdc_source_connected`,
+  `Duckdb_cdc_applied`, `Duckdb_cdc_received`, `Duckdb_cdc_pending_records`,
+  `Duckdb_cdc_apply_lag_seconds`, `Duckdb_cdc_error` и `duckdb_cdc_enabled`.
+  На сборке 2.0.1-3 счётчик очереди называется `Duckdb_cdc_backlog_records`,
+  поэтому `pending_records` печатается как `<unset>` — оба имени умеет
+  `bench/` (`bench/README.md`, таблица метрик);
 - **proxysql**: версия, `runtime_mysql_servers` (hostgroup, host, port,
   status) и `runtime_mysql_query_rules` (rule_id, match_pattern,
   destination_hostgroup).
 
 Чего он не проверяет: маршрутизацию (это `check-routing.sh`), значения
-счётчиков CDC (он их только печатает), наличие ошибки в
-`Duckdb_cdc_error`, свежесть позиции binlog. Это диагностика, а не гейт.
+счётчиков CDC (он их печатает, но не валидирует) и свежесть позиции binlog.
+`Duckdb_cdc_error` он показывает, но ненулевое значение не делает вывод
+скрипта провальным: это диагностика, а не гейт. Гейт по ошибке CDC —
+`enable.yml` роли, он падает на `state=ERROR`.
 
 ### 4.2 `local/check-routing.sh`
 
@@ -495,7 +508,7 @@ docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
 |---|---|---|---|
 | `DuckDB=NO` после старта | нет `libatomic1`; `ha_duckdb.so` не на месте; `plugin-maturity` не `gamma` | `SHOW ENGINES`; лог `/var/log/mysql/error.log`; `ldd /usr/lib/mysql/plugin/ha_duckdb.so \| grep atomic` | доставить `libatomic1` (в базовом образе он есть), проверить путь и `99-duckdb-tuning.cnf` |
 | `DUCKDB_CDC` нет в `information_schema.PLUGINS` | `duckdb_cdc.so` не загрузился: не тот plugin API, нет файла, опечатка в `plugin-load-add` | лог сервера, `SELECT PLUGIN_NAME…LIKE 'DUCKDB%'`, sha256 обоих `.so` | собрать пару из одного дерева (`analytics-pair`) или положить совместимый `.so` для того же API |
-| Правило ProxySQL «мертвое»: отчёт уходит в 10 | паттерн написан под сырой SQL, а ProxySQL матчит нормализованный `digest_text`; правило не загружено в runtime | `SELECT rule_id, match_pattern, destination_hostgroup FROM runtime_mysql_query_rules`; `stats_mysql_query_digest` | паттерн без пробелов после запятых (`id,k`), `LOAD … TO RUNTIME` + `SAVE … TO DISK`, повторить `check-routing.sh` |
+| Правило ProxySQL «мертвое»: отчёт уходит в 10 | паттерн не совпал с **сырым текстом** запроса (правило 1 — `match_pattern`, а не `match_digest`); правило не загружено в runtime | `SELECT rule_id, match_pattern, destination_hostgroup FROM runtime_mysql_query_rules`; `stats_mysql_query_digest` | паттерн без пробелов после запятых (`id,k`), `LOAD … TO RUNTIME` + `SAVE … TO DISK`, повторить `check-routing.sh` |
 | `COUNT(*)` на реплике меньше | snapshot не догнал источник, или DDL после snapshot не приехал | `verify_counts.sh`; `SHOW CREATE TABLE` на обеих сторонах | пересоздать snapshot с новой позицией; помнить, что CDC переносит только строки, не схему |
 | `Duckdb_cdc_state=ERROR`, в `Duckdb_cdc_error` жалоба на отсутствующий файл binlog | binlog на source истёк: локально `binlog-space-limit=2G` | `SHOW BINARY LOGS` на source, позиция в `z90` | включить CDC заново с новой позицией (и новым snapshot, если данные уже разъехались) |
 | После `down`/`up` пропали настройки, которые писал Ansible | файлы легли в файловую систему контейнера, а не в том | сравнить `/etc/mysql/mariadb.conf.d` в контейнере | повторить `ansible-playbook … local.yml`; помнить, что тома хранят только данные |
@@ -516,12 +529,17 @@ docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
 
 Движок и CDC — два модуля, которые проверяют друг друга по
 `DUCKDB_PLUGIN_API_VERSION`. Релизный пакет
-`1:13.2.1-2.0.1+maria~ubu2404` приносит `ha_duckdb.so` версии 2.0.1, а
-CDC-модуль собирается из ветки (2.0.2) и проверяет API движка. Смешивать
-пакетный движок с веточным CDC можно только зная, что номера API совпали.
-Именно поэтому и появился `analytics-pair`: оба модуля из одной сборки одного
-дерева. Число API в документации не фиксируется — оно меняется вместе с
-деревом; сверяйте сборку, а не цифру из чужого отчёта.
+`1:13.2.1-2.0.1+maria~ubu2404` приносит `ha_duckdb.so` версии 2.0.1 (API 8),
+а CDC-модуль собирается из ветки и проверяет API движка. Смешивать пакетный
+движок с веточным CDC можно только зная, что номера API совпали. Именно
+поэтому и появился `analytics-pair`: оба модуля из одной сборки одного
+дерева. На 2026-12-14 ветка `cdc-apply-speed` зафиксирована так: файл
+`VERSIONS` даёт версию `2.0.1-3`, `duckdb_plugin_api.h` —
+`DUCKDB_PLUGIN_API_VERSION 10U`, то есть пара печатает
+`2.0.1-3;duckdb-api=10` (подробности и проверка — в
+[local/README.md](../local/README.md), «Какие версии должны совпадать»).
+Всё равно сверяйте `information_schema.PLUGINS` на своём стенде: чужие
+числа — не аргумент.
 
 Диагностика: `information_schema.PLUGINS` не содержит `DUCKDB_CDC ACTIVE`, в
 `error.log` — ошибка загрузки плагина. Проверять надо оба файла сразу, в
@@ -532,14 +550,17 @@ docker compose -f local/compose.yaml exec -T replica \
   sha256sum /usr/lib/mysql/plugin/ha_duckdb.so /usr/lib/mysql/plugin/duckdb_cdc.so
 ```
 
-### 5.3 Мёртвое правило ProxySQL: digest против сырого SQL
+### 5.3 Мёртвое правило ProxySQL: `match_pattern` против `match_digest`
 
-ProxySQL матчит не текст запроса, а нормализованный `digest_text`, в котором
-пробелы после запятых убраны, а литералы заменены на `?`. Поэтому правило
-`SELECT id, k FROM sbtest3 ORDER BY k` с пробелом после запятой не совпадёт
-никогда. В `local/config/proxysql.cnf.tmpl` и
-`local/config/proxysql-apply.sql.tmpl` паттерн записан в нормализованной
-форме:
+Правило стенда использует `match_pattern` — это PCRE по **сырому тексту**
+запроса. Поэтому правило `SELECT id, k FROM sbtest3 ORDER BY k` с пробелом
+после запятой не совпадёт с запросом, который придёт как
+`SELECT id,k FROM …`, и наоборот. Нормализация (литералы → `?`, сжатые
+пробелы) действует только у `match_digest` и у `digest_text` в
+`stats_mysql_query_digest`, по которому проверяется маршрут: `match_pattern`
+и `match_digest` — разные поля, и путать их нельзя. В
+`local/config/proxysql.cnf.tmpl` и `local/config/proxysql-apply.sql.tmpl`
+паттерн записан в той форме, в какой уходят запросы:
 
 ```text
 ^SELECT (k % 100 AS bucket|k % 1000 AS b,|id,k FROM sbtest[0-9]+ ORDER BY k)
@@ -547,12 +568,13 @@ ProxySQL матчит не текст запроса, а нормализова�
 
 Три ветки покрывают три реальных запроса: агрегат по `k % 100`, отчётный
 `bench_query_sql` (`SELECT k % 1000 AS b, …`) и проверочный
-`SELECT id,k … ORDER BY k`. Второе правило — применять не только через
-`proxysql.cnf`, но и админским SQL: у ProxySQL есть собственное состояние в
-`/var/lib/proxysql`, и после рестарта может вернуться старое правило из
-диска. Третье — проверять, что бэкенды hostgroup 30 вообще есть в
-`runtime_mysql_servers`: правило на несуществующий hostgroup молча не
-сработает.
+`SELECT id,k … ORDER BY k`. Отсюда три правила эксплуатации. Первое —
+паттерн пишется под сырой текст, а не под digest (см. выше). Второе —
+применять правило не только через `proxysql.cnf`, но и админским SQL: у
+ProxySQL есть собственное состояние в `/var/lib/proxysql`, и после рестарта
+может вернуться старое правило из диска. Третье — проверять, что бэкенды
+hostgroup 30 вообще есть в `runtime_mysql_servers`: правило на
+несуществующий hostgroup молча не сработает.
 
 ### 5.4 Рассинхрон схем
 
@@ -571,15 +593,15 @@ CDC переносит строки, а не DDL. Всё, что сделано 
   `cpus`/`mem_limit`/`deploy.resources`, все четыре сервиса делят ядра хоста.
   Числа стенда зависят от фоновой нагрузки на homelab (например, от сборки
   пары), см. [bench-methodology.md](bench-methodology.md).
-- **`drain` и `paced` в Docker как есть не пройдут**:
-  `ansible/roles/bench/tasks/drain.yml` останавливает MariaDB через `service`
-  (в контейнере systemd нет, `mariadb_manage_service: false` — шаг
-  пропускается, и datadir копируется у работающего сервера), а
-  `drain_node.py` вызывает `systemctl stop/start` и
-  `echo 3 > /proc/sys/vm/drop_caches`. Для локального drain нужен отдельный
-  драйвер на `docker compose stop/start` и копию тома.
-- **Порты слушают все интерфейсы**, хотя `local/README.md` говорит про
-  `127.0.0.1` (см. 1.1).
+- **`drain`/`paced` роли `ansible/roles/bench` в Docker не проходят, а
+  одноимённые сценарии харнесса — проходят.** Роль останавливает MariaDB
+  через `service`, а `drain_node.py` вызывает `systemctl stop/start` и
+  `echo 3 > /proc/sys/vm/drop_caches` — в контейнере этого нет. Локальные
+  `drain` и `paced` делает `bench/run_cdc_apply.sh`: `apply_hold=ON`
+  замораживает применение, hold снимается — сервер не останавливается,
+  datadir не копируется. Эти прогоны и дали числа в
+  [measurements-local.md](measurements-local.md) §2; подробности —
+  [bench/README.md](../bench/README.md), «Набор 1».
 - **`results/` не в `.gitignore`**: `bench_controller_results` по умолчанию
   `{{ repo_root }}/results`, и после прогона каталог появится в рабочем
   дереве репозитория.
@@ -590,13 +612,19 @@ CDC переносит строки, а не DDL. Всё, что сделано 
   `-e local_cdc_available=true`.
 - **Фикстура локально маленькая**: `ansible/playbooks/local.yml` задаёт
   `bench_table_size: 100000`, `bench_tables: 8`, `bench_threads: 4`, тогда как
-  дефолты роли — 10 000 000 строк. Локальные прогоны — про корректность, не
-  про пропускную способность.
+  дефолты роли — 10 000 000 строк. Часть прогонов в
+  [measurements-local.md](measurements-local.md) снята на
+  `--create-fixture --table-size 1000000`, поэтому перед сравнением чисел
+  проверяйте фактический `COUNT(*)`: харнесс пишет `table_size_requested` и
+  `table_size_measured` в `meta.json`. Локальные прогоны — про корректность,
+  не про пропускную способность.
 - **Гейт целостности — только `COUNT(*)`** (`verify_counts.sh`); sha256 по
   таблицам в ролях нет.
-- **arm64**: режим `repo` собирается, но готовый `.deb` движка из релиза —
-  только amd64; на macOS/arm64 с Docker Desktop это ограничение из
-  `local/README.md`.
+- **arm64**: пакет движка из архива MariaDB ставится и на arm64 (локальный
+  стенд проверен на macOS/arm64), а релизный `.deb` из GitHub release —
+  только amd64; пара `.so` собирается под архитектуру сборки, поэтому на
+  macOS/arm64 её берут с homelab через `--context` (`local/README.md`,
+  «Ограничения»).
 - **`local/artifacts/` пустой по умолчанию**, поэтому свежий `local.yml`
   поднимает стенд «только движок» и честно об этом пишет.
 
@@ -629,11 +657,13 @@ docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
 
 ## 8. Что проверено, а что нет
 
-Проверено статически по рабочему дереву: все упомянутые пути существуют,
-все переменные, цели сборки (`base`, `analytics`, `analytics-pair`), порты,
-тома и имена счётчиков совпадают с кодом (grep по репозиторию);
-`scripts/check-repo.sh --only markdown` проходит; `docker context ls` на этой
-машине не содержит контекста `homelab`.
+Проверено статически по `main` на 2026-12-14: все упомянутые пути
+существуют, кроме `local/images/mariadb/duckdb-pair/` (каталог создаёт
+оператор, в git его нет — см. §2.2); переменные, цели сборки (`base`,
+`analytics`, `analytics-pair`), порты, тома и имена счётчиков совпадают с
+кодом (grep по репозиторию); `bash scripts/check-repo.sh --only markdown`
+проходит; `docker context ls` на этой машине не содержит контекста
+`homelab`.
 
 Не проверено: живой прогон `up.sh`, сборка `analytics-pair` и включение CDC
 на homelab — машина занята сборкой пары, тяжёлые прогоны в этой задаче

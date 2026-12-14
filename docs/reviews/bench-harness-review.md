@@ -1,5 +1,14 @@
 # Ревью харнесса `bench/` (CDC apply + ProxySQL)
 
+> **Статус на 2026-12-14.** Это снимок 2026-12-13. Закрыто: H1 (лок
+> появился в `bench/lib/common.sh`: имя лока — по docker-endpoint и именам
+> контейнеров, второй прогон получает код 75), Q1/Q3 (проба и
+> `03_order_by_k.sql` без пробела после запятой), имена счётчиков
+> (харнесс понимает оба набора — `backlog_records`/`src_transactions` и
+> `pending_records`/`received`). Открыто то, что относится к данным: числа в
+> `docs/measurements-local.md` §2 сняты до правок харнесса и переснимаются.
+> Список внесённых правок — `docs/reviews/docs-fixes-applied.md`.
+
 - Дата: 2026-12-13
 - Объект: каталог `bench/` — 20 файлов, 4047 строк (`README.md`, три раннера, `lib/common.sh`,
   `summarize.py`, два python-хелпера, 8 SQL-файлов, smoke-тесты, `tools/write_meta.py`).
@@ -440,8 +449,8 @@ threads/rate/duration/tables/table_size/seed/repeats/warmup/concurrency/...`, `e
 
 **R2.** Нет ни одного признака железа и окружения: CPU/память/диск контроллера и хоста, лимиты
 контейнеров (`compose.yaml` их не задаёт), дайджесты образов `cdc-bench/mariadb:13.2.1-duckdb`/`proxysql:3.0.13`,
-sha256 `ha_duckdb.so`/`duckdb_cdc.so` (пара версионируется отдельно от MariaDB — `local/README.md`,
-`release-pair.json`), версия ядра. `README:308-309` честно говорит, что харнесс не снимает CPU/IO хоста,
+sha256 `ha_duckdb.so`/`duckdb_cdc.so` (пара версионируется отдельно от MariaDB —
+`local/README.md`, раздел «Какие версии должны совпадать»), версия ядра. `README:308-309` честно говорит, что харнесс не снимает CPU/IO хоста,
 но тогда в meta должна быть хотя бы команда/файл, которым это сняли. Как исправить: добавить в
 meta `nproc`, `MemTotal`, `docker image inspect` (Id), `sha256sum` модулей, `uname -a`; `ansible/roles/collect`
 уже умеет это снимать — вызывать его до/после прогона и класть артефакт рядом.

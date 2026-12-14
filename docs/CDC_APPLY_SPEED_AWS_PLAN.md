@@ -1,7 +1,17 @@
 # CDC apply speed (ветка cdc-apply-speed): план замеров на AWS
 
-Ветка: `drrtuy/fancy-duckdb-engine` `cdc-apply-speed`, локально `~/fancy-duckdb-engine`, HEAD `c1669d2` (2026-12-06).
-Что мерить взято из `docs/cdc-speed-plan.md` (раздел "What is left for AWS", "Decisions taken") и `docs/cdc-apply-speed-changes.md`.
+Ветка: `drrtuy/fancy-duckdb-engine` `cdc-apply-speed`, локально `~/fancy-duckdb-engine`, на момент плана HEAD `c1669d2` (2026-12-06).
+
+> **Статус документа (2026-12-14).** Это план по состоянию ветки на 2026-12-06;
+> с тех пор ветка ушла вперёд (на 2026-12-14 — HEAD `f32fc83`, «release
+> 2.0.1-3 for plugin API 10»), поэтому версии и номера API ниже читайте как
+> исторические. Ссылки ведут в **дерево движка**, а не в этот репозиторий:
+> `docs/cdc-speed-plan.md` и `docs/cdc-apply-speed-changes.md` лежат в
+> `~/fancy-duckdb-engine/docs/` (ветка `cdc-apply-speed`) и в
+> `cdc-bench-infra` отсутствуют — не цитируйте их как документы этого
+> репозитория (то же сказано в [bench-methodology.md](bench-methodology.md),
+> §8). Перенесённые к нам документы — [bench-methodology.md](bench-methodology.md)
+> и [local-stand.md](local-stand.md).
 
 ## 1. Что нашла разведка
 
@@ -31,10 +41,14 @@
 ### Что изменилось в ветке и влияет на развертывание
 - Сервер должен быть ровно **MariaDB 13.2.1** (ветка мерилась на 13.2.1; фикс утечки трогает внутренности сервера, плагин не грузится на другой версии или сборке). Старые скрипты ставят 11.4.14, это надо менять.
   В архиве MariaDB для 13.2.1 noble есть `mariadb-server`, `mariadb-test`, `libmariadbd-dev`, `libmariadb-dev` для amd64 и arm64 (проверено).
-- Плагин теперь **два модуля**: `ha_duckdb.so` и `duckdb_cdc.so` (версия 2.0.2, API 8, проверяют друг друга).
+- Плагин теперь **два модуля**: `ha_duckdb.so` и `duckdb_cdc.so` (на момент
+  плана — версия 2.0.2, API 8, проверяют друг друга; на 2026-12-14 ветка
+  `cdc-apply-speed` даёт `VERSIONS` = `2.0.1-3` и
+  `DUCKDB_PLUGIN_API_VERSION 10U`, то есть `2.0.1-3;duckdb-api=10` — см.
+  [local/README.md](../local/README.md), «Какие версии должны совпадать»).
   CDC грузится `plugin-load-add=DUCKDB_CDC=duckdb_cdc.so`. Пакета в CI под эту ветку нет, собираем сами: `./build.sh -D`, затем `./build.sh -t RelWithDebInfo -c` (собирает оба), SDK = 13.2.1 из того же репозитория, что и сервер.
 - Подмодули `third_parties/duckdb` (8d78114e, DuckDB 2.0.1) и `duckdb-quack` в локальном checkout не инициализированы, перед сборкой `git submodule update --init`. Репозиторий приватный: исходники везем на хост сборки rsync с управляющего хоста, не git clone.
-- Рекомендованные настройки CDC (из `docs/cdc-apply-speed-changes.md`): inject_workers 4, apply_pipeline ON, apply_accumulate ON, native_decode ON, checkpoint_wal_bytes 256 MiB,
+- Рекомендованные настройки CDC (из `docs/cdc-apply-speed-changes.md` — дерево движка, не этот репозиторий): inject_workers 4, apply_pipeline ON, apply_accumulate ON, native_decode ON, checkpoint_wal_bytes 256 MiB,
   checkpoint_threshold 16 GiB, vacuum_swap ON, vacuum_every 4, batch_bytes 32 MiB, batch_timeout_ms 200, disabled_compression dict_fsst,fsst, vacuum_online ON на медленном диске.
 - `drain.py` (`mysql-test/duckdb/speed-bench/`) запускает источник и реплику **на одной машине** (порты 25591/25592), берет `build/ha_duckdb.so` и `build-cdc/duckdb_cdc.so`,
   варианты задаются `name|engine.so|cdc.so|flags`. Режимы: `prepare`, `drain`, `live`, `threads` (live + агрегации + список `duckdb_max_threads`).
