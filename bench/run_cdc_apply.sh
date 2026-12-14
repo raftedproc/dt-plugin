@@ -252,7 +252,7 @@ check_fail() { printf 'FAIL  %s\n' "$*"; CHECKS_FAILED=$((CHECKS_FAILED + 1)); }
 check_note() { printf 'NOTE  %s\n' "$*"; }
 
 run_checks() {
-  local service container count plugin enabled value name
+  local service container count plugin enabled value name rows
   printf '== containers\n'
   for service in source replica client; do
     case $service in
@@ -269,6 +269,15 @@ run_checks() {
   case $count in
     ''|*[!0-9]*) check_fail 'cannot inspect source fixture' ;;
     *) if [ "$count" -ge "$TABLES" ]; then check_pass "source: $count InnoDB sbtest tables"; else check_fail "source: $count InnoDB sbtest tables, need $TABLES"; fi ;;
+  esac
+  # sysbench writes ids 1..--table-size: a smaller fixture silently turns
+  # updates and point selects into no-ops and shrinks the binlog the CDC reads.
+  rows=$(bench_source_sql "SELECT COUNT(*) FROM \`$BENCH_DATABASE\`.sbtest1" 2>/dev/null || true)
+  case $(bench_fixture_size_verdict "$rows" "$TABLE_SIZE") in
+    ok) check_pass "source: sbtest1 has $rows rows, matches --table-size $TABLE_SIZE" ;;
+    short) check_fail "source: sbtest1 has $rows rows but --table-size $TABLE_SIZE: sysbench would update ids that do not exist; pass --table-size $rows or rebuild the fixture" ;;
+    long) check_note "source: sbtest1 has $rows rows, more than --table-size $TABLE_SIZE: the load touches ids 1..$TABLE_SIZE only" ;;
+    *) check_fail 'cannot count the rows of source sbtest1' ;;
   esac
   count=$(bench_replica_sql "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$BENCH_DATABASE' AND TABLE_NAME REGEXP '^sbtest[0-9]+$' AND ENGINE = 'DuckDB'" 2>/dev/null || true)
   case $count in
@@ -577,6 +586,12 @@ run_one() { # scenario run_index label_dir
   bench_meta_set tables "$TABLES"
   bench_meta_set table_size_requested "$TABLE_SIZE"
   bench_meta_fixture_facts
+  # The name actually measured is the fact the metric fallbacks exist for:
+  # without it one cannot tell from the artifacts whether backlog_records or
+  # pending_records was read.
+  bench_meta_set cdc_backlog_var "${BENCH_CDC_BACKLOG_NAME:-unknown}"
+  bench_meta_set cdc_source_var "${BENCH_CDC_SRC_NAME:-unknown}"
+  bench_check_fixture_size "$TABLE_SIZE"
   bench_meta_set fill_seconds "$FILL_SECONDS"
   bench_meta_set fill_rate "$FILL_RATE"
   bench_meta_set pace "$PACE"

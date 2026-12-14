@@ -47,6 +47,9 @@ REPORTS_PID=
 PROXY_RULES_TOUCHED=0
 PROXY_RULES_FILE=
 PROXY_CATCHALL=0
+# Set by cleanup_leftover_catchall in the preflight: 1 when a killed scenario D
+# had left rule 90 active and this run removed it.
+BENCH_RULE90_LEFTOVER=
 
 usage() {
   cat <<'EOF'
@@ -234,6 +237,7 @@ bench_load_env db proxy
 CHECKS_FAILED=0
 check_pass() { printf 'PASS  %s\n' "$*"; }
 check_fail() { printf 'FAIL  %s\n' "$*"; CHECKS_FAILED=$((CHECKS_FAILED + 1)); }
+check_note() { printf 'NOTE  %s\n' "$*"; }
 
 check_backend_online() { # hostgroup label
   local hostgroup=$1 label=$2 count
@@ -245,7 +249,7 @@ check_backend_online() { # hostgroup label
 }
 
 run_checks() {
-  local container count plugin scenario need_source=0 need_replica=0 need_proxy=0
+  local container count plugin scenario state rows need_source=0 need_replica=0 need_proxy=0
   for scenario in "${SCENARIOS[@]}"; do
     case $scenario in
       a) need_source=1 ;;
@@ -271,6 +275,15 @@ run_checks() {
   if [ "$need_source" -eq 1 ]; then
     count=$(bench_source_fixture_tables)
     case $count in ''|*[!0-9]*) check_fail 'cannot inspect source fixture' ;; *) if [ "$count" -ge "$TABLES" ]; then check_pass "source: $count InnoDB tables"; else check_fail "source: $count InnoDB tables, need $TABLES"; fi ;; esac
+    # --table-size drives the id range sysbench writes to; a fixture that is
+    # smaller than the request makes updates and point selects touch nothing.
+    rows=$(bench_source_sql "SELECT COUNT(*) FROM \`$BENCH_DATABASE\`.sbtest1" 2>/dev/null || true)
+    case $(bench_fixture_size_verdict "$rows" "$TABLE_SIZE") in
+      ok) check_pass "source: sbtest1 has $rows rows, matches --table-size $TABLE_SIZE" ;;
+      short) check_fail "source: sbtest1 has $rows rows but --table-size $TABLE_SIZE: sysbench would update ids that do not exist; pass --table-size $rows or rebuild the fixture" ;;
+      long) check_note "source: sbtest1 has $rows rows, more than --table-size $TABLE_SIZE: the load touches ids 1..$TABLE_SIZE only" ;;
+      *) check_fail 'cannot count the rows of source sbtest1' ;;
+    esac
   fi
   if [ "$need_replica" -eq 1 ]; then
     count=$(bench_replica_sql "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$BENCH_DATABASE' AND TABLE_NAME REGEXP '^sbtest[0-9]+$' AND ENGINE = 'DuckDB'" 2>/dev/null || true)
@@ -303,6 +316,16 @@ run_checks() {
       esac
     fi
   done
+  # rule_id=90 is the harness' temporary catch-all (scenario D). A killed D
+  # leaves it active, and then scenario C sends the whole OLTP stream to the
+  # DuckDB replica while the report-only routing check still passes.
+  state=$(bench_proxy_rule90_state)
+  case $state in
+    active) check_fail 'rule 90 (^SELECT -> hostgroup 30) is active: a previous scenario D left its catch-all rule behind, and scenario C would measure a hybrid route. The next run removes it in the preflight; to fix now: DELETE FROM mysql_query_rules WHERE rule_id=90; LOAD MYSQL QUERY RULES TO RUNTIME' ;;
+    inactive) check_pass 'reserved rule 90 exists but is inactive' ;;
+    absent) check_pass 'no leftover catch-all rule 90' ;;
+    *) check_fail 'cannot read rule 90 from runtime_mysql_query_rules' ;;
+  esac
   printf '\n%s check(s) failed\n' "$CHECKS_FAILED"
   return "$CHECKS_FAILED"
 }
@@ -312,22 +335,80 @@ if [ "$BENCH_CHECK_ONLY" -eq 1 ]; then
 fi
 
 proxy_snapshot_rules() {
+  local persist=
   PROXY_RULES_FILE="$RUN_DIR/proxy-rules-before.tsv"
   bench_proxy_rules_snapshot "$PROXY_RULES_FILE"
   PROXY_RULES_TOUCHED=1
+  # The same snapshot is kept outside the label directory, because
+  # --force-label removes <label> (and with it the only record of the rules
+  # the stand had before the harness changed them).
+  persist=$(bench_proxy_rules_snapshot_persist "$PROXY_RULES_FILE" || true)
+  if [ -n "$persist" ]; then
+    bench_meta_set proxy_rules_snapshot "$persist"
+    bench_log "ProxySQL rule snapshot kept in $persist"
+  fi
 }
 
 proxy_restore_rules() {
+  local touched=0 ok=0
   if [ "${PROXY_CATCHALL:-0}" -eq 1 ]; then
-    bench_proxy_catchall_remove || bench_warn 'could not remove the temporary catch-all rule'
-    PROXY_CATCHALL=0
+    touched=1
+    if bench_proxy_catchall_remove; then
+      PROXY_CATCHALL=0
+    else
+      ok=1
+      bench_warn 'could not remove the temporary catch-all rule 90'
+    fi
   fi
   if [ "${PROXY_RULES_TOUCHED:-0}" -eq 1 ]; then
+    touched=1
     if [ -r "${PROXY_RULES_FILE:-}" ]; then
-      bench_proxy_rules_restore "$PROXY_RULES_FILE" || bench_warn 'could not restore ProxySQL query rules'
+      bench_proxy_rules_restore "$PROXY_RULES_FILE" || { ok=1; bench_warn 'could not restore ProxySQL query rules'; }
+    else
+      ok=1
+      bench_warn "the ProxySQL rule snapshot ${PROXY_RULES_FILE:-<unset>} is not readable; the rules were not restored"
     fi
     PROXY_RULES_TOUCHED=0
   fi
+  if [ "$touched" -eq 0 ]; then return 0; fi
+  if [ "$ok" -eq 0 ]; then
+    bench_meta_set proxy_rules_restored 1
+    return 0
+  fi
+  bench_meta_set proxy_rules_restored 0
+  return 1
+}
+
+# A SIGKILL during scenario D leaves the temporary catch-all rule 90 active.
+# Every scenario then inherits it: B disables and 'restores' it, and in C all
+# SELECTs that rule 1 does not match (the whole sysbench OLTP stream) go to
+# hostgroup 30, i.e. to the DuckDB replica, while the report-only routing check
+# still reports route_ok=1. Remove it before any scenario runs, and say so.
+cleanup_leftover_catchall() {
+  local state
+  state=$(bench_proxy_rule90_state)
+  case $state in
+    active)
+      bench_warn 'rule 90 (^SELECT -> hostgroup 30) is active: a previous scenario D was killed before it removed its temporary catch-all rule'
+      if bench_proxy_catchall_remove; then
+        BENCH_RULE90_LEFTOVER=1
+        bench_log 'removed the leftover catch-all rule 90; scenarios measure the configured routing again'
+      else
+        bench_die 'cannot remove the leftover catch-all rule 90; scenario C would route every SELECT to hostgroup 30 and measure the wrong thing'
+      fi
+      ;;
+    inactive)
+      BENCH_RULE90_LEFTOVER=0
+      bench_log 'reserved rule 90 exists but is inactive; nothing to clean up'
+      ;;
+    absent)
+      BENCH_RULE90_LEFTOVER=0
+      ;;
+    *)
+      BENCH_RULE90_LEFTOVER=unknown
+      bench_warn 'cannot read rule 90 from runtime_mysql_query_rules; check the ProxySQL routing before trusting scenario C'
+      ;;
+  esac
 }
 
 proxy_require_rule() {
@@ -450,14 +531,23 @@ scenario_b() {
   bench_event prepare_done 'proxy-no-rules'
   run_sysbench_phase proxysql "$BENCH_PROXY_PORT" app "$SEED_VALUE"
   bench_proxy_digest_dump "$RUN_DIR/proxysql-digest-b.tsv"
-  proxy_restore_rules
+  if ! proxy_restore_rules; then
+    bench_partial 'scenario B: the ProxySQL query rules were not restored (see proxy_rules_restored in meta)'
+  fi
 }
 
 scenario_c() {
-  local seed=$1 reports_rc args
+  local seed=$1 reports_rc args state
   bench_require_no_sysbench
   bench_require_stand proxysql
   proxy_require_rule
+  # The preflight already removed a leftover rule 90; this is the last line of
+  # defence before the OLTP measurement starts.
+  state=$(bench_proxy_rule90_state)
+  case $state in
+    active) bench_die 'scenario C: the temporary catch-all rule 90 is active, so every SELECT that rule 1 does not match (the whole sysbench stream) would be routed to hostgroup 30 and the OLTP numbers would describe a hybrid route. Remove it with: DELETE FROM mysql_query_rules WHERE rule_id=90; LOAD MYSQL QUERY RULES TO RUNTIME.' ;;
+    unknown) bench_warn 'scenario C: cannot read rule 90 from runtime_mysql_query_rules; the routing check covers the report queries only' ;;
+  esac
   bench_event prepare_done 'proxy-rule-30'
   if ! proxy_route_check 30; then
     bench_die 'scenario C: the report query was not routed to hostgroup 30'
@@ -530,6 +620,10 @@ scenario_d() {
   esac
   bench_proxy_catchall_remove
   PROXY_CATCHALL=0
+  case $(bench_proxy_rule90_state) in
+    absent|inactive) bench_meta_set proxy_rule90_removed 1 ;;
+    *) bench_meta_set proxy_rule90_removed 0; bench_partial 'scenario D: the temporary catch-all rule 90 is still active after the run; a later scenario C would measure a hybrid route' ;;
+  esac
 }
 
 scenario_e() {
@@ -559,7 +653,9 @@ scenario_e() {
       *) bench_partial 'scenario E: the proxied InnoDB query set failed' ;;
     esac
     bench_proxy_digest_dump "$RUN_DIR/proxysql-digest-e.tsv"
-    proxy_restore_rules
+    if ! proxy_restore_rules; then
+      bench_partial 'scenario E: the ProxySQL query rules were not restored (see proxy_rules_restored in meta)'
+    fi
   fi
 }
 
@@ -588,6 +684,16 @@ run_one() { # scenario run_index label_dir
   bench_meta_set tables "$TABLES"
   bench_meta_set table_size_requested "$TABLE_SIZE"
   bench_meta_fixture_facts
+  # Only written when the preflight actually examined rule 90 (scenarios that
+  # do not touch ProxySQL never look at it).
+  if [ -n "${BENCH_RULE90_LEFTOVER:-}" ]; then
+    bench_meta_set proxy_rule90_leftover "$BENCH_RULE90_LEFTOVER"
+  fi
+  # Only the scenarios that drive sysbench against the source depend on
+  # --table-size; D only reads the replica.
+  case $scenario in
+    a|b|c|e) bench_check_fixture_size "$TABLE_SIZE" ;;
+  esac
   bench_meta_set repeats "$REPEATS"
   bench_meta_set query_warmup "$QUERY_WARMUP"
   bench_meta_set query_concurrency "$QUERY_CONCURRENCY"
@@ -643,7 +749,7 @@ cleanup() {
 }
 
 preflight() {
-  local scenario
+  local scenario need_proxy=0
   for scenario in "${SCENARIOS[@]}"; do
     case $scenario in
       a) bench_require_stand source client ;;
@@ -654,6 +760,12 @@ preflight() {
     esac
   done
   if [ "$E_VIA_PROXY" -eq 1 ]; then bench_require_stand proxysql; fi
+  for scenario in "${SCENARIOS[@]}"; do
+    case $scenario in
+      b|c|d) need_proxy=1 ;;
+    esac
+  done
+  if [ "$E_VIA_PROXY" -eq 1 ]; then need_proxy=1; fi
   for scenario in "${SCENARIOS[@]}"; do
     case $scenario in
       a|b|c|e) bench_require_source_fixture "$TABLES" ;;
@@ -669,6 +781,11 @@ preflight() {
   # source is part of the selected scenarios.
   if bench_container_running "$BENCH_SOURCE_CONTAINER"; then
     bench_measure_source_fixture
+  fi
+  # Repair the state a killed scenario D leaves behind before any scenario
+  # measures routing.
+  if [ "$need_proxy" -eq 1 ]; then
+    cleanup_leftover_catchall
   fi
 }
 

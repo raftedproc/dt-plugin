@@ -173,11 +173,15 @@ bench_set_command() { # "what the user asked for"
 # meta.json right away, because the rollup has to say why a run was left out
 # of the medians instead of silently dropping it.
 bench_partial() { # reason
-  local IFS='; '
+  local joined= reason
   BENCH_RUN_STATUS=partial
   BENCH_PARTIAL_REASONS+=("$1")
   bench_warn "partial run: $1"
-  bench_meta_set partial_reasons "${BENCH_PARTIAL_REASONS[*]}"
+  # One reason was just appended, so the array is never empty here.
+  for reason in "${BENCH_PARTIAL_REASONS[@]}"; do
+    if [ -z "$joined" ]; then joined=$reason; else joined="$joined; $reason"; fi
+  done
+  bench_meta_set partial_reasons "$joined"
 }
 
 bench_status_from_rc() { # rc

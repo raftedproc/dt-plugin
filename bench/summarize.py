@@ -343,11 +343,9 @@ def build_windows(events: list[dict], samples: list[dict[str, str]]) -> dict[str
     return windows
 
 
-def pick_column(columns: set[str], *names: str) -> str | None:
-    for name in names:
-        if name in columns:
-            return name
-    return None
+def numeric_count(samples: list[dict[str, str]], key: str) -> int:
+    '''How many samples actually carry a number in this column.'''
+    return sum(1 for row in samples if as_float(row.get(key)) is not None)
 
 
 def non_numeric_count(samples: list[dict[str, str]], key: str | None) -> int:
@@ -363,6 +361,34 @@ def non_numeric_count(samples: list[dict[str, str]], key: str | None) -> int:
     return count
 
 
+def choose_metric_column(samples: list[dict[str, str]], columns: set[str],
+                         names: tuple[str, ...], metric: str) -> tuple[str | None, list[str]]:
+    '''Pick the first candidate column that actually carries data.
+
+    A build can expose a status variable without filling it in (empty or
+    UNKNOWN values), and samples.csv always contains every Duckdb_cdc*
+    variable of the build that produced it. Choosing by header presence alone
+    therefore made a metric disappear silently whenever the preferred name
+    existed but was empty - the exact case the fallback exists for. The
+    returned warnings name the column that was used and say why.
+    '''
+    present = [name for name in names if name in columns]
+    if not present:
+        return None, ['samples.csv has none of ' + ', '.join(names) + '; ' + metric + ' is skipped']
+    usable = [name for name in present if numeric_count(samples, name) > 0]
+    if not usable:
+        return None, ['samples.csv has ' + ', '.join(present) + ' but no numeric values in them; '
+                      + metric + ' is skipped']
+    chosen = usable[0]
+    if chosen == names[0]:
+        return chosen, []
+    if names[0] in present:
+        return chosen, ['samples.csv has ' + names[0] + ' but it is empty; '
+                        + metric + ' uses ' + chosen]
+    return chosen, ['samples.csv has ' + chosen + ' instead of ' + names[0] + '; '
+                    + metric + ' uses ' + chosen]
+
+
 def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
     warnings: list[str] = []
     metrics: dict[str, dict[str, dict[str, float]]] = {}
@@ -371,42 +397,42 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
     if not samples:
         return {'windows': {}, 'metrics': {}, 'states': {}, 'timings': {}, 'warnings': warnings}
     columns = set(samples[0].keys())
-    applied = pick_column(columns, APPLIED)
-    source = pick_column(columns, SRC_TX, SRC_TX_FALLBACK)
-    lag = pick_column(columns, LAG)
-    backlog = pick_column(columns, BACKLOG, BACKLOG_FALLBACK)
-    buffered = pick_column(columns, BUFFERED)
-    apply_us = pick_column(columns, APPLY_US)
-    cpu_us = pick_column(columns, CPU_US)
+    # Every choice is made on the data, not on the header: an empty preferred
+    # column must not hide its fallback, and an empty single column must be
+    # reported instead of vanishing from the report.
+    applied, note = choose_metric_column(samples, columns, (APPLIED,), 'applied_per_s')
+    warnings.extend(note)
+    source, note = choose_metric_column(samples, columns, (SRC_TX, SRC_TX_FALLBACK), 'source_per_s')
+    warnings.extend(note)
+    lag, note = choose_metric_column(samples, columns, (LAG,), 'apply_lag_s')
+    warnings.extend(note)
+    backlog, note = choose_metric_column(samples, columns, (BACKLOG, BACKLOG_FALLBACK),
+                                         'backlog_records')
+    warnings.extend(note)
+    buffered, note = choose_metric_column(samples, columns, (BUFFERED,), 'buffered_records')
+    warnings.extend(note)
+    apply_us, note = choose_metric_column(samples, columns, (APPLY_US,), 'apply_us_per_tx')
+    warnings.extend(note)
+    cpu_us, _ = choose_metric_column(samples, columns, (CPU_US,), 'apply_cpu_us_per_tx')
     stage_keys = [key for key in STAGE_US if key in columns]
-    batches = pick_column(columns, BATCHES)
-    batch_records = pick_column(columns, BATCH_RECORDS)
-    commit_ts = pick_column(columns, COMMIT_TS)
-    for key, metric in ((applied, 'applied_per_s'), (lag, 'apply_lag_s'),
-                        (buffered, 'buffered_records'), (apply_us, 'apply_us_per_tx'),
-                        (batches, 'batches_per_s'), (batch_records, 'batch_size'),
-                        (commit_ts, 'commit_age_s')):
-        if key is None:
-            warnings.append('samples.csv has no input column for ' + metric + '; it is skipped')
-    if source is None:
-        warnings.append('samples.csv has neither ' + SRC_TX + ' nor ' + SRC_TX_FALLBACK
-                        + '; source_per_s is skipped')
-    elif source != SRC_TX:
-        warnings.append('samples.csv has ' + source + ' instead of ' + SRC_TX
-                        + '; source_per_s uses ' + source)
-    if backlog is None:
-        warnings.append('samples.csv has neither ' + BACKLOG + ' nor ' + BACKLOG_FALLBACK
-                        + '; backlog_records is skipped')
-    elif backlog != BACKLOG:
-        warnings.append('samples.csv has ' + backlog + ' instead of ' + BACKLOG
-                        + '; backlog_records uses ' + backlog)
+    stage_usable = bool(stage_keys) and all(numeric_count(samples, key) > 0 for key in stage_keys)
+    stage_fallback = len(stage_keys) == len(STAGE_US) and stage_usable
+    batches, note = choose_metric_column(samples, columns, (BATCHES,), 'batches_per_s')
+    warnings.extend(note)
+    batch_records, note = choose_metric_column(samples, columns, (BATCH_RECORDS,), 'batch_size')
+    warnings.extend(note)
+    commit_ts, note = choose_metric_column(samples, columns, (COMMIT_TS,), 'commit_age_s')
+    warnings.extend(note)
     if cpu_us is None:
-        if len(stage_keys) == len(STAGE_US):
-            warnings.append('samples.csv has no ' + CPU_US
+        if stage_fallback:
+            warnings.append('samples.csv has no usable ' + CPU_US
                             + ' (the plugin exposes no CPU counter); apply_stage_us_per_tx'
                             + ' is computed from injection+flush+commit instead')
+        elif len(stage_keys) == len(STAGE_US):
+            warnings.append('samples.csv has no usable ' + CPU_US
+                            + ' and the stage counters are empty; the CPU metric is skipped')
         else:
-            warnings.append('samples.csv has no ' + CPU_US
+            warnings.append('samples.csv has no usable ' + CPU_US
                             + ' and not all of ' + ', '.join(STAGE_US)
                             + '; the CPU metric is skipped')
     for key, metric in ((lag, 'apply_lag_s'), (backlog, 'backlog_records'),
@@ -439,7 +465,7 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
             stats = ratio_metrics(samples, cpu_us, applied, start, end)
             if stats:
                 window_metrics['apply_cpu_us_per_tx'] = stats
-        elif len(stage_keys) == len(STAGE_US) and applied is not None:
+        elif stage_fallback and applied is not None:
             stats = ratio_metrics(samples, stage_keys, applied, start, end)
             if stats:
                 window_metrics['apply_stage_us_per_tx'] = stats
@@ -457,6 +483,19 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
                 if stats.get('median', 0.0) < -1.0:
                     warnings.append('commit_age_s is negative in window ' + window_name
                                     + ': the applied commit timestamp and the sampler clock disagree')
+        # A column that exists but is too sparse inside this window would
+        # otherwise drop the metric from the table without a word.
+        expected = [('applied_per_s', applied), ('source_per_s', source),
+                    ('batches_per_s', batches), ('apply_lag_s', lag),
+                    ('backlog_records', backlog), ('buffered_records', buffered),
+                    ('batch_size', batch_records), ('commit_age_s', commit_ts),
+                    ('apply_us_per_tx', apply_us)]
+        if cpu_us is None and stage_fallback:
+            expected.append(('apply_stage_us_per_tx', stage_keys[0]))
+        for metric, key in expected:
+            if key is not None and metric not in window_metrics:
+                warnings.append(window_name + ': ' + metric
+                                + ' has no computable value in this window; it is left out')
         if window_metrics:
             metrics[window_name] = window_metrics
         window_states = sorted({str(row.get(STATE)).strip() for row in samples
@@ -759,11 +798,17 @@ def render_run_markdown(summary: dict) -> str:
         ('table_size запрошен', meta.get('table_size_requested')),
         ('table_size измерен', meta.get('table_size_measured')),
         ('строк всего (оценка)', meta.get('table_rows_estimate')),
+        ('размер фикстуры сверен с --table-size', meta.get('fixture_consistent')),
+        ('переменная бэклога', meta.get('cdc_backlog_var')),
+        ('переменная источника', meta.get('cdc_source_var')),
         ('сдвиг часов контроллер/client, с', meta.get('clock_offset_s')),
         ('CDC был включён до прогона', meta.get('cdc_enabled_before')),
         ('CDC включён харнессом', meta.get('cdc_enabled_by_harness')),
         ('route_ok', meta.get('route_ok')),
         ('route', meta.get('route_detail')),
+        ('остаток правила 90 до прогона', meta.get('proxy_rule90_leftover')),
+        ('правило 90 удалено после D', meta.get('proxy_rule90_removed')),
+        ('правила ProxySQL восстановлены', meta.get('proxy_rules_restored')),
         ('hold_effective', meta.get('hold_effective')),
         ('fill_applied_delta', meta.get('fill_applied_delta')),
     ]
@@ -903,7 +948,7 @@ def summarize_run(run_dir: Path) -> dict:
 
 
 def rollup(label_dir: Path, summaries: list[dict],
-           excluded: list[tuple[str, str]] | None = None) -> None:
+           excluded: list[tuple[str, str, str]] | None = None) -> None:
     excluded = excluded or []
     flat = [flatten(summary) for summary in summaries]
     with open(label_dir / 'summary.csv', 'w', encoding='utf-8', newline='') as handle:
@@ -927,12 +972,21 @@ def rollup(label_dir: Path, summaries: list[dict],
     lines.append('')
     lines.append('Прогонов всего: ' + str(len(summaries) + len(excluded))
                  + '; включено в сводку: ' + str(len(summaries))
-                 + '; исключено (status != ok): ' + str(len(excluded)))
+                 + '; исключено: ' + str(len(excluded)))
     if excluded:
         lines.append('')
+        # A partial run keeps usable artifacts (exit 3), so it must not simply
+        # disappear from the label summary: name it, and say why it is out.
+        lines.append('> Внимание: в медианы входят только прогоны со `status: ok`.'
+                     ' Частичные (код 3, артефакты пригодны) и упавшие прогоны ниже;'
+                     ' отдельные цифры каждого прогона остаются в его `run-*/summary.md`.')
+        lines.append('')
         lines.append('Исключённые прогоны (упавшие и частичные не входят в медианы):')
-        for name, status in excluded:
-            lines.append('- ' + name + ': status=' + status)
+        for name, status, reason in excluded:
+            line = '- ' + name + ': status=' + status
+            if reason:
+                line += ' — ' + reason
+            lines.append(line)
     lines.append('')
     if not summaries:
         lines.append('Успешных прогонов нет: медианы не строятся, артефакты отдельных'
@@ -970,7 +1024,8 @@ def rollup(label_dir: Path, summaries: list[dict],
         'label': meta.get('label', label_dir.name),
         'runs': [summary.get('meta', {}) for summary in summaries],
         'rollup': keyed,
-        'excluded': [{'run': name, 'status': status} for name, status in excluded],
+        'excluded': [{'run': name, 'status': status, 'reason': reason}
+                     for name, status, reason in excluded],
     }, indent=2, sort_keys=True, ensure_ascii=False) + '\n', encoding='utf-8')
 
 
@@ -996,8 +1051,13 @@ def main(argv: list[str] | None = None) -> int:
         statuses.append(str(summary.get('meta', {}).get('status') or 'unknown'))
     if label_mode:
         included = [summary for summary, status in zip(summaries, statuses) if status == 'ok']
-        excluded = [(run_dir.name, status)
-                    for run_dir, status in zip(run_dirs, statuses) if status != 'ok']
+        # The rollup has to explain every run it leaves out: a partial run is
+        # excluded from the medians on purpose (its artifacts are usable, its
+        # promises are not), and its own summary still has the numbers.
+        excluded = [(run_dir.name, status,
+                     str(summary.get('meta', {}).get('partial_reasons') or '').strip())
+                    for run_dir, status, summary in zip(run_dirs, statuses, summaries)
+                    if status != 'ok']
         rollup(target, included, excluded)
     if not args.quiet:
         print(str((target / 'summary.md' if label_mode else run_dirs[0] / 'summary.md').resolve()))

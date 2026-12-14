@@ -3,9 +3,12 @@
 #
 # Covers: bash -n, Python syntax, --help/exit codes, --dry-run argument
 # handling, the summarizer on deterministic fixtures (current and legacy plugin
-# variable names, failed executions excluded), the SQL digest normalizer, the
-# stand lock and the label-directory guard, plus two hygiene rules (no
-# hard-coded IPv4 addresses, no inline database passwords).
+# variable names, empty preferred/empty-only columns, failed executions
+# excluded, partial runs listed with a reason), the SQL digest normalizer, the
+# stand lock (owner token on release, endpoint-based name, EPERM and recycled
+# PIDs), the fixture-size guard, the reserved ProxySQL rule 90 and the
+# label-directory guard, plus two hygiene rules (no hard-coded IPv4 addresses,
+# no inline database passwords).
 set -euo pipefail
 
 BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -217,6 +220,103 @@ echo $?
 bench_lock_release
 ' bash "$BENCH_DIR" "$TMP/locks")
 expect_rc 0 "$stale_rc" 'a lock left by a dead process is taken over'
+# A --force takeover hands the stand to another process; when the old owner
+# finishes, it must not delete the lock the new owner is holding.
+takeover_result=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_LOCK_DIR=$2
+BENCH_LABEL=first
+BENCH_COMMAND_LINE=first
+bench_lock_acquire 0 || { echo acquire_failed; exit 9; }
+lock=$(bench_lock_file)
+# Make the owner look like a run on another controller, which is the only
+# state --force is allowed to override.
+sed "s/^host: .*/host: other-controller/" "$lock.d/owner" >"$lock.d/owner.new"
+mv "$lock.d/owner.new" "$lock.d/owner"
+( BENCH_LABEL=second bench_lock_acquire 1 ) || { echo takeover_failed; exit 9; }
+bench_lock_release >/dev/null 2>&1 || true
+if [ -d "$lock.d" ]; then echo kept; else echo deleted; fi
+' bash "$BENCH_DIR" "$TMP/locks")
+if [ "$takeover_result" = kept ]; then
+  pass 'a forced-over lock survives the old owner release'
+else
+  fail "the old owner removed the new owner's lock ($takeover_result)"
+fi
+gate_count=$(find "$TMP/locks" -maxdepth 1 -name '*.gate*' 2>/dev/null | wc -l | tr -d ' ')
+expect_rc 0 "$gate_count" 'the lock leaves no .gate file behind'
+stale_count=$(find "$TMP/locks" -maxdepth 1 -name '*.stale.*' 2>/dev/null | wc -l | tr -d ' ')
+expect_rc 0 "$stale_count" 'the lock leaves no takeover leftovers behind'
+
+# kill -0 reports EPERM exactly like ESRCH: a lock owned by another user (or by
+# PID 1) used to look dead and was taken over silently.
+mkdir -p "$TMP/locks/owner-perm"
+holder_eperm=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+printf "pid: 1\nhost: %s\n" "$(hostname)" > "$2/owner"
+bench_lock_holder_state "$2/owner"
+' bash "$BENCH_DIR" "$TMP/locks/owner-perm")
+if [ "$holder_eperm" = alive ]; then
+  pass 'an unkillable (EPERM) owner counts as alive'
+else
+  fail "an EPERM owner was classified as $holder_eperm"
+fi
+mkdir -p "$TMP/locks/owner-recycled"
+holder_recycled=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+printf "pid: %s\nhost: %s\nprocess_started_at: Mon Jan  1 00:00:00 2001\n" "$$" "$(hostname)" > "$2/owner"
+bench_lock_holder_state "$2/owner"
+' bash "$BENCH_DIR" "$TMP/locks/owner-recycled")
+if [ "$holder_recycled" = dead ]; then
+  pass 'a recycled PID with a different start time counts as dead'
+else
+  fail "a recycled PID was classified as $holder_recycled"
+fi
+
+# The lock name has to follow the docker endpoint, not the --context spelling:
+# the same daemon reached through --context and through DOCKER_HOST is one
+# stand and must yield one lock.
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/docker" <<'FAKE_DOCKER'
+#!/bin/sh
+if [ "$1" = context ] && [ "$2" = inspect ]; then
+  printf '%s\n' 'tcp://fake-stand:2376'
+  exit 0
+fi
+exit 1
+FAKE_DOCKER
+chmod +x "$TMP/bin/docker"
+lock_names=$(PATH="$TMP/bin:$PATH" bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_DOCKER_CONTEXT=fake
+printf "%s\n" "$(bench_lock_file)"
+BENCH_DOCKER_CONTEXT=
+DOCKER_HOST=tcp://fake-stand:2376
+printf "%s\n" "$(bench_lock_file)"
+DOCKER_HOST=tcp://other-stand:2375
+printf "%s\n" "$(bench_lock_file)"
+' bash "$BENCH_DIR")
+name_context=$(printf '%s\n' "$lock_names" | sed -n '1p')
+name_host=$(printf '%s\n' "$lock_names" | sed -n '2p')
+name_other=$(printf '%s\n' "$lock_names" | sed -n '3p')
+if [ "$name_context" = "$name_host" ]; then
+  pass 'one daemon addressed by context and by DOCKER_HOST gives one lock'
+else
+  fail "context and DOCKER_HOST produced different locks: $name_context vs $name_host"
+fi
+if [ "$name_context" != "$name_other" ]; then
+  pass 'a different docker endpoint gives a different lock'
+else
+  fail "two endpoints share the lock name $name_context"
+fi
+if printf '%s' "$name_host" | grep -q 'fake-stand'; then
+  pass 'the lock name contains the endpoint'
+else
+  fail "the lock name does not mention the endpoint: $name_host"
+fi
 
 printf '== label guard\n'
 mkdir -p "$TMP/artifacts/old"
@@ -303,6 +403,88 @@ bench_cdc_backlog >/dev/null
 ' bash "$BENCH_DIR" 2>/dev/null; echo $?)
 expect_rc 1 "$missing_rc" 'a missing backlog variable fails instead of reading as zero'
 
+printf '== fixture size guard\n'
+verdict_ok=$(bash -c '. "$1/lib/common.sh"; bench_fixture_size_verdict 100000 100000' bash "$BENCH_DIR")
+verdict_short=$(bash -c '. "$1/lib/common.sh"; bench_fixture_size_verdict 10000 100000' bash "$BENCH_DIR")
+verdict_long=$(bash -c '. "$1/lib/common.sh"; bench_fixture_size_verdict 120000 100000' bash "$BENCH_DIR")
+verdict_none=$(bash -c '. "$1/lib/common.sh"; bench_fixture_size_verdict unknown 100000' bash "$BENCH_DIR")
+if [ "$verdict_ok|$verdict_short|$verdict_long|$verdict_none" = 'ok|short|long|unknown' ]; then
+  pass 'the fixture size verdict separates ok, short, long and unknown'
+else
+  fail "fixture size verdict: $verdict_ok|$verdict_short|$verdict_long|$verdict_none"
+fi
+set +e
+bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_FIXTURE_ROWS=10000
+BENCH_RUN_DIR=$2
+mkdir -p "$BENCH_RUN_DIR"
+: >"$BENCH_RUN_DIR/meta.env"
+bench_check_fixture_size 100000
+' bash "$BENCH_DIR" "$TMP/fixture-short" >/dev/null 2>&1
+short_rc=$?
+set -e
+expect_rc 1 "$short_rc" 'a fixture smaller than --table-size stops the run'
+long_state=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_FIXTURE_ROWS=120000
+BENCH_RUN_DIR=$2
+mkdir -p "$BENCH_RUN_DIR"
+: >"$BENCH_RUN_DIR/meta.env"
+bench_check_fixture_size 100000 >/dev/null 2>&1
+printf "%s %s\n" "$BENCH_RUN_STATUS" "$(sed -n "s/^fixture_consistent=//p" "$BENCH_RUN_DIR/meta.env")"
+' bash "$BENCH_DIR" "$TMP/fixture-long")
+if [ "$long_state" = 'partial 0' ]; then
+  pass 'a fixture larger than --table-size makes the run partial and is recorded in meta'
+else
+  fail "fixture larger than requested: $long_state"
+fi
+
+printf '== proxysql rule 90\n'
+rule90_active=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_proxy_sql() { printf "90\t1\n"; }
+bench_proxy_rule90_state
+' bash "$BENCH_DIR")
+rule90_inactive=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_proxy_sql() { printf "90\t0\n"; }
+bench_proxy_rule90_state
+' bash "$BENCH_DIR")
+rule90_absent=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_proxy_sql() { :; }
+bench_proxy_rule90_state
+' bash "$BENCH_DIR")
+rule90_unknown=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+bench_proxy_sql() { return 1; }
+bench_proxy_rule90_state
+' bash "$BENCH_DIR")
+if [ "$rule90_active|$rule90_inactive|$rule90_absent|$rule90_unknown" = 'active|inactive|absent|unknown' ]; then
+  pass 'the leftover catch-all rule 90 is classified by state'
+else
+  fail "rule 90 states: $rule90_active|$rule90_inactive|$rule90_absent|$rule90_unknown"
+fi
+mkdir -p "$TMP/state"
+printf '# rule_id\tactive\n1\t1\n' >"$TMP/rules-before.tsv"
+snapshot_path=$(bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_STATE_DIR=$2
+bench_proxy_rules_snapshot_persist "$3"
+' bash "$BENCH_DIR" "$TMP/state" "$TMP/rules-before.tsv")
+if [ -s "$snapshot_path" ] && [ -s "$TMP/state/proxy-rules/before-latest.tsv" ]; then
+  pass 'the ProxySQL rule snapshot is kept outside the label directory'
+else
+  fail "persistent rule snapshot: '$snapshot_path'"
+fi
 printf '== summarizer fixture (current API names)\n'
 python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/run-1"
 python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/run-2" --status failed
@@ -346,7 +528,7 @@ assert failed['n'] == 1.0, failed
 assert abs(failed['median'] - 50.0) < 0.01, failed
 rollup = json.loads((root / 'summary.json').read_text(encoding='utf-8'))
 assert rollup['runs'], rollup
-assert rollup['excluded'] == [{'run': 'run-2', 'status': 'failed'}], rollup['excluded']
+assert rollup['excluded'] == [{'run': 'run-2', 'status': 'failed', 'reason': ''}], rollup['excluded']
 assert len(rollup['rollup']) == 1, rollup['rollup']
 PY
 then
@@ -358,6 +540,93 @@ if grep -q 'Исключённые прогоны' "$TMP/summary.md" && grep -q 
   pass 'rollup summary names the excluded run'
 else
   fail 'rollup summary does not mention the excluded run'
+fi
+
+printf '== summarizer metric fallbacks (empty preferred columns)\n'
+python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/empty-preferred/run-1" --empty-preferred
+if python3 "$BENCH_DIR/summarize.py" "$TMP/empty-preferred/run-1" >/dev/null; then
+  pass 'summarize.py exits 0 when the preferred column is empty'
+else
+  fail 'summarize.py on the empty-preferred fixture'
+fi
+if python3 - "$TMP" <<'PY'
+import json
+import pathlib
+import sys
+
+run = json.loads((pathlib.Path(sys.argv[1]) / 'empty-preferred' / 'run-1' / 'summary.json').read_text(encoding='utf-8'))
+measure = run['cdc']['metrics']['measure']
+assert 'backlog_records' in measure, measure
+assert abs(measure['backlog_records']['mean'] - 1.0) < 0.01, measure['backlog_records']
+assert 'source_per_s' in measure, measure
+assert abs(measure['source_per_s']['mean'] - 1000.0) < 1.0, measure['source_per_s']
+warnings = ' '.join(run['warnings'])
+assert 'duckdb_cdc_backlog_records' in warnings and 'duckdb_cdc_pending_records' in warnings, warnings
+assert 'duckdb_cdc_src_transactions' in warnings and 'duckdb_cdc_received' in warnings, warnings
+PY
+then
+  pass 'an empty preferred column falls back to the populated one, with a warning'
+else
+  fail 'empty-preferred fallback'
+fi
+
+printf '== summarizer metric fallbacks (column present but empty)\n'
+python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/empty-backlog/run-1" --empty-backlog
+if python3 "$BENCH_DIR/summarize.py" "$TMP/empty-backlog/run-1" >/dev/null; then
+  pass 'summarize.py exits 0 when a column is present but empty'
+else
+  fail 'summarize.py on the empty-backlog fixture'
+fi
+if python3 - "$TMP" <<'PY'
+import json
+import pathlib
+import sys
+
+run = json.loads((pathlib.Path(sys.argv[1]) / 'empty-backlog' / 'run-1' / 'summary.json').read_text(encoding='utf-8'))
+measure = run['cdc']['metrics']['measure']
+assert 'backlog_records' not in measure, measure
+assert 'source_per_s' not in measure, measure
+warnings = ' '.join(run['warnings'])
+assert 'duckdb_cdc_backlog_records but no numeric values' in warnings, warnings
+assert 'duckdb_cdc_src_transactions but no numeric values' in warnings, warnings
+PY
+then
+  pass 'a present but empty metric is skipped with a warning instead of vanishing'
+else
+  fail 'empty-column warning'
+fi
+
+printf '== rollup keeps partial runs in the excluded list with a reason\n'
+python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/partial/run-1"
+python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/partial/run-2" --status partial --reason 'some executions failed on replica-direct'
+python3 "$BENCH_DIR/tests/make_fixture.py" "$TMP/partial/run-3" --status failed
+if python3 "$BENCH_DIR/summarize.py" "$TMP/partial" >/dev/null; then
+  pass 'summarize.py exits 0 on a label with a partial run'
+else
+  fail 'summarize.py on the partial label'
+fi
+if grep -q 'status=partial' "$TMP/partial/summary.md" \
+  && grep -q 'some executions failed on replica-direct' "$TMP/partial/summary.md" \
+  && grep -q 'Внимание: в медианы входят только прогоны' "$TMP/partial/summary.md"; then
+  pass 'the rollup names the partial run and its reason'
+else
+  fail 'the rollup does not explain the excluded partial run'
+fi
+if python3 - "$TMP" <<'PY'
+import json
+import pathlib
+import sys
+
+rollup = json.loads((pathlib.Path(sys.argv[1]) / 'partial' / 'summary.json').read_text(encoding='utf-8'))
+excluded = {item['run']: item for item in rollup['excluded']}
+assert excluded['run-2']['status'] == 'partial', excluded
+assert excluded['run-2']['reason'] == 'some executions failed on replica-direct', excluded
+assert excluded['run-3']['status'] == 'failed', excluded
+PY
+then
+  pass 'summary.json carries the exclusion reason'
+else
+  fail 'summary.json exclusion reason'
 fi
 
 printf '== summarizer fixture (legacy API names)\n'

@@ -12,6 +12,14 @@ Two API shapes are produced:
                Duckdb_cdc_received) and no CPU counter, only the wall-clock
                stage counters, which exercises the fallbacks in summarize.py.
 
+Two shapes exercise the choice by data instead of by header:
+  * --empty-preferred - both spellings in the header, only the fallback
+                         filled: the empty preferred column must not hide the
+                         fallback;
+  * --empty-backlog    - the preferred columns exist with no values at all,
+                         so the metric has to be skipped with a warning
+                         instead of disappearing silently.
+
 --status writes that status into meta.json, so a smoke test can prove that
 failed/partial runs never enter the rollup.
 '''
@@ -59,6 +67,31 @@ HEADER_LEGACY = [
     'Duckdb_cdc_state', 'Duckdb_cdc_batches', 'Duckdb_cdc_batch_records',
     'Threads_running',
 ]
+# A build that exposes both spellings but only fills the fallback: the
+# preferred column is present in the header and empty in every row, which is
+# what made the metric disappear silently before the data-aware choice.
+HEADER_EMPTY_PREFERRED = [
+    'epoch', 'iso_utc',
+    'Duckdb_cdc_applied', 'Duckdb_cdc_src_transactions', 'Duckdb_cdc_received',
+    'Duckdb_cdc_apply_lag_seconds', 'Duckdb_cdc_applied_commit_timestamp',
+    'Duckdb_cdc_backlog_records', 'Duckdb_cdc_pending_records',
+    'Duckdb_cdc_buffered_records', 'Duckdb_cdc_apply_us',
+    'Duckdb_cdc_apply_thread_cpu_us',
+    'Duckdb_cdc_state', 'Duckdb_cdc_batches', 'Duckdb_cdc_batch_records',
+    'Threads_running',
+]
+# The opposite case: the column exists, there is no alternative spelling, and
+# every value is empty. The metric has to be skipped with a warning instead of
+# disappearing from the report without a trace.
+HEADER_EMPTY_BACKLOG = [
+    'epoch', 'iso_utc',
+    'Duckdb_cdc_applied', 'Duckdb_cdc_src_transactions',
+    'Duckdb_cdc_apply_lag_seconds', 'Duckdb_cdc_applied_commit_timestamp',
+    'Duckdb_cdc_backlog_records', 'Duckdb_cdc_buffered_records',
+    'Duckdb_cdc_apply_us', 'Duckdb_cdc_apply_thread_cpu_us',
+    'Duckdb_cdc_state', 'Duckdb_cdc_batches', 'Duckdb_cdc_batch_records',
+    'Threads_running',
+ ]
 
 SYSBENCH_HEAD = '''SQL statistics:
     queries performed:
@@ -109,7 +142,7 @@ QUERIES = [
 ]
 
 
-def write_meta(target: Path, status: str) -> None:
+def write_meta(target: Path, status: str, reason: str = '') -> None:
     meta = {
         'label': 'fixture-live',
         'scenario': 'live',
@@ -129,11 +162,20 @@ def write_meta(target: Path, status: str) -> None:
         'table_size_requested': '100000',
         'table_size_measured': '100000',
     }
+    if reason:
+        meta['partial_reasons'] = reason
     (target / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
 
 
-def write_samples(target: Path, legacy: bool) -> None:
-    header = HEADER_LEGACY if legacy else HEADER_CURRENT
+def write_samples(target: Path, mode: str) -> None:
+    if mode == 'legacy':
+        header = HEADER_LEGACY
+    elif mode == 'empty-preferred':
+        header = HEADER_EMPTY_PREFERRED
+    elif mode == 'empty-backlog':
+        header = HEADER_EMPTY_BACKLOG
+    else:
+        header = HEADER_CURRENT
     with open(target / 'samples.csv', 'w', encoding='utf-8', newline='') as handle:
         writer = csv.writer(handle)
         writer.writerow(header)
@@ -141,7 +183,7 @@ def write_samples(target: Path, legacy: bool) -> None:
             apply_us = 20000000 + (applied - 99000) * 200
             cpu_us = 10000000 + (applied - 99000) * 100
             batches = 1000 + (applied - 99000) // 100
-            if legacy:
+            if mode == 'legacy':
                 injection_us = apply_us * 5 // 10
                 flush_us = apply_us * 3 // 10
                 commit_us = apply_us - injection_us - flush_us
@@ -150,6 +192,20 @@ def write_samples(target: Path, legacy: bool) -> None:
                     str(applied), str(applied + 500), str(lag), str(epoch - 1),
                     str(backlog), '0', str(apply_us),
                     str(injection_us), str(flush_us), str(commit_us),
+                    'RUNNING', str(batches), str(applied), '1',
+                ])
+            elif mode == 'empty-preferred':
+                writer.writerow([
+                    str(epoch), '2026-01-01T00:00:00Z',
+                    str(applied), '', str(applied + 500), str(lag), str(epoch - 1),
+                    '', str(backlog), '0', str(apply_us), str(cpu_us),
+                    'RUNNING', str(batches), str(applied), '1',
+                ])
+            elif mode == 'empty-backlog':
+                writer.writerow([
+                    str(epoch), '2026-01-01T00:00:00Z',
+                    str(applied), '', str(lag), str(epoch - 1),
+                    '', '0', str(apply_us), str(cpu_us),
                     'RUNNING', str(batches), str(applied), '1',
                 ])
             else:
@@ -166,11 +222,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('out_dir')
     parser.add_argument('--legacy', action='store_true',
                         help='write the 2.0.1-2 status variable names')
+    parser.add_argument('--empty-preferred', action='store_true',
+                        help='expose both backlog/source names but fill only the fallback')
+    parser.add_argument('--empty-backlog', action='store_true',
+                        help='expose the backlog/source columns with no values and no fallback')
     parser.add_argument('--status', default='ok', choices=['ok', 'partial', 'failed'])
+    parser.add_argument('--reason', default='',
+                        help='partial_reasons entry written into meta.json')
     args = parser.parse_args(argv)
+    chosen = [name for name, enabled in (('--legacy', args.legacy),
+                                         ('--empty-preferred', args.empty_preferred),
+                                         ('--empty-backlog', args.empty_backlog)) if enabled]
+    if len(chosen) > 1:
+        parser.error(' and '.join(chosen) + ' are mutually exclusive')
+    if args.legacy:
+        mode = 'legacy'
+    elif args.empty_preferred:
+        mode = 'empty-preferred'
+    elif args.empty_backlog:
+        mode = 'empty-backlog'
+    else:
+        mode = 'current'
     target = Path(args.out_dir)
     target.mkdir(parents=True, exist_ok=True)
-    write_meta(target, args.status)
+    write_meta(target, args.status, args.reason)
     events = [
         {'event': 'prepare_done', 'epoch': 997.0},
         {'event': 'measure_start', 'epoch': 1000.0},
@@ -178,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         {'event': 'caught_up', 'epoch': 1065.0},
     ]
     (target / 'events.jsonl').write_text(''.join(json.dumps(item) + '\n' for item in events), encoding='utf-8')
-    write_samples(target, args.legacy)
+    write_samples(target, mode)
     (target / 'sysbench-measure.txt').write_text(sysbench_text(), encoding='utf-8')
     with open(target / 'queries-replica.csv', 'w', encoding='utf-8', newline='') as handle:
         writer = csv.writer(handle)
