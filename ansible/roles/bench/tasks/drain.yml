@@ -140,6 +140,9 @@
         argv:
           - cp
           - -a
+          # R11: a reflink copy on btrfs/xfs costs no data space; other
+          # filesystems fall back to a normal copy.
+          - --reflink=auto
           - /var/lib/mysql
           - "{{ bench_drain_snapshot_dir }}/mysql"
       delegate_to: "{{ replica_host }}"

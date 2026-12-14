@@ -24,7 +24,14 @@ BENCH_ENV_FILE=${BENCH_ENV_FILE:-"$BENCH_REPO_ROOT/local/.env"}
 BENCH_ARTIFACTS_ROOT=${BENCH_ARTIFACTS_ROOT:-"$BENCH_REPO_ROOT/local/artifacts/bench"}
 # A single lock per stand, independent of --artifacts, so two runs that write
 # to different directories still cannot drive the same containers at once.
+# The directory lives on the controller; the lock *name* is derived from the
+# docker endpoint and the container names (bench_lock_scope), so one daemon
+# addressed through --context or through DOCKER_HOST yields the same lock.
 BENCH_LOCK_DIR=${BENCH_LOCK_DIR:-"${TMPDIR:-/tmp}/cdc-bench-harness/locks"}
+# Persistent state that must survive --force-label (which removes the whole
+# label directory): the ProxySQL rule snapshot, and anything else an operator
+# needs after a killed run.
+BENCH_STATE_DIR=${BENCH_STATE_DIR:-"$BENCH_REPO_ROOT/local/artifacts/bench-state"}
 
 BENCH_SOURCE_CONTAINER=${BENCH_SOURCE_CONTAINER:-cdc-bench-source}
 BENCH_REPLICA_CONTAINER=${BENCH_REPLICA_CONTAINER:-cdc-bench-replica}
@@ -64,10 +71,12 @@ BENCH_SYSBENCH_ACTIVE=0
 BENCH_RUN_STATUS=ok
 BENCH_PARTIAL_REASONS=()
 
-# Lock state, filled by bench_lock_acquire.
+# Lock state, filled by bench_lock_acquire. The token identifies this run's
+# owner file: after a --force takeover the old process must not remove the new
+# owner's lock.
 BENCH_LOCK_PATH=
 BENCH_LOCK_HELD=0
-BENCH_LOCK_GATE=
+BENCH_LOCK_TOKEN=
 BENCH_COMMAND_LINE=
 
 # Discovered CDC status-variable names (the API differs between plugin builds).
@@ -80,6 +89,9 @@ BENCH_CDC_BUFFERED_WARNED=0
 BENCH_FIXTURE_TABLES=
 BENCH_FIXTURE_ROWS=
 BENCH_FIXTURE_ROWS_ESTIMATE=
+# Accept a measured fixture whose row count differs from --table-size by this
+# much and still treat the run as comparable.
+BENCH_FIXTURE_TOLERANCE_PCT=${BENCH_FIXTURE_TOLERANCE_PCT:-5}
 
 BENCH_SB_HOST=source
 BENCH_SB_PORT=3306
@@ -157,10 +169,15 @@ bench_set_command() { # "what the user asked for"
 
 # ----------------------------------------------------------- run status
 
+# A partial run keeps its artifacts and exits 3. The reasons are written to
+# meta.json right away, because the rollup has to say why a run was left out
+# of the medians instead of silently dropping it.
 bench_partial() { # reason
+  local IFS='; '
   BENCH_RUN_STATUS=partial
   BENCH_PARTIAL_REASONS+=("$1")
   bench_warn "partial run: $1"
+  bench_meta_set partial_reasons "${BENCH_PARTIAL_REASONS[*]}"
 }
 
 bench_status_from_rc() { # rc
@@ -320,10 +337,46 @@ bench_slug() {
 
 # -------------------------------------------------------------------- lock
 
+# The endpoint the docker CLI would actually talk to: a context carries its
+# own endpoint, and DOCKER_HOST is the endpoint when no context is selected.
+# `docker context inspect` reads local context metadata only (no daemon
+# round-trip), so an unreachable stand cannot make lock acquisition hang.
+bench_docker_endpoint() {
+  local endpoint=
+  if [ -n "${BENCH_DOCKER_CONTEXT:-}" ]; then
+    if command -v docker >/dev/null 2>&1; then
+      endpoint=$(docker context inspect "$BENCH_DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)
+    fi
+    if [ -z "$endpoint" ]; then endpoint="context:$BENCH_DOCKER_CONTEXT"; fi
+  else
+    endpoint=${DOCKER_HOST:-unix:///var/run/docker.sock}
+  fi
+  printf '%s' "$endpoint"
+}
+
+# The lock identity is the daemon endpoint plus the container names, not the
+# --context argument: driving one daemon through `--context homelab` and
+# through `DOCKER_HOST=<that context's endpoint>` has to produce the same
+# lock, otherwise two runs over one stand never see each other. The cksum
+# suffixes keep the name unique after the readable part is truncated.
+bench_lock_scope() {
+  local endpoint containers slug tag sum
+  endpoint=$(bench_docker_endpoint)
+  containers="${BENCH_SOURCE_CONTAINER},${BENCH_REPLICA_CONTAINER},${BENCH_CLIENT_CONTAINER},${BENCH_PROXYSQL_CONTAINER}"
+  # cksum over the full identity keeps two stands on one daemon apart even
+  # when the readable part is truncated.
+  sum=$(printf 'endpoint=%s;containers=%s' "$endpoint" "$containers" | cksum | awk '{print $1}')
+  slug=$(bench_slug "$endpoint")
+  slug=${slug:0:40}
+  slug=${slug%-}
+  tag=$(bench_slug "$BENCH_CLIENT_CONTAINER")
+  tag=${tag:0:20}
+  tag=${tag%-}
+  printf 'stand-%s-%s-%s' "$slug" "$tag" "$sum"
+}
+
 bench_lock_file() {
-  local scope
-  scope=$(bench_slug "${BENCH_DOCKER_CONTEXT:-local}")
-  printf '%s/stand-%s.lock' "$BENCH_LOCK_DIR" "$scope"
+  printf '%s/%s.lock' "$BENCH_LOCK_DIR" "$(bench_lock_scope)"
 }
 
 bench_lock_owner_value() { # owner_file key
@@ -334,18 +387,41 @@ bench_lock_owner_value() { # owner_file key
   printf '%s' "$value"
 }
 
+# Process start time (locale-dependent but stable on one host), used to tell a
+# live owner from a recycled PID.
+bench_process_start() { # pid
+  ps -o lstart= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true
+}
+
+# A random token written into the owner file. It is the only proof that the
+# lock directory still belongs to this process: two runs can share a PID only
+# by accident, but after a --force takeover the old owner would otherwise
+# remove the new owner's lock when it eventually finishes.
+bench_lock_token_new() {
+  local token=
+  if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+    token=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+  fi
+  if [ -z "$token" ]; then
+    token="$(bench_now_int)-$$-${RANDOM:-0}"
+  fi
+  printf '%s' "$token"
+}
+
 bench_lock_write_owner() { # lock dir
   {
     printf 'pid: %s\n' "$$"
     printf 'host: %s\n' "$(hostname 2>/dev/null || printf 'unknown')"
     printf 'started_at: %s\n' "$(bench_iso_utc)"
+    printf 'process_started_at: %s\n' "$(bench_process_start $$)"
+    printf 'token: %s\n' "${BENCH_LOCK_TOKEN:-}"
     printf 'label: %s\n' "${BENCH_LABEL:-<unset>}"
     printf 'command: %s\n' "${BENCH_COMMAND_LINE:-$0}"
   } >"$1/owner" 2>/dev/null || true
 }
 
 bench_lock_holder_state() { # owner_file -> alive | dead | unknown
-  local file=$1 pid host now_host
+  local file=$1 pid host now_host recorded current
   pid=$(bench_lock_owner_value "$file" pid)
   host=$(bench_lock_owner_value "$file" host)
   now_host=$(hostname 2>/dev/null || printf 'unknown')
@@ -360,7 +436,26 @@ bench_lock_holder_state() { # owner_file -> alive | dead | unknown
   case $pid in
     ''|*[!0-9]*) printf 'unknown'; return 0 ;;
   esac
-  if kill -0 "$pid" 2>/dev/null; then printf 'alive'; else printf 'dead'; fi
+  # kill -0 reports EPERM (a live process owned by another user) exactly like
+  # ESRCH, so a run of another user used to look dead and was taken over. ps
+  # sees the process either way.
+  if command -v ps >/dev/null 2>&1; then
+    if ! ps -p "$pid" >/dev/null 2>&1; then printf 'dead'; return 0; fi
+  elif ! kill -0 "$pid" 2>/dev/null; then
+    printf 'dead'
+    return 0
+  fi
+  # A PID recycled by an unrelated process would keep a dead run's lock alive
+  # forever; compare the process start time recorded in the owner file.
+  recorded=$(bench_lock_owner_value "$file" process_started_at)
+  if [ -n "$recorded" ]; then
+    current=$(bench_process_start "$pid")
+    if [ -n "$current" ] && [ "$current" != "$recorded" ]; then
+      printf 'dead'
+      return 0
+    fi
+  fi
+  printf 'alive'
 }
 
 bench_lock_busy() { # reason
@@ -387,37 +482,56 @@ bench_lock_busy() { # reason
   exit 75
 }
 
+# Move a stale or forced lock out of the way with one atomic rename instead of
+# `rm -rf` + `mkdir`: two processes that both decide to take over cannot both
+# become the owner, because only one rename succeeds and only the mkdir after
+# it can win (the loser sees a live owner and exits 75).
+bench_lock_take_over() { # dir
+  local dir=$1 stale
+  stale="$dir.stale.$$"
+  rm -rf -- "$stale" 2>/dev/null || true
+  mv -- "$dir" "$stale" 2>/dev/null || return 1
+  rm -rf -- "$stale" 2>/dev/null || true
+  mkdir "$dir" 2>/dev/null
+}
+
+# Leftovers of a takeover that was itself killed between the rename and the
+# rm. The current owner is the only writer, so reaping is safe.
+bench_lock_reap_stale() { # dir
+  local dir=$1 stale
+  for stale in "$dir".stale.*; do
+    [ -e "$stale" ] || continue
+    rm -rf -- "$stale" 2>/dev/null || true
+  done
+}
+
 bench_lock_acquire() { # force
   local force=${1:-0} lock dir owner state
   lock=$(bench_lock_file)
   dir="$lock.d"
   owner="$dir/owner"
-  BENCH_LOCK_PATH=$lock
   mkdir -p "$BENCH_LOCK_DIR" || bench_die "cannot create the lock directory $BENCH_LOCK_DIR"
-  # Serialise the stale-lock check and creation when flock(1) exists. The lock
-  # itself is the directory: unlike an flock it survives a killed controller
-  # and can be cleaned up by PID, and --force can take it over.
-  if command -v flock >/dev/null 2>&1; then
-    BENCH_LOCK_GATE="$lock.gate"
-    exec 9>>"$BENCH_LOCK_GATE" || bench_die "cannot open the lock gate $BENCH_LOCK_GATE"
-    flock 9 || bench_die "cannot take the lock gate $BENCH_LOCK_GATE"
-  fi
-  if ! mkdir "$dir" 2>/dev/null; then
+  BENCH_LOCK_PATH=$lock
+  BENCH_LOCK_HELD=0
+  BENCH_LOCK_TOKEN=$(bench_lock_token_new)
+  if mkdir "$dir" 2>/dev/null; then
+    bench_lock_reap_stale "$dir"
+  else
     state=$(bench_lock_holder_state "$owner")
     case $state in
-      dead)
-        bench_log "taking over a stale bench lock left by a dead process ($dir)"
-        rm -rf "$dir"
-        mkdir "$dir" 2>/dev/null || bench_lock_busy dead "$owner" "$lock"
-        ;;
       alive)
         bench_lock_busy alive "$owner" "$lock"
+        ;;
+      dead)
+        bench_log "taking over a stale bench lock left by a dead process ($dir)"
+        bench_lock_take_over "$dir" || bench_lock_busy dead "$owner" "$lock"
+        bench_lock_reap_stale "$dir"
         ;;
       *)
         if [ "$force" -eq 1 ]; then
           bench_log "taking over the bench lock at $dir (--force)"
-          rm -rf "$dir"
-          mkdir "$dir" 2>/dev/null || bench_lock_busy forced "$owner" "$lock"
+          bench_lock_take_over "$dir" || bench_lock_busy forced "$owner" "$lock"
+          bench_lock_reap_stale "$dir"
         else
           bench_lock_busy unknown "$owner" "$lock"
         fi
@@ -427,21 +541,41 @@ bench_lock_acquire() { # force
   BENCH_LOCK_HELD=1
   bench_lock_write_owner "$dir"
   if [ -z "$(bench_lock_owner_value "$owner" pid)" ]; then
-    rm -rf "$dir"
+    rm -rf -- "$dir"
+    BENCH_LOCK_HELD=0
     bench_die "cannot record the lock owner in $owner"
-  fi
-  if [ -n "$BENCH_LOCK_GATE" ]; then
-    flock -u 9 2>/dev/null || true
-    exec 9>&-
-    BENCH_LOCK_GATE=
   fi
 }
 
+# The lock directory is removed only when the owner file still carries this
+# process' PID and token. After a --force takeover the stand belongs to another
+# run: deleting its lock here would let a third run start next to it.
 bench_lock_release() {
-  if [ "${BENCH_LOCK_HELD:-0}" -eq 1 ] && [ -n "${BENCH_LOCK_PATH:-}" ]; then
-    rm -rf "${BENCH_LOCK_PATH}.d" 2>/dev/null || true
-    BENCH_LOCK_HELD=0
+  local dir owner pid token
+  if [ "${BENCH_LOCK_HELD:-0}" -ne 1 ] || [ -z "${BENCH_LOCK_PATH:-}" ]; then
+    return 0
   fi
+  dir="${BENCH_LOCK_PATH}.d"
+  owner="$dir/owner"
+  BENCH_LOCK_HELD=0
+  if [ ! -d "$dir" ]; then
+    BENCH_LOCK_PATH=
+    return 0
+  fi
+  if [ -r "$owner" ]; then
+    pid=$(bench_lock_owner_value "$owner" pid)
+    token=$(bench_lock_owner_value "$owner" token)
+    if [ "$pid" != "$$" ] || [ "$token" != "${BENCH_LOCK_TOKEN:-}" ]; then
+      bench_log "not releasing $dir: it belongs to another run now (owner pid ${pid:-?}); this run lost the lock to --force"
+      BENCH_LOCK_PATH=
+      return 0
+    fi
+  else
+    bench_warn "the lock owner file $owner is gone; removing $dir, which this process still created"
+  fi
+  rm -rf -- "$dir" 2>/dev/null || true
+  bench_lock_reap_stale "$dir"
+  BENCH_LOCK_PATH=
 }
 
 # ---------------------------------------------------- artifacts and labels
@@ -655,17 +789,6 @@ bench_cdc_backlog_name() {
   printf '%s\n' "$name"
 }
 
-bench_cdc_src_name() {
-  local name
-  if [ -n "${BENCH_CDC_SRC_NAME:-}" ]; then
-    printf '%s\n' "$BENCH_CDC_SRC_NAME"
-    return 0
-  fi
-  name=$(bench_cdc_pick Duckdb_cdc_src_transactions Duckdb_cdc_received) || return 1
-  BENCH_CDC_SRC_NAME=$name
-  printf '%s\n' "$name"
-}
-
 bench_cdc_backlog() {
   local name value
   name=$(bench_cdc_backlog_name)
@@ -869,6 +992,44 @@ bench_meta_fixture_facts() {
   bench_meta_set fixture_tables "${BENCH_FIXTURE_TABLES:-unknown}"
   bench_meta_set table_size_measured "${BENCH_FIXTURE_ROWS:-unknown}"
   bench_meta_set table_rows_estimate "${BENCH_FIXTURE_ROWS_ESTIMATE:-unknown}"
+}
+
+# sysbench generates ids 1..--table-size, so a fixture that is smaller than the
+# requested size turns every UPDATE and point SELECT for the missing ids into a
+# no-op: TPS keeps looking normal while the work and the binlog volume shrink.
+# A larger fixture is only a subset workload. Never let either pass silently.
+bench_fixture_size_verdict() { # measured requested -> ok | short | long | unknown
+  local measured=$1 requested=$2 low high
+  case $measured in ''|*[!0-9]*) printf 'unknown'; return 0 ;; esac
+  case $requested in ''|*[!0-9]*) printf 'unknown'; return 0 ;; esac
+  low=$(( requested - requested * BENCH_FIXTURE_TOLERANCE_PCT / 100 ))
+  high=$(( requested + requested * BENCH_FIXTURE_TOLERANCE_PCT / 100 ))
+  if [ "$measured" -lt "$low" ]; then printf 'short'; return 0; fi
+  if [ "$measured" -gt "$high" ]; then printf 'long'; return 0; fi
+  printf 'ok'
+}
+
+bench_check_fixture_size() { # requested
+  local requested=$1 measured=${BENCH_FIXTURE_ROWS:-} verdict
+  verdict=$(bench_fixture_size_verdict "$measured" "$requested")
+  case $verdict in
+    ok)
+      bench_meta_set fixture_consistent 1
+      bench_log "fixture size matches --table-size $requested (sbtest1: $measured rows)"
+      ;;
+    short)
+      bench_meta_set fixture_consistent 0
+      bench_die "the source fixture has $measured rows in sbtest1 but --table-size $requested was requested: sysbench would update ids that do not exist, so the documented load (and the binlog the CDC reads) would be smaller. Pass --table-size $measured, or rebuild the fixture with --force-fixture --table-size $requested."
+      ;;
+    long)
+      bench_meta_set fixture_consistent 0
+      bench_partial "the source fixture has $measured rows in sbtest1, more than --table-size $requested: sysbench touches only ids 1..$requested, so the measured load is a subset of the fixture (pass --table-size $measured, or rebuild)"
+      ;;
+    *)
+      bench_meta_set fixture_consistent unknown
+      bench_warn 'cannot verify --table-size against the source fixture: the sbtest1 row count is unknown'
+      ;;
+  esac
 }
 
 bench_require_source_fixture() { # tables
@@ -1079,6 +1240,48 @@ bench_proxy_rules_disable() {
 
 bench_proxy_rule_active() { # rule_id
   bench_proxy_sql "SELECT active FROM runtime_mysql_query_rules WHERE rule_id=$1"
+}
+
+# rule_id=90 is reserved for the temporary catch-all that scenario D installs
+# (^SELECT -> the DuckDB hostgroup, apply=1). A run that is killed with SIGKILL
+# cannot remove it, and every later scenario C would then send the whole OLTP
+# stream to the replica while the routing check (which looks at the report
+# queries only) still reports success. Both --check and the preflight look for
+# it by this id.
+bench_proxy_rule90_state() { # active | inactive | absent | unknown
+  local rows active
+  rows=$(bench_proxy_sql "SELECT rule_id, active FROM runtime_mysql_query_rules WHERE rule_id=90" 2>/dev/null) || { printf 'unknown'; return 0; }
+  rows=$(printf '%s' "$rows" | tr -d '\r')
+  if [ -z "$rows" ]; then printf 'absent'; return 0; fi
+  active=$(printf '%s\n' "$rows" | tail -n 1 | awk -F '\t' '{print $2}')
+  case $active in
+    1) printf 'active' ;;
+    0) printf 'inactive' ;;
+    *) printf 'unknown' ;;
+  esac
+}
+
+bench_proxy_catchall_active() {
+  [ "$(bench_proxy_rule90_state)" = active ]
+}
+
+# The snapshot has to outlive the artifact directory: --force-label removes
+# <artifacts>/<label>, and after a killed run that snapshot is the only record
+# of the rules the stand had before the harness touched them.
+bench_proxy_rules_snapshot_persist() { # source_tsv
+  local source=$1 dir out
+  dir="$BENCH_STATE_DIR/proxy-rules"
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    bench_warn "cannot create $dir; the ProxySQL rule snapshot stays only in the run directory"
+    return 1
+  fi
+  out="$dir/before-$(date +%Y%m%d-%H%M%S).tsv"
+  if ! cp -- "$source" "$out" 2>/dev/null; then
+    bench_warn "cannot copy the ProxySQL rule snapshot to $out"
+    return 1
+  fi
+  cp -- "$source" "$dir/before-latest.tsv" 2>/dev/null || true
+  printf '%s' "$out"
 }
 
 bench_proxy_catchall_add() { # hostgroup

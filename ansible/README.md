@@ -71,11 +71,15 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
 ## Инвентарь
 
 `inventory/from_terraform.py` запускается из корня репозитория и вызывает
-`terraform -chdir=terraform/envs/<env> output -raw ...` (или `--workspace`).
+`terraform -chdir=terraform/envs/<env> output -json` (или `--workspace`).
 Он предпочитает выход `ansible_hosts_yml` и пишет
 `ansible/inventories/aws/hosts.yml`; `--stdout` печатает YAML, не записывая
 файл. Если output ещё не появился, скрипт падает с понятной ошибкой, а не
 создаёт пустой инвентарь.
+
+Группы проверяются по разобранному YAML (`yaml.safe_load`), поэтому форма
+`yamlencode` с кавычками (`"source":`) принимается; без PyYAML остаётся
+текстовая проверка, которая тоже понимает кавычки.
 
 Группы: `source` (один хост), `replica` (один), `client` (один).
 IP-адреса нигде не захардкожены: `group_vars/all.yml` берёт
@@ -100,6 +104,12 @@ sysbench fixture → initial snapshot/CDC → ProxySQL с проверкой п�
 `site_prepare_data=false` пропускает 80M-строчную фикстуру, snapshot и
 проверку правила (ProxySQL всё равно ставится). `site_run_bench=true`
 включает live-прогон и сбор метрик.
+
+`site_prepare_data=false` не выключает уже работающий поток: плэй реплики
+только рендерит конфиг CDC (`cdc_plugin_manage_switch: false`), а
+runtime-переключателем `duckdb_cdc_enabled` управляет только snapshot-плей.
+Поэтому повторный `site.yml` не даёт пары OFF/ON и не останавливает CDC на
+стенде, который просто провижинится заново.
 
 ## Идемпотентность и check mode
 
@@ -147,7 +157,14 @@ done
 
 # production-профиль; ansible-lint не ставится глобально
 cd ansible && uvx --from ansible-lint ansible-lint
+
+# генератор AWS-инвентаря: форма terraform yamlencode с кавычками и fallback
+python3 -B -m unittest discover -s ansible/inventory/tests -v
 ```
+
+Тесты генератора не требуют PyYAML: без него проверяется текстовый fallback,
+с ним — разбор `all.children`. Остальные проверки — `tests/ansible.sh`
+(`--syntax-check`, раскладка ролей, отсутствие хардкода IP/паролей).
 
 Локальный стенд проверяет также ProxySQL: `local/up.sh` применяет runtime
 SQL и требует, чтобы `SELECT id,k FROM sbtest3 ORDER BY k` попал в

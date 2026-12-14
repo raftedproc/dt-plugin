@@ -153,6 +153,41 @@ if [ "$BENCH_DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
+# The label and the stand lock come before anything that talks to the stand.
+# The preflight below runs real queries (for --target proxysql one of them is
+# routed to the DuckDB replica), so a second invocation that only wanted to
+# learn that the stand is busy must not add them to another run's measurement.
+if [ -z "$LABEL" ]; then LABEL="queries-$TARGET-$(date +%Y%m%d-%H%M%S)"; fi
+bench_validate_label "$LABEL"
+OUT_DIR="$BENCH_ARTIFACTS_ROOT/$LABEL"
+BENCH_LABEL=$LABEL
+bench_set_command "${BENCH_ORIGINAL_ARGS[@]+"${BENCH_ORIGINAL_ARGS[@]}"}"
+bench_lock_acquire "$BENCH_FORCE_LOCK"
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  bench_remote_cleanup || true
+  if [ "${RUN_META_READY:-0}" -eq 1 ] && [ -n "${OUT_DIR:-}" ] && [ -d "$OUT_DIR" ]; then
+    bench_meta_set finished_at "$(bench_iso_utc)"
+    bench_meta_set status "$(bench_status_from_rc "$rc")"
+    bench_meta_flush || true
+  fi
+  bench_lock_release || true
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+# The artifact directory is created right after the lock (as in the other two
+# runners): a repeated --label is refused without touching the stand, and the
+# preflight log already lands in run.log.
+bench_prepare_base_dir "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+BENCH_RUN_DIR=$OUT_DIR
+: >"$BENCH_RUN_DIR/meta.env"
+RUN_META_READY=1
+bench_event_reset
+
 if [ "$TARGET" = proxysql ]; then
   bench_load_env db proxy
 else
@@ -235,34 +270,6 @@ else
   check_tables_present "$ENGINE" $TABLE_LIST
   bench_log "$HOST: $ENGINE tables present:$TABLE_LIST"
 fi
-
-if [ -z "$LABEL" ]; then LABEL="queries-$TARGET-$(date +%Y%m%d-%H%M%S)"; fi
-bench_validate_label "$LABEL"
-OUT_DIR="$BENCH_ARTIFACTS_ROOT/$LABEL"
-BENCH_LABEL=$LABEL
-bench_set_command "${BENCH_ORIGINAL_ARGS[@]+"${BENCH_ORIGINAL_ARGS[@]}"}"
-bench_lock_acquire "$BENCH_FORCE_LOCK"
-
-cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM
-  bench_remote_cleanup || true
-  if [ "${RUN_META_READY:-0}" -eq 1 ] && [ -n "${OUT_DIR:-}" ] && [ -d "$OUT_DIR" ]; then
-    bench_meta_set finished_at "$(bench_iso_utc)"
-    bench_meta_set status "$(bench_status_from_rc "$rc")"
-    bench_meta_flush || true
-  fi
-  bench_lock_release || true
-  exit "$rc"
-}
-trap cleanup EXIT INT TERM
-
-bench_prepare_base_dir "$OUT_DIR"
-mkdir -p "$OUT_DIR"
-BENCH_RUN_DIR=$OUT_DIR
-: >"$BENCH_RUN_DIR/meta.env"
-RUN_META_READY=1
-bench_event_reset
 
 bench_meta_set label "$LABEL"
 bench_meta_set scenario queries

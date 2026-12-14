@@ -14,7 +14,8 @@ snapshot в DuckDB и включает поток. Артефакт `.so` не �
 | `cdc_plugin_tables` | `bench_tables` | список таблиц snapshot |
 | `cdc_plugin_bootstrap_snapshot` | `false` | снять snapshot и загрузить |
 | `cdc_plugin_capture_position` | `false` | взять стабильную позицию `SHOW MASTER STATUS` |
-| `cdc_plugin_enable` | `false` | включить поток |
+| `cdc_plugin_enable` | `true` | включить поток |
+| `cdc_plugin_manage_switch` | `true` | менять runtime-переключатель `duckdb_cdc_enabled`; плэй, который только рендерит конфиг, ставит `false` |
 | `cdc_plugin_verify_snapshot` | `true` | сверять count(*) source/replica |
 | `cdc_plugin_snapshot_client` | `client_host` | узел с mariadb-dump |
 
@@ -22,3 +23,10 @@ Snapshot: `SHOW CREATE TABLE` → замена `ENGINE=InnoDB` на `ENGINE=Duck
 drop/create на реплике, `mariadb-dump | mariadb`, затем сверка counts.
 Позиция переиспользуется из существующего `z90-duckdb-cdc.cnf`, иначе
 берётся из явных переменных или снимается двумя samples с паузой 5 с.
+
+Перезапуск MariaDB: роль нотифицирует `mariadb restart` и объявляет такой
+handler сама (`handlers/main.yml`), поэтому работает и в плеe без роли
+`mariadb` (snapshot-плей `site.yml`/`local.yml`). Если роль `mariadb` в том же
+плее, её handler остаётся единственным: собственные handlers роли в этом
+случае пропускаются (`ansible_play_role_names`), чтобы сервер перезапускался
+один раз.
