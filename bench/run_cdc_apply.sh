@@ -40,6 +40,9 @@ PREPARE_TIMEOUT=300
 DRAIN_TIMEOUT=1800
 SETTLE_TIMEOUT=30
 ENABLE_CDC=0
+SET_OVERRIDES=()
+SET_OVERRIDE_NAMES=()
+SET_OVERRIDE_OLD=()
 CREATE_FIXTURE=0
 FORCE_FIXTURE=0
 CONTEXT=
@@ -90,6 +93,9 @@ Timeouts and safety:
                           and prepare it again (destructive)
   --enable-cdc            SET GLOBAL duckdb_cdc_enabled=ON when it is off;
                           the previous value is restored on exit
+  --set NAME=VALUE      set a plugin variable for the whole run (repeatable),
+                       e.g. --set duckdb_cdc_exp_sort_keys=ON; the previous
+                       value is restored on exit and recorded in meta.json
   --keep-hold             leave the CDC hold/pacing as the last run set them
   --keep-remote           keep the helpers copied into the client container
   --force                 take over a lock whose owner cannot be verified on
@@ -142,6 +148,8 @@ while [ $# -gt 0 ]; do
     --settle-timeout) [ $# -ge 2 ] || bench_usage_error '--settle-timeout needs a value'; SETTLE_TIMEOUT=$2; shift ;;
     --create-fixture) CREATE_FIXTURE=1 ;;
     --force-fixture) FORCE_FIXTURE=1 ;;
+    --set) [ $# -ge 2 ] || bench_usage_error '--set needs NAME=VALUE'; SET_OVERRIDES+=("$2"); shift ;;
+    --set=*) SET_OVERRIDES+=("${1#*=}") ;;
     --enable-cdc) ENABLE_CDC=1 ;;
     --keep-hold) BENCH_KEEP_HOLD=1 ;;
     --keep-remote) BENCH_KEEP_REMOTE=1 ;;
@@ -630,6 +638,16 @@ run_one() { # scenario run_index label_dir
   if [ "$BENCH_RUN_STATUS" != ok ]; then FINAL_RC=3; fi
 }
 
+bench_restore_set_overrides() {
+  [ ${#SET_OVERRIDE_NAMES[@]} -gt 0 ] || return 0
+  [ "${BENCH_KEEP_HOLD:-0}" = 1 ] && return 0
+  local i
+  for i in "${!SET_OVERRIDE_NAMES[@]}"; do
+    bench_cdc_set "${SET_OVERRIDE_NAMES[$i]}" "${SET_OVERRIDE_OLD[$i]}" 2>/dev/null \
+      || bench_warn "could not restore ${SET_OVERRIDE_NAMES[$i]}=${SET_OVERRIDE_OLD[$i]}"
+  done
+}
+
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
@@ -641,6 +659,7 @@ cleanup() {
     bench_meta_set status "$(bench_status_from_rc "$rc")"
     bench_meta_flush || true
   fi
+  bench_restore_set_overrides || true
   bench_remote_cleanup || true
   bench_lock_release || true
   exit "$rc"
@@ -653,6 +672,23 @@ trap cleanup EXIT INT TERM
 bench_prepare_base_dir "$BASE_DIR"
 preflight
 
+# --set NAME=VALUE: a plugin toggle applies to every run of this label. The
+# previous value is captured so the stand goes back to its old state on exit,
+# and the override is recorded in every meta.json through BENCH_SET_OVERRIDES.
+if [ ${#SET_OVERRIDES[@]} -gt 0 ]; then
+  BENCH_SET_OVERRIDES=''
+  for override in "${SET_OVERRIDES[@]}"; do
+    name=${override%%=*}; value=${override#*=}
+    [ "$name" != "$override" ] || bench_die "--set needs NAME=VALUE, got '$override'"
+    old=$(bench_cdc_setting "$name" 2>/dev/null || true)
+    [ -n "$old" ] || bench_die "--set: the replica does not expose '$name'"
+    bench_cdc_set "$name" "$value" || bench_die "--set: cannot set $name=$value"
+    SET_OVERRIDE_NAMES+=("$name"); SET_OVERRIDE_OLD+=("$old")
+    BENCH_SET_OVERRIDES+="${name}=${value}(was ${old}) "
+    bench_log "--set $name=$value (was $old)"
+  done
+  export BENCH_SET_OVERRIDES
+fi
 for scenario in "${SCENARIOS[@]}"; do
   if [ ${#SCENARIOS[@]} -eq 1 ]; then
     LABEL_DIR=$BASE_DIR
