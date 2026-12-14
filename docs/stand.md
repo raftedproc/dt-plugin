@@ -423,7 +423,7 @@ source; `mariadb` + `duckdb_engine` + `cdc_plugin` (`cdc_plugin_enable: false`)
   `0644`, ключ `0640`), поэтому `mariadbd` под пользователем `mysql` читает
   ключ и source отвечает `have_ssl=YES`. В Ansible-роли
   `common/tasks/tls.yml` ключ сейчас кладётся как `0600 root:root` — для AWS
-  это отдельный открытый вопрос (`docs/reviews/2026-12-13-pre-bench-review.md`,
+  это отдельный открытый вопрос (`docs/reviews.md, раздел о pre-bench ревью`,
   A2), а не свойство Docker-стенда;
 - пользователь `duckdb_cdc` создан с `REQUIRE SSL`
   (`local/config/source-init.sql.tmpl`, та же политика в
