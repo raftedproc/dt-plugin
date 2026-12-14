@@ -8,7 +8,7 @@ CDC-плагином), ProxySQL 3.0.13 с маршрутизацией отчё�
 hostgroup 30 и клиент с sysbench и mariadb-client. Стенд поднимается
 командой `./local/up.sh`, CDC включается плейбуком `local.yml`, здоровье
 проверяют `status.sh` и `check-routing.sh`; методика замеров и границы
-применимости локальных чисел — в bench.md.
+применимости локальных чисел — в [bench-methodology.md](bench-methodology.md).
 
 Документ описывает состояние `main` на 2026-12-14: цель `analytics-pair` в
 `local/compose.yaml` и `local/images/mariadb/Dockerfile` и оба конфига
@@ -154,7 +154,7 @@ Init SQL идемпотентен и применяется при каждом 
 На хосте со стендом: Docker с Compose v2 (`docker compose`), `openssl`,
 свободное место под фикстуру и тома (для 8×100 000 строк вместе с образами
 хватает нескольких гигабайт; 8×10M строк — это уже десятки гигабайт и
-отдельный разговор о железе, см. `docs/stand.md`, раздел 8.1).
+отдельный разговор о железе, см. `docs/infra-review.md`, раздел 8.1).
 
 Если стенд не на этой машине — либо клон репозитория на homelab, либо
 настроенный Docker context и `./local/up.sh --context <имя>`. На машине, где
@@ -251,7 +251,7 @@ echo 'REPLICA_TARGET=analytics-pair' >> local/.env
 Сборка идёт в дереве `fancy-duckdb-engine` (ветка `cdc-apply-speed`), не в
 этом репозитории; на homelab она выполняется в отдельном контейнере
 `cdc-pair-builder`, и этот документ не требует повторять её без нужды.
-Порядок из `docs/bench.md` (раздел 1):
+Порядок из `docs/CDC_APPLY_SPEED_AWS_PLAN.md` (раздел 1):
 
 1. `git submodule update --init` в дереве (там же лежат подмодули DuckDB и
    `duckdb-quack`).
@@ -538,15 +538,15 @@ Ansible со старыми паролями. Таблица `sbtest3` для э
 ./local/status.sh
 ./local/check-routing.sh
 
-## 1. source готов к CDC
+# 1. source готов к CDC
 docker compose -f local/compose.yaml exec -T source mariadb -N -e \
   "SELECT @@version, @@log_bin, @@binlog_format, @@binlog_row_image, @@binlog_checksum, @@have_ssl"
 
-## 2. движок загружен
+# 2. движок загружен
 docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
   "SELECT ENGINE, SUPPORT FROM information_schema.ENGINES WHERE ENGINE='DuckDB'"
 
-## 3. CDC-модуль загружен и работает
+# 3. CDC-модуль загружен и работает
 docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
   "SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME LIKE 'DUCKDB%';"
 docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
@@ -647,7 +647,7 @@ CDC переносит строки, а не DDL. Всё, что сделано 
 - **Нет лимитов CPU/памяти у контейнеров**: в `local/compose.yaml` нет
   `cpus`/`mem_limit`/`deploy.resources`, все четыре сервиса делят ядра хоста.
   Числа стенда зависят от фоновой нагрузки на homelab (например, от сборки
-  пары), см. bench.md.
+  пары), см. [bench-methodology.md](bench-methodology.md).
 - **`drain`/`paced` роли `ansible/roles/bench` в Docker не проходят, а
   одноимённые сценарии харнесса — проходят.** Роль останавливает MariaDB
   через `service`, а `drain_node.py` вызывает `systemctl stop/start` и
@@ -655,7 +655,7 @@ CDC переносит строки, а не DDL. Всё, что сделано 
   `drain` и `paced` делает `bench/run_cdc_apply.sh`: `apply_hold=ON`
   замораживает применение, hold снимается — сервер не останавливается,
   datadir не копируется. Эти прогоны и дали числа в
-  bench.md §2; подробности —
+  [measurements-local.md](measurements-local.md) §2; подробности —
   [bench/README.md](../bench/README.md), «Набор 1».
 - **`results/` не в `.gitignore`**: `bench_controller_results` по умолчанию
   `{{ repo_root }}/results`, и после прогона каталог появится в рабочем
@@ -668,7 +668,7 @@ CDC переносит строки, а не DDL. Всё, что сделано 
 - **Фикстура локально маленькая**: `ansible/playbooks/local.yml` задаёт
   `bench_table_size: 100000`, `bench_tables: 8`, `bench_threads: 4`, тогда как
   дефолты роли — 10 000 000 строк. Часть прогонов в
-  bench.md снята на
+  [measurements-local.md](measurements-local.md) снята на
   `--create-fixture --table-size 1000000`, поэтому перед сравнением чисел
   проверяйте фактический `COUNT(*)`: харнесс пишет `table_size_requested` и
   `table_size_measured` в `meta.json`. Локальные прогоны — про корректность,
@@ -691,22 +691,22 @@ CDC переносит строки, а не DDL. Всё, что сделано 
 ### 7. Повторить с нуля
 
 ```bash
-## 1. окружение
+# 1. окружение
 ansible-galaxy collection install -r ansible/requirements.yml
 pipx inject ansible-core requests docker        # если Ansible в pipx
 
-## 2. стенд
+# 2. стенд
 cd <клон репозитория>
 ./local/up.sh                      # первый раз собирает образы
 ./local/status.sh                  # движок и версии
 ./local/check-routing.sh           # правило ProxySQL живое
 
-## 3. конфигурация теми же ролями, что на AWS
+# 3. конфигурация теми же ролями, что на AWS
 ANSIBLE_CONFIG=ansible/ansible.cfg \
   ansible-playbook -i ansible/inventories/local/hosts.yml \
   ansible/playbooks/local.yml
 
-## 4. CDC (нужен артефакт: пара в образе или local/artifacts/duckdb_cdc.so)
+# 4. CDC (нужен артефакт: пара в образе или local/artifacts/duckdb_cdc.so)
 docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
   "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_state'"
 ```
@@ -956,7 +956,7 @@ docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
 
 ### 5. Замеры: что уже сделано, что осталось, какие скрипты нужны
 
-#### 5.1 Что требует план `docs/bench.md`
+#### 5.1 Что требует план `docs/CDC_APPLY_SPEED_AWS_PLAN.md`
 
 План (121 строка, написан до текущего rework) требует три независимых стенда и один общий отчёт:
 
@@ -1263,7 +1263,7 @@ local/
 |---|---|---|
 | Git-репозиторий | `git log --all`, `git ls-files`, поиск по именам | В репозитории **один коммит** `28cbcee` (initial import), 135 файлов. Каталогов `ansible/`, `htap_duck/`, `perf_comparsion_scrpts/` нет; история мелкая (grafted), старых веток нет |
 | Домашний каталог macOS | `find` по `Projects`, `Downloads`, `Documents`, `Desktop` (глубина 6) для каталогов `htap_duck`, `perf_comparsion_scrpts`, `ansible` | Каталогов нет; единственный след — текстовые упоминания |
-| Spotlight (имена и содержимое) | `mdfind -name htap_duck`, `mdfind perf_comparsion_scrpts`, `mdfind htap_duck` | Только `docs/bench.md`, `terraform/main.tf`, `measure/threads_rerun2/setup5b.sh` и заметки на Desktop. Каталога нет |
+| Spotlight (имена и содержимое) | `mdfind -name htap_duck`, `mdfind perf_comparsion_scrpts`, `mdfind htap_duck` | Только `docs/CDC_APPLY_SPEED_AWS_PLAN.md`, `terraform/main.tf`, `measure/threads_rerun2/setup5b.sh` и заметки на Desktop. Каталога нет |
 | Архивы | Поиск `*.tar.gz`, `*.tgz`, `*.tar`, `*.zip`, `*.7z` в тех же каталогах | Ни одного архива с наработками не найдено |
 | Time Machine | Снимки `/Volumes/Backups of Mac/2026-12-13-*` (текущий Mac), ограниченный `find` по именам | Следов нет. Это снимки этой машины за 2026-12-13, а не старого AWS-хоста, где жил Ansible |
 | Homelab-сервер | С этой машины недоступен; локального checkout `~/Projects/our_venture/{duckdb-engine,dt-plugin}` здесь тоже нет (движок лежит в `~/Downloads/cdc-engine`) | Не проверяли; если Ansible сохранился, то только там, на диске homelab |
@@ -1272,7 +1272,7 @@ local/
 
 - `terraform/main.tf:11` — backend указывает на `/home/ubuntu/aurora-gg-orthus-tidb-perftest/perf_comparsion_scrpts/infra/cdc-limits/terraform.tfstate.d`. Это старый путь того самого дерева, где жил Ansible.
 - `measure/threads_rerun2/setup5b.sh:3` — `D=/home/ubuntu/aurora-gg-orthus-tidb-perftest/perf_comparsion_scrpts/deploy`, рядом `S=/tmp/claude-1000/.../scratchpad`. Тот же старый репозиторий и тот же стиль путей.
-- `docs/bench.md:8-10` — описание: `perf_comparsion_scrpts/ansible/htap_duck/` содержал `site.yml`, `site_ready.yml`, инвентарь по тегу `cluster: htap-duck`, ставил MariaDB 11.4 из исходников и ProxySQL, использовал нативную репликацию `CHANGE MASTER`; для CDC-плагина не подходил без переделки.
+- `docs/CDC_APPLY_SPEED_AWS_PLAN.md:8-10` — описание: `perf_comparsion_scrpts/ansible/htap_duck/` содержал `site.yml`, `site_ready.yml`, инвентарь по тегу `cluster: htap-duck`, ставил MariaDB 11.4 из исходников и ProxySQL, использовал нативную репликацию `CHANGE MASTER`; для CDC-плагина не подходил без переделки.
 
 #### 9.3 Вывод
 
@@ -1462,7 +1462,7 @@ jobs:
 - прочитаны все 48 файлов `deploy/` (41 `.sh`, 5 `.py`, 2 `.lua`), для каждого определены назначение, статус, дубли, захардкоженные значения и внешние зависимости;
 - проверены ссылки на соседние файлы: найдены 5 отсутствующих (`cdc_node_collect.sh`, `cdc2_05_ladder_mp.sh`, `cdc_ckpt_queryloop.sh`, `cdc_drain_analyze.py`, `cdc2_oc_node.sh`);
 - прочитаны `main.tf` и все 20 tfvars, сопоставлены кластеры, машины, AMI, workspace и дубли; отмечены 13 дефектов `main.tf` с номерами строк;
-- прочитан план `docs/bench.md`, все 64 файла `measure/`, найдены 18 точных дублей и зависимость от `env.sh`/`~/bench`;
+- прочитан план `docs/CDC_APPLY_SPEED_AWS_PLAN.md`, все 64 файла `measure/`, найдены 18 точных дублей и зависимость от `env.sh`/`~/bench`;
 - сверено с docs движка в локальном checkout (`cdc-apply-speed-changes.md`, `cdc-experiments.md`): что уже снято и какие цифры подтверждены;
 - прочитана процедура статьи DBTrail и два поста ProxySQL, сопоставлены железо, версии, нагрузка, три отчёта, правила ProxySQL и метрики;
 - проверено состояние git: один коммит `28cbcee`, 135 tracked-файлов, ветки на одном коммите, секретов в индексе нет;
@@ -1496,7 +1496,7 @@ jobs:
 
 #### 12.4 Что изменено этим отчётом
 
-Только создан `docs/stand.md`. Ни один файл `deploy/`, `terraform/`, `measure/` не изменялся, не удалялся и не переписывался; ничего не запускалось, в AWS не ходили.
+Только создан `docs/infra-review.md`. Ни один файл `deploy/`, `terraform/`, `measure/` не изменялся, не удалялся и не переписывался; ничего не запускалось, в AWS не ходили.
 
 ### Приложение A. Быстрый справочник
 
@@ -1534,7 +1534,7 @@ jobs:
 
 | Что | Файл |
 |---|---|
-| План замеров | `docs/bench.md` |
+| План замеров | `docs/CDC_APPLY_SPEED_AWS_PLAN.md` |
 | Статья и ProxySQL | `deploy/cdcart_deploy.sh`, `measure/pr17_htap/run.sh` |
 | Apply speed deploy | `deploy/cdcas_deploy.sh`, `deploy/cdcas_s1_base.sh` |
 | Drain | `deploy/cdcas_drain_session.sh`, `deploy/cdcas_drain_node.py` |
