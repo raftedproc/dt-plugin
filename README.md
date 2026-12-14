@@ -15,7 +15,7 @@
 | `scripts/` | `check-secrets.sh` (утечки ключей и паролей), `check-repo.sh` (fmt, syntax, yaml, compose) |
 | `tests/` | смоук-набор: `tests/smoke.sh` проверяет terraform, ansible, yaml, compose и секреты за минуту |
 | `deploy/`, `measure/` | legacy-скрипты прошлых замеров; сохраняются как источник логики, в работу не идут |
-| `docs/` | `local-stand.md` (как устроен стенд), `bench-methodology.md` (методика замеров), `measurements-local.md` (результаты локальных прогонов), `features-local-bench.md` (план замера тогглов), `branching.md` (бранчинг: план и результаты), `demo-contract.md` (договорённости демо), `infra-review.md` (ревизия legacy), `CDC_APPLY_SPEED_AWS_PLAN.md` (план замеров на AWS), `reviews/` (независимые ревью) |
+| `docs/` | `bench.md` (методика, результаты, тогглы, план AWS), `stand.md` (стенд и ревизия legacy), `branching.md` (бранчинг: план, Btrfs и XFS), `demo-contract.md` (договорённости демо), `pr24.md` (PR движка), `reviews/` (независимые ревью), `patches/` |
 
 ## Документы: правило
 
@@ -95,4 +95,4 @@ AWS-кредов и `apply` в CI нет — он только читает.
 
 ## Legacy
 
-`deploy/` (41 bash-скрипт, 5 python, 2 lua) и `measure/` — скрипты прошлых замеров без идемпотентности и с захардкоженными путями. Они сохранены как источник логики для ролей; разбор по каждому файлу — в [docs/infra-review.md](docs/infra-review.md). Новый код туда не добавляем.
+`deploy/` (41 bash-скрипт, 5 python, 2 lua) и `measure/` — скрипты прошлых замеров без идемпотентности и с захардкоженными путями. Они сохранены как источник логики для ролей; разбор по каждому файлу — в [docs/stand.md](docs/stand.md). Новый код туда не добавляем.

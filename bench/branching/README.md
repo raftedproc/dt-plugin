@@ -8,7 +8,7 @@ loop-образа с Btrfs или XFS, который готовит `prepare_fs
 
 Это отдельный набор, он не использует docker-стенд `local/` и не мешает
 `bench/` (CDC apply и ProxySQL). Методика общих замеров — в
-[docs/bench-methodology.md](../../docs/bench-methodology.md).
+[docs/bench.md](../../docs/bench.md).
 
 ## 1. Что и почему только offline
 
@@ -517,7 +517,7 @@ timestamp,label,run,phase,metric,value,unit,fs,size_gib,note
 `meta.json` заполняется из `meta.env` плюс сведения о хосте: ядро, CPU,
 память, `git rev-parse HEAD`, версии branchctl/MariaDB/sysbench. Без этих
 полей число не результат, а наблюдение (см. раздел 6 методики в
-`docs/bench-methodology.md`).
+`docs/bench.md`).
 
 ## 8. Как читать сводку
 

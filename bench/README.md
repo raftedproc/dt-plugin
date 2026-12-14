@@ -37,7 +37,7 @@ bench/
   queries/*.sql           8 аналитических запросов
   toggle_series.sh        серия baseline/ON по списку тогглов плагина
   paired_ab.py            парный A/B по тогглам: отношения, 95 % CI, p-value
-  prerun_gate.sh          гейт перед серией (см. bench-methodology.md)
+  prerun_gate.sh          гейт перед серией (см. bench.md)
   analyze_stages.py       разбор стейдж-счётчиков из status-снимков
   branching/              отдельный набор: CoW-ветвление баз (см. branching/README.md)
   tests/smoke.sh          статические и функциональные проверки без нагрузки
@@ -236,7 +236,7 @@ binlog идёт, а применение стоит. sysbench на source соз
 это видно как `pace_before_fill=1`. Иначе окно измерит обычный drain: при
 `apply_hold=ON` читатель продолжает разбирать binlog, и к моменту release
 бэклог уже лежит в спуле — именно поэтому `paced` в
-`docs/measurements-local.md` §2 дал те же ~69k tx/s, что и drain. С текущим
+`docs/bench.md` §2 дал те же ~69k tx/s, что и drain. С текущим
 порядком ограничитель работает с начала накопления, поэтому фактический
 tx/s применения сравнивается с заданным темпом, а время разбора и лаг
 показывают, успевает ли конвейер за темпом. Если бэклог не разобрался за
@@ -533,7 +533,7 @@ shellcheck -S warning bench/*.sh bench/lib/*.sh bench/tests/*.sh
 ## Что осталось
 
 * `live`, `drain` и `paced` на локальном стенде уже прогнаны, числа — в
-  `docs/measurements-local.md` §2. Осталось повторить `paced` с
+  `docs/bench.md` §2. Осталось повторить `paced` с
   `reader_max_tps`, выставленным до заливки (см. выше), снять по 3–5 прогонов
   на сценарий и пересобрать числа на AWS.
 * Имена `Duckdb_cdc_*` различаются между сборками плагина. Харнесс опирается
