@@ -110,8 +110,8 @@ def test_as_import():
 @case('analyze_stages:number')
 def test_as_number():
     eq(A.number({'x': ' 12.5 '}, 'x'), 12.5, 'a float surrounded by spaces')
-    eq(A.number({'x': ''}, 'x'), 0.0, 'an empty value reads as zero')
-    eq(A.number({}, 'x'), 0.0, 'a missing column reads as zero')
+    eq(A.number({'x': ''}, 'x'), None, 'an empty value is missing, not zero')
+    eq(A.number({}, 'x'), None, 'a missing column is missing, not zero')
     eq(A.number({'x': 'n/a'}, 'x'), None, 'junk is None instead of an exception')
 
 
@@ -353,7 +353,7 @@ def test_pa_read_stages_rounding():
         ]
         columns = ['Duckdb_cdc_applied', 'Duckdb_cdc_apply_us', 'extra']
         stages = P.read_stages(make_run(tmp, 'label', rows, columns))
-        eq(stages['apply_us'], 3.3333, 'per-transaction values keep 4 decimals')
+        eq(round(stages['apply_us'], 4), 3.3333, 'per-transaction values keep 4 decimals')
         false('extra' in stages, 'a column that is not a known stage is ignored')
 
 

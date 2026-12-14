@@ -26,8 +26,11 @@ def load(path):
 
 
 def number(row, name):
+    raw = (row.get(name) or '').strip()
+    if not raw:
+        return None
     try:
-        return float(row.get(name) or 0)
+        return float(raw)
     except ValueError:
         return None
 
