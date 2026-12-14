@@ -37,7 +37,7 @@ bench/
   queries/*.sql           8 аналитических запросов
   toggle_series.sh        серия baseline/ON по списку тогглов плагина
   paired_ab.py            парный A/B по тогглам: отношения, 95 % CI, p-value
-  prerun_gate.sh          гейт перед серией (см. docs/pre-run-gate.md)
+  prerun_gate.sh          гейт перед серией (см. bench-methodology.md)
   analyze_stages.py       разбор стейдж-счётчиков из status-снимков
   branching/              отдельный набор: CoW-ветвление баз (см. branching/README.md)
   tests/smoke.sh          статические и функциональные проверки без нагрузки
