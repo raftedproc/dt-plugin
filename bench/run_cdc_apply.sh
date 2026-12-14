@@ -188,6 +188,7 @@ bench_require_positive "$PREPARE_TIMEOUT" --prepare-timeout
 bench_require_positive "$CATCHUP_TIMEOUT" --catchup-timeout
 bench_require_positive "$DRAIN_TIMEOUT" --drain-timeout
 bench_require_positive "$SETTLE_TIMEOUT" --settle-timeout
+bench_require_positive "$STEADY_RATE" --steady-rate
 if [ -n "$SEED" ]; then bench_require_uint "$SEED" --seed; fi
 
 add_scenario() {
@@ -546,6 +547,7 @@ run_steady() {
   bench_cdc_set duckdb_cdc_reader_max_tps "$reader_limit"
   bench_cdc_set duckdb_cdc_apply_hold OFF
   bench_sysbench_target source "$BENCH_SOURCE_PORT" bench
+  bench_start_sampler "$sampler_seconds" 1
   if [ "$WARMUP" -gt 0 ]; then
     bench_event warmup_start
     bench_sysbench_run "$RUN_DIR/sysbench-warmup.txt" "$WARMUP" "$STEADY_RATE" "$THREADS" "$LIVE_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
@@ -553,18 +555,19 @@ run_steady() {
   fi
   backlog_first=$(bench_cdc_backlog)
   seed=${SEED:-$seed}
-  bench_start_sampler "$sampler_seconds" 1
   bench_event measure_start
   bench_sysbench_run "$RUN_DIR/sysbench-measure.txt" "$DURATION" "$STEADY_RATE" "$THREADS" "$LIVE_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
   bench_event load_end
   backlog_last=$(bench_cdc_backlog)
-  peak=$(python3 - "$RUN_DIR/samples.csv" <<'PY' 2>/dev/null || echo 0
+  local peak_col
+  peak_col=$(bench_cdc_pick Duckdb_cdc_backlog_records Duckdb_cdc_pending_records 2>/dev/null || echo Duckdb_cdc_backlog_records)
+  peak=$(python3 - "$RUN_DIR/samples.csv" "$peak_col" <<'PY' 2>/dev/null || echo 0
 import csv, sys
 peak = 0
 with open(sys.argv[1], newline='', encoding='utf-8') as handle:
     for row in csv.DictReader(handle):
         try:
-            peak = max(peak, int(float(row.get('Duckdb_cdc_backlog_records') or 0)))
+            peak = max(peak, int(float(row.get(sys.argv[2]) or 0)))
         except ValueError:
             pass
 print(peak)
@@ -574,12 +577,22 @@ PY
   bench_meta_set backlog_last "${backlog_last:-0}"
   bench_meta_set backlog_peak "${peak:-0}"
   bench_stop_sampler
-  if [ "${backlog_last:-0}" -gt "$((STEADY_RATE * 5))" ]; then
+  local growth_tps budget buffered_now
+  growth_tps=$(( (${backlog_last:-0} - ${backlog_first:-0}) / (DURATION > 0 ? DURATION : 1) ))
+  buffered_now=$(bench_cdc_buffered_optional 2>/dev/null || echo 0)
+  bench_meta_set backlog_growth_tps "$growth_tps"
+  bench_meta_set buffered_end "${buffered_now:-0}"
+  # A steady run holds when the backlog does not grow per second (10 % of the
+  # source rate is the tolerance) and nothing piles up in the spool.
+  budget=$(( STEADY_RATE / 10 ))
+  if [ "$growth_tps" -gt "$budget" ] || [ "${buffered_now:-0}" -gt 0 ]; then
     bench_warn 'the backlog grew during the steady window: the source rate is above what the replica applies at the set reader limit'
     bench_meta_set steady_flat 0
+    bench_partial 'the backlog grew during the steady window'
   else
     bench_meta_set steady_flat 1
   fi
+  bench_cdc_check_state
   bench_cdc_set duckdb_cdc_reader_max_tps 0
 }
 

@@ -120,10 +120,18 @@ def window(run_dir):
         except ValueError:
             continue
         name = event.get('event')
+        try:
+            epoch = float(event.get('epoch'))
+        except (TypeError, ValueError):
+            continue
         if name == 'release':
-            start = float(event.get('epoch') or 0) or None
+            start = epoch
         elif name == 'cleared':
-            end = float(event.get('epoch') or 0) or None
+            end = epoch
+    # Both events are required: without them the window is unknown and the stage
+    # numbers would silently cover the fill phase as well.
+    if start is None or end is None or end <= start:
+        return None, None
     return start, end
 
 
@@ -132,6 +140,8 @@ def read_stages(run_dir):
     if samples is None:
         return {}
     start, end = window(run_dir)
+    if start is None:
+        return {}
     with samples.open(newline='', encoding='utf-8') as handle:
         rows = list(csv.DictReader(handle))
     if len(rows) < 3:
@@ -209,7 +219,7 @@ def summarise(base, on):
         'on_median': round(statistics.median(on), 3),
         'ratio_median': round(statistics.median(ratios), 4),
         'ratio_ci95': [round(lo, 4), round(hi, 4)],
-        'p_permutation': round(permutation_p(base, on), 4),
+        'p_permutation': round(permutation_p(base, on), 6),
     }
 
 

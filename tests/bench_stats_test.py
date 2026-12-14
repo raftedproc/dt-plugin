@@ -69,7 +69,7 @@ def inside(low, high, value, what):
         raise AssertionError('%s: %r is outside %r..%r' % (what, value, low, high))
 
 
-SAMPLES = ['Duckdb_cdc_applied', 'Duckdb_cdc_apply_us', 'Duckdb_cdc_commit_us']
+SAMPLES = ['epoch', 'Duckdb_cdc_applied', 'Duckdb_cdc_apply_us', 'Duckdb_cdc_commit_us']
 
 
 def sample(applied, apply_us=0, commit_us=0):
@@ -89,10 +89,16 @@ def write_samples(path, rows, columns):
             writer.writerow(row)
 
 
-def make_run(root, label, rows, columns=None):
-    """Create <root>/<label>/run-1/samples.csv and return the run directory."""
+def make_run(root, label, rows, columns=None, events=True):
+    """Create <root>/<label>/run-1/{samples.csv,events.jsonl} and return the run dir."""
     run_dir = Path(root) / label / 'run-1'
     write_samples(run_dir / 'samples.csv', rows, columns or SAMPLES)
+    if events:
+        # every sample row gets an epoch inside the release..cleared window
+        payload = ''
+        payload += '{"event": "release", "epoch": 0}\n'
+        payload += '{"event": "cleared", "epoch": 100000}\n'
+        (run_dir / 'events.jsonl').write_text(payload, encoding='utf-8')
     return run_dir
 
 

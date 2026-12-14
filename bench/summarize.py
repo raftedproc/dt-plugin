@@ -87,6 +87,7 @@ LABELS = {
 SCENARIO_TITLES = {
     'live': 'Живой поток (sysbench -> source, CDC применяет)',
     'drain': 'Разбор накопленного бэклога',
+    'steady': 'Устойчивый темп: источник ниже лимита чтения',
     'paced': 'Paced replay бэклога (duckdb_cdc_reader_max_tps)',
     'a': 'A: sysbench -> MariaDB напрямую (baseline)',
     'b': 'B: sysbench -> ProxySQL, все правила выключены',
@@ -766,6 +767,24 @@ def render_run_markdown(summary: dict) -> str:
     scenario = meta.get('scenario', '')
     title = str(meta.get('scenario_title') or SCENARIO_TITLES.get(scenario, scenario or 'Прогон'))
     lines.append('# ' + str(label) + ((' / run ' + str(meta.get('run'))) if meta.get('run') else ''))
+
+    if scenario == 'steady':
+        steady_fields = [('steady_rate', 'заказанный темп, tx/s'),
+                         ('reader_limit', 'лимит чтения, tx/s'),
+                         ('backlog_first', 'бэклог на старте'),
+                         ('backlog_last', 'бэклог в конце'),
+                         ('backlog_peak', 'пик бэклога'),
+                         ('backlog_growth_tps', 'рост бэклога, tx/s'),
+                         ('buffered_end', 'в спуле в конце'),
+                         ('steady_flat', 'темп держится (1 — да)')]
+        rows = [(title, str(meta.get(key))) for key, title in steady_fields if meta.get(key) is not None]
+        if rows:
+            lines.append('')
+            lines.append('| устойчивый темп | значение |')
+            lines.append('|---|---|')
+            for title, value in rows:
+                lines.append('| ' + title + ' | ' + value + ' |')
+
     lines.append('')
     lines.append('**Сценарий:** ' + title)
     lines.append('')
@@ -987,6 +1006,23 @@ def rollup(label_dir: Path, summaries: list[dict],
             if reason:
                 line += ' — ' + reason
             lines.append(line)
+    if str(meta.get('scenario') or '') == 'steady':
+        steady_fields = [('steady_rate', 'заказанный темп, tx/s'),
+                         ('reader_limit', 'лимит чтения, tx/s'),
+                         ('backlog_first', 'бэклог на старте'),
+                         ('backlog_last', 'бэклог в конце'),
+                         ('backlog_peak', 'пик бэклога'),
+                         ('backlog_growth_tps', 'рост бэклога, tx/s'),
+                         ('buffered_end', 'в спуле в конце'),
+                         ('steady_flat', 'темп держится (1 — да)')]
+        rows = [(title, str(meta.get(key))) for key, title in steady_fields if meta.get(key) is not None]
+        if rows:
+            lines.append('')
+            lines.append('| устойчивый темп | значение |')
+            lines.append('|---|---|')
+            for title, value in rows:
+                lines.append('| ' + title + ' | ' + value + ' |')
+            lines.append('')
     lines.append('')
     if not summaries:
         lines.append('Успешных прогонов нет: медианы не строятся, артефакты отдельных'
