@@ -1502,3 +1502,21 @@ XFS-ветка через `cp --reflink`». Это разные метрики, 
   и CV 8,6 % после неё; принятый дизайн — **парный** (A/B/A/B, минимум 5 пар, медиана разностей), а не «3–5 повторов одного прогона».
 * [stand.md](stand.md), §1.1.4 — требования к хосту и то, что контекста `homelab` может не быть.
 * `local/compose.yaml`, `local/images/mariadb/Dockerfile` — MariaDB 13.2.1 из `archive.mariadb.org`.
+
+
+## Приложение E. Похожие системы и исследования (15.12)
+
+Короткий обзор, чтобы поставить наши числа в контекст: что уже умеет рынок и что пишут в
+статьях. Проверено по первоисточникам 15.12.2026.
+
+| Работа | Что важно |
+|---|---|
+| **BranchBench** — Columbia, arXiv [2604.17180](https://arxiv.org/abs/2604.17180), апрель 2026 | Бенчмарк ветвления БД под агентные нагрузки (MCTS, отладка, data curation). Оценивает Neon, DoltgreSQL, Tiger Data, Xata, PostgreSQL. Главный вывод: быстрый branch → чтение до 5–4000× медленнее, быстрые чтения → создание/переключение веток 25–1500× дороже. Таксономия по слою: block-level CoW (reflink; Tiger Fluid Storage, Xata NVMe-oF), page-level CoW (Minuet), content-addressed tree (Dolt) |
+| **PostgreSQL 18** — `CREATE DATABASE ... STRATEGY=FILE_COPY`, `file_copy_method=clone` | Reflink-клон 6 ГБ: **212 мс** против 67 с у WAL_LOG ([boringsql.com, 22.12.2025](https://boringsql.com/posts/instant-database-clones/)). Как и у нас — только offline: требует отсутствия соединений к источнику |
+| **Git4Data** — arXiv [2609.02106](https://arxiv.org/abs/2609.02106) | Database-native version control поверх MatrixOne: snapshot/branch/diff/merge через SQL, MVCC + immutable object storage; до 10× быстрее DoltDB на BranchBench |
+| **Xata** — [Neon vs Supabase vs Xata](https://xata.io/blog/neon-vs-supabase-vs-xata-postgres-branching-part-1) | Обзор трёх Postgres-branching-продуктов; полезен как список отличий (цена, copy-on-write, compute) |
+
+Наши числа ложатся в картину: block-level CoW-снапшот Btrfs — O(1) по объёму (19–30 мс на 100 ГиБ),
+но только offline; лимитирующая цена — старт второй базы (сотни мс) и число файлов (XFS-копия
+28 мс на 230 файлов ~ 122 мкс/файл). Ни один из проверенных систем не даёт и быстрый branch,
+и быстрые чтения — это тот самый tension из BranchBench.
