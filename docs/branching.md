@@ -1933,4 +1933,3 @@ branch JSON, diagnostics, sysbench-логи.
 
 **Чего в артефактах нет:** `thin-10g` meta/summary; `datadir_src` у XFS; manifest/checksum/README
 в самих каталогах (этот индекс — в docs). `preclock-*` и `thin-10g` — известные дефекты, не мусор.
-
