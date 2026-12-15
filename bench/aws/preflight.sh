@@ -77,7 +77,7 @@ fi
 if have ansible-galaxy; then
   colls=$(ansible-galaxy collection list 2>/dev/null)
   for c in ansible.posix community.docker community.general community.mysql ansible.mysql; do
-    if printf '%s\n' "$colls" | grep -q "^$c[[:space:]]"; then pass "collection $c"; else fail "collection $c is missing: ansible-galaxy collection install -r ansible/requirements.yml"; fi
+    if printf '%s\n' "$colls" | grep -q "^${c}[[:space:]]"; then pass "collection $c"; else fail "collection $c is missing: ansible-galaxy collection install -r ansible/requirements.yml"; fi
   done
 fi
 

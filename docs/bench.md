@@ -61,12 +61,19 @@
    6.14 Приложение B. Переменные и счётчики
    6.15 Приложение C. Ссылки
 7. План замеров на AWS
-   7.1 Что нашла разведка
-   7.2 Что разворачиваем
-   7.3 Шаги
-   7.4 Сокращения
-   7.5 Нужно твое подтверждение
-   7.6 Не проверено
+   7.1 Как это устроено
+   7.2 Что нужно один раз до первого запуска
+   7.3 Команды stand.sh
+   7.4 Стенды
+   7.5 Кампании: параметры, длительность, цена
+   7.6 Сопоставление «эксперимент → шаг → проверка»
+   7.7 Критерии валидности прогона
+   7.8 Что нельзя проверить без AWS
+   7.9 Вопросы к Алексею
+   7.10 Исторические базы
+   7.11 Каталог отказов
+   7.12 Последовательность команд для координатора
+   7.13 Замечания ревью 1–20
 
 ## 1. Методика
 
@@ -1663,223 +1670,252 @@ ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventories/local
 ## 7. План замеров на AWS
 
 > **Приоритет №1.** Итоговые цифры берутся с AWS; локальные цифры из §5 и §1.4a —
-> только ориентир. Раздел переписан под текущий инструментарий (было: план от
-> 2026-12-06 под bash-скрипты `deploy/cdcas_*`, которых нет). Пока доступа к AWS
-> нет, готовность проверена без AWS: `terraform validate` и тесты на mock-провайдере,
-> `ansible-lint`, прогон плейбуков и harness на локальном docker-стенде. Что осталось
-> непроверенным до первого запуска, — в §7.8.
+> только ориентир. Кампания целиком автоматизирована: одна точка входа
+> `bench/aws/campaign.sh СТЕНД ФАЗА`, которая сама держит состояние, проверяет стенд
+> перед каждым прогоном, выгружает метрики после него и гарантированно сносит стенд.
+> Без AWS проверено всё, что можно (см. §7.8); что осталось непроверенным — там же.
 
 ### 7.1 Как это устроено
 
-Управляющая машина — Mac (или любая с bash 3.2, terraform, ansible-core, ssh).
-AWS-доступ нужен только ей, и только для `terraform` (и необязательного
-`stand.sh instances`). Всё остальное идёт по ssh на узлы.
+Управляющая машина — отдельный Mac с AWS-кредами (bash 3.2, terraform, ansible-core,
+ssh, aws CLI, python3, tmux). Кампания запускается там внутри `tmux` под `caffeinate`.
+Креды никуда не копируются и скриптами не читаются: `aws` и `terraform` берут их из
+окружения Mac.
 
 | Что | Где лежит |
 |---|---|
 | Формы стенда | `terraform/envs/{arm-article,fast-x86,one-node,build}`; модуль `terraform/modules/bench-cluster` |
-| Установка | `ansible/playbooks/site.yml`, инвентарь `ansible/inventories/aws/hosts.yml` (генерируется из `terraform output`) |
+| Установка | `ansible/playbooks/site.yml`; инвентарь стенда `ansible/inventories/aws/<WS>.yml` (генерируется из `terraform output`, один файл на стенд) |
 | Драйверы замеров | роль `bench` (`bench.yml`), harness `bench/` (`run_cdc_apply.sh`, `run_proxysql.sh`, `run_queries.sh`, `toggle_series.sh`) |
-| Обёртка «одна команда» | `bench/aws/stand.sh SHAPE WORKSPACE COMMAND` |
-| Проверка управляющей машины | `bench/aws/preflight.sh` (вызовов AWS нет) |
-| Артефакты | `local/artifacts/aws/<cluster>/{results,bench,bench-state}` (в git не попадают) |
+| Один стенд | `bench/aws/stand.sh SHAPE WS КОМАНДА` (§7.3) |
+| Вся кампания | `bench/aws/campaign.sh s2\|s3 ФАЗА` (§7.12); списки шагов в `bench/aws/campaign/{s2,s3}.steps` |
+| Метрики узлов | `bench/aws/metrics.sh` (сессия aws-metrics) |
+| Проверка прогона | `bench/aws/validate_run.py` (вердикт valid / invalid / ceiling) |
+| Состояние на Mac | `local/artifacts/aws/<WS>/{stand.env,known_hosts,overrides.tfvars.json,bench.env,campaign/}` |
+| Артефакты | `local/artifacts/aws/<WS>/{results,bench,metrics}` (в git не попадают) |
 
-Установка движка и CDC по умолчанию — **пара `.so` в режиме so**
-(`duckdb_engine_install_mode: so`, оба модуля): из `local/artifacts/pair/<amd64|arm64>/`
-берутся `ha_duckdb.so`, `duckdb_cdc.so`, `SHA256SUMS`, `BUILD_INFO`. Ansible сверяет
-sha256 на управляющей машине и на узле, ищет в обоих файлах строку версии
-`2.0.1-3;duckdb-api=10`, а после перезапуска проверяет, что `DUCKDB` и `DUCKDB_CDC`
-в статусе ACTIVE. Пару собирает отдельная сессия (engine-pr24), в этом репозитории
-её не собирают. Собирать надо на Ubuntu 24.04 (`libssl.so.3`): пара, собранная на
-хосте с Ubuntu 26.04, тянет `libssl.so.4` и на узлах AWS не загрузится —
-`preflight.sh` это ловит.
+**Workspace равен имени кластера** (`htap-cdc4` для arm-article, `htap-cdc2` для
+fast-x86): `stand.sh` отказывается работать иначе. Причина: группа безопасности
+называется `${cluster}-sg`, и два workspace одной формы с одним кластером столкнулись
+бы на ней. Поэтому saturation делается не вторым workspace, а ресайзом источника на
+месте (`stand.sh … resize`, §7.5).
 
-ProxySQL: `proxysql_placement` = `client` (по умолчанию) | `source` | `dedicated`.
-`dedicated` требует узла `prx`: `stand.sh … up --proxy` (переменная `enable_proxy`
-в `arm-article` и `fast-x86`). Значение передаётся в `provision` и в `harness`:
-`-e proxysql_placement=source`, `CDC_BENCH_PROXYSQL_PLACEMENT=source`.
+Установка движка и CDC — **пара `.so` в режиме so** из
+`local/artifacts/pair/<amd64|arm64>/`: `ha_duckdb.so`, `duckdb_cdc.so`, `SHA256SUMS`,
+`BUILD_INFO`. Ansible сверяет sha256, ищет строку версии `2.0.1-3;duckdb-api=10`, а после
+перезапуска проверяет, что `DUCKDB` и `DUCKDB_CDC` в статусе ACTIVE. Собирать надо на
+Ubuntu 24.04 (`libssl.so.3`); `preflight.sh` ловит пару, собранную на другом хосте.
+Обе пары (amd64 и arm64) уже собраны; `local/build-pair.sh` теперь пишет `SHA256SUMS` и
+`BUILD_INFO`, а `local/verify-pair.sh` падает, если `DUCKDB_CDC` не ACTIVE.
 
-Состояние terraform: по умолчанию локальное, на Mac, в каталоге формы
-(`terraform/envs/<shape>/terraform.tfstate.d/<workspace>`). Потеря Mac = потеря
-состояния, поэтому после `up` не удалять каталог, а в конце всегда делать `down`.
-Для общего состояния есть шаблон S3-backend: `make -C terraform ENV=<shape> backend-s3`
-(нужен `backend.hcl`, см. `terraform/backends/s3.hcl.example`), обратно — `backend-local`. Файл `<workspace>.active` рядом — маркер «стенд поднят»;
-`stand.sh status` предупреждает, если стенд живёт больше `CDC_BENCH_WARN_HOURS` (6 ч).
+**Профиль памяти источника** задаётся формой: `stand.sh provision` передаёт
+`mariadb_source_profile=article_arm` для arm-article и `fast_x86` для fast-x86 (пул
+20 ГБ и 64 ГБ). Реплика берёт фиксированные 1 ГБ.
+
+**ProxySQL**: `proxysql_placement` = `client` | `source` | `dedicated`. Единственный
+источник истины — `PLACEMENT` в `stand.env`: его пишет `provision`/`placement`, его же
+читает `harness`; несовпадение с `CDC_BENCH_PROXYSQL_PLACEMENT` — ошибка. Смена
+размещения (`stand.sh … placement P`) переписывает алиас `proxysql` в `/etc/hosts` на
+клиенте, источнике и реплике и останавливает ProxySQL на остальных узлах. `dedicated`
+требует узла `prx` (`up --proxy`; кампания включает его на весь прогон).
+
+Состояние terraform локальное, на Mac. Потеря Mac = потеря состояния; от этого
+страхуют три вещи: `instance_initiated_shutdown_behavior = terminate` плюс
+`shutdown -P +N` на каждом узле (`stand.sh arm`), отдельный watchdog (`stand.sh watchdog`)
+и проверка `down` по списку инстансов и томов в AWS по тегу кластера.
 
 ### 7.2 Что нужно один раз до первого запуска
 
-1. Скопировать пару на Mac в `local/artifacts/pair/amd64/` (для `fast-x86`,
-   `one-node`) и в `…/arm64/` (для `arm-article`). **arm64-пары пока нет** — без неё
-   `arm-article` не запустится (см. §7.9).
-2. `ansible/secrets.yml` из `secrets.example.yml`: права 600, без `REPLACE_ME`.
-3. В tfvars формы (или `-var`) задать `ssh_cidrs` — явный список своих адресов
-   (`0.0.0.0/0` отвергается) и `key_name` — имя существующей ключевой пары AWS;
-   значений по умолчанию нет. В `BENCH_SSH_KEY` — путь к закрытому ключу.
-4. `bench/aws/stand.sh SHAPE WS preflight` — проверка версий terraform/ansible,
-   коллекций, пары (sha256, версия, `libssl.so.3`, архитектура ELF), секретов,
-   `ssh_cidrs`. Ничего в AWS не вызывает и файлов с кредами не читает.
-5. Креды AWS (профиль или переменные окружения) нужны только для следующего шага.
+1. Пары на Mac: `local/artifacts/pair/amd64/` (S3) и `…/arm64/` (S2).
+2. `ansible/secrets.yml` из `secrets.example.yml`, права 600. Реально проверяются
+   четыре ключа пароля; остальные `REPLACE_ME` не мешают.
+3. В `terraform.tfvars` формы: `ssh_cidrs` (явный список адресов Mac, `0.0.0.0/0`
+   отвергается) и `key_name`; можно и через `TF_VAR_*`. `BENCH_SSH_KEY` — путь к
+   закрытому ключу (он же идёт в ansible как `ANSIBLE_PRIVATE_KEY_FILE`).
+4. Креды AWS в окружении tmux-сессии. Опционально `CDC_BENCH_AWS_ACCOUNT` — номер
+   аккаунта, с которым сверяется `sts get-caller-identity`.
+5. `bench/aws/campaign.sh s2 preflight` — всё вышеперечисленное плюс: креды живут не
+   меньше срока кампании + 30 мин, ключевая пара существует, нужные типы предлагаются в
+   зоне, vCPU-квота (L-1216C47A) покрывает стенд, `metrics.sh` на месте. Если
+   `ssh_cidrs` — /32 адреса Mac, при смене сети (VPN, Wi-Fi) доступ пропадёт: `doctor`
+   это покажет.
 
-Все команды ниже запускаются из корня репозитория. `WS` — имя workspace
-(`htap-cdc4` для arm-article, `htap-cdc2` для fast-x86).
+### 7.3 Команды `stand.sh`
 
-### 7.3 Общая последовательность для стенда из трёх узлов
+`bench/aws/stand.sh SHAPE WS КОМАНДА`. Все команды, кроме `preflight`, работают с
+состоянием `stand.env`, которое создаётся **до** `apply` и не перезаписывается (возраст
+стенда не сбрасывается, частичный apply виден).
 
-```bash
-bench/aws/stand.sh SHAPE WS preflight
-bench/aws/stand.sh SHAPE WS up            # plan, подтверждение, apply, инвентарь, проверка ssh
-bench/aws/stand.sh SHAPE WS provision     # site.yml: ОС, MariaDB, пара, TLS, фикстура 8x10M, снимок, CDC, ProxySQL
-bench/aws/stand.sh SHAPE WS bench …       # роль bench (live, paced, drain)
-bench/aws/stand.sh SHAPE WS harness …     # harness: сценарии, ProxySQL A–E, запросы, тогглы
-bench/aws/stand.sh SHAPE WS down          # destroy, проверка пустого состояния
-```
-
-Результаты роли `bench` и метрики узлов (`collect`) попадают в
-`local/artifacts/aws/<cluster>/results`. Профиль времени каждой задачи
-печатается в конце (`profile_tasks`): первый запуск запишет реальные длительности
-prepare и снимка, их надо внести в таблицу §7.5.
-
-Если прогон оборвался, `provision` и `bench` можно повторять: роли идемпотентны,
-результат с тем же `bench_run_label` пропускается, пока не задан `-e bench_force=true`.
+| Команда | Что делает |
+|---|---|
+| `preflight` | проверка Mac без вызовов AWS |
+| `up [--proxy] [--yes]` | awscheck, plan, apply, инвентарь, ожидание ssh и `cloud-init status --wait`, armирование выключения |
+| `provision [--placement P] [--tags …] [--limit …]` | `site.yml`; опечатка в `--limit` — ошибка |
+| `placement P` | сменить размещение ProxySQL (`--tags proxysql`) |
+| `bench …`, `harness …` | роль `bench` и harness; секреты идут по stdin ssh, не в командной строке |
+| `ssh ROLE cmd`, `script ROLE FILE` | команда или скрипт на узле |
+| `resize NODE=TYPE … \| --reset` | смена типа через `overrides.tfvars.json` (не трогает tfvars в git), проверка квоты, `provision --tags mariadb,engine` |
+| `status`, `instances`, `leftovers`, `count`, `types`, `quota`, `credcheck` | диагностика; `leftovers` ищет инстансы и тома по тегу кластера |
+| `arm HOURS`, `watchdog HOURS` | страховка от забытого стенда |
+| `down [--yes]` | destroy; затем проверка пустого state **и** пустого `leftovers`; код 3 — AWS не удалось опросить |
 
 ### 7.4 Стенды
 
 | Стенд | Форма / workspace | Машины | Диск | Зачем |
 |---|---|---|---|---|
-| **S2: железо статьи, arm64** | `arm-article` / `htap-cdc4` | src m7g.2xlarge, rep m7g.2xlarge, cli m7g.xlarge | gp3 200 ГБ, 3000 IOPS / 125 МБ/с | сравнение с прошлыми 63–66k; медленный диск; долгий прогон с компакцией |
-| **S3: быстрый x86** | `fast-x86` / `htap-cdc2` | src m7i.8xlarge, rep r7a.2xlarge, cli m7i.4xlarge | gp3 500 ГБ / 16000 / 1000 (src), 200 ГБ / 16000 / 1000 (rep) | сравнение с 98.5k; saturation; потолок источника |
-| **S1: одна машина** | `one-node` / `htap-as1` | bench m7i.8xlarge | gp3 200 ГБ 3000/125 | `drain.py` движка (шаги 2 и 4 из его плана) |
-| **Сборка** | `build` / `htap-cdcbuild` | c7i.8xlarge | gp3 300 ГБ | сборка x86-пары, если не собрана заранее |
+| **S2: железо статьи, arm64** | `arm-article` / `htap-cdc4` | src m7g.2xlarge, rep m7g.2xlarge, cli m7g.xlarge (+ prx) | gp3 3000 IOPS / 125 МБ/с | сравнение с прошлыми 63–66k; медленный диск; долгий прогон с компакцией |
+| **S3: быстрый x86** | `fast-x86` / `htap-cdc2` | src m7i.8xlarge, rep r7a.2xlarge, cli m7i.4xlarge (+ prx) | gp3 16000 IOPS / 1000 МБ/с | сравнение с 98.5k; saturation; потолок источника |
 
-Регион `us-east-1`, зона `us-east-1c`, on-demand. Размеры в таблице — значения
-`terraform.tfvars` форм; стоимость часа перед стартом сверять с прайсом.
+Регион `us-east-1`, зона `us-east-1c`, on-demand. Порядок: **S2, потом S3**.
 
-Отдельные замечания:
+**Отброшено, и почему.** S1 (`one-node`): ему нужен `drain.py` из дерева движка
+(порты 25591/25592, сборки по коммитам), его в этом репозитории нет, а пара для него
+уже собрана — добавить нечего. `build`: обе пары собраны заранее. Если понадобится,
+они остаются в `terraform/envs`, но в кампанию не входят.
 
-- **S1 (`one-node`)** ставит ОС и пару, но запуск `drain.py` (дерево движка, порты 25591/25592,
-  сборки по коммитам) этим репозиторием не автоматизирован. Его команды остаются в
-  репозитории движка; здесь формы хватает только на поднять-погасить машину.
-- **Saturation** на S3 требует больших машин, чем в tfvars: источник m7i.24xlarge и
-  клиент m7i.8xlarge. Делается правкой `instance_type` в tfvars и повторным `up`
-  (resize остановит узел; диски сохраняются), либо отдельным workspace.
-- **Сборка пары**: x86 собирается на форме `build`; для arm64 нужен нативный
-  arm-билдер (в репозитории такой формы нет) — вопрос §7.9.
+Узел `prx` включён на весь прогон обоих стендов: так размещение `dedicated` можно
+проверить, не пересоздавая стенд, а лишний узел стоит $0.16–0.81 в час.
 
-### 7.5 Команды, длительность и результат по стендам
+### 7.5 Кампании: параметры, длительность, цена
 
-Длительности, помеченные «≈», — оценки до первого прогона; реальные запишет
-`profile_tasks` и `results/`.
+Масштаб AWS: фикстура **8 таблиц × 10M строк**, нагрузка `--tables 8 --table-size 10000000`.
+Длительность — из `campaign.sh СТЕНД estimate`; цена — по `bench/aws/prices.tsv`
+(on-demand, `us-east-1`), без трафика и EBS.
 
-#### 7.5.1 S2: `arm-article`
-
-```bash
-export BENCH_SSH_KEY=~/.ssh/<ключ>.pem
-bench/aws/stand.sh arm-article htap-cdc4 preflight
-bench/aws/stand.sh arm-article htap-cdc4 up
-bench/aws/stand.sh arm-article htap-cdc4 provision
-bench/aws/stand.sh arm-article htap-cdc4 bench drain -e bench_drain_label=drain3m -e bench_drain_tx=3000000
-bench/aws/stand.sh arm-article htap-cdc4 bench live  -e bench_run_label=live4k -e bench_rate=4000 -e bench_seconds=300
-bench/aws/stand.sh arm-article htap-cdc4 bench live  -e bench_run_label=live55 -e bench_rate=5500 -e bench_seconds=300
-bench/aws/stand.sh arm-article htap-cdc4 down
-```
-
-| Шаг | Длительность | Что получаем |
+| | S2 | S3 |
 |---|---|---|
-| `up` | ≈ 5 мин | 3 машины, инвентарь |
-| `provision` (без фикстуры) | ≈ 10–15 мин | MariaDB 13.2.1, пара, TLS, CDC |
-| prepare 8×10M | ≈ 1–2 ч (оценка, не измерено) | 80M строк в источнике |
-| снимок (`mariadb-dump`/CDC) | ≈ 1–2 ч (оценка, не измерено) | реплика совпадает по sha256 |
-| drain 3M tx × 3 | ≈ 15–30 мин | tx/s; база сравнения 63–66k |
-| live 2000 / 4000 / 5500 | по 5 мин + догон | применено, возраст p50/p99, CPU |
+| Шагов | 28 | 41 |
+| Шаги, мин | 557 | 829 |
+| Подъём, provision, метрики, снос, мин | 335 | 335 |
+| **Итого** | **≈ 14.9 ч** | **≈ 19.4 ч** |
+| Цена часа стенда (3 узла + prx) | ≈ $0.86 | ≈ $3.39 |
+| **Цена кампании** | **≈ $13** | **≈ $66** (+ ≈ $17 за часы saturation после ресайза) |
+| Потолок жизни (watchdog) | 18 ч | 24 ч |
 
-Потолок источника на этом железе ≈ 5–6k tx/s (упор в 3000 IOPS), поэтому лесенка
-live — 2000 / 4000 / 5500 tx/s. Артефакты: `local/artifacts/aws/htap-cdc4/{results,bench}`.
+S3 делится на две части флагом `--from`: ядро (до `compact-bigtable`, ≈ 12 ч) и
+расширенная (8 тогглов и saturation, ≈ 7 ч).
 
-#### 7.5.2 S3: `fast-x86`
+#### 7.5.1 S2: arm64, потолок источника ≈ 5–6k tx/s
 
-Те же команды с `fast-x86 htap-cdc2`; параметры другие:
+Потоки 32, `--duration` 300 + прогрев; база для сравнения — прежние прогоны §7.10.
 
-```bash
-bench/aws/stand.sh fast-x86 htap-cdc2 bench drain -e bench_drain_label=drain4m -e bench_drain_tx=4000000
-bench/aws/stand.sh fast-x86 htap-cdc2 bench live  -e bench_run_label=live20k -e bench_rate=20000 -e bench_seconds=300
-bench/aws/stand.sh fast-x86 htap-cdc2 bench live  -e bench_run_label=live40k -e bench_rate=40000 -e bench_seconds=300
-bench/aws/stand.sh fast-x86 htap-cdc2 bench paced -e bench_run_label=paced60k -e bench_paced_tps=60000
-```
+| Шаги | Параметры | Повторов | Мин | Сравнивается с |
+|---|---|---|---|---|
+| `drain3m` | роль `bench drain`, 3M tx, 3 прогона | 3 | 40 | drain 63–66k (§7.10); CV 1.2 % |
+| `live-{2000,4000,5500}-{a,b,c}` | live, 300 с | 3 | 12 каждый | нагрузка 5–6k tx/s: выше потолка источника, это «ceiling» |
+| `steady-{1000,2000,3000}-{a,b}` | steady, ниже `reader_max_tps` | 2 | 12 | собственная серия: отставание при ровной нагрузке |
+| `paced-{30000,50000}-{a,b}` | paced, fill 120 с, дренаж ≤ 1 ч | 2 | 18 | 52–63k на кластере 2 (кроссстенд, аккуратно) |
+| `proxy-{client,source,dedicated}` | A–E, `--rate 3000 --threads 32 --runs 2 --repeats 3` | 3 размещения × 2 | 40 | A (прямой) в том же размещении; размещения друг с другом |
+| `longrun-compaction` | live 5000 tx/s, 1800 с, `vacuum_online/swap=ON`, `vacuum_every=4` | 1 | 55 | spool-размер, паузы > 2 с, рост DuckDB |
+| `compact-bigtable` | 20M строк, читатель держит снимок, потом удаляется половина | 1 | 60 | размер файла DuckDB до/в середине/после; паузы > 2 с |
 
-Базы: drain 98.5k на r7a.2xlarge; live потолок источника ≈ 41k tx/s; paced replay 52–63k.
-Лесенка live — 10k / 20k / 30k / 40k без запросов.
+#### 7.5.2 S3: x86, потолок живой нагрузки ≈ 41k tx/s
 
-#### 7.5.3 Размещение ProxySQL
+Потоки 128. База: drain 98.5k, live ≈ 41k, paced 52–63k.
 
-Для обоих трёхузловых стендов выбирается один из вариантов; сравнение «источник»
-против «выделенного узла» — отдельный заход:
+| Шаги | Параметры | Повторов | Мин | Примечание |
+|---|---|---|---|---|
+| `drain4m` | `bench drain`, 4M tx | 3 | 40 | |
+| `live-{10000,20000}-a`, `live-{30000,40000}-{a,b}` | live, 300 с | 1 / 2 | 12 | 40k — выше потолка, вердикт `ceiling` ожидаем |
+| `steady-{5000,10000,20000}` | steady | 1 | 12 | |
+| `paced-{40000,60000,80000}` | paced | 1 | 18 | `reader_max_tps` выставляется до набора бэклога |
+| `proxy-{client,source,dedicated}` | A–E, `--rate 20000 --threads 128` | 3 × 2 | 40 | |
+| `longrun-compaction` | live 30000, 1800 с | 1 | 55 | |
+| `compact-bigtable` | как у S2 | 1 | 60 | |
+| `toggle-{int_key,sort_keys,dedup_map,key_arena,dedup_batch,stage_clear_batch,spool_read_buffer,key_table_reuse}` | `RUNS=2 FILL=45`, парами, baseline и ON попеременно | 2 пары | 20 | метрика — `applied_per_s` окна drain из `run-1/summary.csv`; §6 требует ≥ 5 пар для вывода, поэтому 2 пары — только ориентир |
+| `resize-saturation` | `resize src=m7i.24xlarge cli=m7i.8xlarge` | – | 30 | квота: 96+8+32 vCPU; IP узлов меняются |
+| `sat-live40k-{a,b}` | live 40k + 4 запроса | 2 | 14 | |
+| `sat-paced{100000,60000}-t{0,7,6}-…` | `duckdb_max_threads` = 0 / 7 / 6 | 2 (100k), 1 (60k) | 16 | порядок вперемешку |
 
-```bash
-bench/aws/stand.sh SHAPE WS provision                                  # client, по умолчанию
-bench/aws/stand.sh SHAPE WS provision --tags proxysql -e proxysql_placement=source
-bench/aws/stand.sh SHAPE WS up --proxy                                  # поднять узел prx
-bench/aws/stand.sh SHAPE WS provision --tags proxysql -e proxysql_placement=dedicated
-```
+#### 7.5.3 ProxySQL A–E и размещения
 
-После смены размещения harness запускать с тем же значением:
-`CDC_BENCH_PROXYSQL_PLACEMENT=source bench/aws/stand.sh SHAPE WS harness run_proxysql.sh …`.
-Смена размещения ставит ProxySQL на новый узел, но не останавливает прежний
-экземпляр: перед заходом остановить `proxysql` на старом узле или поднять стенд заново.
+Одно размещение на один блок `proxy-*`; между блоками шаг `placement-*` (без gate)
+меняет размещение и обновляет `PLACEMENT`. Порядок: `client` (как раньше), `source`,
+`dedicated`, затем возврат в `client`. Сравнение внутри блока: A (прямое) против B–E; между
+блоками — только A и E. Метрика `steal` p95 ≤ 3 % — условие валидности блока; CPU
+узла `prx` приходит из метрик `dedicated`.
 
-### 7.6 Матрица «эксперимент → команда»
+### 7.6 Сопоставление «эксперимент → шаг → проверка»
 
-| Эксперимент | Стенд | Команда | Примечание |
+| Эксперимент | Шаги | Что именно снимаем | Условие валидности (дополнительно к §7.7) |
 |---|---|---|---|
-| Live: применено, возраст, CPU | S2, S3 | `bench live` или `harness run_cdc_apply.sh --scenario live --rate N --duration 300` | harness даёт сводки `summary.md`; роль `bench` — метрики узлов (`collect`) |
-| Steady (отставание при ровной нагрузке) | S2, S3 | `harness run_cdc_apply.sh --scenario steady --steady-rate 800` | скорость источника ниже `reader_max_tps` |
-| Drain | S2, S3 | `bench drain …` или `harness … --scenario drain --fill-seconds N` | бэклог при `duckdb_cdc_apply_hold=ON` |
-| Paced replay | S3 | `bench paced -e bench_paced_tps=60000` или `harness … --scenario paced --pace 60000` | `reader_max_tps` выставляется **до** набора бэклога |
-| ProxySQL A–E | S2, S3 | `harness run_proxysql.sh` (сценарии A–E, правила восстанавливаются после) | на AWS нужен `--skip-ssl` у клиентов ProxySQL, он уже в шаблонах |
-| Запросы к реплике (q1…) | S2, S3 | `harness run_queries.sh` | |
-| Матрица тогглов §6.8 | S3 | `harness toggle_series.sh` (переменные `RUNS`, `FILL`, `PREFIX`) | 8 тогглов, baseline/ON попеременно |
-| Долгий прогон 30 мин с компакцией | S2 (5000 tx/s), S3 (30k) | `bench live -e bench_seconds=1800 -e bench_rate=… ` и `--set duckdb_cdc_vacuum_online=ON` в harness | RSS, рост DuckDB и spool, паузы > 2 с |
-| Компакция большой таблицы | S2, S3 | вручную: таблица 20M строк, держать снимок читателя через компакцию | параметры подбираются на месте |
-| Saturation (100k → 50k) | S3 с ресайзом | после ресайза: `bench live -e bench_rate=40000` рядом с агрегациями, `duckdb_max_threads` = 0 / 7 / 6, `bench paced` 60k / 80k / 100k | порядок вперемешку, 2 прогона |
+| Live | `live-*` | применено, возраст commit→apply (p50/p99 `cdc.measure.commit_age_s`), CPU узлов | achieved ≥ `minpct`% от `--rate`, иначе `ceiling` |
+| Steady | `steady-*` | отставание при ровной нагрузке | ниже `reader_max_tps`; backlog в конце ≤ 1000 |
+| Drain | `drain*m` | скорость применения при `apply_hold=ON` | `backlog_at_release` не отличается > 5 % между повторами |
+| Paced | `paced-*` | скорость применения при заданном темпе | `reader_max_tps` выставлен до fill |
+| ProxySQL A–E | `proxy-*` | tps и задержка по сценариям, CPU прокси | правила ProxySQL восстановлены, `steal` ≤ 3 % |
+| Долгий прогон | `longrun-compaction` | spool, DuckDB, WAL, RSS, паузы > 2 с (`samples.csv`) | `max_sample_gap_s` ≤ 5, иначе анализ пауз недостоверен |
+| Компакция большой таблицы | `compact-bigtable` | файл DuckDB до/после, паузы | счётчики источника и реплики совпали до и после |
+| Тогглы | `toggle-*` | `applied_per_s` baseline против ON | статус каждого прогона `ok`, `failed` пуст |
+| Saturation | `resize-saturation`, `sat-*` | потолок при 96 vCPU; `duckdb_max_threads` | как live/paced |
 
-`harness` и `bench` не пересекаются по артефактам: роль `bench` пишет в `…/results`,
-harness — в `…/bench`.
+Базовый прогон «против чего сравниваем» для каждого шага — тот же стенд, то же
+размещение, тот же `bench.env`; перекрёстные сравнения стендов — только по
+`BUILD_INFO` и типу инстанса из `meta.json`.
 
-Что не идёт через `stand.sh`: `bench/prerun_gate.sh` (только docker-стенд), `paired_ab.py`
-(обработка уже снятых данных, работает на Mac без стенда).
+### 7.7 Критерии валидности прогона
 
-### 7.7 Сокращения
+`validate_run.py` выдаёт вердикт и пишет JSON в `campaign/validity/<label>.json`.
 
-- Три стенда не поднимать одновременно без нужды: часы идут на каждом. Порядок: S2 → S3.
-- Повторы: 3 прогона вперемешку там, где разброс одинакового кода известен (drain: CV 1.2 %).
-- Долгий прогон: по одному на стенд, 30 минут; компакцию большой таблицы совмещать с ним.
-- Saturation: по 2 прогона на установку `duckdb_max_threads`.
-- Фикстура 8×10M готовится один раз за поднятие стенда; снимать диск между сессиями
-  в этом репозитории не предусмотрено (стенд пересоздаётся с нуля).
+**До прогона (gate, ничего не запускается при провале):**
+
+- кредам AWS хватает на оставшийся срок; `PLACEMENT_OK=1`;
+- на каждом узле: `mariadb` (и `proxysql` на узле размещения) active, свободно ≥ 20 %
+  корня и ≥ 25 % диска данных, нет `sysbench`, нет apt-lock, смещение часов ≤ 50 мс,
+  `load1 < 1.5` (ждёт ограниченное время);
+- `duckdb_cdc_apply_hold=OFF`, `reader_max_tps=0`, бэклог ≤ 1000;
+- `metrics.sh check` свеж на всех узлах;
+- `COUNT(*)` каждой таблицы `sbtest*` на источнике в пределах `FIXTURE_TOL_PCT` (1 %) от
+  10M, на реплике равен источнику.
+
+**После прогона:**
+
+- `meta.json` каждого прогона harness: `status=ok` (код 3 = partial → invalid);
+- steal p95 ≤ 3 % на любом узле; клиент: CPU p95 ≤ порога (нагрузка не упёрлась в клиента);
+- покрытие метрик ≥ окно × `min_coverage`;
+- achieved tps ≥ `rate × minpct`%, иначе вердикт `ceiling` (не invalid, но не
+  «запас прочности»);
+- диск `util p50` > порога — заметка «IO-bound», вывод об движке недопустим;
+- счётчики после дренажа равны (ждём бэклог 0);
+- разрыв семплера > 5 с — invalid.
+
+Реакция `campaign.sh`: invalid и `retry=1` — повтор с новой меткой `<id>-a<N>`; иначе
+шаг помечается `invalid`, прогон идёт дальше, итоговый код фазы `run` равен 3. Сбой команды
+(код 40) останавливает фазу, стенд остаётся для разбора.
 
 ### 7.8 Что нельзя проверить без AWS
 
-- Реальная работа `ssh`/`sudo` в `bench/lib/ssh_docker.sh` (проверено только через
-  подмену `ssh` на `docker exec`).
-- `apt`-установки на Ubuntu 24.04, скачивание deb ProxySQL, запуск сервисов systemd.
-- `common_tls_mode: generate` (по умолчанию используются публичные сертификаты из
-  `mariadb-test`; CDC-клиент проверяет цепочку, не имя узла).
-- Размещение ProxySQL `dedicated` целиком: проверена только логика выбора узла.
-- `terraform apply`: поиск AMI, gp3-тома, `ssh_cidrs`, `wait_for_connection`.
-- Время prepare 8×10M и снимка; запас по `bench_prepare_timeout` (6 ч).
-- arm64-пара: не собрана.
-- `unarchive` при сборе метрик на Mac (`bsdtar`, `--strip-components`).
-- Собирается ли ветка на 13.2.1 SDK на arm64 (локально собиралось на x86).
+Проверено локально: shellcheck, `ansible-lint` (production), `terraform validate/test`
+обеих форм, смоук-тесты, полный прогон кампании на docker-стенде с подменой ssh на
+`docker exec` (включая принудительный сбой и возобновление: `bench/aws/tests/dryrun.sh`).
+
+Не проверено и проверится только на первом стенде:
+
+- реальный `ssh`/`sudo`, ControlPath на macOS, `known_hosts` при смене инстансов;
+- `terraform apply`, поиск AMI, vCPU-квота, `InsufficientInstanceCapacity`, `down` с
+  реальным `leftovers`; `aws service-quotas` и `describe-*` под реальными правами;
+- apt на Ubuntu 24.04, ProxySQL deb, systemd; `common_tls_mode: generate`;
+- время `prepare` 8×10M и снимка: снимок идёт **последовательно**
+  (`cdc_plugin_snapshot_parallel: 1`), таймаут 4 ч — предположение; 80M строк, скорее
+  всего, поместятся, но не измерено; `skip-ssl` у клиента снимка при самоподписанном TLS
+  источника не проверялся;
+- `compact_big.sh` (20M строк, держание снимка читателя) запускался только в
+  декомпозиции, не целиком;
+- resize на m7i.24xlarge: перепривязка IP и повторная настройка пула; квота 96 vCPU;
+- gp3: холодные тома, один `ModifyVolume` раз в 6 ч;
+- пароль sysbench остаётся в argv процесса на узлах (`ps` на узле виден) — принятое
+  ограничение: узлы одноразовые, доступ только по ключу из `ssh_cidrs`;
+- chrony на узлах не настраивается: gate проверяет смещение, если chrony есть;
+- сборка пары на arm64: пара есть, но на 13.2.1 SDK под arm64 прогон не повторялся.
 
 ### 7.9 Вопросы к Алексею
 
-1. Будет ли arm64-пара? Без неё S2 (`arm-article`) не стартует.
-2. Размещение ProxySQL по умолчанию — `client` (сохраняет прежнее поведение); менять?
-3. S1 (`drain.py` движка) оставить за репозиторием движка?
-4. Сертификаты: оставить публичные из `mariadb-test` или переходить на `generate`?
-5. Terraform-состояние: хранить на Mac или перейти на S3-backend?
-
-Решено: отдельного репозитория под ProxySQL не будет, роль остаётся в
-`ansible/roles/proxysql`.
+1. Запускать ли расширенную часть S3 (тогглы и saturation, ≈ 7 ч, ≈ $40 вместе с
+   ресайзом) сразу или после разбора ядра?
+2. Достаточно ли 2 пар на тоггл? Для вывода по §6 нужно 5; это +≈ 2 ч на тоггл.
+3. Сертификаты: оставить публичные из `mariadb-test` или `generate`?
+4. Terraform-состояние: хранить на Mac или перейти на S3-backend (потеря Mac тогда не
+   страшна)?
 
 ### 7.10 Исторические базы (для сравнения)
 
@@ -1892,3 +1928,127 @@ harness — в `…/bench`.
   checkpoint_wal_bytes 256 MiB, checkpoint_threshold 16 GiB, vacuum_swap ON, vacuum_every 4,
   batch_bytes 32 MiB, batch_timeout_ms 200, disabled_compression dict_fsst,fsst,
   vacuum_online ON на медленном диске.
+
+### 7.11 Каталог отказов
+
+Сжатый из трёх независимых разборов (инфраструктура AWS, провижининг и ssh, валидность
+замеров; 104 пункта) и 20 замечаний ревью. «Авто» — что делает `campaign.sh`/`stand.sh`
+без человека; «Руками» — что делает координатор.
+
+| # | Отказ | Как обнаруживается | Авто | Руками |
+|---|---|---|---|---|
+| 1 | Не хватает vCPU-квоты (в т. ч. m7i.24xlarge = 96) | `stand.sh quota` в `preflight` и перед `resize` | фаза не стартует; `resize` откатывает override | поднять квоту L-1216C47A; взять `m7i.16xlarge` |
+| 2 | Нет ёмкости типа в зоне (`InsufficientInstanceCapacity`), частичный apply | ошибка apply; `describe-instance-type-offerings` в `preflight` | `up` падает, стенд виден в `stand.env`; `all` сносит | повторить `up` позже; `leftovers` |
+| 3 | Resize: инстанс остановлен, старт не удался | `status`/`instances`, ошибка `resize` | шаг падает (код 40), стенд остаётся | `resize --reset` или `down` |
+| 4 | Креды AWS истекают посреди кампании | `credcheck` в каждом gate; `down` падает с `ExpiredToken` | gate не пускает дальше; watchdog повторяет `down --yes` каждые 5 мин и пишет `watchdog-alarm` | обновить креды в tmux, `campaign.sh СТЕНД down` |
+| 5 | Не тот аккаунт или регион | `sts get-caller-identity` против `CDC_BENCH_AWS_ACCOUNT`; `--region` во всех вызовах | `preflight` и `up` отказывают | поправить профиль |
+| 6 | Ключевая пара или AZ не существуют | `describe-key-pairs`, подсети зоны в `preflight` | `preflight` падает | создать/исправить в tfvars |
+| 7 | Коллизия имени группы безопасности, чужой workspace | workspace ≠ cluster — ошибка; `NEW_WORKSPACE=1` только в `up` | `stand.sh` отказывает | – |
+| 8 | `terraform destroy` оставил SG/тома; осиротевшие ресурсы | `down` сверяет state и `leftovers` (инстансы и тома по тегу) | код ≠ 0, `watchdog-alarm` | `stand.sh … leftovers`, удалить вручную |
+| 9 | Забытый стенд (деньги) | `status`: стоимость и возраст; `CDC_BENCH_WARN_HOURS` | `shutdown -P +N` на узлах, `terminate` при выключении, watchdog, `trap` в `all` | `down --yes` |
+| 10 | Потеря Mac, сна, tmux | `campaign.sh … status` с другого сеанса | узлы выключатся сами по `arm`; `heal` при возобновлении | `caffeinate`; `tmux attach`; `all` продолжит |
+| 11 | Потеря terraform state | `down` видит пустой state, но `leftovers` — нет | код 3 | удалить ресурсы по тегу `cluster` |
+| 12 | Два одновременных запуска | каталог `campaign/lock` с pid | второй запуск отказывает; `doctor --fix` снимает мёртвый lock | – |
+| 13 | Смена IP Mac, ssh отваливается | gate: узел недоступен | шаг не стартует | поправить `ssh_cidrs` в SG, `up` |
+| 14 | ssh не готов сразу после apply; cloud-init не закончил | `wait_for_connection` + `cloud-init status --wait` | `up` ждёт | – |
+| 15 | apt-lock при первом запуске | `lock_timeout: 600` во всех apt-задачах; gate | авто-ожидание | – |
+| 16 | Обрыв ssh при длинной задаче | `ServerAliveInterval` и `timeout` в `ansible.cfg` | `provision` идемпотентен, повтор безопасен | повторить фазу |
+| 17 | Harness оборвался, нагрузка осталась на узле | gate: `sysbench`-процессы, `apply_hold`, `reader_max_tps` | `heal` останавливает нагрузку и возвращает hold/pace | `doctor` |
+| 18 | Устаревший ControlMaster, смена host key | ControlPath в `/tmp/cdcb-<uid>`, свой `known_hosts` на стенд | известные ключи сбрасываются при смене id инстансов | – |
+| 19 | Диск узла заполнен (binlog, spool, WAL) | gate: ≥ 20 %/25 % свободно; метрики `disk`, `cdc_spool_gib` | gate не пускает | расширить том, почистить |
+| 20 | `mariadbd`/ProxySQL упал или убит OOM | gate: `systemctl is-active`; после прогона: счётчики | шаг invalid | `doctor`; журнал узла |
+| 21 | Неполный снимок, реплика расходится с источником | счётчики таблиц и после дренажа; `cdc-snapshot.done` | gate не пускает; шаг invalid | `provision --tags snapshot` |
+| 22 | Фикстура не 8×10M | `COUNT(*)` каждой таблицы в gate, 1 % | gate падает | `provision` заново |
+| 23 | Холодный кэш, ленивые тома, первый прогон хуже | первый прогон отличается > 10 % | `drain3m`/`drain4m` идёт первым, прогревает | отбросить первый прогон |
+| 24 | steal, шумный сосед | `cpu_steal_pct` p95 > 3 % | invalid, повтор (retry=1) | перенести кампанию |
+| 25 | Клиент упёрся в CPU | `cpu_busy_pct` клиента p95 | invalid | взять клиента крупнее |
+| 26 | Источник не дал заданный tps | tps < `rate × minpct` | вердикт `ceiling`, не invalid | интерпретировать как потолок |
+| 27 | EBS gp3 3000 IOPS выдаёт себя за предел движка | `disk_util_pct` p50 высокий при CPU < 60 % | заметка IO-bound | не приписывать пределу движка |
+| 28 | Хвост прежнего прогона: бэклог, hold, pace | gate | `heal`, затем повтор gate | – |
+| 29 | Partial-прогон принят за валидный | код 3, `meta.status` | invalid; `toggle_series` падает кодом 3, а не `\|\| true` | – |
+| 30 | Размещение ProxySQL не совпадает с базой | `PLACEMENT`/`PLACEMENT_OK`; `harness` сверяет переменную | отказ | `placement P` |
+| 31 | Правила ProxySQL не восстановились | `runtime_mysql_query_rules` после сценария | сценарий partial | `placement`, перезапуск |
+| 32 | Часы узлов расходятся | `chrony_offset_ms` ≤ 50 | gate падает | `chronyc makestep` |
+| 33 | Дыры в метриках | покрытие, разрыв семплера | invalid | `metrics.sh check`; повторить |
+| 34 | Компакция попала в окно не в каждом прогоне | `vacuum` в метриках | отмечается в заметках | сравнивать при равных настройках |
+| 35 | Дрейф между прогонами (порядок, рост файла) | порядок тогглов чередуется; корреляция по индексу | чередование baseline/ON | ≥ 5 пар для вывода |
+| 36 | Результаты не того стенда | `stand.env`, инвентарь `<WS>.yml` и кластер сверяются | отказ | – |
+| 37 | Пароль в argv sysbench на узле | – | принятое ограничение (§7.8) | – |
+| 38 | Дрейф типов инстансов вручную | IMDS `instance_type` в `node_probe` | в логе gate | сверить с tfvars |
+
+### 7.12 Последовательность команд для координатора
+
+Из корня репозитория, на Mac с AWS-кредами, внутри tmux:
+
+```bash
+export BENCH_SSH_KEY=~/.ssh/ИМЯ_КЛЮЧА.pem
+caffeinate -i bench/aws/campaign.sh s2 all
+```
+
+То же по шагам (каждая фаза записывается в состояние и пропускается, если сделана):
+
+```bash
+bench/aws/campaign.sh s2 preflight
+bench/aws/campaign.sh s2 up
+bench/aws/campaign.sh s2 provision
+bench/aws/campaign.sh s2 metrics
+caffeinate -i bench/aws/campaign.sh s2 run
+bench/aws/campaign.sh s2 down
+```
+
+Каждые 15 минут, одна команда:
+
+```bash
+bench/aws/campaign.sh s2 status
+```
+
+Печатает: идёт ли фаза, последний результат, `steps=N/M`, шаги с ошибкой или invalid, ETA, возраст
+стенда, цену часа и накопленную, тревоги watchdog и число живых инстансов в AWS.
+
+Если что-то застряло:
+
+```bash
+bench/aws/campaign.sh s2 doctor
+bench/aws/campaign.sh s2 doctor --fix
+bench/aws/campaign.sh s2 run --from ИД_ШАГА
+bench/aws/campaign.sh s2 reset ИД_ШАГА
+```
+
+`run` возобновляется с первого невыполненного шага; `--only`, `--from`, `--skip` выбирают
+шаги; `--redo` запускает сделанное снова. Код 40 — шаг упал, стенд оставлен для разбора;
+код 3 — были шаги с вердиктом invalid; код 30 — не прошёл gate. `all` при любом выходе
+пытается сделать `down` (отключается флагом `--keep`).
+
+После S2 — то же с `s3`. Если нужен только основной набор S3, остановиться на шаге
+`compact-bigtable`:
+
+```bash
+caffeinate -i bench/aws/campaign.sh s3 run --skip toggle-int_key,toggle-sort_keys,toggle-dedup_map,toggle-key_arena,toggle-dedup_batch,toggle-stage_clear_batch,toggle-spool_read_buffer,toggle-key_table_reuse,resize-saturation
+```
+
+Сухой прогон на локальном docker-стенде без AWS описан в `bench/aws/README.md`.
+
+### 7.13 Замечания ревью 1–20: что исправлено
+
+| № | Итог |
+|---|---|
+| 1 | Исправлено: инвентарь на стенд `ansible/inventories/aws/<WS>.yml`, кластер сверяется с формой |
+| 2 | Исправлено: ControlPath `/tmp/cdcb-<uid>/%C`, свой `known_hosts` |
+| 3 | Исправлено: алиас `proxysql` в `/etc/hosts` пишет play с тегом `proxysql`, остальные ProxySQL останавливаются |
+| 4 | Исправлено: один источник истины — `PLACEMENT` в `stand.env` |
+| 5 | Исправлено: `NEW_WORKSPACE=1` только в `up`; `down` проверяет state и AWS |
+| 6 | Исправлено: `stand.env` пишется до apply и не перезаписывается |
+| 7 | Исправлено: play с ролью `common` на узле `prx` |
+| 8 | Исправлено: пароли идут по stdin ssh |
+| 9 | Исправлено: `verify-pair.sh` проверяет ACTIVE и `incompatible` |
+| 10 | Исправлено: `build-pair.sh` пишет `SHA256SUMS`, `BUILD_INFO` |
+| 11 | Исправлено: `BENCH_SSH_KEY` экспортируется в ansible |
+| 12 | Исправлено: параметры 8×10M во всех шагах; `toggle_series.sh` не глотает ошибки |
+| 13 | Исправлено: `bench_use_proxysql: false` для клиента |
+| 14 | Исправлено: строки `cdc.measure.commit_age_s` p50/p99 в `summarize.py` |
+| 15 | Исправлено: `preflight` принимает `terraform.tfvars`, проверяет четыре ключа |
+| 16 | Принято: S1 и build не входят в кампанию, пары собираются вне AWS (§7.4) |
+| 17 | Исправлено частично: `resize` через override, квота, повторная настройка; профиль памяти по форме |
+| 18 | Частично: apt `lock_timeout` добавлен; серийный снимок, `skip-ssl`, время 80M строк — не измерены (§7.8) |
+| 19 | Частично отклонено: `host_pattern_mismatch = error` ломает стенды без группы `proxy`, оставлен `warning`, а `--limit` проверяет `stand.sh`; saturation — ресайз на месте вместо второго workspace; проверка `inspect` теперь через `systemctl` |
+| 20 | Исправлено: `compact_big.sh`, `validate_run.py` (паузы > 2 с, spool); `--set` и steady-ставки — в шагах кампании |

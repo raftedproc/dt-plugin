@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SELF=$HERE/stand.sh
@@ -32,6 +32,11 @@ Commands
   leftovers                       like instances, exit 1 when billable resources exist, 3 when AWS cannot be queried
   quota [--extra-vcpus N]         vCPU needed by the stand against the on-demand standard quota
   awscheck                        credentials, key pair, instance type offerings and a subnet in the AZ
+  count                           instances=N volumes=M for the cluster tag
+  types                           node, instance type, volume size, iops, throughput of the planned stand
+  script ROLE FILE                run a local script on a node through ssh stdin
+  credcheck [MINUTES]             fail when the AWS credentials expire within MINUTES (default 90)
+  arm HOURS                       schedule a power-off on every node (instances terminate on shutdown); re-arms an earlier timer
   watchdog HOURS                  destroy the stand after HOURS since up; exits when the stand is gone
   down [--yes]                    destroy, then verify through terraform state and the AWS instance list
 USAGE
@@ -102,23 +107,39 @@ import json, os, re, sys
 tfvars, ovr, proxy, variables = sys.argv[1:5]
 text = open(tfvars).read()
 nodes = {}
-for m in re.finditer(r'^\s*(\w+)\s*=\s*\{[^{}]*?instance_type\s*=\s*"([^"]+)"', text, re.M | re.S):
-    nodes[m.group(1)] = m.group(2)
+for m in re.finditer(r'^\s*(\w+)\s*=\s*\{([^{}]*)\}', text, re.M):
+    body = m.group(2)
+    t = re.search(r'instance_type\s*=\s*"([^"]+)"', body)
+    if not t:
+        continue
+    def num(name, default):
+        n = re.search(name + r'\s*=\s*(\d+)', body)
+        return n.group(1) if n else default
+    nodes[m.group(1)] = [t.group(1), num("volume_size", "40"), num("volume_iops", "3000"), num("volume_throughput", "125")]
 if proxy == "true":
     v = open(variables).read()
     m = re.search(r'variable "proxy_instance_type".*?default\s*=\s*"([^"]+)"', v, re.S)
     if m:
-        nodes["prx"] = m.group(1)
+        nodes["prx"] = [m.group(1), "40", "3000", "125"]
 if os.path.exists(ovr):
-    nodes.update(json.load(open(ovr)).get("instance_type_overrides", {}))
-for k, t in nodes.items():
-    print(k, t)
+    for k, t in json.load(open(ovr)).get("instance_type_overrides", {}).items():
+        if k in nodes:
+            nodes[k][0] = t
+for k, v in nodes.items():
+    print(k, *v)
 PY
 }
 
+sum_vcpus() {
+  local t
+  while read -r -a types; do
+    for t in ${types[@]+"${types[@]}"}; do vcpus_of "$t"; done
+  done | awk '{s+=$1} END{print s+0}'
+}
+
 needed_vcpus() {
-  local total=0 k t
-  while read -r k t; do total=$((total + $(vcpus_of "$t"))); done < <(planned_types)
+  local total=0 t
+  while read -r _ t _; do total=$((total + $(vcpus_of "$t"))); done < <(planned_types)
   echo "$total"
 }
 
@@ -129,10 +150,10 @@ quota_check() {
   have=$(aws_cli service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query 'Quota.Value' --output text 2>/dev/null) || {
     echo "WARN  cannot read the on-demand vCPU quota (permission or credentials); need $need vCPU" >&2; return 0; }
   used=$(aws_cli ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
-    --query 'Reservations[].Instances[].InstanceType' --output text | tr '\t' '\n' | while read -r t; do [ -n "$t" ] && vcpus_of "$t"; done | awk '{s+=$1} END{print s+0}') || {
+    --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus) || {
     echo "FAIL  cannot list running instances" >&2; return 1; }
   own=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped \
-    --query 'Reservations[].Instances[].InstanceType' --output text | tr '\t' '\n' | while read -r t; do [ -n "$t" ] && vcpus_of "$t"; done | awk '{s+=$1} END{print s+0}') || own=0
+    --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus) || own=0
   used=$(( used - own ))
   echo "vCPU: stand needs $need, account runs $used, quota ${have%.*}"
   if [ $(( need + used )) -gt "${have%.*}" ]; then echo "FAIL  quota exceeded: request an increase of L-1216C47A first" >&2; return 1; fi
@@ -189,6 +210,17 @@ ansible_run() {
   ( cd "$PLAYBOOK_DIR" && ansible-playbook -i "$INVENTORY" "$@" )
 }
 
+check_limit() {
+  local prev=
+  for a in "$@"; do
+    if [ "$prev" = --limit ] || [ "$prev" = -l ]; then
+      n=$( ( cd "$PLAYBOOK_DIR" && ansible -i "$INVENTORY" "$a" --list-hosts 2>/dev/null ) | sed -n 's/.*hosts (\([0-9]*\)).*/\1/p')
+      [ "${n:-0}" -gt 0 ] || die "--limit $a matches no host of $WORKSPACE"
+    fi
+    prev=$a
+  done
+}
+
 proxysql_host() {
   case $(state_get PLACEMENT) in
     source) host_of source ;;
@@ -218,7 +250,7 @@ leftovers() {
   local inst vols sgs
   inst=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped \
     --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime]' --output text) || return 3
-  vols=$(aws_cli ec2 describe-volumes --filters "Name=tag:cluster,Values=$CLUSTER" --query 'Volumes[].[VolumeId,Size,State]' --output text) || return 3
+  vols=$(aws_cli ec2 describe-volumes --filters "Name=tag:cluster,Values=$CLUSTER" Name=status,Values=creating,available,in-use,error --query 'Volumes[].[VolumeId,Size,State]' --output text) || return 3
   sgs=$(aws_cli ec2 describe-security-groups --filters "Name=tag:cluster,Values=$CLUSTER" --query 'SecurityGroups[].[GroupId,GroupName]' --output text) || return 3
   printf 'instances:\n%s\nvolumes:\n%s\nsecurity groups:\n%s\n' "${inst:-none}" "${vols:-none}" "${sgs:-none}"
   if [ -n "$inst$vols" ]; then return 1; fi
@@ -255,6 +287,7 @@ case $CMD in
     tf_make NEW_WORKSPACE=1 apply
     make_inventory
     wait_nodes
+    "$SELF" "$SHAPE" "$WORKSPACE" arm "${CDC_BENCH_BACKSTOP_HOURS:-14}"
     echo "STAND IS RUNNING AND BILLING since $(state_get UP_AT): destroy it with '$SELF $SHAPE $WORKSPACE down'"
     ;;
 
@@ -280,9 +313,12 @@ case $CMD in
     case $placement in source | dedicated | client) ;; *) die "placement must be source, dedicated or client" ;; esac
     if [ "$placement" = dedicated ] && [ -z "$(host_of proxy)" ]; then die "dedicated placement needs the proxy node: '$SELF $SHAPE $WORKSPACE up --proxy'"; fi
     if [ "$placement" != "$(state_get PLACEMENT)" ]; then state_set PLACEMENT "$placement"; state_set PLACEMENT_OK 0; fi
+    check_limit ${args[@]+"${args[@]}"}
     secrets=$(secrets_args)
     # shellcheck disable=SC2086
-    ansible_run playbooks/site.yml $secrets -e "proxysql_placement=$placement" ${args[@]+"${args[@]}"}
+    profile=article_arm
+    [ "$SHAPE" = fast-x86 ] && profile=fast_x86
+    ansible_run playbooks/site.yml $secrets -e "proxysql_placement=$placement" -e "mariadb_source_profile=$profile" ${args[@]+"${args[@]}"}
     state_set PLACEMENT_OK 1
     ;;
 
@@ -297,6 +333,7 @@ case $CMD in
     [ $# -ge 1 ] || { echo "bench needs an action" >&2; exit 2; }
     action=$1
     shift
+    check_limit "$@"
     secrets=$(secrets_args)
     # shellcheck disable=SC2086
     ansible_run playbooks/bench.yml $secrets -e "bench_action=$action" -e "proxysql_placement=$(state_get PLACEMENT)" "$@"
@@ -414,7 +451,7 @@ PY
     key=${TF_VAR_key_name:-$(cat "$ENVDIR"/terraform.tfvars "$ENVDIR"/*.auto.tfvars 2>/dev/null | sed -n 's/^ *key_name *= *"\(.*\)"/\1/p' | head -1)}
     if [ -n "$key" ] && aws_cli ec2 describe-key-pairs --key-names "$key" >/dev/null 2>&1; then echo "PASS  key pair $key"; else echo "FAIL  key pair '$key' not found in $REGION"; fails=$((fails + 1)); fi
     az=$(tfvar az)
-    while read -r k t; do
+    while read -r _ t _; do
       n=$(aws_cli ec2 describe-instance-type-offerings --location-type availability-zone --filters "Name=instance-type,Values=$t" "Name=location,Values=$az" --query 'length(InstanceTypeOfferings)' --output text) || n=0
       if [ "$n" = 1 ]; then echo "PASS  $t offered in $az"; else echo "FAIL  $t is not offered in $az"; fails=$((fails + 1)); fi
     done < <(planned_types)
@@ -422,6 +459,58 @@ PY
     if [ "$n" -ge 1 ]; then echo "PASS  default subnet in $az"; else echo "FAIL  no default subnet in $az"; fails=$((fails + 1)); fi
     quota_check 0 || fails=$((fails + 1))
     [ "$fails" -eq 0 ]
+    ;;
+
+  credcheck)
+    minutes=${1:-90}
+    aws_cli sts get-caller-identity --query Account --output text >/dev/null || die "AWS credentials are missing or expired"
+    if exp=$(aws configure export-credentials --format process 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("Expiration",""))'); then
+      if [ -n "$exp" ]; then
+        left=$(python3 -c 'import datetime,sys; e=datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")); print(int((e-datetime.datetime.now(datetime.timezone.utc)).total_seconds()//60))' "$exp")
+        echo "credentials expire in $left min"
+        [ "$left" -ge "$minutes" ] || die "credentials expire in $left min, need $minutes: log in again"
+      else
+        echo "credentials have no expiry"
+      fi
+    else
+      echo "WARN  cannot read the credential expiry (old aws cli?)" >&2
+    fi
+    ;;
+
+  arm)
+    require_state
+    export_ssh_env
+    hours=${1:?arm needs HOURS}
+    minutes=$(( hours * 60 ))
+    for role in source replica client proxy; do
+      [ -n "$(host_of "$role")" ] || continue
+      node_ssh "$role" "sudo -n shutdown -c >/dev/null 2>&1; sudo -n shutdown -P +$minutes 'cdc-bench max lifetime' >/dev/null 2>&1 && echo armed"
+    done
+    state_set ARMED_UNTIL "$(( $(epoch) + minutes * 60 ))"
+    ;;
+
+  count)
+    inst=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped \
+      --query 'length(Reservations[].Instances[])' --output text) || exit 3
+    vols=$(aws_cli ec2 describe-volumes --filters "Name=tag:cluster,Values=$CLUSTER" Name=status,Values=creating,available,in-use,error \
+      --query 'length(Volumes)' --output text) || exit 3
+    echo "instances=$inst volumes=$vols"
+    ;;
+
+  types)
+    planned_types
+    ;;
+
+  script)
+    require_state
+    export_ssh_env
+    role=${1:?script needs a role}
+    file=${2:?script needs a file}
+    host=$(host_of "$role")
+    [ -n "$host" ] || die "no $role node in the inventory"
+    opts=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ServerAliveInterval=30)
+    if [ -n "${BENCH_SSH_KEY:-}" ]; then opts+=(-i "$BENCH_SSH_KEY"); fi
+    ssh "${opts[@]}" "$host" 'bash -s' < "$file"
     ;;
 
   quota)
@@ -438,10 +527,14 @@ PY
     while [ -f "$STATE_FILE" ]; do
       if [ "$(epoch)" -ge "$deadline" ]; then
         echo "$(date -u +%FT%TZ) max lifetime ${hours} h reached, destroying" >> "$STATE_DIR/watchdog.log"
-        "$SELF" "$SHAPE" "$WORKSPACE" down --yes >> "$STATE_DIR/watchdog.log" 2>&1 \
-          && echo "destroyed by watchdog at $(date -u +%FT%TZ)" > "$STATE_DIR/destroyed-by-watchdog" \
-          || echo "watchdog destroy FAILED at $(date -u +%FT%TZ)" >> "$STATE_DIR/watchdog.log"
-        exit 0
+        if "$SELF" "$SHAPE" "$WORKSPACE" down --yes >> "$STATE_DIR/watchdog.log" 2>&1; then
+          echo "destroyed by watchdog at $(date -u +%FT%TZ)" > "$STATE_DIR/destroyed-by-watchdog"
+          rm -f "$STATE_DIR/watchdog-alarm"
+          exit 0
+        fi
+        echo "watchdog destroy FAILED at $(date -u +%FT%TZ), retrying in 5 min" | tee -a "$STATE_DIR/watchdog.log" > "$STATE_DIR/watchdog-alarm"
+        sleep 300
+        continue
       fi
       sleep 60
     done

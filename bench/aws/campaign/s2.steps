@@ -1,0 +1,28 @@
+drain3m|40|0|plain|metrics=1|{stand} bench drain -e bench_drain_label={label} -e bench_drain_tx=3000000 -e bench_drain_runs=3
+live-2000-a|12|1|run|rate=2000,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 2000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+live-4000-a|12|1|run|rate=4000,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 4000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+live-5500-a|12|1|run|rate=5500,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 5500 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+live-2000-b|12|1|run|rate=2000,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 2000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+live-4000-b|12|1|run|rate=4000,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 4000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+live-5500-b|12|1|run|rate=5500,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 5500 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+live-2000-c|12|1|run|rate=2000,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 2000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+live-4000-c|12|1|run|rate=4000,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 4000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+live-5500-c|12|1|run|rate=5500,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 5500 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
+steady-1000-a|12|1|run|rate=1000,minpct=97|{stand} harness run_cdc_apply.sh --scenario steady --steady-rate 1000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --label {label}
+steady-2000-a|12|1|run|rate=2000,minpct=97|{stand} harness run_cdc_apply.sh --scenario steady --steady-rate 2000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --label {label}
+steady-3000-a|12|1|run|rate=3000,minpct=97|{stand} harness run_cdc_apply.sh --scenario steady --steady-rate 3000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --label {label}
+steady-1000-b|12|1|run|rate=1000,minpct=97|{stand} harness run_cdc_apply.sh --scenario steady --steady-rate 1000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --label {label}
+steady-2000-b|12|1|run|rate=2000,minpct=97|{stand} harness run_cdc_apply.sh --scenario steady --steady-rate 2000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --label {label}
+steady-3000-b|12|1|run|rate=3000,minpct=97|{stand} harness run_cdc_apply.sh --scenario steady --steady-rate 3000 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --label {label}
+paced-30000-a|18|1|run|metrics=1|{stand} harness run_cdc_apply.sh --scenario paced --pace 30000 --fill-seconds 120 --threads 32 --tables 8 --table-size 10000000 --drain-timeout 3600 --label {label}
+paced-50000-a|18|1|run|metrics=1|{stand} harness run_cdc_apply.sh --scenario paced --pace 50000 --fill-seconds 120 --threads 32 --tables 8 --table-size 10000000 --drain-timeout 3600 --label {label}
+paced-30000-b|18|1|run|metrics=1|{stand} harness run_cdc_apply.sh --scenario paced --pace 30000 --fill-seconds 120 --threads 32 --tables 8 --table-size 10000000 --drain-timeout 3600 --label {label}
+paced-50000-b|18|1|run|metrics=1|{stand} harness run_cdc_apply.sh --scenario paced --pace 50000 --fill-seconds 120 --threads 32 --tables 8 --table-size 10000000 --drain-timeout 3600 --label {label}
+proxy-client|40|0|plain|steal=3|{stand} harness run_proxysql.sh --scenario all --runs 2 --duration 180 --warmup 30 --rate 3000 --threads 32 --tables 8 --table-size 10000000 --repeats 3 --query-concurrency 2 --e-via-proxy --label {label}
+placement-source|10|0|none|-|{stand} placement source
+proxy-source|40|0|plain|steal=3|{stand} harness run_proxysql.sh --scenario all --runs 2 --duration 180 --warmup 30 --rate 3000 --threads 32 --tables 8 --table-size 10000000 --repeats 3 --query-concurrency 2 --e-via-proxy --label {label}
+placement-dedicated|10|0|none|-|{stand} placement dedicated
+proxy-dedicated|40|0|plain|steal=3|{stand} harness run_proxysql.sh --scenario all --runs 2 --duration 180 --warmup 30 --rate 3000 --threads 32 --tables 8 --table-size 10000000 --repeats 3 --query-concurrency 2 --e-via-proxy --label {label}
+placement-client|10|0|none|-|{stand} placement client
+longrun-compaction|55|0|run|rate=5000,minpct=95|{stand} harness run_cdc_apply.sh --scenario live --rate 5000 --duration 1800 --warmup 60 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 3600 --set duckdb_cdc_vacuum_online=ON --set duckdb_cdc_vacuum_swap=ON --set duckdb_cdc_vacuum_every=4 --label {label}
+compact-bigtable|60|0|plain|metrics=1|OUT={out} STAND_CMD={stand_cmd} bench/aws/compact_big.sh {shape} {ws}
