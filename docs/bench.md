@@ -1662,6 +1662,8 @@ ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventories/local
 
 ## 7. План замеров на AWS
 
+> **Приоритет №1 (15.12, Алексей).** AWS-замеры теперь первый приоритет (раньше были последним шагом). Блокер: AWS-токен истёк (`aws sts get-caller-identity` → ExpiredToken, 15.12 вечером) — нужны свежие креды. Заодно 15.12 получен доступ на запись в `drrtuy/duckdb-engine` (см. pr24.md).
+
 Ветка: `drrtuy/fancy-duckdb-engine` `cdc-apply-speed`, локально `~/fancy-duckdb-engine`, на момент плана HEAD `c1669d2` (2026-12-06).
 
 > **Статус документа (2026-12-14).** Это план по состоянию ветки на 2026-12-06;
