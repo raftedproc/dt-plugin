@@ -1423,6 +1423,37 @@ mariadbd) — в отчёт как оговорка.
 
 Артефакты: `local/artifacts/branching/bct-btrfs-{10,20,100}g/`.
 
+### 11.10 LVM thin snapshot: третий механизм (15.12)
+
+После Btrfs и XFS попробовали ещё один block-level способ, уже не Btrfs: **LVM thin snapshot**.
+Скрипт — `run_lvm_thin_branch.sh`, артефакты — `local/artifacts/branching/thin-10g/`.
+
+Постановка: loop-образ 24 ГиБ на SSD → PV → VG `vgbr` → thin pool 20 ГиБ → thin-LV `main`
+10 ГиБ → ext4 → копия датадира `cdc-bench-replica` (3,72 ГиБ, 223 файла) → `main` mariadbd.
+Прогон: `lvcreate -s` → `lvchange -kn` (снять activation-skip) → `lvchange -ay` → mount →
+mariadbd → `SELECT 1` → INSERT 20 000 строк → стоп → umount → `lvremove`.
+
+| метрика (медиана 3 прогонов) | значение |
+|---|---:|
+| `snapshot_cmd_ms` (lvcreate + активация + udevadm settle) | 265 мс |
+| — `lvcreate -s` | 126 мс |
+| — снять skip + активировать | 158 мс |
+| `branch_ready_ms` (старт mariadbd → SELECT 1) | 548 мс |
+| `rows_insert_ms` (20 000 строк) | 858 мс |
+| место снапшота (дельта thin pool) | ≈0 |
+| после 20k строк thin pool | ~4–10 МиБ (4,1 / 10,2 / 6,1) |
+
+**Чего стоит эта цифра.** LVM thin snapshot — не одна операция: `lvcreate -s` создаёт LV с
+флагом activation-skip, и `/dev/vgbr/snap1` не появляется, пока не сделать `lvchange -kn` и
+`lvchange -ay` (иначе mount: «special device /dev/vgbr/snap1 does not exist»). В 265 мс
+почти всё — время трёх команд lvm и `udevadm settle`; одна `lvcreate -s` — 126 мс. Это всё
+равно в 5–10 раз медленнее Btrfs-снапшота (19–30 мс) и в 4 раза медленнее XFS-копии (28 мс).
+Старт ветки тот же (548 мс в диапазоне 322–527 Btrfs / 458–681 XFS), прирост места после
+20k строк того же порядка (4–10 МиБ).
+
+Вывод: LVM thin — рабочий третий вариант, но «мгновенным» его сделать не удалось: перед
+монтированием нужны три команды и активация. Для сравнения «block-level CoW» этого достаточно.
+
 ## Приложение A. Шпаргалка команд
 
 ```bash
