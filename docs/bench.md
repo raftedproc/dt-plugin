@@ -1678,7 +1678,13 @@ ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventories/local
 ### 7.1 Как это устроено
 
 Управляющая машина — отдельный Mac с AWS-кредами (bash 3.2, terraform, ansible-core,
-ssh, aws CLI, python3, tmux). Кампания запускается там внутри `tmux` под `caffeinate`.
+ssh, aws CLI, python3). Кампания запускается там в фоновой сессии `tmux` или `screen`
+(`campaign.sh СТЕНД start ФАЗА`, под `caffeinate`, если он есть). Проверено на ansible-core 2.18.6 и
+terraform 1.12.2. На macOS без AWS-переменных в окружении `campaign.sh` и `stand.sh` сами
+перезапускаются под `zsh -lic` (кредам нужна login-оболочка); отключается
+`CDC_BENCH_LOGIN_SHELL=none`. Регион всегда задаётся явно (`--region` и `AWS_DEFAULT_REGION` из
+`terraform.tfvars` формы), а не берётся из профиля. К AWS обращаются только наши terraform и
+ansible; запросы `aws` ограничены тегом кластера, а квотами и предложениями типов только читаются.
 Креды никуда не копируются и скриптами не читаются: `aws` и `terraform` берут их из
 окружения Mac.
 
@@ -1732,7 +1738,7 @@ Ubuntu 24.04 (`libssl.so.3`); `preflight.sh` ловит пару, собранн
 3. В `terraform.tfvars` формы: `ssh_cidrs` (явный список адресов Mac, `0.0.0.0/0`
    отвергается) и `key_name`; можно и через `TF_VAR_*`. `BENCH_SSH_KEY` — путь к
    закрытому ключу (он же идёт в ansible как `ANSIBLE_PRIVATE_KEY_FILE`).
-4. Креды AWS в окружении tmux-сессии. Опционально `CDC_BENCH_AWS_ACCOUNT` — номер
+4. Креды AWS в login-оболочке Mac. Опционально `CDC_BENCH_AWS_ACCOUNT` (для этой машины 866067714787) — номер
    аккаунта, с которым сверяется `sts get-caller-identity`.
 5. `bench/aws/campaign.sh s2 preflight` — всё вышеперечисленное плюс: креды живут не
    меньше срока кампании + 30 мин, ключевая пара существует, нужные типы предлагаются в
@@ -1940,13 +1946,13 @@ S3 делится на две части флагом `--from`: ядро (до `
 | 1 | Не хватает vCPU-квоты (в т. ч. m7i.24xlarge = 96) | `stand.sh quota` в `preflight` и перед `resize` | фаза не стартует; `resize` откатывает override | поднять квоту L-1216C47A; взять `m7i.16xlarge` |
 | 2 | Нет ёмкости типа в зоне (`InsufficientInstanceCapacity`), частичный apply | ошибка apply; `describe-instance-type-offerings` в `preflight` | `up` падает, стенд виден в `stand.env`; `all` сносит | повторить `up` позже; `leftovers` |
 | 3 | Resize: инстанс остановлен, старт не удался | `status`/`instances`, ошибка `resize` | шаг падает (код 40), стенд остаётся | `resize --reset` или `down` |
-| 4 | Креды AWS истекают посреди кампании | `credcheck` в каждом gate; `down` падает с `ExpiredToken` | gate не пускает дальше; watchdog повторяет `down --yes` каждые 5 мин и пишет `watchdog-alarm` | обновить креды в tmux, `campaign.sh СТЕНД down` |
+| 4 | Креды AWS истекают посреди кампании | `credcheck` в каждом gate; `down` падает с `ExpiredToken` | gate не пускает дальше; watchdog повторяет `down --yes` каждые 5 мин и пишет `watchdog-alarm` | обновить креды в login-оболочке, `campaign.sh СТЕНД down` |
 | 5 | Не тот аккаунт или регион | `sts get-caller-identity` против `CDC_BENCH_AWS_ACCOUNT`; `--region` во всех вызовах | `preflight` и `up` отказывают | поправить профиль |
 | 6 | Ключевая пара или AZ не существуют | `describe-key-pairs`, подсети зоны в `preflight` | `preflight` падает | создать/исправить в tfvars |
 | 7 | Коллизия имени группы безопасности, чужой workspace | workspace ≠ cluster — ошибка; `NEW_WORKSPACE=1` только в `up` | `stand.sh` отказывает | – |
 | 8 | `terraform destroy` оставил SG/тома; осиротевшие ресурсы | `down` сверяет state и `leftovers` (инстансы и тома по тегу) | код ≠ 0, `watchdog-alarm` | `stand.sh … leftovers`, удалить вручную |
 | 9 | Забытый стенд (деньги) | `status`: стоимость и возраст; `CDC_BENCH_WARN_HOURS` | `shutdown -P +N` на узлах, `terminate` при выключении, watchdog, `trap` в `all` | `down --yes` |
-| 10 | Потеря Mac, сна, tmux | `campaign.sh … status` с другого сеанса | узлы выключатся сами по `arm`; `heal` при возобновлении | `caffeinate`; `tmux attach`; `all` продолжит |
+| 10 | Потеря Mac, сна, tmux | `campaign.sh … status` с другого сеанса | узлы выключатся сами по `arm`; `heal` при возобновлении | `campaign.sh СТЕНД attach`; `all` продолжит |
 | 11 | Потеря terraform state | `down` видит пустой state, но `leftovers` — нет | код 3 | удалить ресурсы по тегу `cluster` |
 | 12 | Два одновременных запуска | каталог `campaign/lock` с pid | второй запуск отказывает; `doctor --fix` снимает мёртвый lock | – |
 | 13 | Смена IP Mac, ssh отваливается | gate: узел недоступен | шаг не стартует | поправить `ssh_cidrs` в SG, `up` |
@@ -1978,12 +1984,15 @@ S3 делится на две части флагом `--from`: ядро (до `
 
 ### 7.12 Последовательность команд для координатора
 
-Из корня репозитория, на Mac с AWS-кредами, внутри tmux:
+Из корня репозитория на Mac с AWS-кредами (по ssh, без своей tmux):
 
 ```bash
 export BENCH_SSH_KEY=~/.ssh/ИМЯ_КЛЮЧА.pem
-caffeinate -i bench/aws/campaign.sh s2 all
+bench/aws/campaign.sh s2 start all
+bench/aws/campaign.sh s2 attach
 ```
+
+`start` запускает фазу в фоне (tmux, иначе screen) и пишет `campaign/session.log`.
 
 То же по шагам (каждая фаза записывается в состояние и пропускается, если сделана):
 
@@ -1992,7 +2001,7 @@ bench/aws/campaign.sh s2 preflight
 bench/aws/campaign.sh s2 up
 bench/aws/campaign.sh s2 provision
 bench/aws/campaign.sh s2 metrics
-caffeinate -i bench/aws/campaign.sh s2 run
+bench/aws/campaign.sh s2 start run
 bench/aws/campaign.sh s2 down
 ```
 

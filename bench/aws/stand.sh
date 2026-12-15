@@ -43,6 +43,8 @@ USAGE
 }
 
 [ $# -ge 3 ] || { usage >&2; exit 2; }
+. "$HERE/login_env.sh"
+relogin "$SELF" "$@"
 SHAPE=$1
 WORKSPACE=$2
 CMD=$3
@@ -58,6 +60,7 @@ tfvar() { sed -n "s/^$1 *= *\"\\(.*\\)\"/\\1/p" "$ENVDIR/terraform.tfvars" | hea
 CLUSTER=$(tfvar cluster)
 REGION=$(tfvar region)
 [ -n "$CLUSTER" ] && [ -n "$REGION" ] || die "cannot read cluster and region from $ENVDIR/terraform.tfvars"
+export AWS_DEFAULT_REGION=$REGION AWS_REGION=$REGION
 [ "$WORKSPACE" = "$CLUSTER" ] || die "workspace must equal the cluster name '$CLUSTER' (a second workspace of the shape would collide on ${CLUSTER}-sg)"
 
 STATE_DIR=$ROOT/local/artifacts/aws/$WORKSPACE

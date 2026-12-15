@@ -25,14 +25,21 @@ Phases (each is recorded in the state file and skipped when done; use --redo to 
   heal               stop leftover load and restore CDC hold and pacing
   reset ID           forget the recorded state of a phase or step so it runs again
 
-Run it inside tmux, under caffeinate on a Mac:  caffeinate -i bench/aws/campaign.sh s2 all
+  start PHASE [options]   run a phase detached in tmux or screen (session cdcb-STAND), under caffeinate when present
+  attach                  attach to that session
+
+On macOS without AWS variables in the environment every aws and terraform call runs under a zsh login shell
+(CDC_BENCH_LOGIN_SHELL=none disables it).
 USAGE
 }
 
 [ $# -ge 2 ] || { usage >&2; exit 2; }
+. "$HERE/login_env.sh"
+[ "$2" = start ] || [ "$2" = attach ] || relogin "$HERE/campaign.sh" "$@"
 STAND=$1
 PHASE=$2
 shift 2
+REST=("$@")
 
 die() { printf 'campaign: %s\n' "$*" >&2; exit 1; }
 epoch() { date +%s; }
@@ -533,6 +540,24 @@ teardown_on_exit() {
   exit "$rc"
 }
 
+cmd_session() {
+  local action=$1 name="cdcb-$STAND" runner="" inner
+  shift
+  if command -v tmux > /dev/null 2>&1; then runner=tmux; elif command -v screen > /dev/null 2>&1; then runner=screen; else die "neither tmux nor screen is installed"; fi
+  mkdir -p "$CDIR"
+  if [ "$action" = attach ]; then
+    if [ "$runner" = tmux ]; then exec tmux attach -t "$name"; fi
+    exec screen -r "$name"
+  fi
+  [ $# -ge 1 ] || die "start needs a phase: campaign.sh $STAND start all"
+  if [ "$runner" = tmux ]; then tmux has-session -t "$name" 2> /dev/null && die "session $name is already running"; else screen -ls 2> /dev/null | grep -q "[0-9]\.${name}[[:space:]]" && die "session $name is already running"; fi
+  inner=$(printf '%q ' bash "$HERE/campaign.sh" "$STAND" "$@")
+  if command -v caffeinate > /dev/null 2>&1; then inner="caffeinate -i $inner"; fi
+  inner="$inner >> $(printf '%q' "$CDIR/session.log") 2>&1; echo \"session exit=\$?\" >> $(printf '%q' "$CDIR/session.log")"
+  if [ "$runner" = tmux ]; then tmux new-session -d -s "$name" "bash -c $(printf '%q' "$inner")"; else screen -dmS "$name" bash -c "$inner"; fi
+  echo "started $runner session $name; log: $CDIR/session.log; progress: bench/aws/campaign.sh $STAND status"
+}
+
 cmd_status() {
   write_status
   cat "$STATUS"
@@ -632,6 +657,7 @@ PROXY_FLAG=
 if [ "${PROXY:-false}" = true ]; then PROXY_FLAG=--proxy; fi
 
 case $PHASE in
+  start | attach) cmd_session "$PHASE" ${REST[@]+"${REST[@]}"}; exit $? ;;
   status) cmd_status; exit 0 ;;
   steps) cmd_steps; exit 0 ;;
   estimate) cmd_estimate; exit 0 ;;
