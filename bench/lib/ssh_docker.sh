@@ -11,15 +11,25 @@ target_for() {
 }
 
 ssh_base() {
-  local ctl=${BENCH_SSH_CONTROL_DIR:-${TMPDIR:-/tmp}}
+  local ctl=${BENCH_SSH_CONTROL_DIR:-/tmp/cdcb-$(id -u)}
+  mkdir -p "$ctl" && chmod 700 "$ctl"
   SSH=(${BENCH_SSH_BIN:-ssh} -o BatchMode=yes -o StrictHostKeyChecking=accept-new
     -o ServerAliveInterval=30 -o ConnectTimeout=15
-    -o ControlMaster=auto -o "ControlPath=${ctl%/}/cdcb-%C" -o ControlPersist=300)
+    -o ControlMaster=auto -o "ControlPath=${ctl%/}/%C" -o ControlPersist=300)
+  if [ -n "${BENCH_SSH_KNOWN_HOSTS:-}" ]; then SSH+=(-o "UserKnownHostsFile=$BENCH_SSH_KNOWN_HOSTS"); fi
   if [ -n "${BENCH_SSH_KEY:-}" ]; then SSH+=(-i "$BENCH_SSH_KEY"); fi
   if [ -n "${BENCH_SSH_OPTS:-}" ]; then
     # shellcheck disable=SC2206
     SSH+=($BENCH_SSH_OPTS)
   fi
+}
+
+service_of() {
+  case $1 in
+    "${BENCH_SOURCE_CONTAINER:-source}" | "${BENCH_REPLICA_CONTAINER:-replica}") echo mariadb ;;
+    "${BENCH_PROXYSQL_CONTAINER:-proxysql}") echo proxysql ;;
+    *) echo "" ;;
+  esac
 }
 
 needs_root() {
@@ -54,13 +64,34 @@ case $cmd in
     [ -n "$host" ] || die "no ssh target for '$name' (set BENCH_SSH_HOST_$(printf '%s' "$name" | tr 'a-z-' 'A-Z_'))"
     remote=
     if needs_root "$name"; then remote="sudo -n "; fi
-    remote="${remote}env"
+    names=
+    values=()
     for v in ${envs[@]+"${envs[@]}"}; do
-      remote="$remote $v=$(printf '%q' "${!v:-}")"
+      case $v in
+        *[!A-Za-z0-9_]* | [0-9]* | '') die "bad environment variable name: $v" ;;
+      esac
+      val=${!v:-}
+      case $val in
+        *$'\n'*) die "value of $v contains a newline" ;;
+      esac
+      names="$names $v"
+      values+=("$val")
     done
+    inner='exec "$@"'
+    for v in $names; do
+      inner="IFS= read -r __cdcb_v && export $v=\"\$__cdcb_v\" && unset __cdcb_v && $inner"
+    done
+    remote="${remote}sh -c $(printf '%q' "$inner") sh"
     for a in "$@"; do remote="$remote $(printf '%q' "$a")"; done
-    if [ "$stdin" -eq 0 ]; then SSH+=(-n); fi
-    exec "${SSH[@]}" "$host" "$remote"
+    if [ ${#values[@]} -eq 0 ] && [ "$stdin" -eq 0 ]; then
+      exec "${SSH[@]}" -n "$host" "$remote"
+    fi
+    {
+      for val in ${values[@]+"${values[@]}"}; do printf '%s\n' "$val"; done
+      if [ "$stdin" -eq 1 ]; then cat; fi
+    } | "${SSH[@]}" "$host" "$remote"
+    rc=${PIPESTATUS[1]}
+    exit "$rc"
     ;;
   cp)
     [ $# -eq 2 ] || die "cp needs a source and a target"
@@ -94,7 +125,9 @@ case $cmd in
     [ -n "$host" ] || exit 1
     case $fmt in
       '{{.State.Running}}')
-        if "${SSH[@]}" -n "$host" true >/dev/null 2>&1; then echo true; else echo false; exit 1; fi
+        svc=$(service_of "$name")
+        if [ -n "$svc" ]; then probe="systemctl is-active --quiet $svc"; else probe=true; fi
+        if "${SSH[@]}" -n "$host" "$probe" >/dev/null 2>&1; then echo true; else echo false; exit 1; fi
         ;;
       '{{.Config.Image}}') printf 'ssh:%s\n' "$host" ;;
       '{{.Image}}') "${SSH[@]}" -n "$host" 'cat /etc/os-release | sed -n "s/^PRETTY_NAME=//p"; uname -m' 2>/dev/null | tr -d '"\n' ; echo ;;

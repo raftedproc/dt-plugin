@@ -21,6 +21,7 @@
 
 - name: Install ProxySQL
   ansible.builtin.apt:
+    lock_timeout: 600
     deb: /var/tmp/proxysql_{{ proxysql_version }}.deb
     state: present
   when: not (proxysql_installed_version.stdout | default('') | trim).startswith(proxysql_version)

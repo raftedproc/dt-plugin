@@ -81,3 +81,26 @@ run "ssh_cidrs_is_required" {
 
   expect_failures = [var.ssh_cidrs]
 }
+
+run "instance_type_override_replaces_one_node" {
+  command = apply
+
+  variables {
+    instance_type_overrides = { src = "m7i.24xlarge" }
+  }
+
+  assert {
+    condition     = output.private_ips_by_role != null
+    error_message = "the override must still plan and apply"
+  }
+}
+
+run "override_of_unknown_node_is_rejected" {
+  command = plan
+
+  variables {
+    instance_type_overrides = { nope = "m7i.24xlarge" }
+  }
+
+  expect_failures = [var.instance_type_overrides]
+}

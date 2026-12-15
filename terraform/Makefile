@@ -21,6 +21,8 @@ SHAPES := $(filter-out archive,$(notdir $(wildcard envs/*)))
 KEY_NAME ?=
 SSH_CIDRS ?=
 AMI_ID ?=
+VAR_FILE ?=
+NEW_WORKSPACE ?=
 
 VARS :=
 ifneq ($(strip $(KEY_NAME)),)
@@ -28,6 +30,9 @@ VARS += -var 'key_name=$(KEY_NAME)'
 endif
 ifneq ($(strip $(SSH_CIDRS)),)
 VARS += -var 'ssh_cidrs=$(SSH_CIDRS)'
+endif
+ifneq ($(strip $(VAR_FILE)),)
+VARS += -var-file=$(VAR_FILE)
 endif
 ifneq ($(strip $(AMI_ID)),)
 VARS += -var 'ami_id=$(AMI_ID)'
@@ -74,8 +79,9 @@ init: guard
 	@$(TF) -chdir=$(ENV_DIR) init -input=false $(if $(strip $(BACKEND_CONFIG)),-backend-config=$(BACKEND_CONFIG),) 1>&2
 	@# make exports command-line variables, so TF_WORKSPACE must be unset while
 	@# switching workspaces; the plan/apply commands below set it explicitly.
-	@env -u TF_WORKSPACE $(TF) -chdir=$(ENV_DIR) workspace select $(TF_WORKSPACE) >/dev/null 2>&1 || \
-	env -u TF_WORKSPACE $(TF) -chdir=$(ENV_DIR) workspace new $(TF_WORKSPACE) >/dev/null
+	@if env -u TF_WORKSPACE $(TF) -chdir=$(ENV_DIR) workspace select $(TF_WORKSPACE) >/dev/null 2>&1; then :; \
+	elif [ "$(NEW_WORKSPACE)" = 1 ]; then env -u TF_WORKSPACE $(TF) -chdir=$(ENV_DIR) workspace new $(TF_WORKSPACE) >/dev/null; \
+	else echo "ERROR: workspace $(TF_WORKSPACE) does not exist for $(ENV); it is created only by stand.sh up (NEW_WORKSPACE=1)" >&2; exit 2; fi
 
 plan: init
 	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) plan -input=false -out=$(PLAN) $(VARS)
@@ -86,7 +92,7 @@ apply: init
 	@rm -f $(PLAN)
 
 destroy: init
-	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) destroy $(VARS) $(APPROVE)
+	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) destroy -input=false $(VARS) $(APPROVE)
 	@rm -f $(PLAN)
 
 output: init

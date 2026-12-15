@@ -47,7 +47,10 @@ locals {
     }
   } : {}
 
-  nodes = merge(var.nodes, local.proxy_nodes)
+  nodes = {
+    for key, node in merge(var.nodes, local.proxy_nodes) :
+    key => merge(node, { instance_type = lookup(var.instance_type_overrides, key, node.instance_type) })
+  }
 }
 
 data "aws_ami" "ubuntu" {

@@ -39,3 +39,18 @@ cp /build/cdc/duckdb_cdc.so "$OUT/duckdb_cdc.so"
   echo "os: $(. /etc/os-release && echo "$PRETTY_NAME")"
   echo "cmake: $(cmake --version | head -1)"
 } > "$OUT/toolchain.txt"
+
+(cd "$OUT" && sha256sum ha_duckdb.so duckdb_cdc.so > SHA256SUMS)
+{
+  echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "server_version: $SERVER_VERSION"
+  echo "arch: $(uname -m)"
+  echo "os: $(. /etc/os-release && echo "$PRETTY_NAME")"
+  echo "engine_rev: $(git -C "$ENGINE_SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "plugin_rev: $(git -C "$PLUGIN_SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "libmariadb-dev: $(dpkg-query -W -f='${Version}' libmariadb-dev)"
+  for f in ha_duckdb.so duckdb_cdc.so; do
+    echo "$f tag: $(grep -a -o '[0-9][0-9.]*-[0-9]*;duckdb-api=[0-9]*' "$OUT/$f" | sort -u | tr '\n' ' ')"
+    echo "$f libssl: $(grep -a -o 'libssl\.so\.[0-9]*' "$OUT/$f" | sort -u | tr '\n' ' ')"
+  done
+} > "$OUT/BUILD_INFO"

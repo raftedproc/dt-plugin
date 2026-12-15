@@ -103,6 +103,8 @@ ROLLUP_KEYS = [
     ('cdc.measure.apply_lag_s', 'p50', 'лаг видимости, p50'),
     ('cdc.measure.apply_lag_s', 'p95', 'лаг видимости, p95'),
     ('cdc.measure.apply_lag_s', 'max', 'лаг видимости, max'),
+    ('cdc.measure.commit_age_s', 'p50', 'возраст применённого коммита, p50'),
+    ('cdc.measure.commit_age_s', 'p99', 'возраст применённого коммита, p99'),
     ('cdc.measure.apply_us_per_tx', 'mean', 'apply, мкс/транзакция'),
     ('cdc.measure.apply_cpu_us_per_tx', 'mean', 'CPU apply, мкс/транзакция'),
     ('cdc.measure.apply_stage_us_per_tx', 'mean', 'стадии apply, мкс/запись'),

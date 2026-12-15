@@ -98,7 +98,11 @@ secrets=$ROOT/ansible/secrets.yml
 if [ -f "$secrets" ]; then
   mode=$(stat -c %a "$secrets" 2>/dev/null || stat -f %Lp "$secrets" 2>/dev/null)
   if [ "$mode" = 600 ]; then pass "ansible/secrets.yml mode 600"; else fail "ansible/secrets.yml has mode $mode, chmod 600"; fi
-  if grep -q 'REPLACE_ME' "$secrets"; then fail "ansible/secrets.yml still has REPLACE_ME placeholders"; else pass "ansible/secrets.yml has no placeholders"; fi
+  bad=$(grep -E '^(bench_password|cdc_password|monitor_password|proxy_admin_password):.*REPLACE_ME' "$secrets" || true)
+  if [ -n "$bad" ]; then fail "ansible/secrets.yml still has REPLACE_ME in a required key (demo_password and grafana_admin_password are not needed here)"; else pass "required secrets have no placeholders"; fi
+  for k in bench_password cdc_password monitor_password proxy_admin_password; do
+    grep -Eq "^$k:" "$secrets" || fail "ansible/secrets.yml has no $k"
+  done
 else
   fail "ansible/secrets.yml is missing: cp ansible/secrets.example.yml ansible/secrets.yml, fill in, chmod 600"
 fi
@@ -107,27 +111,29 @@ if [ -n "$SHAPE" ]; then
   echo "== shape $SHAPE"
   envdir=$ROOT/terraform/envs/$SHAPE
   if [ -d "$envdir" ]; then pass "terraform/envs/$SHAPE"; else fail "terraform/envs/$SHAPE does not exist"; fi
-  if [ -n "${TF_VAR_ssh_cidrs:-}" ] || ls "$envdir"/*.auto.tfvars >/dev/null 2>&1; then
-    if [ -n "${TF_VAR_ssh_cidrs:-}" ]; then
-      if printf '%s' "$TF_VAR_ssh_cidrs" | grep -Eq '/0([^0-9]|$)'; then
-        fail "ssh_cidrs contains a /0 block: SSH must not be open to the world"
-      else
-        pass "ssh_cidrs is set through TF_VAR_ssh_cidrs"
-      fi
-    else
-      if grep -q 'ssh_cidrs' "$envdir"/*.auto.tfvars 2>/dev/null; then pass "ssh_cidrs is set in an auto.tfvars file"; else fail "ssh_cidrs is not set (TF_VAR_ssh_cidrs or $envdir/local.auto.tfvars)"; fi
-    fi
+  tfvar_files=$(ls "$envdir"/terraform.tfvars "$envdir"/*.auto.tfvars 2>/dev/null | tr '\n' ' ')
+  if [ -n "${TF_VAR_ssh_cidrs:-}" ]; then
+    cidrs=$TF_VAR_ssh_cidrs
   else
-    fail "ssh_cidrs is not set (TF_VAR_ssh_cidrs or $envdir/local.auto.tfvars)"
+    # shellcheck disable=SC2086
+    cidrs=$(cat $tfvar_files 2>/dev/null | grep -E '^[[:space:]]*ssh_cidrs[[:space:]]*=' || true)
   fi
-  if [ -n "${TF_VAR_key_name:-}" ] || grep -qs 'key_name' "$envdir"/*.auto.tfvars 2>/dev/null; then pass "key_name is set"; else fail "key_name is not set (TF_VAR_key_name or local.auto.tfvars)"; fi
+  if [ -z "$cidrs" ]; then
+    fail "ssh_cidrs is not set (TF_VAR_ssh_cidrs or $envdir/local.auto.tfvars)"
+  elif printf '%s' "$cidrs" | grep -Eq '/0([^0-9]|$)'; then
+    fail "ssh_cidrs contains a /0 block: SSH must not be open to the world"
+  else
+    pass "ssh_cidrs is set"
+  fi
+  # shellcheck disable=SC2086
+  if [ -n "${TF_VAR_key_name:-}" ] || cat $tfvar_files 2>/dev/null | grep -Eq '^[[:space:]]*key_name[[:space:]]*='; then pass "key_name is set"; else fail "key_name is not set (TF_VAR_key_name or local.auto.tfvars)"; fi
   if [ -n "${BENCH_SSH_KEY:-}" ]; then
     if [ -r "$BENCH_SSH_KEY" ]; then pass "BENCH_SSH_KEY is readable"; else fail "BENCH_SSH_KEY=$BENCH_SSH_KEY is not readable"; fi
   else
     warn "BENCH_SSH_KEY is not set: ssh and ansible rely on the agent or ~/.ssh/config"
   fi
-  if ls "$envdir"/*.active >/dev/null 2>&1; then
-    warn "a stand is still marked active: $(ls "$envdir"/*.active | tr '\n' ' ')"
+  if [ -f "$ROOT/local/artifacts/aws/$(sed -n 's/^cluster *= *"\(.*\)"/\1/p' "$envdir/terraform.tfvars")/stand.env" ]; then
+    warn "a stand state file already exists for this shape: this is a re-run of up, or a stand is still alive"
   fi
 
   if [ "$SHAPE" = arm-article ] || [ "$SHAPE" = fast-x86 ]; then

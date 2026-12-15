@@ -1,6 +1,7 @@
 ---
 - name: Install the MariaDB server and client packages
   ansible.builtin.apt:
+    lock_timeout: 600
     name: "{{ mariadb_packages }}"
     state: present
     update_cache: true
