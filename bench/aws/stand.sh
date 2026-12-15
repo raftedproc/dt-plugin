@@ -21,7 +21,7 @@ Commands
   inventory                   rewrite ansible/inventories/aws/hosts.yml from terraform output
   provision [ansible args]    ansible-playbook playbooks/site.yml with the secrets file
   bench ACTION [ansible args] ansible bench role: prepare, live, paced, drain, run
-  harness SCRIPT [args]       bench/run_cdc_apply.sh, run_proxysql.sh or run_queries.sh over ssh
+  harness SCRIPT [args]       bench/run_cdc_apply.sh, run_proxysql.sh, run_queries.sh or toggle_series.sh over ssh
   status                      what terraform believes is running and for how long (no AWS calls)
   instances                   aws ec2 describe-instances for the cluster tag (one read-only AWS call)
   down [--yes]                terraform destroy, then check that the state is empty
@@ -138,7 +138,7 @@ case $CMD in
     script=$1
     shift
     case $script in
-      run_cdc_apply.sh | run_proxysql.sh | run_queries.sh) ;;
+      run_cdc_apply.sh | run_proxysql.sh | run_queries.sh | toggle_series.sh) ;;
       *) echo "unknown harness script: $script" >&2; exit 2 ;;
     esac
     export BENCH_TRANSPORT=ssh
@@ -174,6 +174,7 @@ for line in open(sys.argv[1]):
 PY
     )
     export BENCH_ENV_FILE=$envfile
+    export ARTIFACTS=${ARTIFACTS:-$BENCH_ARTIFACTS_ROOT}
     exec bash "$ROOT/bench/$script" "$@"
     ;;
 

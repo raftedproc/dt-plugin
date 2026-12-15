@@ -16,6 +16,10 @@ sysctl и TLS-материал. Роль идемпотентна; все ком
 | `mariadb_version` | `13.2.1` | версия архива MariaDB |
 | `mariadb_package_version` | `1:13.2.1+maria~ubu2404` | точная версия пакета |
 
+Имена хостов: `common_manage_host_aliases` (по умолчанию включено, в `group_vars/local.yml`
+выключено) записывает в `/etc/hosts` имена `source`, `replica`,
+`proxysql` с приватными адресами, чтобы harness `bench/` находил узлы так же, как в docker.
+
 TLS: `mariadb_test` копирует тестовые сертификаты из `mariadb-test/std_data`;
 `generate` создаёт собственный CA и SAN-сертификат; `provided` ожидает готовые
 файлы (Docker/CI).

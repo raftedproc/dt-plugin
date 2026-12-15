@@ -53,6 +53,10 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
   ansible/playbooks/site.yml -e @ansible/secrets.yml
 ```
 
+Тот же цикл одной обёрткой (preflight без вызовов AWS, `terraform apply`,
+инвентарь, `site.yml`, замеры, `destroy`) — `bench/aws/stand.sh SHAPE WS …`,
+порядок и длительности в [bench.md](../docs/bench.md) §7.
+
 `ANSIBLE_CONFIG` нужен, чтобы подхватились `roles_path`, `stdout_callback`
 и настройки SSH из `ansible/ansible.cfg`. Без него работают обёртки в
 корне `ansible/`, потому что роли находятся через симлинк.
@@ -159,6 +163,24 @@ source  : ok=19 changed=0 failed=0
 убран: его не пишет ни одна роль.
 
 ## Артефакты
+
+Пара по умолчанию (режим so, AWS и локально с `-e @inventories/local/pair.yml`):
+
+```
+local/artifacts/pair/<amd64|arm64>/{ha_duckdb.so,duckdb_cdc.so,SHA256SUMS,BUILD_INFO}
+```
+
+Архитектура выбирается по `ansible_architecture`. Роли сверяют sha256 с `SHA256SUMS`
+на control-хосте и на узле и ищут строку `duckdb_pair_tag` (`2.0.1-3;duckdb-api=10`)
+в обоих файлах; после рестарта `DUCKDB` и `DUCKDB_CDC` должны быть ACTIVE. Пару
+собирают на Ubuntu 24.04 (`libssl.so.3`). Проверка заранее: `bench/aws/preflight.sh`.
+
+Размещение ProxySQL: `-e proxysql_placement=client|source|dedicated`
+(по умолчанию `client`); `dedicated` требует узла группы `proxy`
+(`enable_proxy = true` в terraform). Плей «Select the ProxySQL host» проверяет,
+что узел выбран ровно один.
+
+Отдельный путь для одного плагина (режим «только CDC-файл»):
 
 `duckdb_cdc.so` не входит в GitHub release и не скачивается ролью. Его
 нужно положить на control-хост:

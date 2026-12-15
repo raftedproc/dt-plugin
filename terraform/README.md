@@ -2,8 +2,10 @@
 
 Воспроизводимые AWS-стенды для замеров скорости применения CDC (MariaDB 13.2.1 +
 плагин DuckDB). Terraform создаёт только машины, их gp3-диски и security group;
-MariaDB из `archive.mariadb.org/mariadb-13.2.1`, `ha_duckdb.so`, `duckdb_cdc.so`
-и конфиги ставит `deploy/`, замеры лежат в `measure/`.
+MariaDB из `archive.mariadb.org/mariadb-13.2.1`, пару `ha_duckdb.so` и
+`duckdb_cdc.so` и конфиги ставит Ansible (`ansible/`), замеры запускает роль `bench`
+и harness `bench/`. Одна команда на весь цикл — `bench/aws/stand.sh`
+([bench.md](../docs/bench.md) §7).
 
 ## Структура
 
@@ -282,7 +284,16 @@ cp -r envs/fast-x86 envs/my-shape
 ## Ограничения и правила
 
 - Terraform не ставит MariaDB, движок и CDC-плагин и не настраивает DuckDB:
-  это делают `deploy/` и `measure/`. Он создаёт только машины и доступ.
+  это делает Ansible. Он создаёт только машины и доступ.
+- `enable_proxy = true` (формы `arm-article` и `fast-x86`) добавляет узел `prx` с ролью
+  `proxy` под выделенный ProxySQL; по умолчанию выключено. `proxy_instance_type`
+  задаёт размер.
+- `make test` (входит в `make check`) запускает `terraform test` на mock-провайдере AWS:
+  форма по умолчанию, форма с прокси, отказ на `0.0.0.0/0` и на пустом `ssh_cidrs`.
+  К AWS не обращается.
+- Состояние при запуске с Mac лежит рядом с формой (local backend) и пропадёт вместе
+  с каталогом; рядом `stand.sh` ставит маркер `<workspace>.active` (игнорируется git).
+  Для общего состояния — `make backend-s3`.
 - В репозитории нет секретов: `key_name` — это имя ключа, а не файл; `*.pem`,
   `secrets.env`, `backend.hcl`, `local.auto.tfvars` и `*.tfstate*` игнорируются.
 - `cluster` должен быть уникален в аккаунте и регионе, пока стенд существует:

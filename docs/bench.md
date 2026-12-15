@@ -1662,137 +1662,232 @@ ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventories/local
 
 ## 7. План замеров на AWS
 
-> **Приоритет №1 (15.12, Алексей).** AWS-замеры теперь первый приоритет (раньше были последним шагом). Блокер: AWS-токен истёк (`aws sts get-caller-identity` → ExpiredToken, 15.12 вечером) — нужны свежие креды. Заодно 15.12 получен доступ на запись в `drrtuy/duckdb-engine` (см. pr24.md).
+> **Приоритет №1.** Итоговые цифры берутся с AWS; локальные цифры из §5 и §1.4a —
+> только ориентир. Раздел переписан под текущий инструментарий (было: план от
+> 2026-12-06 под bash-скрипты `deploy/cdcas_*`, которых нет). Пока доступа к AWS
+> нет, готовность проверена без AWS: `terraform validate` и тесты на mock-провайдере,
+> `ansible-lint`, прогон плейбуков и harness на локальном docker-стенде. Что осталось
+> непроверенным до первого запуска, — в §7.8.
 
-Ветка: `drrtuy/fancy-duckdb-engine` `cdc-apply-speed`, локально `~/fancy-duckdb-engine`, на момент плана HEAD `c1669d2` (2026-12-06).
+### 7.1 Как это устроено
 
-> **Статус документа (2026-12-14).** Это план по состоянию ветки на 2026-12-06;
-> с тех пор ветка ушла вперёд (на 2026-12-14 — HEAD `f32fc83`, «release
-> 2.0.1-3 for plugin API 10»), поэтому версии и номера API ниже читайте как
-> исторические. Ссылки ведут в **дерево движка**, а не в этот репозиторий:
-> `docs/cdc-speed-plan.md` и `docs/cdc-apply-speed-changes.md` лежат в
-> `~/fancy-duckdb-engine/docs/` (ветка `cdc-apply-speed`) и в
-> `cdc-bench-infra` отсутствуют — не цитируйте их как документы этого
-> репозитория (то же сказано в §1.8). Методика этих замеров — §1 этого
-> документа, устройство стенда — [stand.md](stand.md) §1.
+Управляющая машина — Mac (или любая с bash 3.2, terraform, ansible-core, ssh).
+AWS-доступ нужен только ей, и только для `terraform` (и необязательного
+`stand.sh instances`). Всё остальное идёт по ssh на узлы.
 
-### 7.1 Что нашла разведка
+| Что | Где лежит |
+|---|---|
+| Формы стенда | `terraform/envs/{arm-article,fast-x86,one-node,build}`; модуль `terraform/modules/bench-cluster` |
+| Установка | `ansible/playbooks/site.yml`, инвентарь `ansible/inventories/aws/hosts.yml` (генерируется из `terraform output`) |
+| Драйверы замеров | роль `bench` (`bench.yml`), harness `bench/` (`run_cdc_apply.sh`, `run_proxysql.sh`, `run_queries.sh`, `toggle_series.sh`) |
+| Обёртка «одна команда» | `bench/aws/stand.sh SHAPE WORKSPACE COMMAND` |
+| Проверка управляющей машины | `bench/aws/preflight.sh` (вызовов AWS нет) |
+| Артефакты | `local/artifacts/aws/<cluster>/{results,bench,bench-state}` (в git не попадают) |
 
-#### 7.1.1 Код развертывания
-- **Ansible** `perf_comparsion_scrpts/ansible/htap_duck/` (site.yml, site_ready.yml, инвентарь по тегу `cluster: htap-duck`).
-  Это старая схема из статьи: родная репликация (CHANGE MASTER), сервер MariaDB собирается из исходников 11.4.
-  Для CDC-плагина он не подходит без переделки. Из него можно взять OS-базу (perf, core dumps) и установку ProxySQL.
-- **CDC-кластеры разворачивались bash-скриптами**, а не Ansible: `perf_comparsion_scrpts/deploy/cdc2_01_setup.sh` .. `cdc2_05_enable.sh` + `cdc2_lib.sh`
-  (база, источник с TLS, реплика, sysbench prepare, снимок через mariadb-dump, включение CDC).
-  Живы только скрипты кластера 2. Скриптов `cdc4_*`, `cdc3_*`, `cdc_lib.sh`, `cdc*_drain_session.sh`, `cdc_ckpt_queryloop.sh`,
-  `rss_guard.sh`, `cdc2_chain_provision.sh` на диске больше нет (из `cdc2_*96*` остался только `cdc2_metrics96.py`).
-  Остались: `cdc2_oc_drain.sh`, `cdc2_oc_drain_node.sh`, `cdc2_ckl_drain_kmb.sh`, `cdc_drain_node_fancy_kmb.sh` (умеет пару `ha_duckdb.so` + `duckdb_cdc.so`, флаг `pair`),
-  и скрипты HTAP-замера в `~/bench-artifacts/cdc-limits/pr17_htap/scripts/` (run.sh, lag.sh, collect.sh, analyze.py, final_check.sh).
-  Все эти файлы и `infra/cdc-limits/main.tf` не закоммичены в git.
-- **Terraform** `perf_comparsion_scrpts/infra/cdc-limits/main.tf`: SG + N машин из `nodes` в tfvars.
-  Воркспейсы htap-cdc, -cdc2, -cdc3, -cdc4, -cdc-pr17, -cdcbuild есть, все пустые (0 ресурсов), в AWS машин htap/cdc нет.
-  Ловушка: `.terraform/environment` = `htap-cdc-pr17`, всегда задавать `TF_WORKSPACE`.
-  `ssh_cidrs` по умолчанию = 18.185.171.246/32 (текущий IP управляющего хоста, проверено), ключ `orthus-bench-20260728T1639Z` существует.
+Установка движка и CDC по умолчанию — **пара `.so` в режиме so**
+(`duckdb_engine_install_mode: so`, оба модуля): из `local/artifacts/pair/<amd64|arm64>/`
+берутся `ha_duckdb.so`, `duckdb_cdc.so`, `SHA256SUMS`, `BUILD_INFO`. Ansible сверяет
+sha256 на управляющей машине и на узле, ищет в обоих файлах строку версии
+`2.0.1-3;duckdb-api=10`, а после перезапуска проверяет, что `DUCKDB` и `DUCKDB_CDC`
+в статусе ACTIVE. Пару собирает отдельная сессия (engine-pr24), в этом репозитории
+её не собирают. Собирать надо на Ubuntu 24.04 (`libssl.so.3`): пара, собранная на
+хосте с Ubuntu 26.04, тянет `libssl.so.4` и на узлах AWS не загрузится —
+`preflight.sh` это ловит.
 
-#### 7.1.2 Готовые формы кластеров (tfvars)
-| Имя | Источник | Реплика | Клиент | Что на нем мерили |
+ProxySQL: `proxysql_placement` = `client` (по умолчанию) | `source` | `dedicated`.
+`dedicated` требует узла `prx`: `stand.sh … up --proxy` (переменная `enable_proxy`
+в `arm-article` и `fast-x86`). Значение передаётся в `provision` и в `harness`:
+`-e proxysql_placement=source`, `CDC_BENCH_PROXYSQL_PLACEMENT=source`.
+
+Состояние terraform: по умолчанию локальное, на Mac, в каталоге формы
+(`terraform/envs/<shape>/terraform.tfstate.d/<workspace>`). Потеря Mac = потеря
+состояния, поэтому после `up` не удалять каталог, а в конце всегда делать `down`.
+Для общего состояния есть шаблон S3-backend: `make -C terraform ENV=<shape> backend-s3`
+(нужен `backend.hcl`, см. `terraform/backends/s3.hcl.example`), обратно — `backend-local`. Файл `<workspace>.active` рядом — маркер «стенд поднят»;
+`stand.sh status` предупреждает, если стенд живёт больше `CDC_BENCH_WARN_HOURS` (6 ч).
+
+### 7.2 Что нужно один раз до первого запуска
+
+1. Скопировать пару на Mac в `local/artifacts/pair/amd64/` (для `fast-x86`,
+   `one-node`) и в `…/arm64/` (для `arm-article`). **arm64-пары пока нет** — без неё
+   `arm-article` не запустится (см. §7.9).
+2. `ansible/secrets.yml` из `secrets.example.yml`: права 600, без `REPLACE_ME`.
+3. В tfvars формы (или `-var`) задать `ssh_cidrs` — явный список своих адресов
+   (`0.0.0.0/0` отвергается) и `key_name` — имя существующей ключевой пары AWS;
+   значений по умолчанию нет. В `BENCH_SSH_KEY` — путь к закрытому ключу.
+4. `bench/aws/stand.sh SHAPE WS preflight` — проверка версий terraform/ansible,
+   коллекций, пары (sha256, версия, `libssl.so.3`, архитектура ELF), секретов,
+   `ssh_cidrs`. Ничего в AWS не вызывает и файлов с кредами не читает.
+5. Креды AWS (профиль или переменные окружения) нужны только для следующего шага.
+
+Все команды ниже запускаются из корня репозитория. `WS` — имя workspace
+(`htap-cdc4` для arm-article, `htap-cdc2` для fast-x86).
+
+### 7.3 Общая последовательность для стенда из трёх узлов
+
+```bash
+bench/aws/stand.sh SHAPE WS preflight
+bench/aws/stand.sh SHAPE WS up            # plan, подтверждение, apply, инвентарь, проверка ssh
+bench/aws/stand.sh SHAPE WS provision     # site.yml: ОС, MariaDB, пара, TLS, фикстура 8x10M, снимок, CDC, ProxySQL
+bench/aws/stand.sh SHAPE WS bench …       # роль bench (live, paced, drain)
+bench/aws/stand.sh SHAPE WS harness …     # harness: сценарии, ProxySQL A–E, запросы, тогглы
+bench/aws/stand.sh SHAPE WS down          # destroy, проверка пустого состояния
+```
+
+Результаты роли `bench` и метрики узлов (`collect`) попадают в
+`local/artifacts/aws/<cluster>/results`. Профиль времени каждой задачи
+печатается в конце (`profile_tasks`): первый запуск запишет реальные длительности
+prepare и снимка, их надо внести в таблицу §7.5.
+
+Если прогон оборвался, `provision` и `bench` можно повторять: роли идемпотентны,
+результат с тем же `bench_run_label` пропускается, пока не задан `-e bench_force=true`.
+
+### 7.4 Стенды
+
+| Стенд | Форма / workspace | Машины | Диск | Зачем |
 |---|---|---|---|---|
-| `cdc-limits4-arm.tfvars` (htap-cdc4), железо статьи | m7g.2xlarge, gp3 200 GB 3000/125 | m7g.2xlarge, gp3 200 GB 3000/125 | m7g.xlarge, 40 GB | источник держит ~5-6k tx/s (упор в 3000 IOPS); drain 63-66k; стоп при компакции 15-26 с |
-| `cdc-limits2.tfvars` (htap-cdc2) | m7i.8xlarge, 500 GB 16000/1000 (для saturation ресайз в m7i.24xlarge) | r7i.2xlarge, потом r7a.2xlarge (меняли tfvars) | m7i.4xlarge (для 41k: m7i.8xlarge) | drain 98.5k; live потолок источника ~41k; paced replay 52-63k; q1: 41k + запросы, реплика 94 % CPU |
-| `cdc-build.tfvars` (htap-cdcbuild) | c7i.8xlarge, 300 GB | | | сборка плагина x86 |
+| **S2: железо статьи, arm64** | `arm-article` / `htap-cdc4` | src m7g.2xlarge, rep m7g.2xlarge, cli m7g.xlarge | gp3 200 ГБ, 3000 IOPS / 125 МБ/с | сравнение с прошлыми 63–66k; медленный диск; долгий прогон с компакцией |
+| **S3: быстрый x86** | `fast-x86` / `htap-cdc2` | src m7i.8xlarge, rep r7a.2xlarge, cli m7i.4xlarge | gp3 500 ГБ / 16000 / 1000 (src), 200 ГБ / 16000 / 1000 (rep) | сравнение с 98.5k; saturation; потолок источника |
+| **S1: одна машина** | `one-node` / `htap-as1` | bench m7i.8xlarge | gp3 200 ГБ 3000/125 | `drain.py` движка (шаги 2 и 4 из его плана) |
+| **Сборка** | `build` / `htap-cdcbuild` | c7i.8xlarge | gp3 300 ГБ | сборка x86-пары, если не собрана заранее |
 
-#### 7.1.3 Что изменилось в ветке и влияет на развертывание
-- Сервер должен быть ровно **MariaDB 13.2.1** (ветка мерилась на 13.2.1; фикс утечки трогает внутренности сервера, плагин не грузится на другой версии или сборке). Старые скрипты ставят 11.4.14, это надо менять.
-  В архиве MariaDB для 13.2.1 noble есть `mariadb-server`, `mariadb-test`, `libmariadbd-dev`, `libmariadb-dev` для amd64 и arm64 (проверено).
-- Плагин теперь **два модуля**: `ha_duckdb.so` и `duckdb_cdc.so` (на момент
-  плана — версия 2.0.2, API 8, проверяют друг друга; на 2026-12-14 ветка
-  `cdc-apply-speed` даёт `VERSIONS` = `2.0.1-3` и
-  `DUCKDB_PLUGIN_API_VERSION 10U`, то есть `2.0.1-3;duckdb-api=10` — см.
-  [local/README.md](../local/README.md), «Какие версии должны совпадать»).
-  CDC грузится `plugin-load-add=DUCKDB_CDC=duckdb_cdc.so`. Пакета в CI под эту ветку нет, собираем сами: `./build.sh -D`, затем `./build.sh -t RelWithDebInfo -c` (собирает оба), SDK = 13.2.1 из того же репозитория, что и сервер.
-- Подмодули `third_parties/duckdb` (8d78114e, DuckDB 2.0.1) и `duckdb-quack` в локальном checkout не инициализированы, перед сборкой `git submodule update --init`. Репозиторий приватный: исходники везем на хост сборки rsync с управляющего хоста, не git clone.
-- Рекомендованные настройки CDC (из `docs/cdc-apply-speed-changes.md` — дерево движка, не этот репозиторий): inject_workers 4, apply_pipeline ON, apply_accumulate ON, native_decode ON, checkpoint_wal_bytes 256 MiB,
-  checkpoint_threshold 16 GiB, vacuum_swap ON, vacuum_every 4, batch_bytes 32 MiB, batch_timeout_ms 200, disabled_compression dict_fsst,fsst, vacuum_online ON на медленном диске.
-- `drain.py` (`mysql-test/duckdb/speed-bench/`) запускает источник и реплику **на одной машине** (порты 25591/25592), берет `build/ha_duckdb.so` и `build-cdc/duckdb_cdc.so`,
-  варианты задаются `name|engine.so|cdc.so|flags`. Режимы: `prepare`, `drain`, `live`, `threads` (live + агрегации + список `duckdb_max_threads`).
-  Нужны sysbench 1.0.20 и TLS-сертификаты из `mariadb-test` (`/usr/share/mariadb/mariadb-test/std_data`).
+Регион `us-east-1`, зона `us-east-1c`, on-demand. Размеры в таблице — значения
+`terraform.tfvars` форм; стоимость часа перед стартом сверять с прайсом.
 
-### 7.2 Что разворачиваем
+Отдельные замечания:
 
-Три стенда, независимые, могут работать параллельно (на каждом свой лок, ничего не гоняем вдвоем на одном стенде).
+- **S1 (`one-node`)** ставит ОС и пару, но запуск `drain.py` (дерево движка, порты 25591/25592,
+  сборки по коммитам) этим репозиторием не автоматизирован. Его команды остаются в
+  репозитории движка; здесь формы хватает только на поднять-погасить машину.
+- **Saturation** на S3 требует больших машин, чем в tfvars: источник m7i.24xlarge и
+  клиент m7i.8xlarge. Делается правкой `instance_type` в tfvars и повторным `up`
+  (resize остановит узел; диски сохраняются), либо отдельным workspace.
+- **Сборка пары**: x86 собирается на форме `build`; для arm64 нужен нативный
+  arm-билдер (в репозитории такой формы нет) — вопрос §7.9.
 
-| Стенд | Воркспейс / tfvars | Машины | Зачем |
+### 7.5 Команды, длительность и результат по стендам
+
+Длительности, помеченные «≈», — оценки до первого прогона; реальные запишет
+`profile_tasks` и `results/`.
+
+#### 7.5.1 S2: `arm-article`
+
+```bash
+export BENCH_SSH_KEY=~/.ssh/<ключ>.pem
+bench/aws/stand.sh arm-article htap-cdc4 preflight
+bench/aws/stand.sh arm-article htap-cdc4 up
+bench/aws/stand.sh arm-article htap-cdc4 provision
+bench/aws/stand.sh arm-article htap-cdc4 bench drain -e bench_drain_label=drain3m -e bench_drain_tx=3000000
+bench/aws/stand.sh arm-article htap-cdc4 bench live  -e bench_run_label=live4k -e bench_rate=4000 -e bench_seconds=300
+bench/aws/stand.sh arm-article htap-cdc4 bench live  -e bench_run_label=live55 -e bench_rate=5500 -e bench_seconds=300
+bench/aws/stand.sh arm-article htap-cdc4 down
+```
+
+| Шаг | Длительность | Что получаем |
+|---|---|---|
+| `up` | ≈ 5 мин | 3 машины, инвентарь |
+| `provision` (без фикстуры) | ≈ 10–15 мин | MariaDB 13.2.1, пара, TLS, CDC |
+| prepare 8×10M | ≈ 1–2 ч (оценка, не измерено) | 80M строк в источнике |
+| снимок (`mariadb-dump`/CDC) | ≈ 1–2 ч (оценка, не измерено) | реплика совпадает по sha256 |
+| drain 3M tx × 3 | ≈ 15–30 мин | tx/s; база сравнения 63–66k |
+| live 2000 / 4000 / 5500 | по 5 мин + догон | применено, возраст p50/p99, CPU |
+
+Потолок источника на этом железе ≈ 5–6k tx/s (упор в 3000 IOPS), поэтому лесенка
+live — 2000 / 4000 / 5500 tx/s. Артефакты: `local/artifacts/aws/htap-cdc4/{results,bench}`.
+
+#### 7.5.2 S3: `fast-x86`
+
+Те же команды с `fast-x86 htap-cdc2`; параметры другие:
+
+```bash
+bench/aws/stand.sh fast-x86 htap-cdc2 bench drain -e bench_drain_label=drain4m -e bench_drain_tx=4000000
+bench/aws/stand.sh fast-x86 htap-cdc2 bench live  -e bench_run_label=live20k -e bench_rate=20000 -e bench_seconds=300
+bench/aws/stand.sh fast-x86 htap-cdc2 bench live  -e bench_run_label=live40k -e bench_rate=40000 -e bench_seconds=300
+bench/aws/stand.sh fast-x86 htap-cdc2 bench paced -e bench_run_label=paced60k -e bench_paced_tps=60000
+```
+
+Базы: drain 98.5k на r7a.2xlarge; live потолок источника ≈ 41k tx/s; paced replay 52–63k.
+Лесенка live — 10k / 20k / 30k / 40k без запросов.
+
+#### 7.5.3 Размещение ProxySQL
+
+Для обоих трёхузловых стендов выбирается один из вариантов; сравнение «источник»
+против «выделенного узла» — отдельный заход:
+
+```bash
+bench/aws/stand.sh SHAPE WS provision                                  # client, по умолчанию
+bench/aws/stand.sh SHAPE WS provision --tags proxysql -e proxysql_placement=source
+bench/aws/stand.sh SHAPE WS up --proxy                                  # поднять узел prx
+bench/aws/stand.sh SHAPE WS provision --tags proxysql -e proxysql_placement=dedicated
+```
+
+После смены размещения harness запускать с тем же значением:
+`CDC_BENCH_PROXYSQL_PLACEMENT=source bench/aws/stand.sh SHAPE WS harness run_proxysql.sh …`.
+Смена размещения ставит ProxySQL на новый узел, но не останавливает прежний
+экземпляр: перед заходом остановить `proxysql` на старом узле или поднять стенд заново.
+
+### 7.6 Матрица «эксперимент → команда»
+
+| Эксперимент | Стенд | Команда | Примечание |
 |---|---|---|---|
-| **S1: одна машина под drain.py** | `htap-cdc-as1` / новый `cdc-as1.tfvars` | `bench`: m7i.8xlarge (32 vCPU), gp3 200 GB **3000 IOPS / 125 MB/s** | сборка x86 и эксперимент 1 (шаги 2 и 4): медленный диск + больше ядер, ровно как требует док |
-| **S2: железо статьи, arm64** | `htap-cdc4` / `cdc-limits4-arm.tfvars` (как есть) | src m7g.2xlarge, rep m7g.2xlarge (сборка arm на нем как c7g.8xlarge, потом ресайз), cli m7g.xlarge, все gp3 3000/125 | эксперименты 2, 4, 5 на медленном диске; сравнение с прошлыми цифрами кластера 4 |
-| **S3: быстрый x86** | `htap-cdc2` / `cdc-limits2.tfvars` с rep r7a.2xlarge | src m7i.8xlarge (на saturation ресайз в m7i.24xlarge), rep r7a.2xlarge, cli m7i.4xlarge (на saturation m7i.8xlarge) | эксперименты 2, 3, 4, 5 на быстром диске; saturation |
+| Live: применено, возраст, CPU | S2, S3 | `bench live` или `harness run_cdc_apply.sh --scenario live --rate N --duration 300` | harness даёт сводки `summary.md`; роль `bench` — метрики узлов (`collect`) |
+| Steady (отставание при ровной нагрузке) | S2, S3 | `harness run_cdc_apply.sh --scenario steady --steady-rate 800` | скорость источника ниже `reader_max_tps` |
+| Drain | S2, S3 | `bench drain …` или `harness … --scenario drain --fill-seconds N` | бэклог при `duckdb_cdc_apply_hold=ON` |
+| Paced replay | S3 | `bench paced -e bench_paced_tps=60000` или `harness … --scenario paced --pace 60000` | `reader_max_tps` выставляется **до** набора бэклога |
+| ProxySQL A–E | S2, S3 | `harness run_proxysql.sh` (сценарии A–E, правила восстанавливаются после) | на AWS нужен `--skip-ssl` у клиентов ProxySQL, он уже в шаблонах |
+| Запросы к реплике (q1…) | S2, S3 | `harness run_queries.sh` | |
+| Матрица тогглов §6.8 | S3 | `harness toggle_series.sh` (переменные `RUNS`, `FILL`, `PREFIX`) | 8 тогглов, baseline/ON попеременно |
+| Долгий прогон 30 мин с компакцией | S2 (5000 tx/s), S3 (30k) | `bench live -e bench_seconds=1800 -e bench_rate=… ` и `--set duckdb_cdc_vacuum_online=ON` в harness | RSS, рост DuckDB и spool, паузы > 2 с |
+| Компакция большой таблицы | S2, S3 | вручную: таблица 20M строк, держать снимок читателя через компакцию | параметры подбираются на месте |
+| Saturation (100k → 50k) | S3 с ресайзом | после ресайза: `bench live -e bench_rate=40000` рядом с агрегациями, `duckdb_max_threads` = 0 / 7 / 6, `bench paced` 60k / 80k / 100k | порядок вперемешку, 2 прогона |
 
-Сборка x86 делается на S1 (там тот же 13.2.1 SDK), отдельный build-хост не нужен. arm-сборка на реплике S2, как в прошлый раз.
+`harness` и `bench` не пересекаются по артефактам: роль `bench` пишет в `…/results`,
+harness — в `…/bench`.
 
-### 7.3 Шаги
+Что не идёт через `stand.sh`: `bench/prerun_gate.sh` (только docker-стенд), `paired_ab.py`
+(обработка уже снятых данных, работает на Mac без стенда).
 
-#### 7.3.0 Шаг 0. Подготовка (на управляющем хосте, ничего платного)
-1. `cd ~/fancy-duckdb-engine && git submodule update --init` (DuckDB 8d78114e, quack 3bc63c01).
-2. Скопировать `deploy/cdc2_0*.sh` + `cdc2_lib.sh` в новый набор `deploy/cdcas_*` (cdc2 не править), изменения:
-   - репозиторий `archive.mariadb.org/mariadb-13.2.1`, ставить `mariadb-server mariadb-test` и для сборки `libmariadbd-dev libmariadb-dev zlib1g-dev`;
-   - вместо `apt-get install ./mariadb-plugin-duckdb-*.deb` положить `ha_duckdb.so`, `duckdb_cdc.so` и `duckdb.cnf` движка из ветки;
-   - `z90-duckdb-cdc.cnf`: `plugin-load-add=DUCKDB_CDC=duckdb_cdc.so` + рекомендованные настройки выше (vacuum_online ON только на S2);
-   - IP из `terraform output` в `cdcas_lib.sh` (свой для S2 и S3), отдельные локи;
-   - на клиенте `--rand-seed=$(date +%s)` (дефект фиксированного seed из `DRAIN_HARNESS.md`).
-3. Восстановить из `pr17_htap/scripts/` сбор метрик: `collect.sh` (mpstat, iostat, pidstat -t, RSS), `lag.sh` (Duckdb_cdc_* раз в 1 с), `analyze.py`, сверку sha256 всех 8 таблиц (`final_check.sh`).
-4. Написать раннер drain-сессии под пару .so на основе `cdc2_oc_drain.sh` + `cdc_drain_node_fancy_kmb.sh` (флаг `pair`): бэклог при `duckdb_cdc_apply_hold=ON`, копия datadir, N прогонов с восстановлением, сверка.
-5. На управляющем хосте 56 ГБ свободно (89 % занято): перед стартом освободить хотя бы до 100 ГБ, сырые данные класть в `~/bench-artifacts/cdc-limits/apply_speed/`.
+### 7.7 Сокращения
 
-#### 7.3.1 Шаг 1. S1: сборка и шаги 2 и 4 (решение уже принято в доке: нет эффекта = удаляем)
-1. `TF_WORKSPACE=htap-cdc-as1 terraform apply -var-file=cdc-as1.tfvars`.
-2. Поставить MariaDB 13.2.1 (server, test, SDK), sysbench 1.0.20; rsync исходников; `./build.sh -D`; собрать 5 вариантов (каждый в своей build-dir, DuckDB-библиотеку переиспользовать):
-   `c1669d2` (HEAD), `10edacc^`, `10edacc` (шаг 2, zlib CRC32), `5322e30^`, `5322e30` (шаг 4, spool mutex). Записать sha256 всех .so.
-3. `drain.py prepare` на стандартной фикстуре (8 x 200 000, бэклог 1.11M tx, как в доке) на gp3 3000/125.
-4. `drain.py drain --variants 'pre2|..,step2|..' --runs 5` и то же для шага 4; затем `drain.py live --rate 15000` для обеих пар, 5 прогонов вперемешку.
-5. Повторить пп. 3-4 с `--cpus 0-15` (16 vCPU, как локальная машина) для сравнения "больше ядер против как локально".
-6. Метрики: drain tx/s, CPU мкс на транзакцию, live CPU на транзакцию. Шаг остается, только если выигрыш больше шума одинакового кода (~10 %).
-7. Заодно на HEAD: write mix, фикстура DECIMAL (`--decimal-table`), insert-only (`--workload insert`), 5 прогонов, хеши. Это эксперимент 2 на одной машине, для сравнения с таблицей дока.
-8. Результат: таблица по вариантам, вывод "оставить / удалить" для шагов 2 и 4.
+- Три стенда не поднимать одновременно без нужды: часы идут на каждом. Порядок: S2 → S3.
+- Повторы: 3 прогона вперемешку там, где разброс одинакового кода известен (drain: CV 1.2 %).
+- Долгий прогон: по одному на стенд, 30 минут; компакцию большой таблицы совмещать с ним.
+- Saturation: по 2 прогона на установку `duckdb_max_threads`.
+- Фикстура 8×10M готовится один раз за поднятие стенда; снимать диск между сессиями
+  в этом репозитории не предусмотрено (стенд пересоздаётся с нуля).
 
-#### 7.3.2 Шаг 2. S2 (железо статьи, arm64): числа ветки, долгий прогон, компакция
-1. `TF_WORKSPACE=htap-cdc4 terraform apply -var-file=cdc-limits4-arm.tfvars` (реплика сначала c7g.8xlarge для сборки, потом ресайз в m7g.2xlarge и проверка дисков `describe-volumes`, как в CLUSTER4_ARM.md).
-2. Развернуть `cdcas_01..05`: источник 13.2.1 с TLS и настройками кластера 4 (buffer pool 20G, redo 4G, io_capacity 2000/3000, group commit 16 / 1000 мкс, P1: flush_neighbors 0), 8 x 10M, снимок, CDC.
-3. Гейт: sha256 всех 8 таблиц равны, COUNT = DISTINCT = 10M.
-4. Drain: бэклог 3M tx, 3 прогона на HEAD; сравнить с прошлыми 63-66k (cdc-final) на том же железе.
-5. Live-лесенка 2000 / 4000 / 5500 (потолок источника ~5-6k): применено, возраст p50/p99, догон, сверка.
-6. **Долгий прогон** (эксперимент 4): 5000 tx/s на 30+ минут с компакцией (vacuum_online ON): RSS, рост файлов DuckDB и spool, все паузы > 2 с с причиной (компакция / checkpoint), дрейф возраста данных. Метрики раз в 1 с, в отчете среднее, p95, max.
-7. **Большая таблица под нагрузкой** (эксперимент 5): одна таблица источника 20M строк (до лимита `duckdb_cdc_vacuum_max_table_rows` = 20M), живая нагрузка 4000 tx/s, держать снимок читателя на реплике (длинный SELECT в открытой транзакции) через первую компакцию, потом отпустить. Мерить длину паузы swap, падали ли checkpoint'ы, рост WAL, сверка в конце.
-8. Сравнение online compaction со старым copy-and-swap: та же лесенка 5000 с `vacuum_online` OFF и ON, по 2 прогона.
+### 7.8 Что нельзя проверить без AWS
 
-#### 7.3.3 Шаг 3. S3 (быстрый x86): числа ветки, saturation, длинный прогон
-1. `TF_WORKSPACE=htap-cdc2 terraform apply -var-file=cdc-limits2-r7a.tfvars`.
-2. Развернуть `cdcas_01..05` (источник как в кластере 2: buffer pool 64G, redo 8G, io 8000/16000, group commit 16 / 1000 мкс).
-3. Drain 4M tx, 3 прогона на HEAD: сравнить с 98.5k (cdc-final) на r7a.2xlarge.
-4. Live-лесенка 10k / 20k / 30k / 40k без запросов.
-5. **Saturation** (эксперимент 3, случай коллеги 100k -> 50k):
-   - ресайз источника в m7i.24xlarge и клиента в m7i.8xlarge, рецепт источника из FINAL_REPORT 5.1 (pool-of-threads, thread_pool_size 48, binlog_gtid_index OFF, 24 sysbench x 32 потока);
-   - live 40k рядом с 2 и 4 потоками агрегации на реплике (R1/R2/R3 из статьи или запрос из q1), `duckdb_max_threads` = 0, 7, 6 (8 vCPU реплики), по 2 прогона, порядок вперемешку;
-   - paced replay через `duckdb_cdc_reader_max_tps` 60k / 80k / 100k с теми же агрегациями (на кластере 2 paced replay работал, локально нет);
-   - отчет: применено, возраст p50/p99, время запросов, CPU реплики и самого занятого потока, все как отношение к `max_threads=0` в том же заходе.
-6. Долгий прогон 30+ мин на 30k (или 80 % от найденного потолка) с компакцией, как на S2.
-7. Компакция большой таблицы (как шаг 2 п. 7) под нагрузкой 20k.
+- Реальная работа `ssh`/`sudo` в `bench/lib/ssh_docker.sh` (проверено только через
+  подмену `ssh` на `docker exec`).
+- `apt`-установки на Ubuntu 24.04, скачивание deb ProxySQL, запуск сервисов systemd.
+- `common_tls_mode: generate` (по умолчанию используются публичные сертификаты из
+  `mariadb-test`; CDC-клиент проверяет цепочку, не имя узла).
+- Размещение ProxySQL `dedicated` целиком: проверена только логика выбора узла.
+- `terraform apply`: поиск AMI, gp3-тома, `ssh_cidrs`, `wait_for_connection`.
+- Время prepare 8×10M и снимка; запас по `bench_prepare_timeout` (6 ч).
+- arm64-пара: не собрана.
+- `unarchive` при сборе метрик на Mac (`bsdtar`, `--strip-components`).
+- Собирается ли ветка на 13.2.1 SDK на arm64 (локально собиралось на x86).
 
-#### 7.3.4 Шаг 4. Отчет и уборка
-1. Сводный отчет `~/bench-artifacts/cdc-limits/apply_speed/REPORT.md`: таблицы по экспериментам, вывод по шагам 2 и 4, цифры ветки на AWS против таблицы дока, saturation, долгий прогон, компакция. В тексте каждой цифры: среднее/медиана/p95 и окно.
-2. Сырые данные и использованные скрипты сохранить, потом решение по стендам за тобой (не гасим без твоего слова).
+### 7.9 Вопросы к Алексею
 
-### 7.4 Сокращения (требование пользователя 2026-12-07: без многочасовых серий, быстрее, но без потери качества)
-- Три стенда работают одновременно: S1 (шаги 2 и 4 и фикстуры), S2 и S3 идут параллельно, на каждом свой лок.
-- Повторы: 3 прогона вперемешку вместо 5 там, где разброс одинакового кода уже известен (drain: CV 1.2 %, `DRAIN_HARNESS.md`). Для шагов 2 и 4 остаются 5 прогонов: эффект ищется на уровне шума ~10 %.
-- Не делаем: повтор шагов 2 и 4 на 16 vCPU (достаточно 32 vCPU + медленный диск), лесенки live ниже 4000 tx/s, второй прогон с `vacuum_online` OFF на S3, сравнение online compaction со старым copy-and-swap на S3 (одного S2 хватает: медленный диск был единственным местом сравнения).
-- Долгий прогон: один на S2 и один на S3, 30 минут каждый, одновременно, вместо серий по часу. Компакция большой таблицы: один прогон на стенд, совмещаем с долгим прогоном, а не отдельно.
-- Saturation: по 2 прогона на каждую из трех установок `duckdb_max_threads` (0, cores-1, cores-2), без 4 потоков агрегации на первом заходе; 4 потока только если на 2 реплика не насыщена.
+1. Будет ли arm64-пара? Без неё S2 (`arm-article`) не стартует.
+2. Размещение ProxySQL по умолчанию — `client` (сохраняет прежнее поведение); менять?
+3. Отдельный репозиторий под ProxySQL не создавался: роль `ansible/roles/proxysql`
+   самодостаточна (README в роли). Решение остаётся за вами.
+4. S1 (`drain.py` движка) оставить за репозиторием движка?
+5. Сертификаты: оставить публичные из `mariadb-test` или переходить на `generate`?
+6. Terraform-состояние: хранить на Mac или перейти на S3-backend?
 
-### 7.5 Нужно твое подтверждение
-- Создание трех стендов: S1 (1 x m7i.8xlarge), S2 (3 x m7g/c7g, железо статьи), S3 (m7i.8xlarge -> m7i.24xlarge, r7a.2xlarge, m7i.4xlarge -> m7i.8xlarge). Все on-demand, us-east-1c.
-- Что делать с выводом по шагам 2 и 4: код ветки не наш (drrtuy), удаление коммитов на его ветке без его согласия не делаем; в отчет идет рекомендация.
+### 7.10 Исторические базы (для сравнения)
 
-### 7.6 Не проверено
-- Соберется ли ветка на 13.2.1 SDK из архива MariaDB на arm64 (локально собирали на x86).
-- Работает ли `drain.py` на AWS как есть (жестко заданы `/usr/sbin/mariadbd` и пути к `build/`, ожидает запуск из корня checkout).
-- Даст ли источник m7g.2xlarge на 13.2.1 те же ~5-6k, что на 11.4.14.
+- Локально: §5 и §1.4a этого документа.
+- AWS (прежние прогоны, ветка `cdc-apply-speed`, кластер 4 и 2): drain 63–66k на
+  m7g.2xlarge и 98.5k на r7a.2xlarge; live потолок источника ≈ 41k; paced replay
+  52–63k; на кластере 4 источник держал ≈ 5–6k tx/s.
+- Рекомендованные настройки CDC (из `docs/cdc-apply-speed-changes.md` дерева
+  движка): inject_workers 4, apply_pipeline ON, apply_accumulate ON, native_decode ON,
+  checkpoint_wal_bytes 256 MiB, checkpoint_threshold 16 GiB, vacuum_swap ON, vacuum_every 4,
+  batch_bytes 32 MiB, batch_timeout_ms 200, disabled_compression dict_fsst,fsst,
+  vacuum_online ON на медленном диске.
