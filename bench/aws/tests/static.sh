@@ -86,6 +86,69 @@ rm -rf "$ROOT/local/artifacts/aws/htap-statictest"
 if grep -q '^key=/k/key.pem' "$tmp/pb.log"; then pass "metrics.sh hands BENCH_SSH_KEY to ansible"; else fail "metrics.sh ignores BENCH_SSH_KEY: $(cat "$tmp/pb.log" 2>&1)"; fi
 if grep -q 'proxysql_placement=dedicated' "$tmp/pb.log"; then pass "metrics.sh passes the recorded ProxySQL placement"; else fail "metrics.sh does not pass the placement: $(cat "$tmp/pb.log" 2>&1)"; fi
 
+cat > "$tmp/fakebin/aws" <<'X'
+#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_AWS_LOG"], "a") as f:
+    f.write(" ".join(args) + "\n")
+rows = [l.split() for l in open(os.environ["FAKE_AWS_DB"]) if l.strip()]
+flt = {}
+i = 0
+while i < len(args):
+    if args[i] == "--filters":
+        i += 1
+        while i < len(args) and not args[i].startswith("--"):
+            k, _, v = args[i].partition(",Values=")
+            flt[k.replace("Name=", "")] = v.split(",")
+            i += 1
+        continue
+    i += 1
+if "service-quotas" in args:
+    print(os.environ.get("FAKE_QUOTA", "256"))
+    sys.exit(0)
+if "terminate-instances" in args or "delete-volume" in args:
+    sys.exit(0)
+query = args[args.index("--query") + 1] if "--query" in args else ""
+if "describe-instances" in args:
+    sel = [r for r in rows if r[2] in flt.get("instance-state-name", [r[2]]) and ("tag:cluster" not in flt or r[3] in flt["tag:cluster"])]
+    if "length(" in query:
+        print(len(sel))
+        sys.exit(0)
+    for r in sel:
+        if "Tags" in query:
+            print(r[0], r[3])
+        elif "InstanceType" in query and "InstanceId" in query:
+            print(r[0], r[1], r[2], "t")
+        else:
+            print(r[1])
+sys.exit(0)
+X
+chmod +x "$tmp/fakebin/aws"
+cat > "$tmp/aws.db" <<'X'
+i-own1 m7i.8xlarge running htap-cdc2
+i-twin1 m8g.4xlarge running twin-y
+i-twin2 m8g.4xlarge running twin-y
+i-twin3 m8g.4xlarge running twin-y
+i-twin4 c8g.8xlarge running twin-y
+i-twin5 c7i.4xlarge running twin-y-drv
+X
+export FAKE_AWS_DB=$tmp/aws.db FAKE_AWS_LOG=$tmp/aws.log
+: > "$tmp/aws.log"
+out=$(PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 sweep --yes 2>&1)
+if grep -q 'i-twin' "$tmp/aws.log" && grep -E 'terminate-instances' "$tmp/aws.log" | grep -q 'i-twin'; then fail "sweep terminated an instance of another cluster"; else pass "sweep terminates only instances whose cluster tag equals ours"; fi
+if grep -E 'terminate-instances' "$tmp/aws.log" | grep -q 'i-own1'; then pass "sweep does terminate our own instance"; else fail "sweep skipped our own instance: $out"; fi
+out=$(PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 leftovers 2>&1)
+if printf '%s\n' "$out" | grep -q 'i-twin'; then fail "leftovers lists a foreign instance as ours"; else pass "leftovers lists only our own instances"; fi
+out=$(PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 count 2>&1)
+if printf '%s\n' "$out" | grep -q 'instances=1 '; then pass "count sees one instance of ours among six"; else fail "count: $out"; fi
+if grep -E 'describe-(instances|volumes|security-groups)' "$tmp/aws.log" | grep -v 'Name=instance-state-name,Values=pending,running,stopping,stopped --query .Reservations\[\].Instances\[\].InstanceType' | grep -v 'tag:cluster,Values=htap-cdc2' | grep -q .; then fail "an AWS query is not restricted to our cluster tag value"; else pass "every AWS query is restricted to the exact cluster tag value (the quota count is the only account-wide one)"; fi
+out=$(FAKE_QUOTA=200 PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 quota --with src=m7i.24xlarge 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'other clusters in the account occupy 96'; then pass "quota subtracts the vCPUs of foreign instances (96) and fails when the peak does not fit"; else fail "quota with foreign instances (rc=$rc): $out"; fi
+out=$(FAKE_QUOTA=1000 PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 quota 2>&1)
+if [ "$?" -eq 0 ]; then pass "quota passes when the foreign load leaves room"; else fail "quota: $out"; fi
+
 mkdir -p "$tmp/p-1"
 printf 'epoch,iso_utc,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000.0,x,10,5\n1001.0,x,10,5\n1002.0,x,10,5\n1003.0,x,10,5\n1004.0,x,20,5\n' > "$tmp/p-1/samples.csv"
 echo '{"status": "ok"}' > "$tmp/p-1/meta.json"

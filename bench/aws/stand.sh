@@ -63,6 +63,7 @@ tfvar() { sed -n "s/^$1 *= *\"\\(.*\\)\"/\\1/p" "$ENVDIR/terraform.tfvars" | hea
 CLUSTER=$(tfvar cluster)
 REGION=$(tfvar region)
 [ -n "$CLUSTER" ] && [ -n "$REGION" ] || die "cannot read cluster and region from $ENVDIR/terraform.tfvars"
+case $CLUSTER in *[!a-z0-9-]* | twin-y*) die "cluster name '$CLUSTER' is not a plain lower-case name or belongs to another project; AWS filters would treat wildcards as patterns" ;; esac
 export AWS_DEFAULT_REGION=$REGION AWS_REGION=$REGION
 [ "$WORKSPACE" = "$CLUSTER" ] || die "workspace must equal the cluster name '$CLUSTER' (a second workspace of the shape would collide on ${CLUSTER}-sg)"
 
@@ -104,7 +105,7 @@ aws_cli() { aws --region "$REGION" "$@"; }
 vcpus_of() {
   local size=${1#*.} n
   case $size in
-    large) n=2 ;; xlarge) n=4 ;; *xlarge) n=$(( ${size%xlarge} * 4 )) ;; *) n=0 ;;
+    nano|micro|small|medium|large) n=2 ;; xlarge) n=4 ;; metal*) n=448 ;; *xlarge) n=$(( ${size%xlarge} * 4 )) ;; *) n=448 ;;
   esac
   echo "$n"
 }
@@ -170,8 +171,11 @@ quota_check() {
   own=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped \
     --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus) || own=0
   used=$(( used - own ))
-  echo "vCPU: stand needs $need, account runs $used, quota ${have%.*}"
-  if [ $(( need + used )) -gt "${have%.*}" ]; then echo "FAIL  quota exceeded: request an increase of L-1216C47A first" >&2; return 1; fi
+  echo "vCPU: stand needs $need; instances of other clusters in the account occupy $used (this stand's own $own are not counted); quota ${have%.*} (L-1216C47A, all standard families, Graviton included)"
+  if [ $(( need + used )) -gt "${have%.*}" ]; then
+    echo "FAIL  quota exceeded: $need needed + $used already running elsewhere = $(( need + used )) > ${have%.*}; request an increase of L-1216C47A or stop the other instances (this tool never touches them)" >&2
+    return 1
+  fi
 }
 
 export_ssh_env() {
@@ -561,7 +565,7 @@ PY
   sweep)
     [ "${1:-}" = --yes ] || die "sweep terminates every instance and deletes every available volume tagged cluster=$CLUSTER: pass --yes"
     ids=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped \
-      --query 'Reservations[].Instances[].InstanceId' --output text) || exit 3
+      --query "Reservations[].Instances[].[InstanceId,Tags[?Key=='cluster']|[0].Value]" --output text | awk -v c="$CLUSTER" '$2 == c {print $1}') || exit 3
     if [ -n "$ids" ]; then
       # shellcheck disable=SC2086
       aws_cli ec2 terminate-instances --instance-ids $ids --query 'TerminatingInstances[].[InstanceId,CurrentState.Name]' --output text
