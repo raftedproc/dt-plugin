@@ -32,3 +32,17 @@
 - name: Stage TLS certificates
   ansible.builtin.import_tasks: tls.yml
   tags: [common, tls]
+
+- name: Map the stand role names to private addresses
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: "\\s{{ item.key | regex_escape }}$"
+    line: "{{ item.value }} {{ item.key }}"
+    state: present
+  loop: "{{ common_host_aliases | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - common_manage_host_aliases | bool
+    - item.value | length > 0
+  tags: [common]

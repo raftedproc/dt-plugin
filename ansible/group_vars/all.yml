@@ -162,7 +162,8 @@ proxysql_enable_report_rules: true
 bench_root: "{{ cdc_bench_root }}"
 bench_workdir: "{{ bench_root }}/bench"
 bench_results_root: "{{ bench_root }}/results"
-bench_controller_results: "{{ repo_root }}/results"
+aws_artifacts_dir: "{{ repo_root }}/local/artifacts/aws/{{ cluster | default('stand') }}"
+bench_controller_results: "{{ aws_artifacts_dir }}/results"
 bench_tables: 8
 bench_table_size: 10000000
 bench_threads: 16
@@ -186,6 +187,7 @@ collect_root: "{{ cdc_bench_root }}/collect"
 collect_run_label: manual
 collect_seconds: 300
 collect_interval: 1
+collect_controller_results: "{{ aws_artifacts_dir }}/results"
 
 
 # --- demo stand (playbooks/demo.yml) -------------------------------------

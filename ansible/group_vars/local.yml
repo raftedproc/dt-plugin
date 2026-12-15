@@ -60,3 +60,4 @@ cdc_plugin_so_sha256: ""
 cdc_plugin_so_tag: ""
 duckdb_engine_so_sha256: ""
 duckdb_engine_so_tag: ""
+common_manage_host_aliases: false

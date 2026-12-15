@@ -13,7 +13,7 @@ duckdb-cdc-database={{ cdc_plugin_database }}
 duckdb-cdc-stream={{ cdc_plugin_stream }}
 {% if cdc_plugin_effective_file | length > 0 %}duckdb-cdc-source-file={{ cdc_plugin_effective_file }}
 {% endif %}
-{% if cdc_plugin_effective_position | length > 0 %}duckdb-cdc-source-position={{ cdc_plugin_effective_position }}
+{% if cdc_plugin_effective_position | string | length > 0 %}duckdb-cdc-source-position={{ cdc_plugin_effective_position }}
 {% endif %}
 duckdb-cdc-spool-directory={{ cdc_plugin_spool_directory }}
 duckdb-cdc-spool-bytes={{ cdc_plugin_spool_bytes }}

@@ -7,3 +7,8 @@ artifacts/
 results/
 tls/
 *.retry
+
+host_vars/
+playbooks/host_vars
+__pycache__/
+*.pyc

@@ -35,6 +35,10 @@ case "$MODE" in
     command -v iostat >/dev/null && start_bg iostat -x -d -t 1 "$SECS"
     command -v vmstat >/dev/null && start_bg vmstat -t "$SECS"
     command -v sar >/dev/null && start_bg sar -n DEV 1 "$SECS"
+    PXPID=$(pgrep -x proxysql | head -1)
+    if [ -n "$PXPID" ]; then
+      start_bg pidstat -t -p "$PXPID" 2 "$((SECS / 2))"
+    fi
     if [ "$ROLE" != "client" ]; then
       PID=$(pgrep -x mariadbd | head -1)
       if [ -n "$PID" ]; then

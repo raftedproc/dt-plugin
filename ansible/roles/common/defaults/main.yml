@@ -76,3 +76,9 @@ common_tls_cert_source: server-cert.pem
 common_tls_key_source: server-key.pem
 common_tls_days: 3650
 common_tls_ca_cn: cdc-bench-ca
+
+common_manage_host_aliases: true
+common_host_aliases:
+  source: "{{ source_private_ip | default('') }}"
+  replica: "{{ replica_private_ip | default('') }}"
+  proxysql: "{{ proxysql_node_private_ip | default('') }}"

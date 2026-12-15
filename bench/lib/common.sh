@@ -53,6 +53,7 @@ BENCH_KEEP_HOLD=0
 BENCH_FORCE_LOCK=0
 BENCH_FORCE_LABEL=0
 BENCH_DOCKER_CONTEXT=${BENCH_DOCKER_CONTEXT:-${DOCKER_CONTEXT:-}}
+BENCH_TRANSPORT=${BENCH_TRANSPORT:-docker}
 DOCKER=(docker)
 
 BENCH_RUN_DIR=
@@ -196,7 +197,9 @@ bench_status_from_rc() { # rc
 
 bench_set_context() {
   if [ -n "${1:-}" ]; then BENCH_DOCKER_CONTEXT=$1; fi
-  if [ -n "$BENCH_DOCKER_CONTEXT" ]; then
+  if [ "$BENCH_TRANSPORT" = ssh ]; then
+    DOCKER=("$BENCH_DIR/lib/ssh_docker.sh")
+  elif [ -n "$BENCH_DOCKER_CONTEXT" ]; then
     DOCKER=(docker --context "$BENCH_DOCKER_CONTEXT")
   else
     DOCKER=(docker)
@@ -225,7 +228,7 @@ bench_container_file_sha256() { # container path
 
 bench_require_stand() {
   local service container
-  bench_require_cmd docker
+  if [ "$BENCH_TRANSPORT" = ssh ]; then bench_require_cmd ssh; else bench_require_cmd docker; fi
   for service in "$@"; do
     case $service in
       source) container=$BENCH_SOURCE_CONTAINER ;;
@@ -347,6 +350,10 @@ bench_slug() {
 # round-trip), so an unreachable stand cannot make lock acquisition hang.
 bench_docker_endpoint() {
   local endpoint=
+  if [ "$BENCH_TRANSPORT" = ssh ]; then
+    printf 'ssh:%s' "${BENCH_SSH_HOST_CLIENT:-unset}"
+    return 0
+  fi
   if [ -n "${BENCH_DOCKER_CONTEXT:-}" ]; then
     if command -v docker >/dev/null 2>&1; then
       endpoint=$(docker context inspect "$BENCH_DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)
