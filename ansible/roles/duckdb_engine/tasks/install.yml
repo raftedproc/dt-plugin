@@ -1,7 +1,10 @@
 ---
-- name: Require libatomic1 (the plugin does not load without it)
+- name: Require the runtime libraries of the plugin (it does not load without them)
   ansible.builtin.apt:
-    name: libatomic1
+    name:
+      - libatomic1
+      - libcurl4t64
+      - libssl3t64
     state: present
   when: duckdb_engine_install_packages | bool
 
