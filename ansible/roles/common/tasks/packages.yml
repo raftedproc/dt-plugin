@@ -1,6 +1,7 @@
 ---
 - name: Install base, build and measurement packages
   ansible.builtin.apt:
+    lock_timeout: 600
     name: "{{ (common_base_packages + common_build_packages + common_extra_packages) | unique }}"
     state: present
     update_cache: "{{ common_update_cache }}"
@@ -9,6 +10,7 @@
 
 - name: Install mariadb-test (TLS material and MTR tools)
   ansible.builtin.apt:
+    lock_timeout: 600
     name: "{{ common_mariadb_test_package }}={{ mariadb_package_version }}"
     state: present
   when:
@@ -38,6 +40,7 @@
 
 - name: Install perf userspace tooling
   ansible.builtin.apt:
+    lock_timeout: 600
     name: "{{ common_perf_packages }}"
     state: present
   when: common_install_perf | bool
@@ -49,6 +52,7 @@
   block:
     - name: Install linux-tools for the running kernel
       ansible.builtin.apt:
+        lock_timeout: 600
         name: "linux-tools-{{ ansible_kernel }}"
         state: present
   rescue:
@@ -61,6 +65,7 @@
 
     - name: Install the generic perf package
       ansible.builtin.apt:
+        lock_timeout: 600
         name: linux-tools-generic
         state: present
 

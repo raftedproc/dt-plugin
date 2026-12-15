@@ -1,6 +1,7 @@
 ---
 - name: Install the bench client packages
   ansible.builtin.apt:
+    lock_timeout: 600
     name:
       - mariadb-client
       - sysbench

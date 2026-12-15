@@ -121,6 +121,7 @@
 
     - name: Install the CDC .deb
       ansible.builtin.apt:
+        lock_timeout: 600
         deb: /var/tmp/mariadb-plugin-duckdb-cdc.deb
         state: present
       notify: mariadb restart

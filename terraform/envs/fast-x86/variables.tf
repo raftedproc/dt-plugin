@@ -145,3 +145,14 @@ variable "proxy_instance_type" {
   type        = string
   default     = "m7i.4xlarge"
 }
+
+variable "instance_type_overrides" {
+  description = "Instance type per node key that replaces the shape default (saturation resize). Written by stand.sh resize."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for key in keys(var.instance_type_overrides) : contains(concat(keys(var.nodes), ["prx"]), key)])
+    error_message = "instance_type_overrides may only name nodes of the shape (or prx)."
+  }
+}

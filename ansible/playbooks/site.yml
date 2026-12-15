@@ -120,6 +120,38 @@
         key: proxysql_node
       when: inventory_hostname in groups[proxysql_host_group]
 
+- name: Base packages on a dedicated ProxySQL node
+  hosts: proxysql_node:&proxy
+  tags: [proxysql]
+  roles:
+    - role: common
+
+- name: Point the proxysql alias at the chosen node on every host
+  hosts: source:replica:client:proxy
+  tags: [proxysql]
+  tasks:
+    - name: Write the proxysql alias
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\sproxysql$'
+        line: "{{ proxysql_node_private_ip }} proxysql"
+        state: present
+      when: common_manage_host_aliases | bool
+
+    - name: Collect service facts
+      ansible.builtin.service_facts:
+      when: common_manage_host_aliases | bool
+
+    - name: Stop ProxySQL on every host that is not the chosen node
+      ansible.builtin.systemd:
+        name: proxysql
+        state: stopped
+        enabled: false
+      when:
+        - common_manage_host_aliases | bool
+        - inventory_hostname not in groups.proxysql_node
+        - "'proxysql.service' in ansible_facts.services"
+
 - name: ProxySQL routing and report-rule verification
   hosts: proxysql_node
   tags: [proxysql]

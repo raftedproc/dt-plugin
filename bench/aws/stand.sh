@@ -1,83 +1,263 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SELF=$HERE/stand.sh
 ROOT=$(cd "$HERE/../.." && pwd)
 PLAYBOOK_DIR=$ROOT/ansible
-INVENTORY=$PLAYBOOK_DIR/inventories/aws/hosts.yml
 SECRETS=${CDC_BENCH_SECRETS:-$PLAYBOOK_DIR/secrets.yml}
 WARN_HOURS=${CDC_BENCH_WARN_HOURS:-6}
+
+export AWS_RETRY_MODE=adaptive AWS_MAX_ATTEMPTS=8 AWS_PAGER=
 
 usage() {
   cat <<'USAGE'
 Usage: bench/aws/stand.sh SHAPE WORKSPACE COMMAND [args]
 
 SHAPE      arm-article | fast-x86 | one-node | build
-WORKSPACE  terraform workspace, for example htap-cdc4
+WORKSPACE  terraform workspace; must equal the cluster name of the shape (htap-cdc4, htap-cdc2, htap-as1, htap-cdcbuild)
 
 Commands
-  preflight [--placement P]   checks on the control machine, no AWS calls
-  up [--proxy] [--yes]        preflight, terraform plan and apply, inventory, ssh check
-  inventory                   rewrite ansible/inventories/aws/hosts.yml from terraform output
-  provision [ansible args]    ansible-playbook playbooks/site.yml with the secrets file
-  bench ACTION [ansible args] ansible bench role: prepare, live, paced, drain, run
-  harness SCRIPT [args]       bench/run_cdc_apply.sh, run_proxysql.sh, run_queries.sh or toggle_series.sh over ssh
-  status                      what terraform believes is running and for how long (no AWS calls)
-  instances                   aws ec2 describe-instances for the cluster tag (one read-only AWS call)
-  down [--yes]                terraform destroy, then check that the state is empty
+  preflight [--placement P]       checks on the control machine, no AWS calls
+  up [--proxy] [--yes]            state file, quota check, plan, apply, inventory, ssh and cloud-init wait
+  inventory                       rewrite the per-stand inventory from terraform output
+  provision [--placement P] [ansible args]   site.yml; records the ProxySQL placement
+  placement P                     switch ProxySQL placement (tag proxysql only)
+  bench ACTION [ansible args]     ansible bench role
+  harness SCRIPT [args]           bench/*.sh over ssh, ProxySQL host taken from the recorded placement
+  ssh ROLE [command...]           run a command on a node (source|replica|client|proxy)
+  resize NODE=TYPE... | --reset   change instance types in place, re-run mariadb and engine tuning
+  status                          local state only: age, placement, proxy flag; no AWS calls
+  instances                       instances, volumes and security groups carrying the cluster tag
+  leftovers                       like instances, exit 1 when billable resources exist, 3 when AWS cannot be queried
+  quota [--extra-vcpus N]         vCPU needed by the stand against the on-demand standard quota
+  awscheck                        credentials, key pair, instance type offerings and a subnet in the AZ
+  count                           instances=N volumes=M for the cluster tag
+  types                           node, instance type, volume size, iops, throughput of the planned stand
+  script ROLE FILE                run a local script on a node through ssh stdin
+  credcheck [MINUTES]             fail when the AWS credentials expire within MINUTES (default 90)
+  arm HOURS                       schedule a power-off on every node (instances terminate on shutdown); re-arms an earlier timer
+  watchdog HOURS                  destroy the stand after HOURS since up; exits when the stand is gone
+  down [--yes]                    destroy, then verify through terraform state and the AWS instance list
 USAGE
 }
 
 [ $# -ge 3 ] || { usage >&2; exit 2; }
+. "$HERE/login_env.sh"
+relogin "$SELF" "$@"
 SHAPE=$1
 WORKSPACE=$2
 CMD=$3
 shift 3
 
-ENVDIR=$ROOT/terraform/envs/$SHAPE
-[ -d "$ENVDIR" ] || { echo "unknown shape: $SHAPE" >&2; exit 2; }
-MARK=$ENVDIR/$WORKSPACE.active
-TF_MAKE=(make -C "$ROOT/terraform" ENV="$SHAPE" TF_WORKSPACE="$WORKSPACE")
-
+die() { printf 'stand.sh: %s\n' "$*" >&2; exit 1; }
 epoch() { date +%s; }
 
-hosts_available() {
-  [ -f "$INVENTORY" ] || { echo "no inventory: run '$0 $SHAPE $WORKSPACE inventory' first" >&2; exit 1; }
+ENVDIR=$ROOT/terraform/envs/$SHAPE
+[ -d "$ENVDIR" ] && [ "$SHAPE" != archive ] || { echo "unknown shape: $SHAPE" >&2; exit 2; }
+
+tfvar() { sed -n "s/^$1 *= *\"\\(.*\\)\"/\\1/p" "$ENVDIR/terraform.tfvars" | head -1; }
+CLUSTER=$(tfvar cluster)
+REGION=$(tfvar region)
+[ -n "$CLUSTER" ] && [ -n "$REGION" ] || die "cannot read cluster and region from $ENVDIR/terraform.tfvars"
+export AWS_DEFAULT_REGION=$REGION AWS_REGION=$REGION
+[ "$WORKSPACE" = "$CLUSTER" ] || die "workspace must equal the cluster name '$CLUSTER' (a second workspace of the shape would collide on ${CLUSTER}-sg)"
+
+STATE_DIR=$ROOT/local/artifacts/aws/$WORKSPACE
+STATE_FILE=$STATE_DIR/stand.env
+INVENTORY=$PLAYBOOK_DIR/inventories/aws/$WORKSPACE.yml
+KNOWN_HOSTS=$STATE_DIR/known_hosts
+OVERRIDES=$STATE_DIR/overrides.tfvars.json
+mkdir -p "$STATE_DIR"
+
+state_get() { [ -f "$STATE_FILE" ] && sed -n "s/^$1=//p" "$STATE_FILE" | head -1 || true; }
+state_set() {
+  local tmp="$STATE_FILE.tmp.$$"
+  { [ -f "$STATE_FILE" ] && grep -v "^$1=" "$STATE_FILE"; printf '%s=%s\n' "$1" "$2"; } > "$tmp" || true
+  mv "$tmp" "$STATE_FILE"
+}
+state_init() {
+  [ -f "$STATE_FILE" ] && return 0
+  printf 'SHAPE=%s\nWORKSPACE=%s\nCLUSTER=%s\nREGION=%s\nUP_AT=%s\nPLACEMENT=client\nPLACEMENT_OK=0\nPROXY=false\n' \
+    "$SHAPE" "$WORKSPACE" "$CLUSTER" "$REGION" "$(epoch)" > "$STATE_FILE"
+}
+require_state() {
+  [ -f "$STATE_FILE" ] || die "no state file $STATE_FILE: run '$SELF $SHAPE $WORKSPACE up' first"
+  [ "$(state_get SHAPE)" = "$SHAPE" ] || die "state file belongs to shape $(state_get SHAPE), not $SHAPE"
+  [ -f "$INVENTORY" ] || die "no inventory $INVENTORY: run '$SELF $SHAPE $WORKSPACE inventory'"
+}
+
+TF_MAKE=(make -C "$ROOT/terraform" ENV="$SHAPE" TF_WORKSPACE="$WORKSPACE")
+tf_make() {
+  [ -f "$OVERRIDES" ] && TF_MAKE_EXTRA=(VAR_FILE="$OVERRIDES") || TF_MAKE_EXTRA=()
+  if [ "$(state_get PROXY)" = true ]; then export TF_VAR_enable_proxy=true; fi
+  "${TF_MAKE[@]}" ${TF_MAKE_EXTRA[@]+"${TF_MAKE_EXTRA[@]}"} "$@"
+}
+
+aws_cli() { aws --region "$REGION" "$@"; }
+
+vcpus_of() {
+  local size=${1#*.} n
+  case $size in
+    large) n=2 ;; xlarge) n=4 ;; *xlarge) n=$(( ${size%xlarge} * 4 )) ;; *) n=0 ;;
+  esac
+  echo "$n"
+}
+
+planned_types() {
+  python3 - "$ENVDIR/terraform.tfvars" "$OVERRIDES" "$(state_get PROXY)" "$ENVDIR/variables.tf" <<'PY'
+import json, os, re, sys
+tfvars, ovr, proxy, variables = sys.argv[1:5]
+text = open(tfvars).read()
+nodes = {}
+for m in re.finditer(r'^\s*(\w+)\s*=\s*\{([^{}]*)\}', text, re.M):
+    body = m.group(2)
+    t = re.search(r'instance_type\s*=\s*"([^"]+)"', body)
+    if not t:
+        continue
+    def num(name, default):
+        n = re.search(name + r'\s*=\s*(\d+)', body)
+        return n.group(1) if n else default
+    nodes[m.group(1)] = [t.group(1), num("volume_size", "40"), num("volume_iops", "3000"), num("volume_throughput", "125")]
+if proxy == "true":
+    v = open(variables).read()
+    m = re.search(r'variable "proxy_instance_type".*?default\s*=\s*"([^"]+)"', v, re.S)
+    if m:
+        nodes["prx"] = [m.group(1), "40", "3000", "125"]
+if os.path.exists(ovr):
+    for k, t in json.load(open(ovr)).get("instance_type_overrides", {}).items():
+        if k in nodes:
+            nodes[k][0] = t
+for k, v in nodes.items():
+    print(k, *v)
+PY
+}
+
+sum_vcpus() {
+  local t
+  while read -r -a types; do
+    for t in ${types[@]+"${types[@]}"}; do vcpus_of "$t"; done
+  done | awk '{s+=$1} END{print s+0}'
+}
+
+needed_vcpus() {
+  local total=0 t
+  while read -r _ t _; do total=$((total + $(vcpus_of "$t"))); done < <(planned_types)
+  echo "$total"
+}
+
+quota_check() {
+  local extra=${1:-0} need have used own
+  command -v aws >/dev/null || { echo "WARN  aws cli missing: vCPU quota not checked" >&2; return 0; }
+  need=$(( $(needed_vcpus) + extra ))
+  have=$(aws_cli service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query 'Quota.Value' --output text 2>/dev/null) || {
+    echo "WARN  cannot read the on-demand vCPU quota (permission or credentials); need $need vCPU" >&2; return 0; }
+  used=$(aws_cli ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
+    --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus) || {
+    echo "FAIL  cannot list running instances" >&2; return 1; }
+  own=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped \
+    --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus) || own=0
+  used=$(( used - own ))
+  echo "vCPU: stand needs $need, account runs $used, quota ${have%.*}"
+  if [ $(( need + used )) -gt "${have%.*}" ]; then echo "FAIL  quota exceeded: request an increase of L-1216C47A first" >&2; return 1; fi
+}
+
+export_ssh_env() {
+  if [ -z "${BENCH_SSH_KEY:-}" ] && [ -n "${ANSIBLE_PRIVATE_KEY_FILE:-}" ]; then export BENCH_SSH_KEY=$ANSIBLE_PRIVATE_KEY_FILE; fi
+  if [ -n "${BENCH_SSH_KEY:-}" ]; then export ANSIBLE_PRIVATE_KEY_FILE=$BENCH_SSH_KEY; fi
+  export BENCH_SSH_KNOWN_HOSTS=$KNOWN_HOSTS
+  export ANSIBLE_HOST_KEY_CHECKING=False
 }
 
 secrets_args() {
-  [ -f "$SECRETS" ] || { echo "no secrets file: $SECRETS" >&2; exit 1; }
+  [ -f "$SECRETS" ] || die "no secrets file: $SECRETS"
   printf '%s\n' -e "@$SECRETS"
 }
 
 make_inventory() {
-  ( cd "$ROOT" && python3 ansible/inventory/from_terraform.py --env "$SHAPE" --workspace "$WORKSPACE" --allow-missing-groups )
-  hosts_available
+  local before after
+  before=$(grep -h instance_id "$INVENTORY" 2>/dev/null | sort || true)
+  ( cd "$ROOT" && TF_VAR_enable_proxy=$(state_get PROXY) python3 ansible/inventory/from_terraform.py --env "$SHAPE" --workspace "$WORKSPACE" --output "$INVENTORY" --allow-missing-groups )
+  [ -f "$INVENTORY" ] || die "inventory was not written"
+  after=$(grep -h instance_id "$INVENTORY" | sort)
+  if [ "$before" != "$after" ]; then rm -f "$KNOWN_HOSTS"; fi
+  assert_inventory
   echo "inventory written to $INVENTORY"
 }
 
-host_of() {
-  ( cd "$PLAYBOOK_DIR" && ansible-inventory -i "$INVENTORY" --list ) | python3 -c '
+inv_json() { ( cd "$PLAYBOOK_DIR" && ansible-inventory -i "$INVENTORY" --list ); }
+
+assert_inventory() {
+  inv_json | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-group = sys.argv[1]
-hosts = data.get(group, {}).get("hosts", [])
-if not hosts:
-    sys.exit(0)
-vars_ = data["_meta"]["hostvars"][hosts[0]]
-print("%s@%s" % (vars_.get("ansible_user", "ubuntu"), vars_["ansible_host"]))
-' "$1"
+want = sys.argv[1]
+clusters = {h.get("cluster", "") for h in data["_meta"]["hostvars"].values()}
+if clusters != {want}:
+    sys.exit("inventory cluster %s does not match %s" % (sorted(clusters), want))
+' "$CLUSTER" || die "inventory does not belong to $CLUSTER"
 }
 
-cluster_of() {
-  ( cd "$PLAYBOOK_DIR" && ansible-inventory -i "$INVENTORY" --list ) | python3 -c '
+host_of() {
+  inv_json | python3 -c '
 import json, sys
-print(json.load(sys.stdin)["_meta"]["hostvars"].popitem()[1].get("cluster", ""))
-'
+data = json.load(sys.stdin)
+hosts = data.get(sys.argv[1], {}).get("hosts", [])
+if hosts:
+    v = data["_meta"]["hostvars"][hosts[0]]
+    print("%s@%s" % (v.get("ansible_user", "ubuntu"), v["ansible_host"]))
+' "$1"
 }
 
 ansible_run() {
   ( cd "$PLAYBOOK_DIR" && ansible-playbook -i "$INVENTORY" "$@" )
+}
+
+check_limit() {
+  local prev=
+  for a in "$@"; do
+    if [ "$prev" = --limit ] || [ "$prev" = -l ]; then
+      n=$( ( cd "$PLAYBOOK_DIR" && ansible -i "$INVENTORY" "$a" --list-hosts 2>/dev/null ) | sed -n 's/.*hosts (\([0-9]*\)).*/\1/p')
+      [ "${n:-0}" -gt 0 ] || die "--limit $a matches no host of $WORKSPACE"
+    fi
+    prev=$a
+  done
+}
+
+proxysql_host() {
+  case $(state_get PLACEMENT) in
+    source) host_of source ;;
+    dedicated) host_of proxy ;;
+    *) host_of client ;;
+  esac
+}
+
+node_ssh() {
+  local role=$1 host
+  shift
+  host=$(host_of "$role")
+  [ -n "$host" ] || die "no $role node in the inventory"
+  local opts=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ServerAliveInterval=30)
+  if [ -n "${BENCH_SSH_KEY:-}" ]; then opts+=(-i "$BENCH_SSH_KEY"); fi
+  ssh "${opts[@]}" -n "$host" "$@"
+}
+
+wait_nodes() {
+  echo "waiting for ssh and cloud-init"
+  ( cd "$PLAYBOOK_DIR" && ansible -i "$INVENTORY" all -m ansible.builtin.wait_for_connection -a 'timeout=420 delay=5' )
+  ( cd "$PLAYBOOK_DIR" && ansible -i "$INVENTORY" all -m ansible.builtin.shell -a 'timeout 600 cloud-init status --wait >/dev/null; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 2 ]' )
+}
+
+leftovers() {
+  command -v aws >/dev/null || { echo "aws cli is not installed: cannot verify" >&2; return 3; }
+  local inst vols sgs
+  inst=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped \
+    --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime]' --output text) || return 3
+  vols=$(aws_cli ec2 describe-volumes --filters "Name=tag:cluster,Values=$CLUSTER" Name=status,Values=creating,available,in-use,error --query 'Volumes[].[VolumeId,Size,State]' --output text) || return 3
+  sgs=$(aws_cli ec2 describe-security-groups --filters "Name=tag:cluster,Values=$CLUSTER" --query 'SecurityGroups[].[GroupId,GroupName]' --output text) || return 3
+  printf 'instances:\n%s\nvolumes:\n%s\nsecurity groups:\n%s\n' "${inst:-none}" "${vols:-none}" "${sgs:-none}"
+  if [ -n "$inst$vols" ]; then return 1; fi
+  return 0
 }
 
 case $CMD in
@@ -95,45 +275,76 @@ case $CMD in
         *) echo "unknown option $a" >&2; exit 2 ;;
       esac
     done
+    if [ "$proxy" = true ] && [ "$SHAPE" != arm-article ] && [ "$SHAPE" != fast-x86 ]; then die "--proxy is only available for arm-article and fast-x86"; fi
     "$HERE/preflight.sh" --shape "$SHAPE"
-    if [ "$proxy" = true ]; then export TF_VAR_enable_proxy=true; fi
-    "${TF_MAKE[@]}" plan
+    state_init
+    if [ "$proxy" = true ]; then state_set PROXY true; fi
+    export_ssh_env
+    "$SELF" "$SHAPE" "$WORKSPACE" awscheck
+    tf_make NEW_WORKSPACE=1 plan
     if [ "$yes" -ne 1 ]; then
       printf 'Apply this plan? It starts billable instances. Type yes: '
       read -r answer
       [ "$answer" = yes ] || { echo "not applied"; exit 1; }
     fi
-    "${TF_MAKE[@]}" apply
-    printf '%s\n' "$(epoch)" > "$MARK"
+    tf_make NEW_WORKSPACE=1 apply
     make_inventory
-    echo "waiting for ssh"
-    ( cd "$PLAYBOOK_DIR" && ansible -i "$INVENTORY" all -m ansible.builtin.wait_for_connection -a 'timeout=300 delay=5' )
-    echo "STAND IS RUNNING AND BILLING: destroy it with '$0 $SHAPE $WORKSPACE down'"
+    wait_nodes
+    "$SELF" "$SHAPE" "$WORKSPACE" arm "${CDC_BENCH_BACKSTOP_HOURS:-14}"
+    echo "STAND IS RUNNING AND BILLING since $(state_get UP_AT): destroy it with '$SELF $SHAPE $WORKSPACE down'"
     ;;
 
   inventory)
+    state_init
     make_inventory
     ;;
 
   provision)
-    hosts_available
+    require_state
+    export_ssh_env
+    placement=$(state_get PLACEMENT)
+    args=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --placement) placement=${2:-}; shift 2 ;;
+        *) args+=("$1"); shift ;;
+      esac
+    done
+    for a in ${args[@]+"${args[@]}"}; do
+      case $a in *proxysql_placement*) die "do not pass proxysql_placement: use --placement P" ;; esac
+    done
+    case $placement in source | dedicated | client) ;; *) die "placement must be source, dedicated or client" ;; esac
+    if [ "$placement" = dedicated ] && [ -z "$(host_of proxy)" ]; then die "dedicated placement needs the proxy node: '$SELF $SHAPE $WORKSPACE up --proxy'"; fi
+    if [ "$placement" != "$(state_get PLACEMENT)" ]; then state_set PLACEMENT "$placement"; state_set PLACEMENT_OK 0; fi
+    check_limit ${args[@]+"${args[@]}"}
     secrets=$(secrets_args)
     # shellcheck disable=SC2086
-    ansible_run playbooks/site.yml $secrets "$@"
+    profile=article_arm
+    [ "$SHAPE" = fast-x86 ] && profile=fast_x86
+    ansible_run playbooks/site.yml $secrets -e "proxysql_placement=$placement" -e "mariadb_source_profile=$profile" ${args[@]+"${args[@]}"}
+    state_set PLACEMENT_OK 1
+    ;;
+
+  placement)
+    [ $# -eq 1 ] || { echo "placement needs source, dedicated or client" >&2; exit 2; }
+    exec "$SELF" "$SHAPE" "$WORKSPACE" provision --placement "$1" --tags proxysql
     ;;
 
   bench)
-    hosts_available
+    require_state
+    export_ssh_env
     [ $# -ge 1 ] || { echo "bench needs an action" >&2; exit 2; }
     action=$1
     shift
+    check_limit "$@"
     secrets=$(secrets_args)
     # shellcheck disable=SC2086
-    ansible_run playbooks/bench.yml $secrets -e "bench_action=$action" "$@"
+    ansible_run playbooks/bench.yml $secrets -e "bench_action=$action" -e "proxysql_placement=$(state_get PLACEMENT)" "$@"
     ;;
 
   harness)
-    hosts_available
+    require_state
+    export_ssh_env
     [ $# -ge 1 ] || { echo "harness needs a script name" >&2; exit 2; }
     script=$1
     shift
@@ -141,25 +352,24 @@ case $CMD in
       run_cdc_apply.sh | run_proxysql.sh | run_queries.sh | toggle_series.sh) ;;
       *) echo "unknown harness script: $script" >&2; exit 2 ;;
     esac
+    placement=$(state_get PLACEMENT)
+    [ "$(state_get PLACEMENT_OK)" = 1 ] || die "ProxySQL placement $placement was not provisioned successfully: run '$SELF $SHAPE $WORKSPACE placement $placement'"
+    if [ -n "${CDC_BENCH_PROXYSQL_PLACEMENT:-}" ] && [ "$CDC_BENCH_PROXYSQL_PLACEMENT" != "$placement" ]; then
+      die "CDC_BENCH_PROXYSQL_PLACEMENT=$CDC_BENCH_PROXYSQL_PLACEMENT but the stand was provisioned with $placement"
+    fi
     export BENCH_TRANSPORT=ssh
     export BENCH_SSH_HOST_SOURCE BENCH_SSH_HOST_REPLICA BENCH_SSH_HOST_CLIENT BENCH_SSH_HOST_PROXYSQL
     BENCH_SSH_HOST_SOURCE=$(host_of source)
     BENCH_SSH_HOST_REPLICA=$(host_of replica)
     BENCH_SSH_HOST_CLIENT=$(host_of client)
-    BENCH_SSH_HOST_PROXYSQL=$(host_of proxy)
-    if [ -z "$BENCH_SSH_HOST_PROXYSQL" ]; then
-      case ${CDC_BENCH_PROXYSQL_PLACEMENT:-client} in
-        source) BENCH_SSH_HOST_PROXYSQL=$BENCH_SSH_HOST_SOURCE ;;
-        *) BENCH_SSH_HOST_PROXYSQL=$BENCH_SSH_HOST_CLIENT ;;
-      esac
-    fi
+    BENCH_SSH_HOST_PROXYSQL=$(proxysql_host)
+    [ -n "$BENCH_SSH_HOST_PROXYSQL" ] || die "no host for ProxySQL placement $placement"
+    export CDC_BENCH_PROXYSQL_PLACEMENT=$placement
     export BENCH_SOURCE_CONTAINER=source BENCH_REPLICA_CONTAINER=replica BENCH_CLIENT_CONTAINER=client BENCH_PROXYSQL_CONTAINER=proxysql
-    cluster=$(cluster_of)
-    base=$ROOT/local/artifacts/aws/${cluster:-$WORKSPACE}
+    base=$STATE_DIR
     export BENCH_ARTIFACTS_ROOT=${BENCH_ARTIFACTS_ROOT:-$base/bench}
     export BENCH_STATE_DIR=${BENCH_STATE_DIR:-$base/bench-state}
     envfile=$base/bench.env
-    mkdir -p "$base"
     ( umask 077
       python3 - "$SECRETS" > "$envfile" <<'PY'
 import re, sys
@@ -178,23 +388,160 @@ PY
     exec bash "$ROOT/bench/$script" "$@"
     ;;
 
+  ssh)
+    require_state
+    export_ssh_env
+    [ $# -ge 1 ] || { echo "ssh needs a role" >&2; exit 2; }
+    role=$1
+    shift
+    node_ssh "$role" "$@"
+    ;;
+
+  resize)
+    require_state
+    export_ssh_env
+    if [ "${1:-}" = --reset ]; then
+      rm -f "$OVERRIDES"
+    else
+      [ $# -ge 1 ] || { echo "resize needs NODE=TYPE or --reset" >&2; exit 2; }
+      python3 - "$OVERRIDES" "$@" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+cur = json.load(open(path))["instance_type_overrides"] if os.path.exists(path) else {}
+for a in sys.argv[2:]:
+    k, _, v = a.partition("=")
+    if not k or not v:
+        sys.exit("bad argument " + a)
+    cur[k] = v
+json.dump({"instance_type_overrides": cur}, open(path, "w"))
+PY
+    fi
+    quota_check 0 || { rm -f "$OVERRIDES"; die "quota check failed, override removed"; }
+    tf_make plan
+    tf_make apply
+    make_inventory
+    wait_nodes
+    "$SELF" "$SHAPE" "$WORKSPACE" provision --tags mariadb,engine
+    ;;
+
   status)
-    if [ -f "$MARK" ]; then
-      started=$(cat "$MARK")
-      hours=$(( ($(epoch) - started) / 3600 ))
-      echo "marked active since $(date -r "$started" 2>/dev/null || date -d "@$started"), about ${hours} h ago"
+    if [ -f "$STATE_FILE" ]; then
+      up=$(state_get UP_AT)
+      hours=$(( ($(epoch) - up) / 3600 ))
+      cat "$STATE_FILE"
+      echo "AGE_HOURS=$hours"
+      [ -f "$OVERRIDES" ] && echo "OVERRIDES=$(cat "$OVERRIDES")"
       if [ "$hours" -ge "$WARN_HOURS" ]; then echo "WARNING: running for ${hours} h, destroy it if the measurements are done"; fi
     else
-      echo "no active marker for $SHAPE/$WORKSPACE on this machine"
+      echo "no state file for $SHAPE/$WORKSPACE on this machine"
     fi
-    "${TF_MAKE[@]}" output 2>/dev/null || echo "no terraform state for this workspace on this machine"
     ;;
 
   instances)
-    command -v aws >/dev/null || { echo "aws cli is not installed" >&2; exit 1; }
-    cluster=$(sed -n 's/^cluster *= *"\(.*\)"/\1/p' "$ENVDIR/terraform.tfvars")
-    aws ec2 describe-instances --filters "Name=tag:cluster,Values=$cluster" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-      --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime,Tags[?Key==`Name`]|[0].Value]' --output table
+    leftovers || true
+    ;;
+
+  leftovers)
+    leftovers
+    ;;
+
+  awscheck)
+    command -v aws >/dev/null || die "aws cli is not installed"
+    fails=0
+    acct=$(aws_cli sts get-caller-identity --query Account --output text) || die "AWS credentials are missing or expired"
+    echo "PASS  account $acct, region $REGION"
+    if [ -n "${CDC_BENCH_AWS_ACCOUNT:-}" ] && [ "$CDC_BENCH_AWS_ACCOUNT" != "$acct" ]; then die "account $acct differs from CDC_BENCH_AWS_ACCOUNT=$CDC_BENCH_AWS_ACCOUNT"; fi
+    key=${TF_VAR_key_name:-$(cat "$ENVDIR"/terraform.tfvars "$ENVDIR"/*.auto.tfvars 2>/dev/null | sed -n 's/^ *key_name *= *"\(.*\)"/\1/p' | head -1)}
+    if [ -n "$key" ] && aws_cli ec2 describe-key-pairs --key-names "$key" >/dev/null 2>&1; then echo "PASS  key pair $key"; else echo "FAIL  key pair '$key' not found in $REGION"; fails=$((fails + 1)); fi
+    az=$(tfvar az)
+    while read -r _ t _; do
+      n=$(aws_cli ec2 describe-instance-type-offerings --location-type availability-zone --filters "Name=instance-type,Values=$t" "Name=location,Values=$az" --query 'length(InstanceTypeOfferings)' --output text) || n=0
+      if [ "$n" = 1 ]; then echo "PASS  $t offered in $az"; else echo "FAIL  $t is not offered in $az"; fails=$((fails + 1)); fi
+    done < <(planned_types)
+    n=$(aws_cli ec2 describe-subnets --filters "Name=availability-zone,Values=$az" "Name=default-for-az,Values=true" --query 'length(Subnets)' --output text) || n=0
+    if [ "$n" -ge 1 ]; then echo "PASS  default subnet in $az"; else echo "FAIL  no default subnet in $az"; fails=$((fails + 1)); fi
+    quota_check 0 || fails=$((fails + 1))
+    [ "$fails" -eq 0 ]
+    ;;
+
+  credcheck)
+    minutes=${1:-90}
+    aws_cli sts get-caller-identity --query Account --output text >/dev/null || die "AWS credentials are missing or expired"
+    if exp=$(aws configure export-credentials --format process 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("Expiration",""))'); then
+      if [ -n "$exp" ]; then
+        left=$(python3 -c 'import datetime,sys; e=datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")); print(int((e-datetime.datetime.now(datetime.timezone.utc)).total_seconds()//60))' "$exp")
+        echo "credentials expire in $left min"
+        [ "$left" -ge "$minutes" ] || die "credentials expire in $left min, need $minutes: log in again"
+      else
+        echo "credentials have no expiry"
+      fi
+    else
+      echo "WARN  cannot read the credential expiry (old aws cli?)" >&2
+    fi
+    ;;
+
+  arm)
+    require_state
+    export_ssh_env
+    hours=${1:?arm needs HOURS}
+    minutes=$(( hours * 60 ))
+    for role in source replica client proxy; do
+      [ -n "$(host_of "$role")" ] || continue
+      node_ssh "$role" "sudo -n shutdown -c >/dev/null 2>&1; sudo -n shutdown -P +$minutes 'cdc-bench max lifetime' >/dev/null 2>&1 && echo armed"
+    done
+    state_set ARMED_UNTIL "$(( $(epoch) + minutes * 60 ))"
+    ;;
+
+  count)
+    inst=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped \
+      --query 'length(Reservations[].Instances[])' --output text) || exit 3
+    vols=$(aws_cli ec2 describe-volumes --filters "Name=tag:cluster,Values=$CLUSTER" Name=status,Values=creating,available,in-use,error \
+      --query 'length(Volumes)' --output text) || exit 3
+    echo "instances=$inst volumes=$vols"
+    ;;
+
+  types)
+    planned_types
+    ;;
+
+  script)
+    require_state
+    export_ssh_env
+    role=${1:?script needs a role}
+    file=${2:?script needs a file}
+    host=$(host_of "$role")
+    [ -n "$host" ] || die "no $role node in the inventory"
+    opts=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ServerAliveInterval=30)
+    if [ -n "${BENCH_SSH_KEY:-}" ]; then opts+=(-i "$BENCH_SSH_KEY"); fi
+    ssh "${opts[@]}" "$host" 'bash -s' < "$file"
+    ;;
+
+  quota)
+    extra=0
+    if [ "${1:-}" = --extra-vcpus ]; then extra=${2:-0}; fi
+    quota_check "$extra"
+    ;;
+
+  watchdog)
+    hours=${1:?watchdog needs HOURS}
+    [ -n "$(state_get UP_AT)" ] || die "no running stand"
+    deadline=$(( $(state_get UP_AT) + hours * 3600 ))
+    echo "$$" > "$STATE_DIR/watchdog.pid"
+    while [ -f "$STATE_FILE" ]; do
+      if [ "$(epoch)" -ge "$deadline" ]; then
+        echo "$(date -u +%FT%TZ) max lifetime ${hours} h reached, destroying" >> "$STATE_DIR/watchdog.log"
+        if "$SELF" "$SHAPE" "$WORKSPACE" down --yes >> "$STATE_DIR/watchdog.log" 2>&1; then
+          echo "destroyed by watchdog at $(date -u +%FT%TZ)" > "$STATE_DIR/destroyed-by-watchdog"
+          rm -f "$STATE_DIR/watchdog-alarm"
+          exit 0
+        fi
+        echo "watchdog destroy FAILED at $(date -u +%FT%TZ), retrying in 5 min" | tee -a "$STATE_DIR/watchdog.log" > "$STATE_DIR/watchdog-alarm"
+        sleep 300
+        continue
+      fi
+      sleep 60
+    done
+    rm -f "$STATE_DIR/watchdog.pid"
     ;;
 
   down)
@@ -205,11 +552,25 @@ PY
         *) echo "unknown option $a" >&2; exit 2 ;;
       esac
     done
-    if [ "$yes" -eq 1 ]; then "${TF_MAKE[@]}" destroy AUTO_APPROVE=1; else "${TF_MAKE[@]}" destroy; fi
-    left=$(TF_WORKSPACE=$WORKSPACE terraform -chdir="$ENVDIR" state list 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$left" != 0 ]; then echo "state still lists $left resources: destroy is not complete" >&2; exit 1; fi
-    rm -f "$MARK" "$INVENTORY"
-    echo "destroyed; state is empty. Check '$0 $SHAPE $WORKSPACE instances' once to see that nothing is left in the account."
+    export_ssh_env
+    rc=0
+    if [ "$yes" -eq 1 ]; then tf_make destroy AUTO_APPROVE=1 || rc=$?; else tf_make destroy || rc=$?; fi
+    if [ "$rc" -ne 0 ]; then
+      echo "terraform destroy failed (rc=$rc); state file kept" >&2
+      leftovers >&2 || true
+      exit 1
+    fi
+    if ! left=$(TF_WORKSPACE="$WORKSPACE" terraform -chdir="$ENVDIR" state list); then
+      die "cannot read terraform state after destroy"
+    fi
+    if [ -n "$left" ]; then echo "state still lists resources: destroy is not complete" >&2; echo "$left" >&2; exit 1; fi
+    lrc=0
+    leftovers || lrc=$?
+    if [ "$lrc" -eq 1 ]; then echo "AWS still lists billable resources for $CLUSTER: terminate them by hand (see above)" >&2; exit 1; fi
+    if [ "$lrc" -ne 0 ]; then echo "destroyed in terraform, but AWS could not be queried to confirm (rc=$lrc): run '$SELF $SHAPE $WORKSPACE leftovers' with working credentials" >&2; exit 3; fi
+    mv "$STATE_FILE" "$STATE_FILE.destroyed.$(epoch)" 2>/dev/null || true
+    rm -f "$INVENTORY" "$KNOWN_HOSTS" "$OVERRIDES" "$STATE_DIR/bench.env"
+    echo "destroyed; terraform state is empty and AWS lists no instances or volumes for $CLUSTER"
     ;;
 
   *)

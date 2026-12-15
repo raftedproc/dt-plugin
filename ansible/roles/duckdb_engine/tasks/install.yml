@@ -1,6 +1,7 @@
 ---
 - name: Require the runtime libraries of the plugin (it does not load without them)
   ansible.builtin.apt:
+    lock_timeout: 600
     name:
       - libatomic1
       - libcurl4t64
@@ -10,6 +11,7 @@
 
 - name: Install the engine from the MariaDB archive repository
   ansible.builtin.apt:
+    lock_timeout: 600
     name: "{{ duckdb_engine_package }}={{ duckdb_engine_package_version }}"
     state: present
     update_cache: true
@@ -44,6 +46,7 @@
 
     - name: Install the .deb with apt
       ansible.builtin.apt:
+        lock_timeout: 600
         deb: /var/tmp/mariadb-plugin-duckdb.deb
         state: present
 

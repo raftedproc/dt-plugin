@@ -79,6 +79,8 @@ resource "aws_instance" "node" {
   vpc_security_group_ids      = [aws_security_group.cluster.id]
   associate_public_ip_address = var.associate_public_ip
 
+  instance_initiated_shutdown_behavior = "terminate"
+
   metadata_options {
     http_endpoint = "enabled"
     http_tokens   = "required" # IMDSv2 only
