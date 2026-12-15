@@ -60,6 +60,7 @@ mkdir -p "$CDIR"
 CAMPAIGN_FAIL_AT=live-300-a "$CAMP" local all > "$CDIR/all1.log" 2>&1
 expect "all: a failing step ends the campaign with rc 40" "$?" 40
 [ -f "$CDIR/attention" ] && pass "all: the failure leaves an attention note instead of destroying the stand" || fail "all: no attention note"
+grep -q '^grace 180' "$ROOT/local/artifacts/aws/$WS/fake-calls.log" && pass "all: the failure asks the stand for the 180 minute grace period" || fail "all: grace was not requested"
 [ -f "$ROOT/local/artifacts/aws/$WS/stand.env" ] && pass "all: the stand is still up for the grace period" || fail "all: the stand was torn down at once"
 statout=$("$CAMP" local status 2>&1)
 printf '%s\n' "$statout" | grep -q 'phase ended' && pass "status shows the attention note" || fail "status hides the attention note"
@@ -86,6 +87,30 @@ CAMPAIGN_FORCE_INVALID=bench-drain-a "$CAMP" local all > "$CDIR/inv.log" 2>&1
 expect "all: a step that stays invalid ends with rc 3" "$?" 3
 [ -f "$ROOT/local/artifacts/aws/$WS/stand.env" ] && pass "all: invalid steps keep the stand for the grace period instead of destroying it" || fail "all: the stand was destroyed after an invalid step"
 "$CAMP" local down > /dev/null 2>&1
+
+for failing in preflight awscheck quota credcheck; do
+  rm -rf "$CDIR"
+  mkdir -p "$CDIR"
+  FAKE_FAIL=$failing CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local preflight > "$CDIR/pf.log" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ] && grep -q "phase:preflight	failed" "$CDIR/state.tsv"; then pass "a failing '$failing' check fails the preflight phase (rc $rc)"; else fail "a failing '$failing' check was ignored by the preflight (rc $rc)"; fi
+done
+rm -rf "$CDIR"
+mkdir -p "$CDIR"
+CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local preflight > /dev/null 2>&1
+expect "the preflight passes when every check passes" "$?" 0
+CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local up > /dev/null 2>&1
+FAKE_FAIL=ensure CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local provision > "$CDIR/ens.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then pass "a failing ensure fails the provision phase"; else fail "a failing ensure was ignored by provision"; fi
+FAKE_FAIL=down CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local down > "$CDIR/down.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ] && ! ls "$CDIR"/state.tsv.destroyed.* > /dev/null 2>&1; then pass "a failing down is not recorded as destroyed"; else fail "a failing down was ignored (rc $rc)"; fi
+CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local down > /dev/null 2>&1
+expect "down succeeds when the stand is destroyed" "$?" 0
+CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local up > /dev/null 2>&1
+FAKE_LEFTOVERS=1 SWEEP_POLL_TRIES=1 SWEEP_POLL_S=1 timeout 120 env CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local down > /dev/null 2>&1
+grep -q '^sweep' "$ROOT/local/artifacts/aws/$WS/fake-calls.log" && pass "down sweeps by exact tag when resources are left" || fail "down did not sweep leftover resources"
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: campaign dry run passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

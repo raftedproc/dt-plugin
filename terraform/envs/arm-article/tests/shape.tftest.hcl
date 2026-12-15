@@ -113,8 +113,8 @@ run "lifetime_timer_is_written_to_user_data" {
   }
 
   assert {
-    condition     = length(module.cluster.instance_id) > 0
-    error_message = "nodes must still be created with a lifetime timer"
+    condition     = can(regex("shutdown -P \\+600 ", module.cluster.backstop_user_data))
+    error_message = "the user data of every node must carry the power-off backstop"
   }
 }
 

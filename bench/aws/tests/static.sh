@@ -36,7 +36,15 @@ out=$("$ROOT/bench/lib/ssh_docker.sh" exec -e SECRET_X client sh -c 'echo "$SECR
 rc=$?
 if [ "$rc" -eq 7 ] && [ "$out" = 's3cr3t value' ]; then pass "ssh_docker passes the environment and the exit status"; else fail "ssh_docker env/exit (rc=$rc out=$out)"; fi
 if grep -q 's3cr3t' "$tmp/cmdline"; then fail "a secret appears in the ssh command line"; else pass "no secret in the ssh command line"; fi
-if [ "$(printf '/tmp/cdcb-501/%s' "$(printf 'a%.0s' $(seq 1 40))" | wc -c)" -lt 104 ]; then pass "control path stays under the 104 byte socket limit"; else fail "control path too long"; fi
+cat > "$tmp/ssh-args" <<'X'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$FAKE_SSH_ARGS"
+X
+chmod +x "$tmp/ssh-args"
+FAKE_SSH_ARGS=$tmp/argv BENCH_SSH_BIN=$tmp/ssh-args BENCH_SSH_HOST_CLIENT=u@h env -u BENCH_SSH_CONTROL_DIR "$ROOT/bench/lib/ssh_docker.sh" exec client true > /dev/null 2>&1
+ctlpath=$(sed -n 's/^ControlPath=//p' "$tmp/argv" | head -1)
+resolved=${ctlpath/\%C/0123456789012345678901234567890123456789}
+if [ -n "$ctlpath" ] && [ "${#resolved}" -lt 104 ]; then pass "the control path that ssh_docker really builds fits the 104 byte socket limit (${#resolved})"; else fail "control path '$ctlpath' resolves to ${#resolved} bytes"; fi
 
 mkdir -p "$tmp/run-1"
 cat > "$tmp/run-1/meta.json" <<'X'
@@ -57,7 +65,11 @@ if "$AWS_DIR/stand.sh" arm-article wrong-name status > "$tmp/s.txt" 2>&1; then f
 types=$("$AWS_DIR/stand.sh" fast-x86 htap-cdc2 types)
 if [ "$(printf '%s\n' "$types" | grep -c .)" -eq 3 ]; then pass "stand.sh types lists the planned nodes"; else fail "stand.sh types: $types"; fi
 if "$AWS_DIR/campaign.sh" s2 estimate | grep -q 'hourly cost'; then pass "campaign.sh estimate"; else fail "campaign.sh estimate"; fi
-if "$AWS_DIR/stand.sh" arm-article htap-cdc4 provision -e proxysql_placement=source > "$tmp/p.txt" 2>&1; then fail "provision accepted a hand-written proxysql_placement"; else pass "provision needs a state file before it does anything"; fi
+mkdir -p "$tmp/st/htap-cdc4" "$tmp/inv"
+printf 'SHAPE=arm-article\nWORKSPACE=htap-cdc4\nCLUSTER=htap-cdc4\nREGION=us-east-1\nUP_AT=1\nPLACEMENT=client\nPLACEMENT_OK=1\nPROXY=false\n' > "$tmp/st/htap-cdc4/stand.env"
+: > "$tmp/inv/htap-cdc4.yml"
+CDC_BENCH_STATE_ROOT=$tmp/st CDC_BENCH_INVENTORY_DIR=$tmp/inv "$AWS_DIR/stand.sh" arm-article htap-cdc4 provision -e proxysql_placement=source > "$tmp/p.txt" 2>&1
+if grep -q 'do not pass proxysql_placement' "$tmp/p.txt"; then pass "provision refuses a hand-written proxysql_placement"; else fail "the placement guard was not reached: $(head -3 "$tmp/p.txt")"; fi
 
 for steps in "$AWS_DIR"/campaign/s2.steps "$AWS_DIR"/campaign/s3.steps; do
   name=$(basename "$steps")
@@ -104,6 +116,19 @@ while i < len(args):
             i += 1
         continue
     i += 1
+if "sts" in args:
+    print("000000000000")
+    sys.exit(0)
+if "configure" in args and "list" in args:
+    print("      access_key     ****************ABCD %s" % os.environ.get("FAKE_CRED_TYPE", "env"))
+    sys.exit(0)
+if "configure" in args:
+    sys.exit(1)
+if "cloudwatch" in args:
+    if os.environ.get("FAKE_CW"):
+        print(os.environ["FAKE_CW"])
+        sys.exit(0)
+    sys.exit(1)
 if "service-quotas" in args:
     print(os.environ.get("FAKE_QUOTA", "256"))
     sys.exit(0)
@@ -191,7 +216,7 @@ mkdir -p "$tmp/sb"
 printf 'FATAL: The event queue is full and only 0 workers are idle\n' > "$tmp/sb/out.txt"
 (
   . "$ROOT/bench/lib/common.sh"
-  BENCH_RUN_DIR=$tmp/sb
+  export BENCH_RUN_DIR=$tmp/sb
   bench_sysbench_failed "$tmp/sb/out.txt" 8000
 ) > /dev/null 2>&1
 rc=$?
@@ -199,10 +224,22 @@ if [ "$rc" -eq 3 ] && grep -q 'ceiling_hit=1' "$tmp/sb/meta.env"; then pass "sys
 printf 'FATAL: some other failure\n' > "$tmp/sb/out2.txt"
 (
   . "$ROOT/bench/lib/common.sh"
-  BENCH_RUN_DIR=$tmp/sb
+  export BENCH_RUN_DIR=$tmp/sb
   bench_sysbench_failed "$tmp/sb/out2.txt" 8000
 ) > /dev/null 2>&1
 if [ "$?" -eq 1 ]; then pass "any other sysbench failure stays a hard failure"; else fail "other sysbench failures must exit 1"; fi
+
+: > "$tmp/aws.log"
+out=$(FAKE_CW="150	150" FAKE_QUOTA=1000 PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 quota 2>&1)
+if printf '%s\n' "$out" | grep -q 'occupy 118' && ! grep -E 'describe-instances' "$tmp/aws.log" | grep -v 'tag:cluster,Values=htap-cdc2' | grep -q .; then pass "quota reads the account vCPU usage from the AWS/Usage metric and lists no foreign instance"; else fail "usage metric path: $out"; fi
+
+soon=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+AWS_CREDENTIAL_EXPIRATION=$soon PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 credcheck 240 > "$tmp/cc.txt" 2>&1
+if [ "$?" -ne 0 ] && grep -q 'expire in' "$tmp/cc.txt"; then pass "credcheck fails when static session credentials expire before the step"; else fail "credcheck accepted expiring credentials: $(cat "$tmp/cc.txt")"; fi
+env -u AWS_CREDENTIAL_EXPIRATION FAKE_CRED_TYPE=sso PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 credcheck 240 > "$tmp/cc.txt" 2>&1
+if [ "$?" -eq 0 ] && grep -q 'refreshed by the cli' "$tmp/cc.txt"; then pass "credcheck does not demand a long session from credentials the cli refreshes"; else fail "credcheck on sso credentials: $(cat "$tmp/cc.txt")"; fi
+env -u AWS_CREDENTIAL_EXPIRATION FAKE_CRED_TYPE=env PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 credcheck 240 > "$tmp/cc.txt" 2>&1
+if [ "$?" -eq 0 ] && grep -q 'unlimited' "$tmp/cc.txt"; then pass "credcheck treats an unreadable expiry as unlimited and says so"; else fail "credcheck with unknown expiry: $(cat "$tmp/cc.txt")"; fi
 
 mkdir -p "$tmp/p-1"
 printf 'epoch,iso_utc,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000.0,x,10,5\n1001.0,x,10,5\n1002.0,x,10,5\n1003.0,x,10,5\n1004.0,x,20,5\n' > "$tmp/p-1/samples.csv"

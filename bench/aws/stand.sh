@@ -67,9 +67,9 @@ case $CLUSTER in *[!a-z0-9-]* | twin-y*) die "cluster name '$CLUSTER' is not a p
 export AWS_DEFAULT_REGION=$REGION AWS_REGION=$REGION
 [ "$WORKSPACE" = "$CLUSTER" ] || die "workspace must equal the cluster name '$CLUSTER' (a second workspace of the shape would collide on ${CLUSTER}-sg)"
 
-STATE_DIR=$ROOT/local/artifacts/aws/$WORKSPACE
+STATE_DIR=${CDC_BENCH_STATE_ROOT:-$ROOT/local/artifacts/aws}/$WORKSPACE
 STATE_FILE=$STATE_DIR/stand.env
-INVENTORY=$PLAYBOOK_DIR/inventories/aws/$WORKSPACE.yml
+INVENTORY=${CDC_BENCH_INVENTORY_DIR:-$PLAYBOOK_DIR/inventories/aws}/$WORKSPACE.yml
 KNOWN_HOSTS=$STATE_DIR/known_hosts
 OVERRIDES=$STATE_DIR/overrides.tfvars.json
 mkdir -p "$STATE_DIR"
@@ -159,18 +159,31 @@ needed_vcpus() {
   echo "$total"
 }
 
+account_vcpus() {
+  local out
+  out=$(aws_cli cloudwatch get-metric-statistics --namespace AWS/Usage --metric-name ResourceCount \
+    --dimensions Name=Type,Value=Resource Name=Resource,Value=vCPU Name=Service,Value=EC2 Name=Class,Value=Standard/OnDemand \
+    --start-time "$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+    --end-time "$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+    --period 300 --statistics Maximum --query 'Datapoints[].Maximum' --output text 2>/dev/null) || out=
+  out=$(printf '%s\n' "$out" | tr -s '[:space:]' '\n' | awk 'NF && $1 + 0 >= 0 {if ($1 + 0 > m) m = $1 + 0; seen = 1} END {if (seen) printf "%d", m}')
+  if [ -n "$out" ]; then echo "$out"; return 0; fi
+  echo "WARN  the AWS/Usage vCPU metric is not readable: counting vCPUs by instance type instead (types only, nothing else is read or printed)" >&2
+  aws_cli ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
+    --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus
+}
+
 quota_check() {
   local extra=${1:-0} need have used own
   command -v aws >/dev/null || { echo "WARN  aws cli missing: vCPU quota not checked" >&2; return 0; }
   need=$(( $(needed_vcpus) + extra ))
   have=$(aws_cli service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query 'Quota.Value' --output text 2>/dev/null) || {
     echo "WARN  cannot read the on-demand vCPU quota (permission or credentials); need $need vCPU" >&2; return 0; }
-  used=$(aws_cli ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
-    --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus) || {
-    echo "FAIL  cannot list running instances" >&2; return 1; }
+  used=$(account_vcpus) || { echo "FAIL  cannot determine how many vCPUs the account already uses" >&2; return 1; }
   own=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped \
     --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus) || own=0
   used=$(( used - own ))
+  if [ "$used" -lt 0 ]; then used=0; fi
   echo "vCPU: stand needs $need; instances of other clusters in the account occupy $used (this stand's own $own are not counted); quota ${have%.*} (L-1216C47A, all standard families, Graviton included)"
   if [ $(( need + used )) -gt "${have%.*}" ]; then
     echo "FAIL  quota exceeded: $need needed + $used already running elsewhere = $(( need + used )) > ${have%.*}; request an increase of L-1216C47A or stop the other instances (this tool never touches them)" >&2
@@ -290,7 +303,7 @@ watchdog_stop() {
 }
 
 watchdog_start() {
-  nohup "$SELF" "$SHAPE" "$WORKSPACE" watchdog "$@" > /dev/null 2>&1 < /dev/null &
+  ( nohup "$SELF" "$SHAPE" "$WORKSPACE" watchdog "$@" > /dev/null 2>&1 < /dev/null & )
 }
 
 arm_until() {
@@ -322,6 +335,12 @@ case $CMD in
     if [ "$proxy" = true ] && [ "$SHAPE" != arm-article ] && [ "$SHAPE" != fast-x86 ]; then die "--proxy is only available for arm-article and fast-x86"; fi
     "$HERE/preflight.sh" --shape "$SHAPE"
     state_init
+    if [ "$("$SELF" "$SHAPE" "$WORKSPACE" count 2>/dev/null)" = "instances=0 volumes=0" ]; then
+      state_set UP_AT "$(epoch)"
+      state_set WATCHDOG_DEADLINE ""
+      state_set ARMED_UNTIL ""
+    fi
+    state_set AWS_PROFILE_USED "${AWS_PROFILE:-}"
     if [ "$proxy" = true ]; then state_set PROXY true; fi
     export_ssh_env
     "$SELF" "$SHAPE" "$WORKSPACE" awscheck
@@ -469,6 +488,7 @@ PY
     make_inventory
     wait_nodes
     "$SELF" "$SHAPE" "$WORKSPACE" provision --tags mariadb,engine
+    state_set ARMED_UNTIL ""
     "$SELF" "$SHAPE" "$WORKSPACE" ensure "${CDC_BENCH_MAX_HOURS:-12}"
     ;;
 
@@ -515,16 +535,28 @@ PY
   credcheck)
     minutes=${1:-90}
     aws_cli sts get-caller-identity --query Account --output text >/dev/null || die "AWS credentials are missing or expired"
-    if exp=$(aws configure export-credentials --format process 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("Expiration",""))'); then
-      if [ -n "$exp" ]; then
-        left=$(python3 -c 'import datetime,sys; e=datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")); print(int((e-datetime.datetime.now(datetime.timezone.utc)).total_seconds()//60))' "$exp")
-        echo "credentials expire in $left min"
-        [ "$left" -ge "$minutes" ] || die "credentials expire in $left min, need $minutes: log in again"
-      else
-        echo "credentials have no expiry"
-      fi
+    ctype=$(aws configure list 2>/dev/null | awk '$1 == "access_key" {print $3}')
+    if [ -n "${AWS_CREDENTIAL_EXPIRATION:-}" ]; then
+      exp=$AWS_CREDENTIAL_EXPIRATION
     else
-      echo "WARN  cannot read the credential expiry (old aws cli?)" >&2
+      case $ctype in
+        sso | assume-role | assume-role-with-web-identity | login | custom-process | iam-role | container-role | process)
+          echo "credentials of type $ctype are refreshed by the cli; only an expired login session stops a step (checked: sts answers)"
+          exit 0
+          ;;
+      esac
+      exp=
+      if exp=$(aws configure export-credentials --format process 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("Expiration",""))'); then :; else
+        echo "WARN  cannot read the credential expiry; treating it as unlimited (type ${ctype:-unknown})" >&2
+        exit 0
+      fi
+    fi
+    if [ -n "$exp" ]; then
+      left=$(python3 -c 'import datetime,sys; e=datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")); print(int((e-datetime.datetime.now(datetime.timezone.utc)).total_seconds()//60))' "$exp")
+      echo "credentials expire in $left min"
+      [ "$left" -ge "$minutes" ] || die "credentials expire in $left min, need $minutes: log in again"
+    else
+      echo "credentials have no expiry"
     fi
     ;;
 
@@ -556,10 +588,13 @@ PY
     export_ssh_env
     minutes=${1:?grace needs MINUTES}
     want=$(( $(epoch) + minutes * 60 ))
+    cap=$(( $(state_get UP_AT) + ${CDC_BENCH_MAX_HOURS:-12} * 3600 ))
+    if [ "$want" -gt "$cap" ]; then want=$cap; fi
+    [ "$want" -gt $(( $(epoch) + 300 )) ] || { echo "the maximum lifetime is used up: the stand is destroyed at the existing deadline" >&2; exit 0; }
     watchdog_stop
     watchdog_start --until "$want"
     arm_until $(( want + 3600 ))
-    echo "the stand will be destroyed in $minutes min unless the campaign resumes"
+    echo "the stand will be destroyed in $(( (want - $(epoch)) / 60 )) min unless the campaign resumes (never later than the maximum lifetime)"
     ;;
 
   sweep)
@@ -622,6 +657,7 @@ PY
     fresh=()
     if [ "${CDC_BENCH_LOGIN_SHELL:-auto}" != none ] && [ "$(uname -s)" = Darwin ]; then
       fresh=(env -u CDC_BENCH_LOGIN_DONE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_PROFILE)
+      if [ -n "$(state_get AWS_PROFILE_USED)" ]; then fresh+=("AWS_PROFILE=$(state_get AWS_PROFILE_USED)"); fi
     fi
     while [ -f "$STATE_FILE" ]; do
       if [ "$(epoch)" -ge "$deadline" ]; then

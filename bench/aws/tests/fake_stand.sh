@@ -22,6 +22,11 @@ container() {
 
 strip_sudo() { sed 's/sudo -n //g'; }
 
+printf '%s %s\n' "$CMD" "$*" >> "$STATE_DIR/fake-calls.log"
+case ",${FAKE_FAIL:-}," in
+  *",$CMD,"*) echo "fake $CMD: failing on request" >&2; exit 1 ;;
+esac
+
 case $CMD in
   preflight | awscheck | quota | credcheck | arm | ensure | grace | inventory | resize | watchdog)
     echo "fake $CMD $*"
@@ -31,7 +36,8 @@ case $CMD in
     docker ps --format '{{.Names}}' | grep -q "^$PROJECT-source$" || { echo "start the docker stand first: local/up.sh --pair --name $PROJECT" >&2; exit 1; }
     ;;
   placement)
-    sed -i '/^PLACEMENT_REQUESTED=/d' "$STATE_FILE"
+    grep -v '^PLACEMENT_REQUESTED=' "$STATE_FILE" > "$STATE_FILE.tmp" || true
+    mv "$STATE_FILE.tmp" "$STATE_FILE"
     printf 'PLACEMENT_REQUESTED=%s\n' "$1" >> "$STATE_FILE"
     echo "fake placement $1"
     ;;
@@ -77,6 +83,10 @@ case $CMD in
     ;;
   leftovers | count)
     echo "instances=$(docker ps --format '{{.Names}}' | grep -c "^$PROJECT-" || true) volumes=0"
+    if [ "$CMD" = leftovers ] && [ "${FAKE_LEFTOVERS:-0}" = 1 ]; then exit 1; fi
+    ;;
+  sweep)
+    echo "fake sweep"
     ;;
   types)
     echo "src m7i.8xlarge 500 16000 1000"
