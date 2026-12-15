@@ -1528,6 +1528,25 @@ XFS: 30 → 1146 мс, ×38 при 44× файлов; ~112 мкс/файл (бы
 
 Артефакты: `bench/branching/artifacts/{raw,xfs}-ssd-data24g/`.
 
+### 11.14 Греем baseline: `--baseline-warmup` (15.12)
+
+В §11.9 `write_slowdown_pct` вышел отрицательным: ветка «быстрее» baseline. Гипотеза — baseline
+гоняется сразу после заливки с холодным buffer pool. Добавили `--baseline-warmup N`: N секунд
+неперезаписываемого sysbench write на `main` перед baseline. Прогоны на 10 ГиБ:
+
+| warmup | baseline TPS | branch TPS | write_slowdown_pct |
+|---|---:|---:|---:|
+| 0 мс | 24,76 | 34,02 | −37,4 % |
+| 30 с | 28,96 | 32,27 | −11,4 % |
+| 120 с | 29,60 | 35,95 | −21,5 % |
+
+Прогрев поднимает baseline (24,8 → 29), но гэп не уходит: ветка всё равно быстрее на 11–22 %.
+Значит, холодный buffer pool — не главная причина; остаток скорее всего от состояния InnoDB
+после рестарта (свежий redo log) или накопленного purge. Для статьи `write_slowdown_pct`
+использовать нельзя; M4 (деградация) — только проба `main_probe_p50_ratio` из raw-плечей.
+
+Артефакты: `local/artifacts/branching/bct-btrfs-10g-warm{,120}/`.
+
 ## Приложение A. Шпаргалка команд
 
 ```bash
