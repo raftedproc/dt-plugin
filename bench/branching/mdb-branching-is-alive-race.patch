@@ -1,0 +1,16 @@
+diff --git a/src/server.rs b/src/server.rs
+index 1595071..bdb6fa3 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -289,6 +289,11 @@ pub fn is_alive(process: &Process, bins: &Binaries, datadir: &Path, runtime: &Pa
+     if ticks != process.start_ticks || state == 'Z' || state == 'X' {
+         return Ok(false);
+     }
++    if let Err(error) = &checked {
++        if error.downcast_ref::<std::io::Error>().map_or(false, |io| io.kind() == std::io::ErrorKind::NotFound) {
++            return Ok(false);
++        }
++    }
+     checked?;
+     Ok(true)
+ }

@@ -5,7 +5,8 @@
 # created from that lab, the branch startup, the space the branch adds and the
 # write throughput on the branch, then repeats for --runs repetitions. The
 # BACKUP STAGE sequence is measured separately, as the reference for what the
-# online path (MariaDB 13.2.2 only) would cost on the same data.
+# online path (MariaDB 13.2.2 only) would cost on the same data; --stall-modes
+# measures that path itself under load.
 #
 # Everything is written to <artifacts>/<label>/:
 #   metrics.csv            long-format rows (see README)
@@ -50,6 +51,12 @@ DO_BASELINE=on
 BASELINE_WARMUP_SECONDS=0
 DO_BACKUP_STAGE=on
 DO_RESTART_PROBE=on
+STALL_MODES=
+STALL_PRE=5
+STALL_WINDOW=16
+STALL_PROBES=4
+STALL_RATE=0
+STALL_COUNTER=0
 DO_PREPARE=1
 DO_SUMMARY=1
 CHECK_ONLY=0
@@ -99,6 +106,11 @@ MariaDB and branchctl:
   --mariadb-user NAME   service account for the lab (default mysql)
 
 Other:
+  --stall-modes LIST    comma list of control,offline,online: replace the plain offline
+                        snapshot/branch phase by commit-stall windows under load
+  --stall-pre N         seconds of load before the command in a stall window (default 5)
+  --stall-window N      length of a stall window in seconds (default 16)
+  --stall-rate N        sysbench transactions per second during a stall window, 0 = unthrottled (default 0)
   --check               verify preconditions, change nothing
   --dry-run             print the plan and the commands, change nothing
   --keep                keep the lab and the mounted filesystem for inspection
@@ -177,6 +189,14 @@ while [ $# -gt 0 ]; do
     --backup-stage=*) DO_BACKUP_STAGE=${1#*=} ;;
     --restart-probe) shift; DO_RESTART_PROBE=${1:-} ;;
     --restart-probe=*) DO_RESTART_PROBE=${1#*=} ;;
+    --stall-modes) shift; STALL_MODES=${1:-} ;;
+    --stall-modes=*) STALL_MODES=${1#*=} ;;
+    --stall-pre) shift; STALL_PRE=${1:-} ;;
+    --stall-pre=*) STALL_PRE=${1#*=} ;;
+    --stall-rate) shift; STALL_RATE=${1:-} ;;
+    --stall-rate=*) STALL_RATE=${1#*=} ;;
+    --stall-window) shift; STALL_WINDOW=${1:-} ;;
+    --stall-window=*) STALL_WINDOW=${1#*=} ;;
     --check) CHECK_ONLY=1 ;;
     --dry-run) MDB_DRY_RUN=1 ;;
     --keep) MDB_KEEP=1 ;;
@@ -201,6 +221,14 @@ mb_require_uint "$BASELINE_WARMUP_SECONDS" "--baseline-warmup"
 mb_require_choice "$DO_BACKUP_STAGE" "--backup-stage" on off
 mb_require_choice "$DO_RESTART_PROBE" "--restart-probe" on off
 mb_require_positive "$TABLES" "--tables"
+mb_require_positive "$STALL_PRE" "--stall-pre"
+mb_require_positive "$STALL_WINDOW" "--stall-window"
+mb_require_uint "$STALL_RATE" "--stall-rate"
+if [ -n "$STALL_MODES" ]; then
+  for stall_mode in ${STALL_MODES//,/ }; do
+    mb_require_choice "$stall_mode" "--stall-modes" control offline online
+  done
+fi
 mb_require_positive "$TABLE_SIZE" "--table-size"
 mb_require_positive "$FILL_THREADS" "--fill-threads"
 mb_require_positive "$WRITE_SECONDS" "--write-seconds"
@@ -472,10 +500,10 @@ stop_lab_instances() {
   local name
   if ! mb_is_dry; then
     for name in ${BRANCHES[@]+"${BRANCHES[@]}"}; do
-      "$MDB_BRANCHCTL" --root "$LAB_ROOT" stop "$name" >/dev/null 2>&1 || true
+      "$MDB_BRANCHCTL" --root "$LAB_ROOT" stop "$name" >/dev/null 2>"$ARTIFACT_DIR/stop-$name.err" || mb_warn "stop $name: $(head -n 2 "$ARTIFACT_DIR/stop-$name.err" | tr '\n' ' ')"
     done
   fi
-  "$MDB_BRANCHCTL" --root "$LAB_ROOT" stop main >/dev/null 2>&1 || true
+  "$MDB_BRANCHCTL" --root "$LAB_ROOT" stop main >/dev/null 2>"$ARTIFACT_DIR/stop-main.err" || mb_warn "stop main: $(head -n 2 "$ARTIFACT_DIR/stop-main.err" | tr '\n' ' ')"
 }
 
 copy_diagnostics() {
@@ -710,6 +738,126 @@ phase_backup_stage() {
   fi
 }
 
+stall_setup() { # socket
+  local socket=$1 sqlfile=$ARTIFACT_DIR/probe-setup.sql
+  if mb_is_dry; then
+    printf "DRY: create probe.t and probe.run on %s\n" "$socket"
+    return 0
+  fi
+  cat >"$sqlfile" <<'SQL'
+CREATE DATABASE IF NOT EXISTS probe;
+CREATE TABLE IF NOT EXISTS probe.t (id BIGINT AUTO_INCREMENT PRIMARY KEY, sid INT NOT NULL, w INT NOT NULL, t DATETIME(6) NOT NULL, KEY (w, sid, t)) ENGINE=InnoDB;
+DROP PROCEDURE IF EXISTS probe.run;
+DELIMITER $$
+CREATE PROCEDURE probe.run(IN p_sid INT, IN p_w INT, IN p_ms INT)
+BEGIN
+  DECLARE v_end DATETIME(6);
+  SET v_end = SYSDATE(6) + INTERVAL (p_ms * 1000) MICROSECOND;
+  WHILE SYSDATE(6) < v_end DO
+    INSERT INTO probe.t (sid, w, t) VALUES (p_sid, p_w, SYSDATE(6));
+    DO SLEEP(0.002);
+  END WHILE;
+END$$
+DELIMITER ;
+SQL
+  mb_sql_file "$socket" "$sqlfile"
+}
+
+stall_probe_loop() { # socket sid window deadline_us
+  local socket=$1 sid=$2 window=$3 deadline=$4 now left
+  while :; do
+    now=${EPOCHREALTIME/[.,]/}
+    left=$(((deadline - now) / 1000))
+    if [ "$left" -le 50 ]; then break; fi
+    runuser -u "$MDB_USER" -- "$MDB_CLIENT" --no-defaults --protocol=SOCKET "--socket=$socket" \
+      "--user=$MDB_USER" --skip-reconnect --connect-timeout=2 \
+      -e "CALL probe.run($sid, $window, $left)" >/dev/null 2>&1 || sleep 0.02
+  done
+}
+
+stall_window() { # run kind mode name
+  local run=$1 kind=$2 mode=$3 name=$4 phase window deadline socket run_dir
+  local -a pids cmd
+  local sid start rc=0 errfile line v1 v2 gap
+  STALL_COUNTER=$((STALL_COUNTER + 1))
+  window=$STALL_COUNTER
+  phase=stall-$kind-$mode
+  run_dir=$ARTIFACT_DIR/run-$run
+  mkdir -p "$run_dir"
+  socket=$(main_socket)
+  errfile=$run_dir/$kind-$mode.err
+  case $kind in
+    snapshot) cmd=("$MDB_BRANCHCTL" --root "$LAB_ROOT" snapshot "$name" --from main) ;;
+    branch) cmd=("$MDB_BRANCHCTL" --root "$LAB_ROOT" branch create "$name" --from main) ;;
+  esac
+  if [ "$mode" = online ]; then cmd+=(--online); fi
+  if [ "$mode" = control ]; then cmd=(true); fi
+  mb_log "run $run: stall window $window ($kind/$mode)"
+  deadline=$(( ${EPOCHREALTIME/[.,]/} + STALL_WINDOW * 1000000 ))
+  pids=()
+  sid=1
+  while [ "$sid" -le "$STALL_PROBES" ]; do
+    stall_probe_loop "$socket" "$sid" "$window" "$deadline" &
+    pids+=("$!")
+    sid=$((sid + 1))
+  done
+  mb_sysbench "$socket" "$run_dir/sysbench-$kind-$mode.txt" "--threads=$WRITE_THREADS" \
+    "--time=$STALL_WINDOW" "--rate=$STALL_RATE" --mysql-ignore-errors=all run >/dev/null 2>&1 &
+  pids+=("$!")
+  sleep "$STALL_PRE"
+  start=$(mb_now_ms)
+  if "${cmd[@]}" >"$run_dir/$kind-$mode.out" 2>"$errfile"; then rc=0; else rc=$?; fi
+  mb_metric "$phase" cmd_ms "$(mb_elapsed_ms "$start")" ms
+  mb_metric "$phase" cmd_rc "$rc" code
+  wait "${pids[@]}" || true
+  line=$(grep -E 'online backup lock wait' "$errfile" | tail -n 1 || true)
+  if [ -n "$line" ]; then
+    v1=$(printf "%s" "$line" | sed -E 's/.*lock wait: ([0-9]+) ms.*/\1/')
+    v2=$(printf "%s" "$line" | sed -E 's/.*held through snapshot\/release: ([0-9]+) ms.*/\1/')
+    mb_metric "$phase" lock_wait_ms "$v1" ms
+    mb_metric "$phase" lock_held_ms "$v2" ms
+  fi
+  line=$(grep -E 'offline shutdown/snapshot/restart' "$errfile" | tail -n 1 || true)
+  if [ -n "$line" ]; then
+    v1=$(printf "%s" "$line" | sed -E 's/.*restart: ([0-9]+) ms.*/\1/')
+    mb_metric "$phase" offline_cycle_ms "$v1" ms
+  fi
+  gap=$(mb_sql "$socket" "SELECT MAX(g) / 1000, SUM(g > 100000), SUM(g > 20000), COUNT(*) FROM (SELECT TIMESTAMPDIFF(MICROSECOND, LAG(t) OVER (PARTITION BY sid ORDER BY t), t) AS g FROM probe.t WHERE w = $window) x")
+  mb_metric "$phase" stall_max_gap_ms "$(printf "%s" "$gap" | cut -f1)" ms
+  mb_metric "$phase" stall_gaps_over_100ms "$(printf "%s" "$gap" | cut -f2)" count
+  mb_metric "$phase" stall_gaps_over_20ms "$(printf "%s" "$gap" | cut -f3)" count
+  mb_metric "$phase" probe_rows "$(printf "%s" "$gap" | cut -f4)" count
+  python3 - "$run_dir/sysbench-$kind-$mode.txt" "$MDB_CSV" "$MDB_LABEL" "$run" "$phase" "$MDB_FS" "$MDB_SIZE_GIB" <<'PY'
+import re, sys, datetime
+log, csv, label, run, phase, fs, size = sys.argv[1:8]
+tps = []
+for line in open(log, errors="replace"):
+    m = re.search(r"\] thds: \d+ tps: ([0-9.]+)", line)
+    if m:
+        tps.append(float(m.group(1)))
+if tps:
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(csv, "a") as f:
+        f.write("%s,%s,%s,%s,sysbench_min_tps_1s,%.2f,tps,%s,%s,\n" % (ts, label, run, phase, min(tps), fs, size))
+        f.write("%s,%s,%s,%s,sysbench_zero_seconds,%d,count,%s,%s,\n" % (ts, label, run, phase, sum(1 for t in tps if t == 0), fs, size))
+PY
+  if [ "$kind" = branch ] && [ "$mode" != control ]; then
+    BRANCHES+=("$name")
+    mb_run "$MDB_BRANCHCTL" --root "$LAB_ROOT" stop "$name" >/dev/null 2>"$run_dir/stop-$name.err" || mb_warn "could not stop $name: $(head -n 2 "$run_dir/stop-$name.err" | tr '\n' ' ')"
+  fi
+}
+
+phase_stall_run() { # run_number
+  local run=$1 kind mode
+  MDB_RUN=$run
+  for kind in snapshot branch; do
+    for mode in ${STALL_MODES//,/ }; do
+      stall_window "$run" "$kind" "$mode" "${kind:0:1}${run}${mode}" || return 1
+    done
+  done
+  return 0
+}
+
 phase_run() { # run_number
   local run=$1 run_dir snap branch socket pidfile datadir_main datadir_branch snap_dir
   MDB_RUN=$run
@@ -757,6 +905,7 @@ lab_init_then_fill() {
   create_database "$socket" || return 1
   mb_log "fill: $FILL_MODE"
   phase_fill "$socket" || return 1
+  if [ -n "$STALL_MODES" ]; then stall_setup "$socket" || return 1; fi
   probe_space after-fill "main=$(mb_lab_field main datadir)" || return 1
   if [ "$DO_BASELINE" = on ] && [ "$FILL_MODE" = sysbench ]; then
     if [ "$BASELINE_WARMUP_SECONDS" -gt 0 ]; then
@@ -865,7 +1014,9 @@ main() {
   if [ "$rc" -eq 0 ] && [ "$DO_BACKUP_STAGE" = on ]; then phase_backup_stage || rc=1; fi
   run=1
   while [ "$run" -le "$RUNS" ] && [ "$rc" -eq 0 ]; do
-    if ! phase_run "$run"; then rc=1; break; fi
+    if [ -n "$STALL_MODES" ]; then
+      if ! phase_stall_run "$run"; then rc=1; break; fi
+    elif ! phase_run "$run"; then rc=1; break; fi
     run=$((run + 1))
   done
 
@@ -881,7 +1032,7 @@ main() {
   stop_sampler
   copy_diagnostics
   stop_lab_instances
-  "$MDB_BRANCHCTL" --root "$LAB_ROOT" unmount >/dev/null 2>&1 || mb_warn "branchctl unmount failed; inspect $LAB_ROOT"
+  "$MDB_BRANCHCTL" --root "$LAB_ROOT" unmount >/dev/null 2>"$ARTIFACT_DIR/unmount.err" || mb_warn "branchctl unmount failed: $(head -n 2 "$ARTIFACT_DIR/unmount.err" | tr '\n' ' ')"
   if [ "$MDB_KEEP" -eq 0 ]; then
     remove_lab
     unmount_fs
