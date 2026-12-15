@@ -1,0 +1,28 @@
+[Unit]
+Description=cdc-bench mysqld_exporter
+After=network-online.target mariadb.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User={{ metrics_mysqld_user }}
+Group={{ metrics_mysqld_user }}
+ExecStart={{ metrics_bin_dir }}/mysqld_exporter \
+  --web.listen-address={{ metrics_listen_address }}:{{ metrics_mysqld_exporter_port }} \
+  --config.my-cnf={{ metrics_conf_dir }}/mysqld-exporter.cnf \
+  --no-collect.global_variables \
+  --no-collect.info_schema.innodb_cmpmem \
+  --no-collect.info_schema.innodb_cmp \
+  --no-collect.info_schema.query_response_time \
+  --no-collect.slave_status \
+  --collect.info_schema.innodb_metrics \
+  --collect.binlog_size
+Restart=always
+RestartSec=1
+CPUAccounting=yes
+MemoryAccounting=yes
+NoNewPrivileges=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

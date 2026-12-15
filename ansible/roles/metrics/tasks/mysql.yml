@@ -1,0 +1,55 @@
+---
+- name: Install mysqld_exporter
+  ansible.builtin.include_tasks: fetch_binary.yml
+  vars:
+    metrics_bin_name: mysqld_exporter
+    metrics_bin_file: mysqld_exporter
+    metrics_bin_notify: Restart mysqld_exporter
+
+- name: Look for the exporter database account
+  ansible.builtin.command:
+    argv: [mariadb, -N, -B, -e, "SELECT COUNT(*) FROM mysql.user WHERE user='{{ metrics_mysqld_user }}' AND host='localhost'"]
+  register: metrics_mysql_user
+  changed_when: false
+  check_mode: false
+
+- name: Create the socket-authenticated exporter account
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - -e
+      - >-
+        SET sql_log_bin=0;
+        CREATE USER '{{ metrics_mysqld_user }}'@'localhost' IDENTIFIED VIA unix_socket;
+        GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO '{{ metrics_mysqld_user }}'@'localhost';
+  when: (metrics_mysql_user.stdout | trim) == '0'
+  changed_when: true
+
+- name: Render the exporter client file
+  ansible.builtin.template:
+    src: mysqld-exporter.cnf.j2
+    dest: "{{ metrics_conf_dir }}/mysqld-exporter.cnf"
+    owner: root
+    group: "{{ metrics_mysqld_user }}"
+    mode: "0640"
+  notify: Restart mysqld_exporter
+
+- name: Render the exporter unit
+  ansible.builtin.template:
+    src: mysqld-exporter.service.j2
+    dest: /etc/systemd/system/cdc-mysqld-exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart mysqld_exporter
+
+- name: Apply the unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start the exporter
+  ansible.builtin.systemd_service:
+    name: cdc-mysqld-exporter
+    enabled: true
+    state: started

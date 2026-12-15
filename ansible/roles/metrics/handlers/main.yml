@@ -1,0 +1,39 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Restart node_exporter
+  ansible.builtin.systemd_service:
+    name: cdc-node-exporter
+    state: restarted
+
+- name: Restart process-exporter
+  ansible.builtin.systemd_service:
+    name: cdc-process-exporter
+    state: restarted
+
+- name: Restart mysqld_exporter
+  ansible.builtin.systemd_service:
+    name: cdc-mysqld-exporter
+    state: restarted
+
+- name: Restart victoria-metrics
+  ansible.builtin.systemd_service:
+    name: cdc-victoria-metrics
+    state: restarted
+
+- name: Restart cdc-textfile
+  ansible.builtin.systemd_service:
+    name: cdc-textfile
+    state: restarted
+
+- name: Restart cdc-sar
+  ansible.builtin.systemd_service:
+    name: cdc-sar
+    state: restarted
+
+- name: Restart cdc-pidstat
+  ansible.builtin.systemd_service:
+    name: cdc-pidstat
+    state: restarted

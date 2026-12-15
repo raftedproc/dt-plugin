@@ -1,0 +1,32 @@
+---
+- name: Cut a new VictoriaMetrics chunk since the previous export
+  ansible.builtin.command:
+    argv:
+      - "{{ metrics_bin_dir }}/cdc-metrics"
+      - export
+      - --out-dir
+      - "{{ metrics_state_dir }}/export"
+  register: metrics_export_cut
+  changed_when: "'exported' in metrics_export_cut.stdout"
+  failed_when: false
+
+- name: Warn when the scraper could not be exported
+  ansible.builtin.debug:
+    msg: "VictoriaMetrics export failed, only the earlier chunks, markers and the sar files are exported: {{ metrics_export_cut.stderr }}"
+  when: metrics_export_cut.rc != 0
+
+- name: List the chunks and run markers
+  ansible.builtin.find:
+    paths: ["{{ metrics_state_dir }}/export", "{{ metrics_state_dir }}"]
+    patterns: ["vm-*.native.gz", "marks.log"]
+    recurse: false
+  register: metrics_export_files
+
+- name: Fetch the chunks and run markers
+  ansible.builtin.fetch:
+    src: "{{ item.path }}"
+    dest: "{{ metrics_artifacts_dir }}/vm/{{ item.path | basename }}"
+    flat: true
+  loop: "{{ metrics_export_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"

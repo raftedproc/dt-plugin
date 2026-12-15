@@ -1,0 +1,12 @@
+---
+- name: Check that the fallback files grow and the collector units run
+  ansible.builtin.command:
+    argv:
+      - "{{ metrics_bin_dir }}/cdc-metrics"
+      - node-check
+      - --sar-dir
+      - "{{ metrics_log_dir }}/sar"
+      - --wait
+      - "{{ metrics_sar_grow_wait_seconds }}"
+  changed_when: false
+  check_mode: false

@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: cdc-bench-infra
+  role_name: metrics
+  description: Always-on time-series metrics for benchmark stands, VictoriaMetrics, exporters and a sar fallback.
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions: [noble]
+dependencies: []

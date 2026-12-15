@@ -1,0 +1,15 @@
+---
+# Always-on metrics for a stand: exporters and sar on every node, VictoriaMetrics
+# on the client (or on the first host of the optional `metrics` group).
+#
+#   ansible-playbook -i ansible/inventories/aws/<shape>-<workspace>.yml ansible/playbooks/metrics.yml
+#   ... --tags install                       install and start everything, idempotent
+#   ... --tags check                         readiness gate, fails unless every target is up and fresh
+#   ... --tags export                        incremental export to artifacts/<cluster>/metrics/
+#   ... --tags report -e metrics_label=r1    percentile report of a marked window
+- name: Metrics on every node and the metrics server
+  hosts: source:replica:client:proxy:metrics
+  gather_facts: false
+  tags: [metrics]
+  roles:
+    - role: metrics

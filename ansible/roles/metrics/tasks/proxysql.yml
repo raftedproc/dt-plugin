@@ -1,0 +1,29 @@
+---
+- name: Read the ProxySQL REST settings
+  ansible.builtin.command:
+    argv:
+      - "{{ metrics_proxysql_client }}"
+      - "--defaults-extra-file={{ metrics_proxysql_admin_cnf }}"
+      - -N
+      - -B
+      - -e
+      - "SELECT variable_name, variable_value FROM global_variables WHERE variable_name IN ('admin-restapi_enabled','admin-restapi_port')"
+  register: metrics_proxysql_rest
+  changed_when: false
+  check_mode: false
+
+- name: Enable the REST endpoint that serves /metrics
+  ansible.builtin.command:
+    argv:
+      - "{{ metrics_proxysql_client }}"
+      - "--defaults-extra-file={{ metrics_proxysql_admin_cnf }}"
+      - -e
+      - >-
+        SET admin-restapi_enabled='true';
+        SET admin-restapi_port={{ metrics_proxysql_port }};
+        LOAD ADMIN VARIABLES TO RUNTIME;
+        SAVE ADMIN VARIABLES TO DISK;
+  when: >-
+    ('admin-restapi_enabled\ttrue' not in metrics_proxysql_rest.stdout)
+    or ('admin-restapi_port\t' ~ metrics_proxysql_port not in metrics_proxysql_rest.stdout)
+  changed_when: true

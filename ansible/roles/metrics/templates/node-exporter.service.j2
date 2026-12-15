@@ -1,0 +1,30 @@
+[Unit]
+Description=cdc-bench node_exporter
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=node_exporter
+Group=node_exporter
+ExecStart={{ metrics_bin_dir }}/node_exporter \
+  --web.listen-address={{ metrics_listen_address }}:{{ metrics_node_exporter_port }} \
+  --collector.disable-defaults \
+  --collector.cpu --collector.diskstats --collector.filesystem --collector.loadavg \
+  --collector.meminfo --collector.netdev --collector.netstat --collector.sockstat \
+  --collector.stat --collector.vmstat --collector.pressure --collector.timex \
+  --collector.time --collector.uname --collector.textfile \
+  --collector.textfile.directory={{ metrics_textfile_dir }} \
+  --collector.diskstats.device-include='^(nvme[0-9]+n[0-9]+|xvd[a-z]+|sd[a-z]+|vd[a-z]+|md[0-9]+)$' \
+  --collector.netdev.device-exclude='^(lo|docker.*|veth.*|br-.*)$' \
+  --collector.filesystem.fs-types-exclude='^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|tmpfs)$' \
+  --collector.filesystem.mount-points-exclude='^/(dev|proc|run|sys|snap|var/lib/docker)($|/)'
+Restart=always
+RestartSec=1
+CPUAccounting=yes
+MemoryAccounting=yes
+NoNewPrivileges=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

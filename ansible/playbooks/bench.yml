@@ -10,39 +10,49 @@
 #   ansible-playbook ... -e bench_action=paced -e bench_run_label=paced60k -e bench_paced_tps=60000
 #   ansible-playbook ... -e bench_action=drain -e bench_drain_label=drain3m -e bench_drain_tx=3000000
 #
-# live and paced runs start the collect role on all three nodes and fetch
-# the metrics after the run. prepare/run/drain only use the client.
+# Every action opens a metrics window labelled after the run (collect role),
+# closes it in an always block and then fetches the percentile report from the
+# metrics server. Collection itself is always on (roles/metrics).
 - import_playbook: _secrets.yml  # noqa: name[play]
 
-- name: Start collectors for throughput runs
-  hosts: source:replica:client
-  gather_facts: true
-  tags: [collect]
-  roles:
-    - role: collect
-      vars:
-        collect_action: start
-        collect_run_label: "{{ bench_run_label }}"
-        collect_seconds: "{{ bench_seconds | int + 120 }}"
-      when: bench_action in ['live', 'paced']
-
-- name: Bench driver on the client
+- name: Bench driver on the client inside a metrics window
   hosts: client
   gather_facts: true
-  tags: [bench]
-  roles:
-    - role: bench
+  vars:
+    bench_window_label: >-
+      {{ bench_drain_label | default('drain') if bench_action | default('setup') == 'drain'
+         else (bench_action | default('setup') ~ '-' ~ bench_run_label | default('manual') if bench_action | default('setup') in ['setup', 'prepare']
+         else bench_run_label | default('manual')) }}
+  tasks:
+    - name: Run the bench and always close the window
+      block:
+        - name: Open the metrics window
+          ansible.builtin.include_role:
+            name: collect
+          vars:
+            collect_action: start
+            collect_run_label: "{{ bench_window_label }}"
+          tags: [collect]
 
-- name: Stop and fetch collectors
-  hosts: source:replica:client
-  tags: [collect]
-  roles:
-    - role: collect
-      vars:
-        collect_action: stop
-      when: bench_action in ['live', 'paced']
-    - role: collect
+        - name: Bench driver
+          ansible.builtin.include_role:
+            name: bench
+            apply:
+              tags: [bench]
+          tags: [bench]
+      always:
+        - name: Close the metrics window
+          ansible.builtin.include_role:
+            name: collect
+          vars:
+            collect_action: stop
+            collect_run_label: "{{ bench_window_label }}"
+          tags: [collect]
+
+    - name: Fetch the percentile report
+      ansible.builtin.include_role:
+        name: collect
       vars:
         collect_action: fetch
-        collect_run_label: "{{ bench_run_label }}"
-      when: bench_action in ['live', 'paced']
+        collect_run_label: "{{ bench_window_label }}"
+      tags: [collect]
