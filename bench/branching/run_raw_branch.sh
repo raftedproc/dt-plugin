@@ -48,6 +48,7 @@ RUNS=3
 LABEL=
 ARTIFACTS_DIR=$MDB_ARTIFACTS_ROOT
 CONTAINER=${MDB_RAW_CONTAINER:-cdc-bench-replica}
+DATADIR_SRC=
 SERVER_SET=0
 CLIENT_SET=0
 MDB_USER=${MDB_USER:-mysql}
@@ -98,6 +99,7 @@ Core options:
 
 Stand and fixture:
   --container NAME      Docker container with the source datadir (default cdc-bench-replica)
+  --datadir-src DIR     copy the datadir from DIR instead of docker (container untouched)
   --server PATH         mariadbd binary (default: auto-detect, then /usr/sbin/mariadbd)
   --client PATH         mariadb client (default: auto-detect, then /usr/bin/mariadb)
   --mariadb-user NAME   service account for the branch instances (default mysql)
@@ -145,6 +147,8 @@ while [ $# -gt 0 ]; do
     --root=*) MDB_ROOT=${1#*=} ;;
     --container) shift; CONTAINER=${1:-}; [ -n "$CONTAINER" ] || mb_usage_error "--container needs a name" ;;
     --container=*) CONTAINER=${1#*=} ;;
+    --datadir-src) shift; DATADIR_SRC=${1:-}; [ -n "$DATADIR_SRC" ] || mb_usage_error "--datadir-src needs a path" ;;
+    --datadir-src=*) DATADIR_SRC=${1#*=} ;;
     --server) shift; MDB_SERVER=${1:-}; SERVER_SET=1; [ -n "$MDB_SERVER" ] || mb_usage_error "--server needs a path" ;;
     --server=*) MDB_SERVER=${1#*=}; SERVER_SET=1 ;;
     --client) shift; MDB_CLIENT=${1:-}; CLIENT_SET=1; [ -n "$MDB_CLIENT" ] || mb_usage_error "--client needs a path" ;;
@@ -795,6 +799,24 @@ copy_instance_logs() { # rundir destination
 
 copy_datadir() {
   local start
+  if [ -n "$DATADIR_SRC" ]; then
+    # A pre-built datadir (a scaled fixture) is copied straight from the host:
+    # no container stop, no docker cp, the stand keeps running.
+    if [ ! -d "$DATADIR_SRC" ]; then mb_die "--datadir-src $DATADIR_SRC is not a directory"; fi
+    mb_log "copying datadir $DATADIR_SRC into $MAIN_DIR (container untouched)"
+    start=$(mb_now_ms)
+    if ! mb_run cp -a -- "$DATADIR_SRC/." "$MAIN_DIR/"; then
+      mb_warn "copy from --datadir-src $DATADIR_SRC failed"
+      return 1
+    fi
+    mb_metric prepare copy_ms "$(mb_elapsed_ms "$start")" ms
+    start=$(mb_now_ms)
+    if ! mb_run chown -R "$MDB_USER:$MDB_USER" "$MAIN_DIR"; then
+      mb_die "chown -R $MDB_USER:$MDB_USER $MAIN_DIR failed"
+    fi
+    mb_metric prepare chown_ms "$(mb_elapsed_ms "$start")" ms
+    return 0
+  fi
   start=$(mb_now_ms)
   stop_container || return 1
   mb_log "copying $CONTAINER:/var/lib/mysql into $MAIN_DIR"
@@ -1438,7 +1460,12 @@ main() {
   mb_meta_set write_seconds "$WRITE_SECONDS"
   mb_meta_set write_threads "$WRITE_THREADS"
   mb_meta_set probe_seconds "$PROBE_SECONDS"
-  mb_meta_set copy_method "docker stop + docker cp + docker start"
+  if [ -n "$DATADIR_SRC" ]; then
+    mb_meta_set copy_method "local cp -a from --datadir-src (container untouched)"
+    mb_meta_set datadir_src "$DATADIR_SRC"
+  else
+    mb_meta_set copy_method "docker stop + docker cp + docker start"
+  fi
   mb_meta_set started_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   mb_meta_set kernel "$(uname -r)"
   mb_meta_set cpu_count "$(nproc 2>/dev/null || echo unknown)"
