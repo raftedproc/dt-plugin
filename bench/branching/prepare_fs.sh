@@ -382,6 +382,7 @@ prepare() {
       loops=$(image_loops "$IMAGE")
       if [ -n "$loops" ]; then LOOP=$(printf "%s" "$loops" | head -n 1);
       else LOOP=$(mb_run losetup --find --show -- "$IMAGE"); fi
+      mb_run mkdir -p -- "$MOUNTPOINT"
       mb_run mount -t "$FS" -o "$MOUNT_OPTS" -- "$LOOP" "$MOUNTPOINT"
       write_state
     fi
@@ -402,6 +403,7 @@ prepare() {
       loops=$(image_loops "$IMAGE")
       if [ -n "$loops" ]; then LOOP=$(printf "%s" "$loops" | head -n 1);
       else LOOP=$(mb_run losetup --find --show -- "$IMAGE"); fi
+      mb_run mkdir -p -- "$MOUNTPOINT"
       mb_run mount -t "$FS" -o "$MOUNT_OPTS" -- "$LOOP" "$MOUNTPOINT"
       write_state
       init_root_dirs
@@ -440,7 +442,8 @@ prepare() {
     LOOP=$(mb_run losetup --find --show -- "$IMAGE")
   fi
   mb_log "loop device $LOOP"
-  mb_run mount -t "$FS" -o "$MOUNT_OPTS" -- "$LOOP" "$MOUNTPOINT"
+  mb_run mkdir -p -- "$MOUNTPOINT"
+      mb_run mount -t "$FS" -o "$MOUNT_OPTS" -- "$LOOP" "$MOUNTPOINT"
   write_state
   init_root_dirs
   maybe_init_datadir
