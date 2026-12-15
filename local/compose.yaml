@@ -52,7 +52,7 @@ services:
       # Loopback only: access goes through the containers (ansible, bench
       # client, compose exec). Set LOCAL_BIND_ADDR=0.0.0.0 only when the stand
       # really has to be reachable from the LAN.
-      - "${LOCAL_BIND_ADDR:-127.0.0.1}:13306:3306"
+      - "${LOCAL_BIND_ADDR:-127.0.0.1}:${LOCAL_SOURCE_PORT:-13306}:3306"
     volumes:
       - source-data:/var/lib/mysql
       - "${STAND_ROOT:-.}/runtime/config/99-local-source.cnf:/etc/mysql/mariadb.conf.d/99-local.cnf:ro"
@@ -79,7 +79,7 @@ services:
     environment:
       STAND_ROLE: replica
     ports:
-      - "${LOCAL_BIND_ADDR:-127.0.0.1}:13307:3306"
+      - "${LOCAL_BIND_ADDR:-127.0.0.1}:${LOCAL_REPLICA_PORT:-13307}:3306"
     volumes:
       - replica-data:/var/lib/mysql
       - "${STAND_ROOT:-.}/runtime/config/99-local-replica.cnf:/etc/mysql/mariadb.conf.d/99-local.cnf:ro"
@@ -109,8 +109,8 @@ services:
     command: ["-f", "-c", "/etc/proxysql.cnf"]
     ports:
       # 16032 is the admin interface: loopback only, never the LAN.
-      - "${LOCAL_BIND_ADDR:-127.0.0.1}:16032:6032"
-      - "${LOCAL_BIND_ADDR:-127.0.0.1}:16033:6033"
+      - "${LOCAL_BIND_ADDR:-127.0.0.1}:${LOCAL_PROXY_ADMIN_PORT:-16032}:6032"
+      - "${LOCAL_BIND_ADDR:-127.0.0.1}:${LOCAL_PROXY_PORT:-16033}:6033"
     volumes:
       - "${STAND_ROOT:-.}/runtime/proxysql/proxysql.cnf:/etc/proxysql.cnf:ro"
       # Credentials for the health probe, so the password never goes into argv

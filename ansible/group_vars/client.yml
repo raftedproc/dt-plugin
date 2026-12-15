@@ -2,3 +2,4 @@
 cdc_node_role: client
 mariadb_mode: none
 bench_use_proxysql: true
+bench_proxysql_host: "{{ proxysql_node_private_ip }}"

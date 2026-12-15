@@ -1,0 +1,3 @@
+---
+cdc_node_role: proxy
+mariadb_mode: none

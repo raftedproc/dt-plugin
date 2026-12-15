@@ -98,8 +98,21 @@ mariadb_manage_service: true
 # before the restart instead of after it (R15).
 mariadb_server_user: mysql
 
+# --- engine and CDC plugin pair -------------------------------------------
+duckdb_pair_version: "2.0.1-3"
+duckdb_pair_api: 10
+duckdb_pair_tag: "{{ duckdb_pair_version }};duckdb-api={{ duckdb_pair_api }}"
+duckdb_pair_arch: "{{ 'arm64' if ansible_architecture | default('x86_64') in ['aarch64', 'arm64'] else 'amd64' }}"
+duckdb_pair_dir: "{{ repo_root }}/local/artifacts/pair/{{ duckdb_pair_arch }}"
+duckdb_pair_sums: "{{ lookup('ansible.builtin.file', duckdb_pair_dir ~ '/SHA256SUMS') }}"
+duckdb_pair_engine_sha256: "{{ duckdb_pair_sums | regex_search('(?m)^([0-9a-f]{64})[ ]+[*]?ha_duckdb[.]so[ ]*$', '\\1') | first }}"
+duckdb_pair_cdc_sha256: "{{ duckdb_pair_sums | regex_search('(?m)^([0-9a-f]{64})[ ]+[*]?duckdb_cdc[.]so[ ]*$', '\\1') | first }}"
+
 # --- DuckDB engine role ---------------------------------------------------
-duckdb_engine_install_mode: repo
+duckdb_engine_install_mode: so
+duckdb_engine_so_src: "{{ duckdb_pair_dir }}/ha_duckdb.so"
+duckdb_engine_so_sha256: "{{ duckdb_pair_engine_sha256 }}"
+duckdb_engine_so_tag: "{{ duckdb_pair_tag }}"
 duckdb_engine_package_version: "1:13.2.1-2.0.1+maria~ubu2404"
 duckdb_engine_package: mariadb-plugin-duckdb
 duckdb_engine_plugin_dir: /usr/lib/mysql/plugin
@@ -111,9 +124,10 @@ duckdb_engine_disabled_compression_methods: dict_fsst,fsst
 
 # --- CDC plugin role ------------------------------------------------------
 cdc_plugin_install_mode: so
-cdc_plugin_version: "2.0.2"
-cdc_plugin_so_src: "{{ cdc_bench_artifacts_dir }}/duckdb/duckdb_cdc.so"
-cdc_plugin_so_sha256: ""
+cdc_plugin_version: "{{ duckdb_pair_version }}"
+cdc_plugin_so_src: "{{ duckdb_pair_dir }}/duckdb_cdc.so"
+cdc_plugin_so_sha256: "{{ duckdb_pair_cdc_sha256 }}"
+cdc_plugin_so_tag: "{{ duckdb_pair_tag }}"
 cdc_plugin_plugin_dir: /usr/lib/mysql/plugin
 cdc_plugin_server_id: 112405
 cdc_plugin_source_user: "{{ cdc_user }}"
@@ -127,6 +141,12 @@ cdc_plugin_verify_snapshot: true
 
 # --- ProxySQL role --------------------------------------------------------
 proxysql_version: "3.0.13"
+proxysql_placement: client
+proxysql_host_group: "{{ {'source': 'source', 'dedicated': 'proxy', 'client': 'client'}[proxysql_placement] }}"
+proxysql_node_private_ip: >-
+  {{ hostvars[groups[proxysql_host_group][0]]['private_ip']
+     | default(hostvars[groups[proxysql_host_group][0]]['ansible_host'])
+     if groups.get(proxysql_host_group, []) | length > 0 else '' }}
 proxysql_source_host: "{{ source_private_ip }}"
 proxysql_replica_host: "{{ replica_private_ip }}"
 proxysql_source_port: 3306

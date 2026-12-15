@@ -6,6 +6,7 @@ cdc_plugin_install_artifact: true
 cdc_plugin_version: "2.0.2"
 cdc_plugin_so_src: ""
 cdc_plugin_so_sha256: ""
+cdc_plugin_so_tag: ""
 cdc_plugin_deb_src: ""
 cdc_plugin_deb_url: ""
 cdc_plugin_deb_sha256: ""

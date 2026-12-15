@@ -8,11 +8,14 @@
 # Provision only (no 80M-row sysbench prepare): add
 #   -e site_prepare_data=false
 #
+# ProxySQL placement: -e proxysql_placement=source|dedicated|client
+# (dedicated needs the proxy node of the Terraform shape, enable_proxy=true).
+#
 # Tags: common, mariadb, engine, cdc, proxysql, bench, collect
 - import_playbook: _secrets.yml  # noqa: name[play]
 
 - name: Common packages, certificates and build dependencies
-  hosts: source:replica:client
+  hosts: source:replica:client:proxy
   tags: [common]
   roles:
     - role: common
@@ -89,8 +92,32 @@
         cdc_plugin_enable: true
       when: site_prepare_data | bool
 
+- name: Select the ProxySQL host
+  hosts: source:proxy:client
+  gather_facts: false
+  tags: [proxysql]
+  tasks:
+    - name: Require a known ProxySQL placement
+      ansible.builtin.assert:
+        that:
+          - proxysql_placement in ['source', 'dedicated', 'client']
+          - groups.get(proxysql_host_group, []) | length == 1
+        fail_msg: >-
+          proxysql_placement={{ proxysql_placement }} needs exactly one host in the
+          inventory group "{{ proxysql_host_group }}" (found
+          {{ groups.get(proxysql_host_group, []) | length }}). The dedicated placement
+          needs the proxy node: terraform apply with enable_proxy=true, then
+          regenerate the inventory.
+        quiet: true
+      run_once: true
+
+    - name: Put the chosen host into the proxysql_node group
+      ansible.builtin.group_by:
+        key: proxysql_node
+      when: inventory_hostname in groups[proxysql_host_group]
+
 - name: ProxySQL routing and report-rule verification
-  hosts: client
+  hosts: proxysql_node
   tags: [proxysql]
   roles:
     - role: proxysql
@@ -98,7 +125,7 @@
         proxysql_verify_report_rule: "{{ site_prepare_data | bool }}"
 
 - name: Optional live run right after deployment
-  hosts: source:replica:client
+  hosts: source:replica:client:proxy
   tags: [bench, collect]
   roles:
     - role: collect
@@ -118,7 +145,7 @@
       when: site_run_bench | bool
 
 - name: Fetch bench collectors
-  hosts: source:replica:client
+  hosts: source:replica:client:proxy
   tags: [bench, collect]
   roles:
     - role: collect
