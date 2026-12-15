@@ -1,10 +1,11 @@
 # Бранчинг MariaDB на CoW-снапшотах (Btrfs / XFS): план и результаты
 
-> Статус: **план + живые прогоны**. Полная серия через `branchctl` не
-> запускалась (его online-режиму нужна MariaDB 13.2.2, её нет). Напрямую, без
-> `branchctl`, сделаны: образ 3 ГиБ (3 прогона), 10 ГиБ (2 прогона), XFS-копия
-> 4 ГиБ; и — **15.12 на выделенном SSD (Samsung 840 EVO 250 ГБ, ext4) серия
-> 10 / 20 / 100 ГиБ, оба плеча по 3 прогона** — §11.8.
+> Статус: **план + живые прогоны**. 15.12 на выделенном SSD (Samsung 840 EVO
+> 250 ГБ, ext4): raw-плечи Btrfs и XFS — 10 / 20 / 100 ГиБ, по 3 прогона (§11.8);
+> `branchctl` собран из `drrtuy/mdb-branching`, починены 2 бага харнесса, прогнана
+> серия `run_branch_bench.sh --fs btrfs` на 10 / 20 / 100 ГиБ, по 3 прогона (§11.9).
+> Online-режим `branchctl` по-прежнему недоступен: нужна MariaDB ровно 13.2.2.
+> Ранее: образ 3 ГиБ (3 прогона), 10 ГиБ (2 прогона), XFS-копия 4 ГиБ.
 >
 > Дата: 2026-12-14, дополнено 2026-12-15. Репозиторий: `cdc-bench-infra`, `main`
 > (HEAD двигается; при сверке — `git log -1 --format=%h`).
@@ -1372,6 +1373,55 @@ sudo bash bench/branching/run_xfs_branch.sh --root /mnt/branch-ssd/xfs --size-gi
 ```
 
 Артефакты: `bench/branching/artifacts/{raw,xfs}-ssd-{10,20,100}g/`.
+
+### 11.9 branchctl на SSD: 10 / 20 / 100 ГиБ (15.12)
+
+`drrtuy/mdb-branching` склонирован, `branchctl 0.1.0` собран (`cargo build --release --locked`,
+Rust 1.100.1) и прогнан полный харнесс `run_branch_bench.sh --fs btrfs --size 10|20|100 --runs 3`
+с root на SSD (`/mnt/branch-ssd/bct`).
+
+По дороге починены два бага харнесса: `prepare_fs.sh` не создавал точку монтирования (mount
+падал), а `run_branch_bench.sh` передавал sysbench `--threads N` без `=` (→ `Unrecognized
+command line argument: prepare`). Первый заход на 100 ГиБ упал в `branchctl snapshot s1`:
+`branchctl: No such file or directory (os error 2)`; ручной `btrfs subvolume snapshot -r` на
+том же лабе работает, перезапуск прошёл все 3 прогона. Похоже на редкую гонку внутри
+branchctl (`is_alive` читает `/proc/<pid>/status` и может поймать ENOENT в момент выхода
+mariadbd) — в отчёт как оговорка.
+
+Фикстура харнесса — sysbench 8×1M (`fill_bytes_estimate` 1.78 ГиБ), lab init ~24.5 с, заливка
+~286–291 с. Медианы 3 прогонов, в скобках min–max:
+
+| метрика | 10 ГиБ | 20 ГиБ | 100 ГиБ |
+|---|---:|---:|---:|
+| `snapshot.snapshot_cmd_ms` (команда целиком) | 1803 [1703–2354] | 1602 [1502–2404] | 1502 [1452–1853] |
+| `snapshot.snapshot_downtime_ms` | 1402 | 1302 | 1202 |
+| `branch.branch_cmd_ms` | 2506 | 2003 | 2504 |
+| `branch.branch_downtime_ms` | 1403 | 701 | 1202 |
+| `startup.branch_start_ms` | 584 | 585 | 543 |
+| `write.write_branch_tps` | 34,0 | 35,0 | 33,1 |
+| `write.write_baseline_tps` | 24,8 | 26,4 | 23,5 |
+| `derived.write_slowdown_pct` | −37,4 | −32,7 | −40,8 |
+| `after-snapshot.space_snapshot_exclusive_gib` | 0 | 0 | 0 |
+| `after-branch.space_branch_exclusive_gib` | 0,0117 | 0,0117 | 0,0117 |
+
+**Как это читать.**
+
+- `snapshot_cmd_ms` — команда `branchctl snapshot` целиком: остановить `main` (≈1,2–1,4 с),
+  снять read-only снапшот, поднять `main` обратно. Чистый `btrfs subvolume snapshot` в
+  raw-плече — 19–30 мс (§11.8), т.е. почти вся цена «снапшота» здесь — offline-остановка.
+- `branch_cmd_ms` 2,0–2,5 с: `branch create` внутри заново делает capture (стоп → снапшот →
+  старт), затем writable-клон и старт ветки. Это не «создание ветки от готового снапшота».
+- `branch_start_ms` 543–585 мс — холодный рестарт уже созданной ветки (`stop` + `start`).
+- `snapshot exclusive = 0`, `branch exclusive = 0.0117 ГиБ` — ветка добавляет <12 МиБ
+  метаданных; после 30-с записи sysbench `after-write space_branch_exclusive_gib` ≈ 0,09–0,10 ГиБ.
+- **`write_slowdown_pct` отрицательный (−33…−41 %): ветка «быстрее» baseline.** Это не
+  результат про ФС: `write_baseline` гоняется сразу после заливки, когда buffer pool ещё
+  холодный, а ветка стартует после того, как `main` успел прогреться. Для честного M4 нужен
+  прогрев/повтор baseline; сейчас читать как «заметной деградации нет», а не «ускорение».
+- Размер образа на числа не влияет: 10 / 20 / 100 ГиБ дают одну картину (snapshot 1.5–1.8 с,
+  branch 2.0–2.5 с, start 0.54–0.59 с).
+
+Артефакты: `local/artifacts/branching/bct-btrfs-{10,20,100}g/`.
 
 ## Приложение A. Шпаргалка команд
 
