@@ -146,20 +146,17 @@ mb_require_linux() {
 
 # ------------------------------------------------------------------- clock
 
-# date +%s%3N is GNU coreutils; BSD date has no %N. Detect once, fall back to
-# python3, and keep the *_ms values in integer milliseconds either way.
+# EPOCHREALTIME is a bash 5.0 built-in (microseconds, no fork). The host's
+# `date` is uutils coreutils 0.12, whose +%s%3N intermittently jumps backwards
+# (seen -685 ms), which produced negative durations in metrics; it is not used.
+# Older bash falls back to python3; values stay integer milliseconds either way.
 mb_now_ms() {
-  if [ -z "${MDB_DATE_MS:-}" ]; then
-    case $(date +%s%3N 2>/dev/null) in
-      ""|*[!0-9]*) MDB_DATE_MS=0 ;;
-      *) MDB_DATE_MS=1 ;;
-    esac
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    local t=${EPOCHREALTIME}
+    printf '%s\n' "$(( ${t%.*} * 1000 + 10#${t#*.} / 1000 ))"
+    return 0
   fi
-  if [ "$MDB_DATE_MS" -eq 1 ]; then
-    date +%s%3N
-  else
-    python3 -c "import time; print(int(time.time() * 1000))"
-  fi
+  python3 -c "import time; print(int(time.time() * 1000))"
 }
 
 mb_elapsed_ms() { # start_ms
