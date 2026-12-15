@@ -1,0 +1,20 @@
+[Unit]
+Description=cdc-bench process-exporter
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart={{ metrics_bin_dir }}/process-exporter \
+  -web.listen-address={{ metrics_listen_address }}:{{ metrics_process_exporter_port }} \
+  -config.path={{ metrics_conf_dir }}/process-exporter.yml \
+  -threads=false
+Restart=always
+RestartSec=1
+CPUAccounting=yes
+MemoryAccounting=yes
+NoNewPrivileges=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

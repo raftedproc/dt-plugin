@@ -1,0 +1,68 @@
+---
+- name: Build the scrape job list from the inventory
+  ansible.builtin.set_fact:
+    metrics_jobs: "{{ lookup('ansible.builtin.template', 'jobs.json.j2') | from_json }}"
+
+- name: Install VictoriaMetrics
+  ansible.builtin.include_tasks: fetch_binary.yml
+  vars:
+    metrics_bin_name: victoria_metrics
+    metrics_bin_file: victoria-metrics-prod
+    metrics_bin_strip: false
+    metrics_bin_notify: Restart victoria-metrics
+
+- name: Create the data directory
+  ansible.builtin.file:
+    path: "{{ metrics_vm_data_dir }}"
+    state: directory
+    owner: victoriametrics
+    group: victoriametrics
+    mode: "0750"
+
+- name: Create the report and export directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ metrics_report_out }}"
+    - "{{ metrics_state_dir }}/export"
+
+- name: Render the scrape configuration
+  ansible.builtin.template:
+    src: scrape.yml.j2
+    dest: "{{ metrics_conf_dir }}/scrape.yml"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart victoria-metrics
+
+- name: Render the target list used by the checks
+  ansible.builtin.template:
+    src: targets.json.j2
+    dest: "{{ metrics_conf_dir }}/targets.json"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Render the VictoriaMetrics unit
+  ansible.builtin.template:
+    src: victoria-metrics.service.j2
+    dest: /etc/systemd/system/cdc-victoria-metrics.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart victoria-metrics
+
+- name: Apply the unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start VictoriaMetrics
+  ansible.builtin.systemd_service:
+    name: cdc-victoria-metrics
+    enabled: true
+    state: started

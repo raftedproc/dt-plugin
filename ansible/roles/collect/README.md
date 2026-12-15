@@ -1,17 +1,24 @@
 # collect
 
-Собирает метрики узлов (mpstat/iostat/vmstat/sar/pidstat/RSS) и статус CDC,
-затем забирает архив на control-хост.
+Окно прогона поверх постоянного сбора метрик (роль `metrics`). Роль ничего
+не сэмплирует сама: она ставит на metrics-сервере (клиент или первый хост
+группы `metrics`) отметки `bench_run{label=...}` и строит отчёт по окну.
+
+| Действие `collect_action` | Что делает |
+|---|---|
+| `start` | `cdc-metrics check` (ворота, если `collect_gate`), затем отметка `start` |
+| `stop` | отметка `end` |
+| `fetch` | `cdc-metrics report <label>`, файлы `.md` и `.csv` попадают в `results/<label>/metrics/` |
+
+Если `/usr/local/bin/cdc-metrics` на сервере не установлен (локальный
+docker-стенд), роль печатает сообщение и ничего не делает.
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `collect_action` | `start` | `start`, `stop`, `fetch` |
-| `collect_run_label` | `bench_run_label` | метка прогона |
-| `collect_seconds` | `bench_seconds + 120` | длительность сбора |
-| `collect_interval` | `1` | интервал сэмплов |
-| `collect_role` | `cdc_node_role` | source/replica/client |
-| `collect_root` | `/srv/cdc-bench/collect` | каталог на узле |
-| `collect_controller_results` | `artifacts/collect` | куда распаковывать локально |
+| `collect_run_label` | `manual` | метка окна |
+| `collect_gate` | `true` | не открывать окно, если сбор нездоров |
+| `collect_metrics_host` | `groups.metrics[0]` или `groups.client[0]` | где лежит VictoriaMetrics |
+| `collect_controller_results` | `results` | куда складывать отчёт |
 
-Архивы снимаются модулем `community.general.archive`, распаковываются
-`ansible.builtin.unarchive`; tar-команд в роли нет.
+Длительность окна не задаётся: оно кончается отметкой `end`, поэтому
+короткие `collect_seconds` больше не обрезают paced-прогоны.

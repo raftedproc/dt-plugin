@@ -1,0 +1,25 @@
+---
+- name: "Download {{ metrics_bin_name }}"
+  ansible.builtin.get_url:
+    url: "{{ metrics_downloads[metrics_bin_name].url | trim }}"
+    dest: "{{ metrics_download_dir }}/{{ metrics_bin_name }}-{{ metrics_arch }}.tar.gz"
+    checksum: "sha256:{{ metrics_downloads[metrics_bin_name].sha256[metrics_arch] }}"
+    mode: "0644"
+
+- name: "Unpack {{ metrics_bin_name }}"
+  ansible.builtin.unarchive:
+    src: "{{ metrics_download_dir }}/{{ metrics_bin_name }}-{{ metrics_arch }}.tar.gz"
+    dest: "{{ metrics_download_dir }}/unpacked-{{ metrics_bin_name }}"
+    remote_src: true
+    extra_opts: "{{ ['--strip-components=1'] if metrics_bin_strip | default(true) else [] }}"
+    creates: "{{ metrics_download_dir }}/unpacked-{{ metrics_bin_name }}/{{ metrics_bin_file }}"
+
+- name: "Install {{ metrics_bin_file }}"
+  ansible.builtin.copy:
+    src: "{{ metrics_download_dir }}/unpacked-{{ metrics_bin_name }}/{{ metrics_bin_file }}"
+    dest: "{{ metrics_bin_dir }}/{{ metrics_bin_file }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  notify: "{{ metrics_bin_notify }}"

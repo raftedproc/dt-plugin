@@ -1,0 +1,16 @@
+[Unit]
+Description=cdc-bench DuckDB and spool sizes for node_exporter
+StartLimitIntervalSec=0
+
+[Service]
+Environment=TEXTFILE_DIR={{ metrics_textfile_dir }}
+Environment=DUCKDB_FILES={{ metrics_duckdb_files | join(' ') }}
+Environment=SPOOL_DIR={{ metrics_spool_directory }}
+ExecStart={{ metrics_bin_dir }}/cdc-metrics-textfile
+Restart=always
+RestartSec=1
+CPUAccounting=yes
+MemoryAccounting=yes
+
+[Install]
+WantedBy=multi-user.target

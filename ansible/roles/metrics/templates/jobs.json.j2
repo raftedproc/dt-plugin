@@ -1,0 +1,23 @@
+{%- set ns = namespace(hosts=[]) -%}
+{%- for g in ['source', 'replica', 'client', 'proxy', 'metrics'] -%}
+{%- for h in groups.get(g, []) -%}
+{%- if h not in ns.hosts -%}{%- set ns.hosts = ns.hosts + [h] -%}{%- endif -%}
+{%- endfor -%}
+{%- endfor -%}
+{%- set jobs = [] -%}
+{%- for spec in [
+  {'name': 'node', 'port': metrics_node_exporter_port, 'only': none},
+  {'name': 'process', 'port': metrics_process_exporter_port, 'only': none},
+  {'name': 'mysqld', 'port': metrics_mysqld_exporter_port, 'only': metrics_db_hosts},
+  {'name': 'proxysql', 'port': metrics_proxysql_port, 'only': metrics_proxysql_hosts}
+] -%}
+{%- set targets = [] -%}
+{%- for h in ns.hosts -%}
+{%- if spec.only is none or h in spec.only -%}
+{%- set role = hostvars[h].cdc_node_role | default(hostvars[h].role | default('node')) -%}
+{%- set _ = targets.append({'node': h, 'role': role, 'address': (hostvars[h].private_ip | default(hostvars[h].ansible_default_ipv4.address | default('127.0.0.1'))) ~ ':' ~ spec.port}) -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if targets | length > 0 -%}{%- set _ = jobs.append({'name': spec.name, 'targets': targets}) -%}{%- endif -%}
+{%- endfor -%}
+{{ jobs | to_json }}

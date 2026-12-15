@@ -1,0 +1,15 @@
+[Unit]
+Description=cdc-bench per-process fallback, one sample per second
+StartLimitIntervalSec=0
+
+[Service]
+Environment=LC_ALL=C
+Environment=PROCESS_REGEX={{ metrics_tracked_processes | join('|') }}
+ExecStart={{ metrics_bin_dir }}/cdc-metrics-rotate pidstat {{ metrics_log_dir }}/proc
+Restart=always
+RestartSec=1
+CPUAccounting=yes
+MemoryAccounting=yes
+
+[Install]
+WantedBy=multi-user.target

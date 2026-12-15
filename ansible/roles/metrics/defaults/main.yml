@@ -1,0 +1,83 @@
+---
+metrics_arch: "{{ 'arm64' if ansible_architecture | default('x86_64') in ['aarch64', 'arm64'] else 'amd64' }}"
+
+metrics_node_exporter_version: "1.13.1"
+metrics_process_exporter_version: "0.8.7"
+metrics_mysqld_exporter_version: "0.21.0"
+metrics_vm_version: "1.158.0"
+
+metrics_github: https://github.com
+
+metrics_downloads:
+  node_exporter:
+    url: "{{ metrics_github }}/prometheus/node_exporter/releases/download/v{{ metrics_node_exporter_version }}/\
+      node_exporter-{{ metrics_node_exporter_version }}.linux-{{ metrics_arch }}.tar.gz"
+    sha256:
+      amd64: 5c00c5234f1ee45900b25539a5a0ab82146a098c15c16a4ec3bc855b597a6477
+      arm64: 96d82b3b261803f89815b325601cbbc58f49cd8265617bfde1527211934bdd48
+  process_exporter:
+    url: "{{ metrics_github }}/ncabatoff/process-exporter/releases/download/v{{ metrics_process_exporter_version }}/\
+      process-exporter-{{ metrics_process_exporter_version }}.linux-{{ metrics_arch }}.tar.gz"
+    sha256:
+      amd64: 6d274cca5e94c6a25e55ec05762a472561859ce0a05b984aaedb67dd857ceee2
+      arm64: 4a2502f290323e57eeeb070fc10e64047ad0cd838ae5a1b347868f75667b5ab0
+  mysqld_exporter:
+    url: "{{ metrics_github }}/prometheus/mysqld_exporter/releases/download/v{{ metrics_mysqld_exporter_version }}/\
+      mysqld_exporter-{{ metrics_mysqld_exporter_version }}.linux-{{ metrics_arch }}.tar.gz"
+    sha256:
+      amd64: dc38d4173ab07d1e2ec8699a3957d29d31c0b9619822cc3a451771c468f704c7
+      arm64: 15e9dc9749a4cec2ddcb8195f1c4ff04ba4edc9ad6269efc4ee174aa1c7d5c07
+  victoria_metrics:
+    url: "{{ metrics_github }}/VictoriaMetrics/VictoriaMetrics/releases/download/v{{ metrics_vm_version }}/\
+      victoria-metrics-linux-{{ metrics_arch }}-v{{ metrics_vm_version }}.tar.gz"
+    sha256:
+      amd64: e79ed8a7f4c83d5ec11f14e701120ed79d6724a8d613b82c3bcc1505edb0c311
+      arm64: e3ae7b253a1b949e3e37c8eec70b97e7d767e9a09974a83b28e2ec72381729aa
+
+metrics_bin_dir: /usr/local/bin
+metrics_state_dir: /var/lib/cdc-metrics
+metrics_log_dir: /var/log/cdc-metrics
+metrics_conf_dir: /etc/cdc-metrics
+metrics_download_dir: /var/cache/cdc-metrics/dl
+metrics_textfile_dir: /var/lib/cdc-metrics/textfile
+
+metrics_scrape_interval: 1s
+metrics_scrape_timeout: 1s
+metrics_retention: 8d
+metrics_vm_port: 8428
+metrics_vm_data_dir: "{{ metrics_state_dir }}/vm"
+metrics_vm_min_free_bytes: 2147483648
+metrics_vm_max_hourly_series: 400000
+metrics_vm_max_daily_series: 800000
+metrics_vm_memory_allowed_percent: 25
+
+metrics_min_free_gib_install: 8
+metrics_min_free_pct_check: 10
+metrics_fresh_seconds: 5
+metrics_max_clock_offset_seconds: 0.25
+metrics_sar_grow_wait_seconds: 3
+
+metrics_node_exporter_port: 9100
+metrics_process_exporter_port: 9256
+metrics_mysqld_exporter_port: 9104
+metrics_proxysql_port: 6070
+
+metrics_listen_address: "{{ private_ip | default(ansible_default_ipv4.address | default('127.0.0.1')) }}"
+metrics_server_host: "{{ groups['metrics'][0] if groups.get('metrics', []) | length > 0 else groups['client'][0] }}"
+metrics_db_hosts: "{{ groups.get('source', []) + groups.get('replica', []) }}"
+metrics_proxysql_hosts: "{{ groups.get(proxysql_host_group | default('client'), [])[:1] }}"
+metrics_replica_hosts: "{{ groups.get('replica', []) }}"
+
+metrics_tracked_processes: [mariadbd, proxysql, sysbench]
+metrics_mysqld_user: mysqld_exporter
+metrics_mysql_socket: /run/mysqld/mysqld.sock
+metrics_datadir: "{{ mariadb_datadir | default('/var/lib/mysql') }}"
+metrics_duckdb_files: ["{{ metrics_datadir }}/__duckdb.db", "{{ metrics_datadir }}/__duckdb.db.wal"]
+metrics_spool_directory: "{{ cdc_plugin_spool_directory | default(metrics_datadir ~ '/duckdb_cdc') }}"
+metrics_proxysql_admin_cnf: /root/.cdc-bench-proxysql.cnf
+metrics_proxysql_client: mariadb
+
+metrics_artifacts_dir: "{{ repo_root }}/local/artifacts/aws/{{ cluster | default('stand') }}/metrics"
+metrics_label: ""
+metrics_event: ""
+metrics_report_out: "{{ metrics_state_dir }}/reports"

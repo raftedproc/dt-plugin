@@ -1,89 +1,85 @@
 ---
-- name: Install the sysstat tooling
-  ansible.builtin.apt:
-    name: [sysstat, procps]
-    state: present
-    update_cache: true
-  when: collect_install_packages | bool
+- name: Look for the metrics tooling on the metrics server
+  ansible.builtin.stat:
+    path: "{{ collect_cli }}"
+  register: collect_tool
+  delegate_to: "{{ collect_metrics_host }}"
+  run_once: true
 
-- name: Ensure the collection directory exists
-  ansible.builtin.file:
-    path: "{{ collect_root }}/{{ collect_run_label }}"
-    state: directory
-    owner: "{{ cdc_bench_user }}"
-    group: "{{ cdc_bench_group }}"
-    mode: "0755"
+- name: Say when metrics are not installed
+  ansible.builtin.debug:
+    msg: "{{ collect_cli }} is not installed on {{ collect_metrics_host }}, no run window is recorded"
+  run_once: true
+  when: not collect_tool.stat.exists
 
-- name: Install the collector script
-  ansible.builtin.copy:
-    src: collect_node.sh
-    dest: "{{ collect_root }}/collect_node.sh"
-    owner: "{{ cdc_bench_user }}"
-    group: "{{ cdc_bench_group }}"
-    mode: "0755"
-
-- name: Start the collectors
+- name: Require a healthy collection before the window opens
   ansible.builtin.command:
-    argv:
-      - bash
-      - "{{ collect_root }}/collect_node.sh"
-      - start
-      - "{{ collect_root }}/{{ collect_run_label }}"
-      - "{{ collect_seconds | int }}"
-      - "{{ collect_role }}"
-      - "{{ collect_interval | int }}"
-  register: collect_start
-  changed_when: "'started' in collect_start.stdout"
+    argv: ["{{ collect_cli }}", check]
+  delegate_to: "{{ collect_metrics_host }}"
+  run_once: true
+  changed_when: false
   when:
+    - collect_tool.stat.exists
+    - collect_action == 'start'
+    - collect_gate | bool
+    - not ansible_check_mode
+
+- name: Mark the start of the run window
+  ansible.builtin.command:
+    argv: ["{{ collect_cli }}", mark, "{{ collect_run_label }}", start]
+  delegate_to: "{{ collect_metrics_host }}"
+  run_once: true
+  changed_when: true
+  when:
+    - collect_tool.stat.exists
     - collect_action == 'start'
     - not ansible_check_mode
 
-- name: Stop the collectors
+- name: Mark the end of the run window
   ansible.builtin.command:
-    argv:
-      - bash
-      - "{{ collect_root }}/collect_node.sh"
-      - stop
-      - "{{ collect_root }}/{{ collect_run_label }}"
-  register: collect_stop
-  changed_when: "'stopped' in collect_stop.stdout"
+    argv: ["{{ collect_cli }}", mark, "{{ collect_run_label }}", end]
+  delegate_to: "{{ collect_metrics_host }}"
+  run_once: true
+  changed_when: true
   when:
+    - collect_tool.stat.exists
     - collect_action == 'stop'
     - not ansible_check_mode
 
-- name: Archive the collected files
-  community.general.archive:
-    path: "{{ collect_root }}/{{ collect_run_label }}"
-    dest: "/tmp/collect-{{ collect_run_label }}.tgz"
-    format: gz
-    mode: "0644"
+- name: Build the percentile report of the window
+  ansible.builtin.command:
+    argv: ["{{ collect_cli }}", report, "{{ collect_run_label }}", --out-dir, "{{ collect_report_dir }}"]
+  delegate_to: "{{ collect_metrics_host }}"
+  run_once: true
+  changed_when: true
+  failed_when: false
+  register: collect_report
   when:
+    - collect_tool.stat.exists
     - collect_action == 'fetch'
     - not ansible_check_mode
 
-- name: Ensure the local collection directory exists
-  ansible.builtin.file:
-    path: "{{ collect_controller_results }}/{{ collect_run_label }}/{{ inventory_hostname }}"
-    state: directory
-    mode: "0755"
-  delegate_to: localhost
-  become: false
-  when: collect_action == 'fetch'
-
-- name: Fetch the collected archive
+- name: Fetch the report
   ansible.builtin.fetch:
-    src: "/tmp/collect-{{ collect_run_label }}.tgz"
-    dest: "{{ collect_controller_results }}/{{ collect_run_label }}/{{ inventory_hostname }}.tgz"
+    src: "{{ collect_report_dir }}/{{ collect_run_label }}.{{ item }}"
+    dest: "{{ collect_controller_results }}/{{ collect_run_label }}/metrics/{{ collect_run_label }}.{{ item }}"
     flat: true
-  when: collect_action == 'fetch'
+  delegate_to: "{{ collect_metrics_host }}"
+  run_once: true
+  loop: [md, csv]
+  when:
+    - collect_tool.stat.exists
+    - collect_action == 'fetch'
+    - collect_report.rc | default(1) == 0
+    - not ansible_check_mode
 
-- name: Unpack the collected archive
-  ansible.builtin.unarchive:
-    src: "{{ collect_controller_results }}/{{ collect_run_label }}/{{ inventory_hostname }}.tgz"
-    dest: "{{ collect_controller_results }}/{{ collect_run_label }}/{{ inventory_hostname }}"
-    remote_src: false
-    extra_opts:
-      - --strip-components=1
-  delegate_to: localhost
-  become: false
-  when: collect_action == 'fetch'
+- name: Warn when the report could not be built
+  ansible.builtin.debug:
+    msg: >-
+      Report for {{ collect_run_label }} failed: {{ collect_report.stdout | default('') }}{{ collect_report.stderr | default('') }}.
+      The raw series stay in VictoriaMetrics and in the sar files; use metrics.sh export.
+  run_once: true
+  when:
+    - collect_tool.stat.exists
+    - collect_action == 'fetch'
+    - collect_report.rc | default(0) != 0

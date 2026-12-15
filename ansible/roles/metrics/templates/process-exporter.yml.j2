@@ -1,0 +1,6 @@
+process_names:
+  - name: "{% raw %}{{.Comm}}{% endraw %}"
+    comm:
+{% for p in metrics_tracked_processes %}
+      - {{ p }}
+{% endfor %}

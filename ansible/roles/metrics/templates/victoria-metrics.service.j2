@@ -1,0 +1,32 @@
+[Unit]
+Description=cdc-bench VictoriaMetrics single node
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=victoriametrics
+Group=victoriametrics
+ExecStart={{ metrics_bin_dir }}/victoria-metrics-prod \
+  -httpListenAddr=127.0.0.1:{{ metrics_vm_port }} \
+  -storageDataPath={{ metrics_vm_data_dir }} \
+  -retentionPeriod={{ metrics_retention }} \
+  -promscrape.config={{ metrics_conf_dir }}/scrape.yml \
+  -promscrape.config.strictParse \
+  -search.latencyOffset=0s \
+  -inmemoryDataFlushInterval=1s \
+  -storage.minFreeDiskSpaceBytes={{ metrics_vm_min_free_bytes }} \
+  -storage.maxHourlySeries={{ metrics_vm_max_hourly_series }} \
+  -storage.maxDailySeries={{ metrics_vm_max_daily_series }} \
+  -memory.allowedPercent={{ metrics_vm_memory_allowed_percent }} \
+  -loggerLevel=WARN
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+CPUAccounting=yes
+MemoryAccounting=yes
+NoNewPrivileges=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

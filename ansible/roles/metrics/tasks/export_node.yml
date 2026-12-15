@@ -1,0 +1,17 @@
+---
+- name: List the fallback files of this node
+  ansible.builtin.find:
+    paths:
+      - "{{ metrics_log_dir }}/sar"
+      - "{{ metrics_log_dir }}/proc"
+    recurse: false
+  register: metrics_node_files
+
+- name: Fetch the fallback files
+  ansible.builtin.fetch:
+    src: "{{ item.path }}"
+    dest: "{{ metrics_artifacts_dir }}/nodes/{{ inventory_hostname }}/{{ item.path | regex_replace('^' ~ metrics_log_dir ~ '/', '') }}"
+    flat: true
+  loop: "{{ metrics_node_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"
