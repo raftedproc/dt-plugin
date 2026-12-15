@@ -666,7 +666,7 @@ phase_fill() {
   socket=$1
   if [ "$FILL_MODE" = sysbench ]; then
     start=$(mb_now_ms)
-    mb_sysbench "$socket" "$ARTIFACT_DIR/fill.txt" --threads "$FILL_THREADS" prepare || return 1
+    mb_sysbench "$socket" "$ARTIFACT_DIR/fill.txt" "--threads=$FILL_THREADS" prepare || return 1
     if ! mb_is_dry; then mb_metric fill fill_ms "$(mb_elapsed_ms "$start")" ms; fi
   else
     if [ ! -r "$DUMP_FILE" ]; then mb_die "cannot read dump file: $DUMP_FILE"; fi
@@ -680,7 +680,7 @@ phase_fill() {
 phase_write() { # socket logfile phase prefix
   local socket=$1 logfile=$2 phase=$3 prefix=$4
   start_sampler ts
-  if ! mb_sysbench "$socket" "$logfile" --threads "$WRITE_THREADS" --time "$WRITE_SECONDS" run; then
+  if ! mb_sysbench "$socket" "$logfile" "--threads=$WRITE_THREADS" "--time=$WRITE_SECONDS" run; then
     stop_sampler
     return 1
   fi
