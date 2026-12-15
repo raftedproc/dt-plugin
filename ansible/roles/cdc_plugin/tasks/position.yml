@@ -44,7 +44,7 @@
   when:
     - cdc_plugin_effective_file | length == 0
     - cdc_plugin_existing_file | length > 0
-    - cdc_plugin_existing_position | length > 0
+    - cdc_plugin_existing_position | string | length > 0
     # ...unless this run takes a new snapshot (force, or no marker): the
     # tables are reloaded as of T1, so the old position T0 < T1 would replay
     # everything that is already in the load.

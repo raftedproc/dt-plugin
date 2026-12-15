@@ -15,6 +15,7 @@ duckdb_engine_deb_url: ""
 duckdb_engine_deb_sha256: ""
 duckdb_engine_so_src: ""
 duckdb_engine_so_sha256: ""
+duckdb_engine_so_tag: ""
 duckdb_engine_plugin_dir: /usr/lib/mysql/plugin
 duckdb_engine_plugin_file: ha_duckdb.so
 duckdb_engine_config_dir: /etc/mysql/mariadb.conf.d

@@ -45,7 +45,7 @@ AUTO_APPROVE ?=
 APPROVE := $(if $(filter 1 yes true,$(AUTO_APPROVE)),-auto-approve,)
 
 .DEFAULT_GOAL := help
-.PHONY: help guard init plan apply destroy output inventory fmt fmt-check validate check backend-local backend-s3 clean-plan
+.PHONY: help guard init plan apply destroy output inventory fmt fmt-check validate test check backend-local backend-s3 clean-plan
 
 help:
 	@echo "CDC bench infrastructure - Terraform"
@@ -57,7 +57,7 @@ help:
 	@echo "  make output    ENV=<shape> TF_WORKSPACE=<workspace>"
 	@echo "  make inventory ENV=<shape> TF_WORKSPACE=<workspace>  # Ansible YAML"
 	@echo ""
-	@echo "  make fmt | fmt-check | validate | check              # repository-wide"
+	@echo "  make fmt | fmt-check | validate | test | check       # repository-wide, no AWS calls"
 	@echo ""
 	@echo "  shapes: $(SHAPES)"
 	@echo "  required variables: ssh_cidrs, key_name (see README.md)"
@@ -109,7 +109,15 @@ validate:
 		env -u TF_WORKSPACE $(TF) -chdir=$$dir validate; \
 	done
 
-check: fmt-check validate
+test:
+	@set -euo pipefail; \
+	for dir in envs/arm-article envs/fast-x86; do \
+		echo "== $$dir"; \
+		env -u TF_WORKSPACE $(TF) -chdir=$$dir init -backend=false -input=false >/dev/null; \
+		env -u TF_WORKSPACE $(TF) -chdir=$$dir test; \
+	done
+
+check: fmt-check validate test
 
 backend-s3: guard
 	@test -f "$(ENV_DIR)/backend.hcl" || { echo "ERROR: $(ENV_DIR)/backend.hcl is missing; cp backends/s3.hcl.example $(ENV_DIR)/backend.hcl and fill it in" >&2; exit 2; }

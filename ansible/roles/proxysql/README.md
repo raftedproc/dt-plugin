@@ -3,6 +3,19 @@
 Устанавливает ProxySQL 3.0.13, настраивает бэкенды, пользователей `app` и
 `monitor` и правило аналитических запросов на hostgroup 30 (DuckDB replica).
 
+Роль самодостаточна: ставится на любой узел; решено, что отдельного репозитория под
+ProxySQL нет. Узел выбирает `proxysql_placement` в `playbooks/site.yml`:
+
+| `proxysql_placement` | Узел | Условие |
+|---|---|---|
+| `client` (по умолчанию) | клиент | как раньше, демо использует его |
+| `source` | источник | ProxySQL делит машину с OLTP-нагрузкой |
+| `dedicated` | узел `prx` (группа `proxy`) | `enable_proxy = true` в terraform |
+
+Адрес для клиентов бенча — `proxysql_node_private_ip` (`bench_proxysql_host` на
+клиенте). Клиент `mariadb` 15.2 требует TLS по умолчанию, а ProxySQL здесь
+`have_ssl=false`, поэтому проверки роли и `admin.cnf` идут с `skip-ssl`.
+
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
 | `proxysql_version` | `3.0.13` | версия GitHub deb |

@@ -81,6 +81,8 @@
       - prepare
   args:
     chdir: "{{ bench_workdir }}"
+  async: "{{ bench_prepare_timeout }}"
+  poll: 30
   no_log: true
   changed_when: true
   when: bench_force | bool or bench_existing_tables | int == 0

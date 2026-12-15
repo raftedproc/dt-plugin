@@ -1,7 +1,10 @@
 ---
-- name: Require libatomic1 (the plugin does not load without it)
+- name: Require the runtime libraries of the plugin (it does not load without them)
   ansible.builtin.apt:
-    name: libatomic1
+    name:
+      - libatomic1
+      - libcurl4t64
+      - libssl3t64
     state: present
   when: duckdb_engine_install_packages | bool
 
@@ -57,6 +60,8 @@
     - name: Check the .so on the controller
       ansible.builtin.stat:
         path: "{{ duckdb_engine_so_src }}"
+        get_checksum: true
+        checksum_algorithm: sha256
       delegate_to: localhost
       become: false
       register: duckdb_engine_so_local
@@ -72,6 +77,49 @@
         quiet: true
       when: not ansible_check_mode
 
+    - name: Require the expected checksum of the engine .so
+      ansible.builtin.assert:
+        that:
+          - duckdb_engine_so_local.stat.checksum == duckdb_engine_so_sha256
+        fail_msg: >-
+          {{ duckdb_engine_so_src }} has sha256 {{ duckdb_engine_so_local.stat.checksum | default('') }},
+          SHA256SUMS expects {{ duckdb_engine_so_sha256 }}.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - duckdb_engine_so_sha256 | length > 0
+
+    - name: Look for the version tag inside the engine .so
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -a
+          - -c
+          - -F
+          - --
+          - "{{ duckdb_engine_so_tag }}"
+          - "{{ duckdb_engine_so_src }}"
+      delegate_to: localhost
+      become: false
+      register: duckdb_engine_so_tag_check
+      changed_when: false
+      failed_when: duckdb_engine_so_tag_check.rc not in [0, 1]
+      when:
+        - not ansible_check_mode
+        - duckdb_engine_so_tag | length > 0
+
+    - name: Require the version tag in the engine .so
+      ansible.builtin.assert:
+        that:
+          - duckdb_engine_so_tag_check.rc == 0
+        fail_msg: >-
+          {{ duckdb_engine_so_src }} does not contain "{{ duckdb_engine_so_tag }}":
+          it was built from another tree than the CDC plugin and the engine would refuse to load.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - duckdb_engine_so_tag | length > 0
+
     - name: Install ha_duckdb.so
       ansible.builtin.copy:
         src: "{{ duckdb_engine_so_src }}"
@@ -80,6 +128,26 @@
         group: root
         mode: "0644"
       notify: mariadb restart
+
+    - name: Read the installed engine checksum
+      ansible.builtin.stat:
+        path: "{{ duckdb_engine_plugin_dir }}/{{ duckdb_engine_plugin_file }}"
+        get_checksum: true
+        checksum_algorithm: sha256
+      register: duckdb_engine_so_installed
+      when:
+        - not ansible_check_mode
+        - duckdb_engine_so_sha256 | length > 0
+
+    - name: Require the installed engine to match the expected checksum
+      ansible.builtin.assert:
+        that:
+          - duckdb_engine_so_installed.stat.checksum == duckdb_engine_so_sha256
+        fail_msg: "{{ duckdb_engine_plugin_dir }}/{{ duckdb_engine_plugin_file }} does not match the expected sha256 after the copy."
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - duckdb_engine_so_sha256 | length > 0
 
 # A locally built pair ships its own loader file under a different name, so the
 # check accepts any of the known configuration files instead of one exact path.

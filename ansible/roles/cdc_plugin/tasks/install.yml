@@ -24,6 +24,8 @@
     - name: Check the .so on the controller
       ansible.builtin.stat:
         path: "{{ cdc_plugin_so_src }}"
+        get_checksum: true
+        checksum_algorithm: sha256
       delegate_to: localhost
       become: false
       register: cdc_plugin_so_local
@@ -39,6 +41,49 @@
           fancy-duckdb-engine checkout, or set cdc_plugin_install_mode=deb.
         quiet: true
       when: not ansible_check_mode
+
+    - name: Require the expected checksum of the CDC .so before the copy
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_so_local.stat.checksum == cdc_plugin_so_sha256
+        fail_msg: >-
+          {{ cdc_plugin_so_src }} has sha256 {{ cdc_plugin_so_local.stat.checksum | default('') }},
+          SHA256SUMS expects {{ cdc_plugin_so_sha256 }}.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - cdc_plugin_so_sha256 | length > 0
+
+    - name: Look for the version tag inside the CDC .so
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -a
+          - -c
+          - -F
+          - --
+          - "{{ cdc_plugin_so_tag }}"
+          - "{{ cdc_plugin_so_src }}"
+      delegate_to: localhost
+      become: false
+      register: cdc_plugin_so_tag_check
+      changed_when: false
+      failed_when: cdc_plugin_so_tag_check.rc not in [0, 1]
+      when:
+        - not ansible_check_mode
+        - cdc_plugin_so_tag | length > 0
+
+    - name: Require the version tag in the CDC .so
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_so_tag_check.rc == 0
+        fail_msg: >-
+          {{ cdc_plugin_so_src }} does not contain "{{ cdc_plugin_so_tag }}":
+          the engine would refuse to load this plugin.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - cdc_plugin_so_tag | length > 0
 
     - name: Install duckdb_cdc.so
       ansible.builtin.copy:

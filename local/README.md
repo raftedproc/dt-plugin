@@ -9,7 +9,11 @@
 | client | cdc-bench-client | — | sysbench 1.0.20, mariadb-client, Python |
 | proxysql | cdc-bench-proxysql | 16033 → 6033 (MySQL), 16032 → 6032 (admin) | ProxySQL 3.0.13 |
 
-Порты наружу: 13306, 13307, 16033 (MySQL) и 16032 (admin), по умолчанию
+Порты наружу: 13306, 13307, 16033 (MySQL) и 16032 (admin) — значения по
+умолчанию; их меняют `LOCAL_SOURCE_PORT`, `LOCAL_REPLICA_PORT`,
+`LOCAL_PROXY_PORT`, `LOCAL_PROXY_ADMIN_PORT` в local/.env. Второй стенд рядом:
+`./local/up.sh --name NAME` с другими портами, а Ansible направляется на него
+через `-e local_stand=NAME` (по умолчанию `cdc-bench`). По умолчанию
 только на 127.0.0.1. `LOCAL_BIND_ADDR` в local/.env (или в окружении) меняет
 адрес прослушивания: `LOCAL_BIND_ADDR=0.0.0.0` открывает стенд в LAN, но
 вместе с ним открывается и admin-порт ProxySQL 16032, поэтому это осознанное

@@ -28,7 +28,7 @@
   ansible.builtin.assert:
     that:
       - cdc_plugin_effective_file | length > 0
-      - cdc_plugin_effective_position | length > 0
+      - cdc_plugin_effective_position | string | length > 0
     fail_msg: >-
       CDC cannot start without duckdb-cdc-source-file/position.
       Run the role with -e cdc_plugin_bootstrap_snapshot=true

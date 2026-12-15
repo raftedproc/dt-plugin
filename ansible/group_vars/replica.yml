@@ -1,5 +1,3 @@
 ---
 cdc_node_role: replica
 mariadb_mode: replica
-# Installed from the MariaDB 13.2.1 archive repository by default.
-duckdb_engine_install_mode: repo

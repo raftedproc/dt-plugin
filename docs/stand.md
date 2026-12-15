@@ -13,6 +13,7 @@
    1.6 Ограничения и известные расхождения
    1.7 Повторить с нуля
    1.8 Что проверено, а что нет
+   1.9 AWS: запуск стенда одной последовательностью
 2. Ревизия legacy-инфраструктуры
    2.1 Как читать отчёт
    2.2 Короткий вывод
@@ -765,6 +766,30 @@ docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
 проверку маршрута, (2) `analytics-pair` грузит оба модуля и
 `DUCKDB_CDC ACTIVE`, (3) `local.yml` доводит snapshot до `RUNNING` и
 `pending_records=0`.
+
+### 1.9 AWS: запуск стенда одной последовательностью
+
+Текущий путь на AWS не использует `deploy/` и `measure/`; полный порядок, длительности
+и матрица экспериментов — [bench.md](bench.md) §7. Коротко:
+
+```bash
+bench/aws/stand.sh SHAPE WS preflight   # управляющая машина: terraform, ansible, пара, секреты, ssh_cidrs; без вызовов AWS
+bench/aws/stand.sh SHAPE WS up          # plan, подтверждение, apply, инвентарь, проверка ssh
+bench/aws/stand.sh SHAPE WS provision   # playbooks/site.yml с ansible/secrets.yml
+bench/aws/stand.sh SHAPE WS down        # destroy и проверка пустого состояния
+```
+
+- `SHAPE` — `arm-article`, `fast-x86`, `one-node`, `build` (`terraform/envs/`).
+- Движок и CDC ставятся парой `.so` из `local/artifacts/pair/<amd64|arm64>/` в режиме so
+  (sha256 и строка версии проверяются; `DUCKDB` и `DUCKDB_CDC` должны стать ACTIVE).
+- ProxySQL: `-e proxysql_placement=client|source|dedicated`; `dedicated` требует `up --proxy`.
+- `ssh_cidrs` и `key_name` обязательны и значений по умолчанию не имеют; прежний адрес
+  `18.185.171.246/32` и ключ `orthus-bench-20260728T1639Z` относятся к legacy-конфигу (§2.5).
+- Состояние terraform лежит на управляющей машине (local backend) либо в S3 —
+  [terraform/README.md](../terraform/README.md).
+- Локально то же самое с docker: `local/up.sh --name NAME`, затем
+  `ansible-playbook -i inventories/local/hosts.yml playbooks/local.yml -e local_stand=NAME`
+  (порты задаются `LOCAL_*_PORT` в `local/.env`, см. [local/README.md](../local/README.md)).
 
 ## 2. Ревизия legacy-инфраструктуры
 
@@ -1576,7 +1601,7 @@ jobs:
 | Live/paced/source-only | `deploy/cdcas_live.sh`, `deploy/cdcas_paced.sh`, `deploy/cdcas_srconly4.sh` |
 | Метрики | `deploy/cdcas_collect2.sh`, `deploy/cdcas_analyze.py` |
 | Старый стенд | `deploy/cdc2_*`, `deploy/cdc_drain_node_fancy_kmb.sh` |
-| Terraform | `terraform/main.tf`, `terraform/*.tfvars` |
+| Terraform (legacy) | `terraform/main.tf`, `terraform/*.tfvars`; текущие формы — `terraform/envs/` |
 | Замеры | `measure/pr17_htap/`, `measure/threads_rerun/`, `measure/threads_rerun2/` |
 
 ---

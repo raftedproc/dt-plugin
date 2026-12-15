@@ -24,7 +24,7 @@
 `site_run_bench=true`.
 
 `bench_use_proxysql=true` направляет клиента в `bench_proxysql_host:bench_proxysql_port`
-(на AWS ProxySQL ставится на сам клиент, поэтому там это `127.0.0.1:6033`).
+(на AWS адрес задаётся `proxysql_node_private_ip` в группе `client` и зависит от `proxysql_placement`: клиент, источник или узел `prx`).
 На homelab-стенде ProxySQL — отдельный контейнер, и
 `inventories/local/host_vars/client.yml` выключает флаг: прогоны идут в
 `source`, а в ProxySQL можно пойти, задав `bench_use_proxysql=true` и

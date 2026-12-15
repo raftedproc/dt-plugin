@@ -56,3 +56,8 @@ proxysql_replica_host: replica
 duckdb_engine_install_mode: repo
 cdc_plugin_install_mode: so
 cdc_plugin_so_src: "{{ repo_root }}/local/artifacts/duckdb_cdc.so"
+cdc_plugin_so_sha256: ""
+cdc_plugin_so_tag: ""
+duckdb_engine_so_sha256: ""
+duckdb_engine_so_tag: ""
+common_manage_host_aliases: false

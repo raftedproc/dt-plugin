@@ -133,3 +133,15 @@ variable "ansible_ssh_private_key_file" {
   type        = string
   default     = null
 }
+
+variable "enable_proxy" {
+  description = "Create the dedicated ProxySQL node (role proxy). Off by default: the source placement of ProxySQL needs no extra machine."
+  type        = bool
+  default     = false
+}
+
+variable "proxy_instance_type" {
+  description = "Instance type of the dedicated ProxySQL node; used only when enable_proxy is true."
+  type        = string
+  default     = "m7i.4xlarge"
+}

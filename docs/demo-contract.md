@@ -102,7 +102,7 @@ ansible/artifacts/duckdb/duckdb_cdc.so
 |---|---|---|
 | `oltp_host` | private_ip хоста OLTP | адрес OLTP для дампа и сборщика |
 | `analytics_host` | private_ip аналитики | адрес аналитики для Grafana и CDC |
-| `proxysql_host` | private_ip клиента | адрес клиента, где ProxySQL и Grafana |
+| `proxysql_host` | private_ip клиента | адрес клиента, где ProxySQL и Grafana (демо использует размещение `proxysql_placement: client`; для замеров размещения `source` и `dedicated` — [bench.md](bench.md) §7.5.3) |
 | `demo_mode` | `proxied` | `direct` (порты 3306 напрямую) или `proxied` (через ProxySQL 6033) |
 | `demo_deploy_stand` | `true` | ставить сам стенд; `false` — только дополнения |
 | `demo_manage_oltp` | `true` | ставить MariaDB и фикстуру на OLTP |

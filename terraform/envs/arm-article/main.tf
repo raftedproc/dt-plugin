@@ -36,6 +36,18 @@ locals {
   # ami_id has no hidden pin: null means "newest Canonical Ubuntu 24.04 for
   # var.arch at plan time". Set ami_id explicitly for byte-exact reruns.
   ami_id = var.ami_id != null ? var.ami_id : data.aws_ami.ubuntu[0].id
+
+  proxy_nodes = var.enable_proxy ? {
+    prx = {
+      role              = "proxy"
+      instance_type     = var.proxy_instance_type
+      volume_size       = 40
+      volume_iops       = 3000
+      volume_throughput = 125
+    }
+  } : {}
+
+  nodes = merge(var.nodes, local.proxy_nodes)
 }
 
 data "aws_ami" "ubuntu" {
@@ -78,7 +90,7 @@ module "cluster" {
   ami_id        = local.ami_id
   key_name      = var.key_name
   ssh_cidrs     = var.ssh_cidrs
-  nodes         = var.nodes
+  nodes         = local.nodes
   extra_volumes = var.extra_volumes
 
   vpc_id              = var.vpc_id

@@ -17,3 +17,5 @@ backend.hcl
 # Generated Ansible inventories (host addresses) stay local.
 hosts*.yml
 hosts*.yaml
+
+*.active

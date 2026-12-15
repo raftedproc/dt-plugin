@@ -25,6 +25,7 @@ bench_query_sql: >-
   SELECT k % 1000 AS b, COUNT(*), SUM(id), MAX(LENGTH(c))
   FROM sbtest1 GROUP BY b ORDER BY 2 DESC LIMIT 5
 bench_catchup_timeout: 900
+bench_prepare_timeout: 21600
 
 bench_source_host: "{{ source_private_ip }}"
 bench_source_port: "{{ source_port | default(3306) }}"
