@@ -94,6 +94,7 @@
         mode: "0600"
         content: |
           [client]
+          skip-ssl
           host={{ cdc_source_address }}
           port={{ cdc_plugin_source_port }}
           user={{ bench_user }}
@@ -111,6 +112,7 @@
         mode: "0600"
         content: |
           [client]
+          skip-ssl
           host={{ replica_private_ip }}
           port={{ bench_replica_port | default(3306) }}
           user={{ loader_user }}

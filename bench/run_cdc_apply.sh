@@ -483,11 +483,11 @@ settle_backlog() { # timeout_seconds
 }
 
 fill_backlog() {
-  local seed
+  local seed reader_limit=${1:-0}
   seed=${SEED:-$(( $(date +%s) + RUN_INDEX ))}
   bench_meta_set seed "$seed"
   bench_sysbench_target source "$BENCH_SOURCE_PORT" bench
-  bench_cdc_set duckdb_cdc_reader_max_tps 0
+  bench_cdc_set duckdb_cdc_reader_max_tps "$reader_limit"
   bench_cdc_set duckdb_cdc_apply_hold ON
   bench_event fill_start
   bench_sysbench_run "$RUN_DIR/sysbench-fill.txt" "$FILL_SECONDS" "$FILL_RATE" "$THREADS" "$FILL_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
@@ -604,7 +604,7 @@ PY
 }
 
 run_paced() {
-  local sampler_seconds applied_before applied_after backlog delta
+  local sampler_seconds applied_before applied_after backlog delta pace_now
   sampler_seconds=$((FILL_SECONDS + DRAIN_TIMEOUT + 180))
   bench_start_sampler "$sampler_seconds" 1
   applied_before=$(bench_cdc_applied)
@@ -612,9 +612,14 @@ run_paced() {
   # moving binlog into the spool, so the pace must be in force before the
   # backlog grows, otherwise the release drains an already-spooled backlog and
   # the run silently measures a plain drain.
-  bench_cdc_set duckdb_cdc_reader_max_tps "$PACE"
   bench_meta_set pace_before_fill 1
-  fill_backlog
+  fill_backlog "$PACE"
+  pace_now=$(bench_cdc_setting duckdb_cdc_reader_max_tps 2>/dev/null || echo unknown)
+  bench_meta_set pace_in_force_after_fill "$pace_now"
+  if [ "$pace_now" != "$PACE" ]; then
+    bench_warn "the reader pace is $pace_now after the fill, expected $PACE"
+    bench_partial 'the reader pace was not in force during the fill'
+  fi
   applied_after=$(bench_cdc_applied)
   delta=$((applied_after - applied_before))
   bench_meta_set fill_applied_delta "$delta"

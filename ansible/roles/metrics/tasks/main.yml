@@ -32,12 +32,12 @@
 
 - name: Export from this node
   ansible.builtin.import_tasks: export_node.yml
-  tags: [export, never]
+  tags: [export, export_nodes, never]
 
 - name: Export from the server
   ansible.builtin.import_tasks: export_server.yml
   when: metrics_is_server | bool
-  tags: [export, never]
+  tags: [export, export_server, never]
 
 - name: Report a run window
   ansible.builtin.import_tasks: report.yml

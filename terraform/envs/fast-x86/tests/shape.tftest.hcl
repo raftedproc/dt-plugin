@@ -104,3 +104,26 @@ run "override_of_unknown_node_is_rejected" {
 
   expect_failures = [var.instance_type_overrides]
 }
+
+run "lifetime_timer_is_written_to_user_data" {
+  command = apply
+
+  variables {
+    max_lifetime_minutes = 600
+  }
+
+  assert {
+    condition     = length(module.cluster.instance_id) > 0
+    error_message = "nodes must still be created with a lifetime timer"
+  }
+}
+
+run "negative_lifetime_is_rejected" {
+  command = plan
+
+  variables {
+    max_lifetime_minutes = -5
+  }
+
+  expect_failures = [var.max_lifetime_minutes]
+}

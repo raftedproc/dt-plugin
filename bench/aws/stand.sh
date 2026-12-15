@@ -30,14 +30,17 @@ Commands
   status                          local state only: age, placement, proxy flag; no AWS calls
   instances                       instances, volumes and security groups carrying the cluster tag
   leftovers                       like instances, exit 1 when billable resources exist, 3 when AWS cannot be queried
-  quota [--extra-vcpus N]         vCPU needed by the stand against the on-demand standard quota
+  quota [--extra-vcpus N] [--with NODE=TYPE]...   vCPU needed by the stand (optionally in a resized state, prx included when CDC_BENCH_PLAN_PROXY=true) against the on-demand quota
   awscheck                        credentials, key pair, instance type offerings and a subnet in the AZ
   count                           instances=N volumes=M for the cluster tag
   types                           node, instance type, volume size, iops, throughput of the planned stand
   script ROLE FILE                run a local script on a node through ssh stdin
   credcheck [MINUTES]             fail when the AWS credentials expire within MINUTES (default 90)
   arm HOURS                       schedule a power-off on every node (instances terminate on shutdown); re-arms an earlier timer
-  watchdog HOURS                  destroy the stand after HOURS since up; exits when the stand is gone
+  ensure HOURS                    watchdog and node power-off timers for HOURS since up (restarts both when missing or different)
+  grace MINUTES                   shorten the lifetime to MINUTES from now (a stand kept after a failure)
+  watchdog HOURS | --until EPOCH  destroy the stand at the deadline under a fresh login shell; exits when the stand is gone
+  sweep --yes                     last resort: terminate instances and delete available volumes tagged with the cluster
   down [--yes]                    destroy, then verify through terraform state and the AWS instance list
 USAGE
 }
@@ -60,6 +63,7 @@ tfvar() { sed -n "s/^$1 *= *\"\\(.*\\)\"/\\1/p" "$ENVDIR/terraform.tfvars" | hea
 CLUSTER=$(tfvar cluster)
 REGION=$(tfvar region)
 [ -n "$CLUSTER" ] && [ -n "$REGION" ] || die "cannot read cluster and region from $ENVDIR/terraform.tfvars"
+case $CLUSTER in *[!a-z0-9-]* | twin-y*) die "cluster name '$CLUSTER' is not a plain lower-case name or belongs to another project; AWS filters would treat wildcards as patterns" ;; esac
 export AWS_DEFAULT_REGION=$REGION AWS_REGION=$REGION
 [ "$WORKSPACE" = "$CLUSTER" ] || die "workspace must equal the cluster name '$CLUSTER' (a second workspace of the shape would collide on ${CLUSTER}-sg)"
 
@@ -91,6 +95,8 @@ TF_MAKE=(make -C "$ROOT/terraform" ENV="$SHAPE" TF_WORKSPACE="$WORKSPACE")
 tf_make() {
   [ -f "$OVERRIDES" ] && TF_MAKE_EXTRA=(VAR_FILE="$OVERRIDES") || TF_MAKE_EXTRA=()
   if [ "$(state_get PROXY)" = true ]; then export TF_VAR_enable_proxy=true; fi
+  if [ -n "${CDC_BENCH_AWS_ACCOUNT:-}" ]; then export TF_VAR_allowed_account_ids="[\"$CDC_BENCH_AWS_ACCOUNT\"]"; fi
+  if [ -n "${CDC_BENCH_BACKSTOP_HOURS:-}" ]; then export TF_VAR_max_lifetime_minutes=$(( CDC_BENCH_BACKSTOP_HOURS * 60 )); fi
   "${TF_MAKE[@]}" ${TF_MAKE_EXTRA[@]+"${TF_MAKE_EXTRA[@]}"} "$@"
 }
 
@@ -99,15 +105,18 @@ aws_cli() { aws --region "$REGION" "$@"; }
 vcpus_of() {
   local size=${1#*.} n
   case $size in
-    large) n=2 ;; xlarge) n=4 ;; *xlarge) n=$(( ${size%xlarge} * 4 )) ;; *) n=0 ;;
+    nano|micro|small|medium|large) n=2 ;; xlarge) n=4 ;; metal*) n=448 ;; *xlarge) n=$(( ${size%xlarge} * 4 )) ;; *) n=448 ;;
   esac
   echo "$n"
 }
 
 planned_types() {
-  python3 - "$ENVDIR/terraform.tfvars" "$OVERRIDES" "$(state_get PROXY)" "$ENVDIR/variables.tf" <<'PY'
+  local proxy
+  proxy=$(state_get PROXY)
+  if [ "$proxy" != true ] && [ "${CDC_BENCH_PLAN_PROXY:-false}" = true ]; then proxy=true; fi
+  python3 - "$ENVDIR/terraform.tfvars" "$OVERRIDES" "$proxy" "$ENVDIR/variables.tf" "${PLAN_WITH:-}" <<'PY'
 import json, os, re, sys
-tfvars, ovr, proxy, variables = sys.argv[1:5]
+tfvars, ovr, proxy, variables, with_ = sys.argv[1:6]
 text = open(tfvars).read()
 nodes = {}
 for m in re.finditer(r'^\s*(\w+)\s*=\s*\{([^{}]*)\}', text, re.M):
@@ -128,6 +137,10 @@ if os.path.exists(ovr):
     for k, t in json.load(open(ovr)).get("instance_type_overrides", {}).items():
         if k in nodes:
             nodes[k][0] = t
+for item in with_.split():
+    k, _, t = item.partition("=")
+    if k in nodes and t:
+        nodes[k][0] = t
 for k, v in nodes.items():
     print(k, *v)
 PY
@@ -158,8 +171,11 @@ quota_check() {
   own=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped \
     --query 'Reservations[].Instances[].InstanceType' --output text | sum_vcpus) || own=0
   used=$(( used - own ))
-  echo "vCPU: stand needs $need, account runs $used, quota ${have%.*}"
-  if [ $(( need + used )) -gt "${have%.*}" ]; then echo "FAIL  quota exceeded: request an increase of L-1216C47A first" >&2; return 1; fi
+  echo "vCPU: stand needs $need; instances of other clusters in the account occupy $used (this stand's own $own are not counted); quota ${have%.*} (L-1216C47A, all standard families, Graviton included)"
+  if [ $(( need + used )) -gt "${have%.*}" ]; then
+    echo "FAIL  quota exceeded: $need needed + $used already running elsewhere = $(( need + used )) > ${have%.*}; request an increase of L-1216C47A or stop the other instances (this tool never touches them)" >&2
+    return 1
+  fi
 }
 
 export_ssh_env() {
@@ -260,6 +276,34 @@ leftovers() {
   return 0
 }
 
+watchdog_alive() {
+  local p
+  p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || return 1
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+watchdog_stop() {
+  local p
+  p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || return 0
+  if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi
+  rm -f "$STATE_DIR/watchdog.pid"
+}
+
+watchdog_start() {
+  nohup "$SELF" "$SHAPE" "$WORKSPACE" watchdog "$@" > /dev/null 2>&1 < /dev/null &
+}
+
+arm_until() {
+  local until=$1 minutes role
+  minutes=$(( (until - $(epoch)) / 60 ))
+  [ "$minutes" -ge 5 ] || die "arm: only $minutes min to the deadline"
+  for role in source replica client proxy; do
+    [ -n "$(host_of "$role")" ] || continue
+    node_ssh "$role" "sudo -n shutdown -c >/dev/null 2>&1; sudo -n shutdown -P +$minutes 'cdc-bench max lifetime' >/dev/null 2>&1 && echo armed $role"
+  done
+  state_set ARMED_UNTIL "$until"
+}
+
 case $CMD in
   preflight)
     exec "$HERE/preflight.sh" --shape "$SHAPE" "$@"
@@ -281,6 +325,9 @@ case $CMD in
     if [ "$proxy" = true ]; then state_set PROXY true; fi
     export_ssh_env
     "$SELF" "$SHAPE" "$WORKSPACE" awscheck
+    max_hours=${CDC_BENCH_MAX_HOURS:-12}
+    export CDC_BENCH_BACKSTOP_HOURS=$(( max_hours + 2 ))
+    if ! watchdog_alive; then watchdog_start "$max_hours"; fi
     tf_make NEW_WORKSPACE=1 plan
     if [ "$yes" -ne 1 ]; then
       printf 'Apply this plan? It starts billable instances. Type yes: '
@@ -290,7 +337,7 @@ case $CMD in
     tf_make NEW_WORKSPACE=1 apply
     make_inventory
     wait_nodes
-    "$SELF" "$SHAPE" "$WORKSPACE" arm "${CDC_BENCH_BACKSTOP_HOURS:-14}"
+    "$SELF" "$SHAPE" "$WORKSPACE" ensure "$max_hours"
     echo "STAND IS RUNNING AND BILLING since $(state_get UP_AT): destroy it with '$SELF $SHAPE $WORKSPACE down'"
     ;;
 
@@ -422,6 +469,7 @@ PY
     make_inventory
     wait_nodes
     "$SELF" "$SHAPE" "$WORKSPACE" provision --tags mariadb,engine
+    "$SELF" "$SHAPE" "$WORKSPACE" ensure "${CDC_BENCH_MAX_HOURS:-12}"
     ;;
 
   status)
@@ -484,12 +532,47 @@ PY
     require_state
     export_ssh_env
     hours=${1:?arm needs HOURS}
-    minutes=$(( hours * 60 ))
-    for role in source replica client proxy; do
-      [ -n "$(host_of "$role")" ] || continue
-      node_ssh "$role" "sudo -n shutdown -c >/dev/null 2>&1; sudo -n shutdown -P +$minutes 'cdc-bench max lifetime' >/dev/null 2>&1 && echo armed"
-    done
-    state_set ARMED_UNTIL "$(( $(epoch) + minutes * 60 ))"
+    arm_until $(( $(epoch) + hours * 3600 ))
+    ;;
+
+  ensure)
+    require_state
+    export_ssh_env
+    hours=${1:?ensure needs HOURS}
+    want=$(( $(state_get UP_AT) + hours * 3600 ))
+    [ "$(epoch)" -lt "$want" ] || die "the maximum lifetime of $hours h has already passed"
+    if ! watchdog_alive || [ "$(state_get WATCHDOG_DEADLINE)" != "$want" ]; then
+      watchdog_stop
+      watchdog_start --until "$want"
+      echo "watchdog restarted for $(date -u -d "@$want" +%FT%TZ 2>/dev/null || date -u -r "$want" +%FT%TZ)"
+    fi
+    node_want=$(( want + 7200 ))
+    armed=$(state_get ARMED_UNTIL)
+    if [ -z "$armed" ] || [ $(( armed > node_want ? armed - node_want : node_want - armed )) -gt 900 ]; then arm_until "$node_want"; fi
+    ;;
+
+  grace)
+    require_state
+    export_ssh_env
+    minutes=${1:?grace needs MINUTES}
+    want=$(( $(epoch) + minutes * 60 ))
+    watchdog_stop
+    watchdog_start --until "$want"
+    arm_until $(( want + 3600 ))
+    echo "the stand will be destroyed in $minutes min unless the campaign resumes"
+    ;;
+
+  sweep)
+    [ "${1:-}" = --yes ] || die "sweep terminates every instance and deletes every available volume tagged cluster=$CLUSTER: pass --yes"
+    ids=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped \
+      --query "Reservations[].Instances[].[InstanceId,Tags[?Key=='cluster']|[0].Value]" --output text | awk -v c="$CLUSTER" '$2 == c {print $1}') || exit 3
+    if [ -n "$ids" ]; then
+      # shellcheck disable=SC2086
+      aws_cli ec2 terminate-instances --instance-ids $ids --query 'TerminatingInstances[].[InstanceId,CurrentState.Name]' --output text
+    fi
+    vols=$(aws_cli ec2 describe-volumes --filters "Name=tag:cluster,Values=$CLUSTER" Name=status,Values=available --query 'Volumes[].VolumeId' --output text) || exit 3
+    for v in $vols; do aws_cli ec2 delete-volume --volume-id "$v" && echo "deleted $v"; done
+    echo "run '$SELF $SHAPE $WORKSPACE leftovers' once the instances have terminated"
     ;;
 
   count)
@@ -518,21 +601,34 @@ PY
 
   quota)
     extra=0
-    if [ "${1:-}" = --extra-vcpus ]; then extra=${2:-0}; fi
+    PLAN_WITH=
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --extra-vcpus) extra=${2:-0}; shift 2 ;;
+        --with) PLAN_WITH="$PLAN_WITH ${2:?--with needs NODE=TYPE}"; shift 2 ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
+      esac
+    done
+    export PLAN_WITH
     quota_check "$extra"
     ;;
 
   watchdog)
-    hours=${1:?watchdog needs HOURS}
     [ -n "$(state_get UP_AT)" ] || die "no running stand"
-    deadline=$(( $(state_get UP_AT) + hours * 3600 ))
+    if [ "${1:-}" = --until ]; then deadline=${2:?--until needs an epoch}; hours=0
+    else hours=${1:?watchdog needs HOURS or --until EPOCH}; deadline=$(( $(state_get UP_AT) + hours * 3600 )); fi
     echo "$$" > "$STATE_DIR/watchdog.pid"
+    state_set WATCHDOG_DEADLINE "$deadline"
+    fresh=()
+    if [ "${CDC_BENCH_LOGIN_SHELL:-auto}" != none ] && [ "$(uname -s)" = Darwin ]; then
+      fresh=(env -u CDC_BENCH_LOGIN_DONE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_PROFILE)
+    fi
     while [ -f "$STATE_FILE" ]; do
       if [ "$(epoch)" -ge "$deadline" ]; then
-        echo "$(date -u +%FT%TZ) max lifetime ${hours} h reached, destroying" >> "$STATE_DIR/watchdog.log"
-        if "$SELF" "$SHAPE" "$WORKSPACE" down --yes >> "$STATE_DIR/watchdog.log" 2>&1; then
+        echo "$(date -u +%FT%TZ) deadline reached, destroying" >> "$STATE_DIR/watchdog.log"
+        if ${fresh[@]+"${fresh[@]}"} "$SELF" "$SHAPE" "$WORKSPACE" down --yes >> "$STATE_DIR/watchdog.log" 2>&1; then
           echo "destroyed by watchdog at $(date -u +%FT%TZ)" > "$STATE_DIR/destroyed-by-watchdog"
-          rm -f "$STATE_DIR/watchdog-alarm"
+          rm -f "$STATE_DIR/watchdog-alarm" "$STATE_DIR/watchdog.pid"
           exit 0
         fi
         echo "watchdog destroy FAILED at $(date -u +%FT%TZ), retrying in 5 min" | tee -a "$STATE_DIR/watchdog.log" > "$STATE_DIR/watchdog-alarm"
@@ -554,16 +650,22 @@ PY
     done
     export_ssh_env
     rc=0
-    if [ "$yes" -eq 1 ]; then tf_make destroy AUTO_APPROVE=1 || rc=$?; else tf_make destroy || rc=$?; fi
-    if [ "$rc" -ne 0 ]; then
-      echo "terraform destroy failed (rc=$rc); state file kept" >&2
-      leftovers >&2 || true
-      exit 1
+    no_workspace=0
+    if ! grep -q 'backend "s3"' "$ENVDIR/backend.tf" 2>/dev/null && [ ! -d "$ENVDIR/terraform.tfstate.d/$WORKSPACE" ]; then no_workspace=1; fi
+    if [ "$no_workspace" -eq 1 ]; then
+      echo "no terraform workspace $WORKSPACE exists: nothing to destroy, checking AWS only"
+    else
+      if [ "$yes" -eq 1 ]; then tf_make destroy AUTO_APPROVE=1 || rc=$?; else tf_make destroy || rc=$?; fi
+      if [ "$rc" -ne 0 ]; then
+        echo "terraform destroy failed (rc=$rc); state file kept" >&2
+        leftovers >&2 || true
+        exit 1
+      fi
+      if ! left=$(TF_WORKSPACE="$WORKSPACE" terraform -chdir="$ENVDIR" state list); then
+        die "cannot read terraform state after destroy"
+      fi
+      if [ -n "$left" ]; then echo "state still lists resources: destroy is not complete" >&2; echo "$left" >&2; exit 1; fi
     fi
-    if ! left=$(TF_WORKSPACE="$WORKSPACE" terraform -chdir="$ENVDIR" state list); then
-      die "cannot read terraform state after destroy"
-    fi
-    if [ -n "$left" ]; then echo "state still lists resources: destroy is not complete" >&2; echo "$left" >&2; exit 1; fi
     lrc=0
     leftovers || lrc=$?
     if [ "$lrc" -eq 1 ]; then echo "AWS still lists billable resources for $CLUSTER: terminate them by hand (see above)" >&2; exit 1; fi

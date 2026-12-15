@@ -23,12 +23,17 @@ container() {
 strip_sudo() { sed 's/sudo -n //g'; }
 
 case $CMD in
-  preflight | awscheck | quota | credcheck | arm | inventory | resize | watchdog | placement)
+  preflight | awscheck | quota | credcheck | arm | ensure | grace | inventory | resize | watchdog)
     echo "fake $CMD $*"
     ;;
   up)
     printf 'SHAPE=%s\nWORKSPACE=%s\nUP_AT=%s\nPLACEMENT=dedicated\nPLACEMENT_OK=1\nPROXY=false\n' "$SHAPE" "$WS" "$(date +%s)" > "$STATE_FILE"
     docker ps --format '{{.Names}}' | grep -q "^$PROJECT-source$" || { echo "start the docker stand first: local/up.sh --pair --name $PROJECT" >&2; exit 1; }
+    ;;
+  placement)
+    sed -i '/^PLACEMENT_REQUESTED=/d' "$STATE_FILE"
+    printf 'PLACEMENT_REQUESTED=%s\n' "$1" >> "$STATE_FILE"
+    echo "fake placement $1"
     ;;
   provision)
     echo "fake provision: the docker stand is provisioned by ansible/playbooks/local.yml"
@@ -59,7 +64,16 @@ case $CMD in
     exec bash "bench/$script" "$@"
     ;;
   bench)
-    echo "fake bench $*"
+    action=$1
+    shift
+    label=$(printf '%s\n' "$*" | sed -n 's/.*-e bench_drain_label=\([^ ]*\).*/\1/p;s/.*-e bench_run_label=\([^ ]*\).*/\1/p' | head -1)
+    collect=1
+    case " $* " in *" --skip-tags collect "*) collect=0 ;; esac
+    metrics=$ROOT/bench/aws/tests/fake_metrics.sh
+    if [ "$collect" -eq 1 ]; then "$metrics" "$SHAPE" "$WS" mark "$label" start; fi
+    echo "fake bench $action $label collect=$collect"
+    sleep 2
+    if [ "$collect" -eq 1 ]; then "$metrics" "$SHAPE" "$WS" mark "$label" end; fi
     ;;
   leftovers | count)
     echo "instances=$(docker ps --format '{{.Names}}' | grep -c "^$PROJECT-" || true) volumes=0"

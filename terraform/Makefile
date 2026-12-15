@@ -84,15 +84,15 @@ init: guard
 	else echo "ERROR: workspace $(TF_WORKSPACE) does not exist for $(ENV); it is created only by stand.sh up (NEW_WORKSPACE=1)" >&2; exit 2; fi
 
 plan: init
-	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) plan -input=false -out=$(PLAN) $(VARS)
+	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) plan -input=false -lock-timeout=5m -out=$(PLAN) $(VARS)
 
 apply: init
 	@test -f "$(PLAN)" || { echo "ERROR: no saved plan for workspace $(TF_WORKSPACE); run make plan ENV=$(ENV) TF_WORKSPACE=$(TF_WORKSPACE) first" >&2; exit 2; }
-	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) apply -input=false $(PLAN)
+	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) apply -input=false -lock-timeout=5m $(PLAN)
 	@rm -f $(PLAN)
 
 destroy: init
-	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) destroy -input=false $(VARS) $(APPROVE)
+	TF_WORKSPACE=$(TF_WORKSPACE) $(TF) -chdir=$(ENV_DIR) destroy -input=false -lock-timeout=5m $(VARS) $(APPROVE)
 	@rm -f $(PLAN)
 
 output: init
