@@ -149,10 +149,65 @@ if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'other clusters in the acco
 out=$(FAKE_QUOTA=1000 PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 quota 2>&1)
 if [ "$?" -eq 0 ]; then pass "quota passes when the foreign load leaves room"; else fail "quota: $out"; fi
 
+collide=$(python3 - "$ROOT" <<'PY'
+import glob, re, sys
+root = sys.argv[1]
+regs = set()
+for f in glob.glob(root + "/ansible/**/*.yml", recursive=True):
+    regs.update(re.findall(r"register:\s*(\w+)", open(f).read()))
+extra = set()
+for f in glob.glob(root + "/bench/aws/campaign/*.steps"):
+    extra.update(re.findall(r"-e\s+(\w+)=", open(f).read()))
+print(" ".join(sorted(regs & extra)))
+PY
+)
+if [ -z "$collide" ]; then pass "no -e variable of the steps files is also a registered variable in the roles"; else fail "extra-vars override registered variables: $collide"; fi
+
+bad=$(grep -h '^drain' "$AWS_DIR"/campaign/s2.steps "$AWS_DIR"/campaign/s3.steps | grep -vF 'files=run_*.json' | cut -d'|' -f1 | tr '\n' ' ')
+if [ -z "$bad" ]; then pass "drain steps demand their result files"; else fail "drain steps without files=run_*.json: $bad"; fi
+
+mkdir -p "$tmp/c-1/run-1" "$tmp/s-1/run-1" "$tmp/n-1"
+echo '{"status": "partial", "ceiling_hit": "1"}' > "$tmp/c-1/run-1/meta.json"
+python3 -I "$AWS_DIR/validate_run.py" --label c --dir "$tmp/c-1" --rate 8000 --require-metrics 0 --require-runs 1 --out "$tmp/c.json" > /dev/null
+if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["verdict"] == "ceiling" else 1)' "$tmp/c.json"; then pass "validate_run: a run that hit the source ceiling is a ceiling, not invalid"; else fail "ceiling verdict: $(cat "$tmp/c.json")"; fi
+echo '{"status": "partial", "steady_flat": "0"}' > "$tmp/s-1/run-1/meta.json"
+python3 -I "$AWS_DIR/validate_run.py" --label s --dir "$tmp/s-1" --require-metrics 0 --require-runs 1 --out "$tmp/s.json" > /dev/null
+if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["verdict"] == "not_flat" else 1)' "$tmp/s.json"; then pass "validate_run: a steady run that does not hold is its own verdict"; else fail "not_flat verdict: $(cat "$tmp/s.json")"; fi
+python3 -I "$AWS_DIR/validate_run.py" --label n --dir "$tmp/n-1" --require-metrics 0 --require-runs 1 --out "$tmp/n.json" > /dev/null
+if [ "$?" -eq 10 ]; then pass "validate_run: a run step without any harness result is invalid"; else fail "missing results accepted"; fi
+python3 -I "$AWS_DIR/validate_run.py" --label n --dir "$tmp/n-1" --require-metrics 0 --require-files 'run_*.json' --out "$tmp/n.json" > /dev/null
+if [ "$?" -eq 10 ]; then pass "validate_run: a role step without its result file is invalid"; else fail "missing result file accepted"; fi
+mkdir -p "$tmp/r-1" && echo '{"sysbench": {"tps": 20000}}' > "$tmp/r-1/summary.json"
+python3 -I "$AWS_DIR/validate_run.py" --label r --dir "$tmp/r-1" --rate 40000 --require-metrics 0 --out "$tmp/r.json" > /dev/null
+if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["verdict"] == "ceiling" else 1)' "$tmp/r.json"; then pass "validate_run: a role step that delivered half of its rate is a ceiling"; else fail "role rate: $(cat "$tmp/r.json")"; fi
+mkdir -p "$tmp/h-1/run-1"
+echo '{"status": "ok"}' > "$tmp/h-1/run-1/meta.json"
+printf '{"event":"release","epoch":1010}\n' > "$tmp/h-1/run-1/events.jsonl"
+printf 'epoch,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000,10,5\n1005,10,5\n1009,10,5\n1010,10,5\n1011,20,5\n1012,30,5\n' > "$tmp/h-1/run-1/samples.csv"
+python3 -I "$AWS_DIR/validate_run.py" --label h --dir "$tmp/h-1" --require-metrics 0 --out "$tmp/h.json" > /dev/null
+if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["pauses"][0]["stall_count"] == 0 else 1)' "$tmp/h.json"; then pass "validate_run: the deliberate hold before release is not a stall"; else fail "hold counted as stall: $(cat "$tmp/h.json")"; fi
+
+mkdir -p "$tmp/sb"
+printf 'FATAL: The event queue is full and only 0 workers are idle\n' > "$tmp/sb/out.txt"
+(
+  . "$ROOT/bench/lib/common.sh"
+  BENCH_RUN_DIR=$tmp/sb
+  bench_sysbench_failed "$tmp/sb/out.txt" 8000
+) > /dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 3 ] && grep -q 'ceiling_hit=1' "$tmp/sb/meta.env"; then pass "sysbench 'event queue is full' becomes a partial run with ceiling_hit"; else fail "event queue handling (rc=$rc): $(cat "$tmp/sb/meta.env" 2>&1)"; fi
+printf 'FATAL: some other failure\n' > "$tmp/sb/out2.txt"
+(
+  . "$ROOT/bench/lib/common.sh"
+  BENCH_RUN_DIR=$tmp/sb
+  bench_sysbench_failed "$tmp/sb/out2.txt" 8000
+) > /dev/null 2>&1
+if [ "$?" -eq 1 ]; then pass "any other sysbench failure stays a hard failure"; else fail "other sysbench failures must exit 1"; fi
+
 mkdir -p "$tmp/p-1"
 printf 'epoch,iso_utc,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000.0,x,10,5\n1001.0,x,10,5\n1002.0,x,10,5\n1003.0,x,10,5\n1004.0,x,20,5\n' > "$tmp/p-1/samples.csv"
 echo '{"status": "ok"}' > "$tmp/p-1/meta.json"
-python3 -I "$AWS_DIR/validate_run.py" --label p --dir "$tmp" --require-metrics 0 --out "$tmp/p.json" > /dev/null
+python3 -I "$AWS_DIR/validate_run.py" --label p --dir "$tmp/p-1" --require-metrics 0 --out "$tmp/p.json" > /dev/null
 if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["pauses"] and d["pauses"][0]["stall_count"] == 1 else 1)' "$tmp/p.json"; then pass "validate_run finds stalls in the capitalised sampler columns"; else fail "validate_run misses the stall: $(cat "$tmp/p.json")"; fi
 
 printf '\n'

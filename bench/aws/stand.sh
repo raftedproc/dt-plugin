@@ -414,8 +414,8 @@ case $CMD in
     export CDC_BENCH_PROXYSQL_PLACEMENT=$placement
     export BENCH_SOURCE_CONTAINER=source BENCH_REPLICA_CONTAINER=replica BENCH_CLIENT_CONTAINER=client BENCH_PROXYSQL_CONTAINER=proxysql
     base=$STATE_DIR
-    export BENCH_ARTIFACTS_ROOT=${BENCH_ARTIFACTS_ROOT:-$base/bench}
-    export BENCH_STATE_DIR=${BENCH_STATE_DIR:-$base/bench-state}
+    export BENCH_ARTIFACTS_ROOT=$base/bench
+    export BENCH_STATE_DIR=$base/bench-state
     envfile=$base/bench.env
     ( umask 077
       python3 - "$SECRETS" > "$envfile" <<'PY'

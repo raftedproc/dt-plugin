@@ -1104,8 +1104,18 @@ bench_sysbench_run() { # out seconds rate threads workload tables table_size see
   BENCH_SYSBENCH_ACTIVE=1
   MYSQL_PWD="$BENCH_PASSWORD" "${DOCKER[@]}" exec -i -e MYSQL_PWD "$BENCH_CLIENT_CONTAINER" \
     bash -c 'ulimit -n 1048576 2>/dev/null || true; exec "$@"' bash "${args[@]}" >"$out" 2>&1 \
-    || bench_die "sysbench failed, see $out"
+    || bench_sysbench_failed "$out" "$rate"
   BENCH_SYSBENCH_ACTIVE=0
+}
+
+bench_sysbench_failed() { # out rate
+  BENCH_SYSBENCH_ACTIVE=0
+  if [ "$2" -gt 0 ] && grep -q 'event queue is full' "$1"; then
+    bench_meta_set ceiling_hit 1
+    bench_partial "rate $2 tx/s is above what the source delivers: sysbench stopped with 'The event queue is full' (ceiling), see $1"
+    exit 3
+  fi
+  bench_die "sysbench failed, see $1"
 }
 
 bench_sysbench_common_args() { # workload tables table_size

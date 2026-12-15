@@ -23,6 +23,7 @@ Phases (each is recorded in the state file and skipped when done; use --redo to 
   estimate           minutes and cost of the whole stand campaign from the steps file
   doctor [--fix]     diagnose a stuck stand; --fix runs heal and clears a dead lock
   heal               stop leftover load and restore CDC hold and pacing
+  stop               ask a running campaign to end at the next step boundary and keep the stand (grace period)
   reset ID           forget the recorded state of a phase or step so it runs again
 
   start PHASE [options]   run a phase detached in tmux or screen (session cdcb-STAND), under caffeinate when present
@@ -380,7 +381,7 @@ step_timeout_s() { echo $(( ($1 * ${STEP_TIMEOUT_FACTOR:-2} + 15) * 60 )); }
 
 run_one_attempt() {
   local id=$1 est=$2 gatekind=$3 valid=$4 cmd=$5 attempt=$6 label=$7 logf=$8
-  local t0 t1 rc=0 vrc=0 verdict window metrics_csv bdir real tmo='' kv
+  local t0 t1 rc=0 vrc=0 countsbad=0 verdict window metrics_csv bdir real tmo='' kv
   bdir=$STATE_DIR/bench/$label
   for kv in $(echo "$valid" | tr ',' ' '); do
     case $kv in timeout=*) tmo=${kv#timeout=} ;; esac
@@ -416,25 +417,26 @@ run_one_attempt() {
     echo none > "$logf.verdict"
     return 0
   fi
-  if [ "$gatekind" = run ]; then
-    check_counts "$logf.post" "${DRAIN_WAIT_S:-1800}" || { echo "post-run data verification failed" >> "$logf"; rc=3; }
+  if [ "$gatekind" != none ]; then
+    check_counts "$logf.post" "${DRAIN_WAIT_S:-1800}" || { echo "post-run data verification failed" >> "$logf"; rc=3; countsbad=1; }
   fi
   window=$((t1 - t0))
   metrics_csv=$STATE_DIR/metrics/reports/$label.csv
-  local rate=0 minpct=97 maxsteal=2 maxcli=85 reqm=1
+  local rate=0 minpct=97 maxsteal=2 maxcli=85 reqm=1 reqruns=0 reqfiles='' dirprefix=''
   for kv in $(echo "$valid" | tr ',' ' '); do
     case $kv in
       rate=*) rate=${kv#rate=} ;; minpct=*) minpct=${kv#minpct=} ;; steal=*) maxsteal=${kv#steal=} ;;
-      client=*) maxcli=${kv#client=} ;; metrics=*) reqm=${kv#metrics=} ;;
+      client=*) maxcli=${kv#client=} ;; metrics=*) reqm=${kv#metrics=} ;; files=*) reqfiles=${kv#files=} ;; siblings=1) dirprefix=$bdir- ;;
     esac
   done
   if [ "${CAMPAIGN_NO_METRICS:-0}" = 1 ]; then reqm=0; fi
+  if [ "$gatekind" = run ]; then reqruns=1; fi
   python3 -I "$HERE/validate_run.py" --label "$label" --dir "$bdir" --metrics-csv "$metrics_csv" --roles "$(role_map)" \
     --window-sec "$window" --rate "$rate" --min-tps-pct "$minpct" --max-steal "$maxsteal" --max-client-cpu "$maxcli" \
-    --require-metrics "$reqm" --out "$VALID/$label.json" >> "$logf" 2>&1 || vrc=$?
-  if [ "$rc" -eq 3 ] && [ "$vrc" -eq 0 ]; then vrc=10; fi
-  if [ "${CAMPAIGN_FORCE_INVALID:-}" = "$id" ] && [ -z "${HOOK_INVALID_FIRED:-}" ]; then HOOK_INVALID_FIRED=1; vrc=10; fi
+    --require-metrics "$reqm" --require-runs "$reqruns" --require-files "$reqfiles" --dir-prefix "$dirprefix" --out "$VALID/$label.json" >> "$logf" 2>&1 || vrc=$?
   verdict=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$VALID/$label.json" 2>/dev/null || echo invalid)
+  if [ "$countsbad" -eq 1 ] || { [ "$rc" -eq 3 ] && [ "$vrc" -eq 0 ] && [ "$verdict" != ceiling ] && [ "$verdict" != not_flat ]; }; then vrc=10; fi
+  if [ "${CAMPAIGN_FORCE_INVALID:-}" = "$id" ] && [ -z "${HOOK_INVALID_FIRED:-}" ]; then HOOK_INVALID_FIRED=1; vrc=10; fi
   [ "$vrc" -eq 0 ] || verdict=invalid
   echo "$verdict" > "$logf.verdict"
   [ "$verdict" = invalid ] && return 10
@@ -489,6 +491,12 @@ phase_run() {
   for line in ${lines[@]+"${lines[@]}"}; do
     IFS='|' read -r id est retry gatekind valid cmd <<< "$line"
     [ -n "$id" ] || continue
+    if [ -e "$CDIR/stop" ]; then
+      rm -f "$CDIR/stop"
+      log "stop requested: ending the run phase before step $id"
+      final_export
+      return 50
+    fi
     if [ -n "$ONLY" ] && [ "$id" != "$ONLY" ]; then continue; fi
     if [ -n "$FROM" ] && [ "$id" = "$FROM" ]; then started=1; fi
     [ "$started" -eq 1 ] || continue
@@ -616,13 +624,17 @@ teardown_on_exit() {
   trap - EXIT INT TERM HUP
   stop_child
   if [ "$TEARDOWN_ARMED" -eq 1 ] && [ "$KEEP" -eq 0 ]; then
-    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] && [ "$rc" -lt 128 ] && [ "$(state_status phase:up)" = "done" ]; then
+    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && [ "$(state_status phase:up)" = "done" ]; then
       CURRENT=
-      echo "phase failed rc=$rc at $(now); the stand stays up for $FAIL_GRACE_MIN min, then the watchdog destroys it. Fix the cause and run: $HERE/campaign.sh $STAND run  (or: $HERE/campaign.sh $STAND down)" > "$CDIR/attention"
+      echo "phase ended rc=$rc at $(now) (3 = invalid steps, 50 = stopped on request); the stand stays up for $FAIL_GRACE_MIN min, then the watchdog destroys it. Fix the cause and run: $HERE/campaign.sh $STAND run  (or: $HERE/campaign.sh $STAND down)" > "$CDIR/attention"
       log "ATTENTION: $(cat "$CDIR/attention")"
       stand grace "$FAIL_GRACE_MIN" >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime (see $LOGS/grace.log); the stand lives until the watchdog deadline"
     else
       log "teardown on exit (rc=$rc)"
+      if [ "$rc" -ge 128 ]; then
+        echo "campaign received signal $((rc - 128)) at $(now) and started the teardown; if it did not finish (the Mac may have been shut down) run: $HERE/campaign.sh $STAND down" > "$CDIR/attention"
+        log "ATTENTION: $(cat "$CDIR/attention")"
+      fi
       CURRENT=teardown
       REDO=1
       if phase_simple down $((EST_down * 60 * 3)) do_down; then archive_state; else
@@ -649,7 +661,7 @@ cmd_session() {
   [ $# -ge 1 ] || die "start needs a phase: campaign.sh $STAND start all"
   if [ "$runner" = tmux ]; then tmux has-session -t "$name" 2> /dev/null && die "session $name is already running"; else screen -ls 2> /dev/null | grep -q "[0-9]\.${name}[[:space:]]" && die "session $name is already running"; fi
   inner=$(printf '%q ' bash "$HERE/campaign.sh" "$STAND" "$@")
-  if command -v caffeinate > /dev/null 2>&1; then inner="caffeinate -i $inner"; fi
+  if command -v caffeinate > /dev/null 2>&1; then inner="caffeinate -dimsu $inner"; fi
   inner="$inner >> $(printf '%q' "$CDIR/session.log") 2>&1; echo \"session exit=\$?\" >> $(printf '%q' "$CDIR/session.log")"
   if [ "$runner" = tmux ]; then tmux new-session -d -s "$name" "bash -c $(printf '%q' "$inner")"; else screen -dmS "$name" bash -c "$inner"; fi
   echo "started $runner session $name; log: $CDIR/session.log; progress: bench/aws/campaign.sh $STAND status"
@@ -772,6 +784,12 @@ case $PHASE in
   start | attach) cmd_session "$PHASE" ${REST[@]+"${REST[@]}"}; exit $? ;;
   status) cmd_status; exit 0 ;;
   steps) cmd_steps; exit 0 ;;
+  stop)
+    mkdir -p "$CDIR"
+    : > "$CDIR/stop"
+    echo "stop requested: the campaign ends at the next step boundary (the running step finishes first) and the stand stays up for $FAIL_GRACE_MIN min"
+    exit 0
+    ;;
   estimate) cmd_estimate; exit 0 ;;
   doctor) cmd_doctor; exit $? ;;
   reset)

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import fnmatch
+import glob
 import json
 import os
 import sys
@@ -39,12 +41,52 @@ def sysbench_tps(run_dir):
     return None
 
 
+def release_epoch(run_dir):
+    path = os.path.join(run_dir, "events.jsonl")
+    if not os.path.exists(path):
+        return None
+    found = None
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("event") == "release":
+                found = float(event["epoch"])
+    return found
+
+
+def role_tps(directory):
+    values = []
+    for root, _dirs, files in os.walk(directory):
+        if "summary.json" in files and "meta.json" not in files:
+            try:
+                data = json.load(open(os.path.join(root, "summary.json"), encoding="utf-8"))
+            except ValueError:
+                continue
+            tps = data.get("sysbench", {}).get("tps")
+            if tps is not None:
+                values.append(float(tps))
+    return values
+
+
+def has_files(directory, pattern):
+    for _root, _dirs, files in os.walk(directory):
+        if any(fnmatch.fnmatch(name, pattern) for name in files):
+            return True
+    return False
+
+
 def pauses(run_dir, threshold):
     path = os.path.join(run_dir, "samples.csv")
     if not os.path.exists(path):
         return None
     with open(path, encoding="utf-8") as handle:
         rows = [{k.lower(): v for k, v in row.items()} for row in csv.DictReader(handle)]
+    released = release_epoch(run_dir)
+    if released is not None and rows and "epoch" in rows[0]:
+        rows = [row for row in rows if float(row["epoch"]) >= released]
     if not rows or "duckdb_cdc_applied" not in rows[0] or "epoch" not in rows[0]:
         return None
     result = {"max_sample_gap_s": 0.0, "stalls": [], "samples": len(rows)}
@@ -88,6 +130,9 @@ def main():
     ap.add_argument("--min-coverage", type=float, default=0.9)
     ap.add_argument("--pause-threshold", type=float, default=2.0)
     ap.add_argument("--require-metrics", type=int, default=1)
+    ap.add_argument("--require-runs", type=int, default=0)
+    ap.add_argument("--require-files", default="")
+    ap.add_argument("--dir-prefix", default="")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -96,18 +141,35 @@ def main():
     verdict = "valid"
 
     runs = harness_runs(args.dir)
+    if args.dir_prefix:
+        for extra in sorted(glob.glob(args.dir_prefix + "*")):
+            runs.extend(r for r in harness_runs(extra) if r not in runs)
+    ceiling = False
+    not_flat = False
     for run_dir in runs:
         meta = json.load(open(os.path.join(run_dir, "meta.json"), encoding="utf-8"))
-        if meta.get("status") != "ok":
-            reasons.append("harness status of %s is %s" % (os.path.relpath(run_dir, args.dir), meta.get("status")))
+        name = os.path.relpath(run_dir, os.path.dirname(args.dir))
+        if str(meta.get("ceiling_hit", "")) == "1":
+            ceiling = True
+            notes.append("%s: the requested rate is above what the source delivers (sysbench stopped, ceiling)" % name)
+        elif str(meta.get("steady_flat", "")) == "0":
+            not_flat = True
+            notes.append("%s: the backlog did not stay flat at the set rate: the rate does not hold" % name)
+        elif meta.get("status") != "ok":
+            reasons.append("harness status of %s is %s" % (name, meta.get("status")))
+    if args.require_runs and len(runs) < args.require_runs:
+        reasons.append("%d harness run(s) found in %s, %d expected: the step left no result" % (len(runs), args.dir, args.require_runs))
+    if args.require_files and not has_files(args.dir, args.require_files):
+        reasons.append("no result file matching %s in %s: the step left no result" % (args.require_files, args.dir))
     tps_values = [t for t in (sysbench_tps(r) for r in runs) if t is not None]
+    if not runs:
+        tps_values = role_tps(args.dir)
     achieved = sum(tps_values) / len(tps_values) if tps_values else None
-    if args.rate and achieved is not None and achieved < args.rate * args.min_tps_pct / 100.0:
-        notes.append("source delivered %.0f tx/s of the requested %.0f: ceiling, not a headroom verdict" % (achieved, args.rate))
-        verdict = "ceiling"
-
-    if args.rate and not runs:
-        notes.append("no harness run in %s: the requested rate was not compared with the achieved one" % args.dir)
+    if args.rate and tps_values and min(tps_values) < args.rate * args.min_tps_pct / 100.0:
+        notes.append("source delivered %.0f tx/s (lowest run) of the requested %.0f: ceiling, not a headroom verdict" % (min(tps_values), args.rate))
+        ceiling = True
+    if args.rate and not tps_values and not ceiling:
+        reasons.append("the achieved rate could not be read from %s: the step left no sysbench result" % args.dir)
 
     metrics = load_metrics(args.metrics_csv)
     if not metrics:
@@ -141,9 +203,13 @@ def main():
     for run_dir in runs:
         info = pauses(run_dir, args.pause_threshold)
         if info and info.get("max_sample_gap_s", 0) > 5:
-            reasons.append("sampler gap %.1f s in %s: pause analysis is unreliable" % (info["max_sample_gap_s"], os.path.relpath(run_dir, args.dir)))
+            reasons.append("sampler gap %.1f s in %s: pause analysis is unreliable" % (info["max_sample_gap_s"], os.path.relpath(run_dir, os.path.dirname(args.dir))))
         if info:
-            pause_info.append({"run": os.path.relpath(run_dir, args.dir), **info})
+            pause_info.append({"run": os.path.relpath(run_dir, os.path.dirname(args.dir)), **info})
+    if ceiling:
+        verdict = "ceiling"
+    if not_flat and not ceiling:
+        verdict = "not_flat"
     if reasons:
         verdict = "invalid"
     result = {"label": args.label, "verdict": verdict, "reasons": reasons, "notes": notes,

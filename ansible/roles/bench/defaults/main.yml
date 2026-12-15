@@ -9,7 +9,7 @@ bench_force: false
 bench_root: /srv/cdc-bench
 bench_workdir: "{{ bench_root }}/bench"
 bench_results_root: "{{ bench_root }}/results"
-bench_controller_results: "{{ repo_root }}/results"
+bench_controller_results: "{{ repo_root }}/local/artifacts/aws/{{ cluster | default('stand') }}/bench"
 
 bench_db: cdc_bench
 bench_tables: 8

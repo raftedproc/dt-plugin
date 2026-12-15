@@ -62,11 +62,30 @@ expect "all: a failing step ends the campaign with rc 40" "$?" 40
 [ -f "$CDIR/attention" ] && pass "all: the failure leaves an attention note instead of destroying the stand" || fail "all: no attention note"
 [ -f "$ROOT/local/artifacts/aws/$WS/stand.env" ] && pass "all: the stand is still up for the grace period" || fail "all: the stand was torn down at once"
 statout=$("$CAMP" local status 2>&1)
-printf '%s\n' "$statout" | grep -q 'phase failed' && pass "status shows the attention note" || fail "status hides the attention note"
+printf '%s\n' "$statout" | grep -q 'phase ended' && pass "status shows the attention note" || fail "status hides the attention note"
 "$CAMP" local all > "$CDIR/all2.log" 2>&1
 expect "all: the second run resumes and finishes" "$?" 0
 [ ! -f "$ROOT/local/artifacts/aws/$WS/stand.env" ] && pass "all: the stand is torn down after a successful run" || fail "all: stand left up"
 [ ! -f "$CDIR/attention" ] && pass "all: the attention note is gone after the resume" || fail "all: stale attention note"
+
+rm -rf "$CDIR" "$ROOT/local/artifacts/aws/$WS/bench"
+mkdir -p "$CDIR"
+for ph in preflight up provision metrics; do "$CAMP" local "$ph" > /dev/null 2>&1 || fail "phase $ph (ceiling scenario)"; done
+CAMPAIGN_STEPS_FILE=$ROOT/bench/aws/campaign/local-ceiling.steps "$CAMP" local run > "$CDIR/ceil.log" 2>&1
+expect "a rate above the source ceiling ends the step with a verdict, not a failure (rc 0)" "$?" 0
+grep -q 'ceiling' "$CDIR/state.tsv" && pass "the ceiling is recorded as the verdict of the step" || fail "no ceiling verdict: $(tail -3 "$CDIR/ceil.log")"
+"$CAMP" local stop > /dev/null
+"$CAMP" local run > "$CDIR/stop.log" 2>&1
+expect "stop ends the run phase at the next step boundary (rc 50)" "$?" 50
+[ ! -e "$CDIR/stop" ] && pass "the stop request is consumed" || fail "stop file left behind"
+"$CAMP" local down > /dev/null 2>&1
+
+rm -rf "$CDIR" "$ROOT/local/artifacts/aws/$WS/bench"
+mkdir -p "$CDIR"
+CAMPAIGN_FORCE_INVALID=bench-drain-a "$CAMP" local all > "$CDIR/inv.log" 2>&1
+expect "all: a step that stays invalid ends with rc 3" "$?" 3
+[ -f "$ROOT/local/artifacts/aws/$WS/stand.env" ] && pass "all: invalid steps keep the stand for the grace period instead of destroying it" || fail "all: the stand was destroyed after an invalid step"
+"$CAMP" local down > /dev/null 2>&1
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: campaign dry run passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi
