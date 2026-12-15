@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # run_raw_branch.sh - measure Btrfs CoW branching without branchctl.
 #
-# Why this exists: branchctl is not available here (no cargo, and its online
-# path demands exactly MariaDB 13.2.2, which is not published). The raw mode
+# Why this exists: the raw mode needs neither cargo nor branchctl, whose online
+# path demands exactly MariaDB 13.2.2 (built from the 13.2 branch, see
+# build_mariadb_13_2.sh). The raw mode
 # measures the two costs the online path is really about, on the stand that
 # does exist: a Btrfs subvolume snapshot of a MariaDB datadir and the start of
 # a second mariadbd on that snapshot until it accepts connections. It is not a
