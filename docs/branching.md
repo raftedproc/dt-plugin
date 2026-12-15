@@ -2011,20 +2011,149 @@ XFS-ветка через `cp --reflink`». Это разные метрики, 
 
 ## Приложение E. Похожие системы и исследования (15.12)
 
-Короткий обзор, чтобы поставить наши числа в контекст: что уже умеет рынок и что пишут в
-статьях. Проверено по первоисточникам 15.12.2026.
+Обзор литературы и практики, чтобы поставить наши числа (§11.16–11.20) в контекст. Исследование 15.12.2026,
+только чтение. Статьи BranchBenchV2, Chronos и Branched-Database TDD прочитаны целиком; остальное — по отчётам
+помощников, которые читали первоисточники, и отмечено «вендор» (заявление самого продукта, независимо не проверено)
+или «сниппет» (видели только аннотацию). Что не удалось получить, перечислено в E.6.
 
-| Работа | Что важно |
+### E.1 Карта подходов и числа
+
+Слои ветвления (таксономия BranchBench/BranchBenchV2): том/ФС (Btrfs, XFS reflink, LVM thin, ZFS), страницы+лог
+(Neon), движок (Dolt, prolly-деревья), метаданные таблиц (MatrixOne, SeekDB), запросный слой (Chronos, OrpheusDB).
+`branchctl` — самый нижний слой: ветка = снапшот каталога данных + отдельный процесс mariadbd.
+
+| Источник | Слой | Что сообщает |
+|---|---|---|
+| **BranchBench**, Columbia, arXiv [2604.17180](https://arxiv.org/abs/2604.17180), апрель 2026 (код: [db-fork](https://github.com/ElaineAng/db-fork)) | Neon, Dolt/Doltgres, Tiger, Xata, PG18, savepoints | Пять нагрузок: разработка ПО, воспроизведение сбоев, подготовка данных, MCTS, симуляции; схема CH-benCHmark, данные крошечные. Быстрый branch → чтения медленнее в 5–4000×; быстрые чтения → создание/переключение дороже в 25–1500×. Neon: не более 20 живых веток, в MCTS 25–348 шагов из 100–1000; Dolt: 170/1000 шагов MCTS, плато на 4 параллельных ветках; Xata и Tiger отсеяны по задержке создания. PG18 `file_copy` непригоден: источнику нужен ноль соединений. Метрики: время сценария, накладные расходы ветвления, место и скорость его возврата, задержка по операциям |
+| **BranchBenchV2**, Columbia, arXiv [2612.09305](https://arxiv.org/abs/2612.09305), 6.12.2026 | 7 систем, 6 сценариев | Среди них PG18 `file_copy` на XFS-reflink — то есть наш класс решений. Метрики: корректность по эталону, время, worker-секунды отдельно на ветвление и на данные, место после прогона / после GC / после удаления. Коммит `file_copy` — клон каталога, фиксированные 180 КБ. Слияние 100 строк раздувает место ×36 (первое чтение страницы пишет hint-bit и копирует общие блоки — это свойство PostgreSQL, для InnoDB не проверено). Удаление ветки освобождает место, но до ×60 медленнее при росте числа коммитов. Chronos: создание ветки 30→80 мс при 1→128 веток. MatrixOne сериализует удаления: пачка из 16 — 37–68 с. Вывод: быстрое создание не предсказывает время сценария целиком. Нативные diff/merge только у Dolt/Doltgres; без них все шесть сценариев проходит один Dolt, с эмулированным merge — ещё Neon, MatrixOne и `file_copy` (merge на `file_copy` замедляется ×4 при росте базы ×8) |
+| **Chronos**, MIT, arXiv [2609.14889](https://arxiv.org/abs/2609.14889), сентябрь 2026 | запросный слой поверх PG/SQLite/DuckDB/Qdrant | Ближайший аналог нашего подхода — их базовая линия **PG-clone-Btrfs** (база на ветку, снапшот Btrfs). Chronos создаёт ветки почти на три порядка быстрее и в 16,7× быстрее на MCTS, но Btrfs-клон проходит все пять workflow и «может сравняться или обогнать» его на запросах, потому что сохраняет родной путь чтения. Neon — не более 25 веток. Тест ФС: 16 файлов по 128 МиБ + запись 4 КиБ, ветка 0,86 мс (в 50× быстрее Btrfs). Топологии: spine, fanout, bushy, 1–128 веток |
+| **Branched-Database TDD**, Berkeley/Databricks, arXiv [2612.12223](https://arxiv.org/abs/2612.12223), декабрь 2026 | Neon, Aurora, копия | Ветка считается созданной, когда обслуживает запрос. Neon 0,38–0,42 с при 20 МБ–256 ГБ; Aurora clone 353–461 с, не зависит от размера (поднимается compute); копирующая ветка (`CREATE DATABASE … TEMPLATE`) 8,5 → 2275 с, около 9 с/ГБ; фикстура с нуля 31 → 7265 с. Данные тестовой ветки выбрасываются, схема уходит вперёд миграциями |
+| **Git4Data**, MatrixOrigin/Purdue, arXiv [2609.02106](https://arxiv.org/abs/2609.02106), сентябрь 2026 (вендор-статья) | метаданные таблиц | `DATA BRANCH CREATE/DIFF/MERGE` в SQL. TPC-H SF100: клон 0,20 с и 314 КБ против 114,6 с и 34 ГБ при копировании; diff 0,19–3,27 с, merge 0,35–16,1 с против 316–471 с на SQL. На BranchBench быстрее DoltDB в 8–18× по их таблице (software_dev 122–139 с против 1926–1939 с; MCTS 36–40 с против 410 с). Клон PG18 называют «effectively offline» |
+| **PostgreSQL 18** `file_copy_method=clone` | ФС (reflink) | Клон 6 ГБ — **212 мс** против 67 с у WAL_LOG ([boringsql.com, 22.12.2025](https://boringsql.com/posts/instant-database-clones/)) |
+| **Postgres.ai DBLab** ([doc](https://postgres.ai/docs/database-lab), вендор) | ZFS / LVM thin | 1 ТиБ ≈ 10 с; 10 ТиБ < 2 с для одного пользователя и до 30 с при 15 одновременных. [Issue 737](https://gitlab.com/postgres-ai/database-lab/-/issues/737): время «мгновенного» клона определяется рекурсивным `chown -R` по PGDATA, то есть растёт с числом файлов — тот же эффект, что наш XFS (§11.17, п. 3) |
+| **Xata** ([блог](https://xata.io/blog/a-thousand-postgres-branches-for-1), вендор) | ZFS zvol + NVMe-oF | «Около 3 с независимо от размера»; ветка на 5 минут ≈ 0,001 $. Ближайший по духу аналог `branchctl` в мире Postgres |
+| **MySQL Clone plugin** ([doc](https://dev.mysql.com/doc/refman/8.4/en/clone-plugin.html)) | физическая копия | O(данные), не CoW: 122 ГБ за 7 мин 47 с, против xtrabackup 24 мин и mysqldump 95 мин ([Mydbops](https://www.mydbops.com/blog/mysql-clone-plugin-speed-test), 2019, вендор-блог). Только InnoDB |
+| Другие (только сниппеты) | — | [Agent-first data systems 2509.00997](https://arxiv.org/abs/2509.00997), [OrpheusDB](https://arxiv.org/abs/1703.02475), [Decibel](https://www.vldb.org/pvldb/vol9/p624-maddox.pdf), [GitLake 2607.08319](https://arxiv.org/abs/2607.08319) — контекст версионирования данных, в выводы не взяты |
+
+Где мы стоим. Наш CoW-снапшот (Btrfs 18–36 мс, §11.16) того же порядка, что клоны уровня ФС у DBLab и PG18, и на
+порядки быстрее копирующих веток (≈9 с/ГБ по TDD-статье; Clone plugin). Старт второй mariadbd (0,2–1,8 с) — аналог
+«ветка обслуживает запрос» из BranchBenchV2/TDD; именно его надо сравнивать с задержкой создания у Neon (≈0,4 с).
+Цифры, которых в прочитанном у вендоров нет: окно блокировки коммитов (у нас 0,18–0,43 с online, §11.19) и место на
+ветку (≈12 МиБ). Вендоры редко публикуют p50/p99 с n, чтение сразу после ветки, время удаления и проверку
+консистентности. Пробел литературы: в этих статьях ни одной работы про MariaDB/InnoDB на CoW — все ветки Postgres.
+
+### E.2 Как ветки используют сегодня
+
+Все масштабы ниже — заявления вендоров. Вариантов «веток в день» и типичной жизни ветки вендоры не публикуют;
+честная формулировка для поста: порядок тысяч веток в неделю у отдельных клиентов.
+
+- **Агенты создают базы.** Databricks про Neon: «более 80 % баз, созданных на Neon, создали агенты» ([пресс-релиз, 14.05.2025](https://www.databricks.com/company/newsroom/press-releases/databricks-agrees-acquire-neon-help-developers-deliver-ai-systems)). Это базы, не ветки, и данные 2025 года. Клиенты ([Neon](https://neon.com/use-cases/ai-agents)): Retool > 300 тыс. баз, Specific > 10 тыс., Zite — тысячи новых в день.
+- **Ветка на агента и на PR.** Databricks ([Lakebase, 8.10.2026](https://www.databricks.com/blog/lakebase-and-agentic-sdlc-branching-databases-coding-agents)): git worktree + хук Claude Code, который создаёт ветку БД на агента — подача один в один как у Романа. В CI: ветка на открытие PR, миграции, удаление на закрытии ([Neon GitHub Action](https://neon.com/docs/guides/branching-github-actions), Supabase, Lakebase). Xata: у клиента Runner «тысячи веток в неделю», у Enginy ветка на каждую CI-сборку.
+- **Время жизни и очистка.** [Neon](https://neon.com/docs/guides/branch-expiration): TTL до 30 дней, по умолчанию в консоли 1 день, примеры: CI 2–4 ч, фичи 1–7 дней. Supabase удаляет preview-ветку при закрытии PR. У каждого вендора есть TTL или авто-удаление.
+- **Лимиты числа веток.** Neon: 10 (Free), 25 (Scale) включено, на agent-плане до 1000 ([цены](https://neon.com/pricing)). TiDB Cloud: 5 на организацию, создание «в пределах нескольких минут» ([doc](https://docs.pingcap.com/tidbcloud/branch-overview)). Aurora: 15 CoW-клонов на источник, дальше полная копия ([doc](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Managing.Clone.html)). Дорого растёт число веток и compute, не размер.
+- **Данные и приватность.** Neon: статическая анонимизация при создании (beta) ([doc](https://neon.com/docs/workflows/data-anonymization)); Xata — ветки с анонимизированными прод-данными; Supabase и PlanetScale по умолчанию — ветки без данных (миграции + сид / только схема).
+- **Не только ветки.** Neon сам [советует](https://neon.com/docs/ai/ai-database-versioning) для версионирования у app-builder'ов снапшот с откатом на месте.
+- **MariaDB.** Публичного CoW-ветвления данных не нашли (не доказательство отсутствия). MCP-инструмент [sandbox-instances](https://mariadb.com/docs/tools/community/mariadb-ai-plugins/features/sandbox-instances.md) поднимает чистый mariadbd без копии данных; в [пресс-релизе от 4.11.2026](https://mariadb.com/newsroom/press-releases/mariadb-launches-into-the-agentic-era-with-an-agent-ready-platform-and-a-bold-new-brand/) ветвления нет. Документированный путь снимка — `BACKUP STAGE START → BLOCK_COMMIT → снапшот → END` ([doc](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/backup-commands/storage-snapshots-and-backup-stage-commands.md)); ровно его использует наш `--online`.
+
+### E.3 Что у нас уже измерено и чего не хватает
+
+Сверка с §11.16–11.20 (после слияния). Уже закрыто, повторять не нужно: точка 1 ГиБ (§11.18); online-режим на 13.2.2
+и окно блокировки 0,18–0,43 с против 4,0–7,2 с простоя offline (§11.19); первый снапшот после заливки ∝ грязным
+данным (§11.20); ∝ число файлов на XFS и время удаления (§11.17, п. 3); TPS ветки Btrfs 188 против XFS 289; место на
+ветку; деградация источника.
+
+Не измерено (и чего ждёт публикация, к которой мы хотим быть сравнимы):
+
+| Ось | Кто меряет | У нас |
+|---|---|---|
+| Полная копия как базовая линия (`cp -a`, mariabackup) на тех же данных | TDD-статья (≈9 с/ГБ), Mydbops | нет |
+| Удаление ветки и возврат места; Btrfs чистит подтом [асинхронно](https://btrfs.readthedocs.io/en/latest/Subvolumes.html) | BranchBenchV2 (время и место после удаления) | время вызова XFS/Btrfs есть (§11.17), реального освобождения и LVM — нет |
+| Много живых веток (1→128), память и порты на ветку | BranchBenchV2, Chronos (топологии) | нет; `branchctl` поднимает mariadbd с пулом 64 МиБ на ветку (§11.17) |
+| Ветка от ветки, глубина, формы дерева | BranchBench, Chronos | нет (§11.17 «чего не знаем») |
+| Чтение/запись на ветке сразу после создания, фрагментация CoW после записей | BranchBenchV2, TDD (+13 % на первом касании) | `write_slowdown_pct` непригоден; нет аналога |
+| Конкурентное создание k веток | DBLab (до 30 с при 15 одновременных) | нет; известна гонка `ENOENT` под нагрузкой (§11.20) |
+| Целостность ветки из online-снимка (`CHECKSUM TABLE` против источника) | вопрос скептика | ветка стартует (§11.19, п. 4), данные не сверены |
+| p50/p95/p99, n ≥ 30 | BranchBenchV2 берёт медиану 10 прогонов | n = 3 |
+| Холодный кэш, NVMe против SATA, offline-стоп с большим пулом | — | §11.17 «чего не знаем» |
+| Сквозной сценарий (MCTS, 1000 коротких веток) | BranchBench, Chronos | нет |
+| Время diff между ветками | системы с merge | нет |
+
+Что нужно, чтобы наши числа были сопоставимы: (1) называть их так, как называют другие — снапшот (18–36 мс),
+«ветка обслуживает запрос» (старт до `SELECT 1`, 0,2–1,8 с) и сквозное `branch create` (1,4–2,5 с);
+(2) говорить прямо: источник не простаивает только в online-режиме, а окно блокировки (сотни мс)
+включает `btrfs filesystem sync`; (3) заявлять объём данных (до 47 ГиБ), а не размер образа (100 ГиБ);
+(4) показывать рядом полную копию как O(данные) и снапшот как O(метаданные);
+(5) всегда указывать n, носитель и load (§11.19, оговорки).
+
+Чего пользователи ждут от ветки: создание за секунды (Neon ≈ 0,4 с, Xata ≈ 3 с, DBLab 10 с–30 с); изоляция «ветка на агента»;
+TTL и авто-очистка; анонимизация данных; ветка на PR. Merge данных в этом списке нет (E.5).
+
+### E.4 Предложения (до 10, по убыванию пользы; уже измеренное выброшено)
+
+| № | Что | Зачем | Трудоёмкость |
+|---|---|---|---|
+| 1 | **Базовая линия «полная копия»**: `cp -a` и mariabackup на 1/10/47 ГиБ рядом со снапшотом | Самое наглядное число для поста: O(данные) против O(метаданные); сопоставимо с ≈9 с/ГБ из TDD-статьи | S |
+| 2 | **Удаление ветки и возврат места**: `btrfs subvolume delete` + `btrfs subvolume sync`, `lvremove`, `rm -r` на XFS; время вызова и время до освобождения места; k одновременных удалений | Асинхронная очистка Btrfs может испортить «ветка за секунду»; BranchBenchV2 меряет это отдельной осью | S |
+| 3 | **N живых веток (1→128)**: задержка создания от N, RSS каждого mariadbd, порты, минимальный пул | Реальный потолок числа веток для агентов; у вендоров лимиты 5–25 (1000 на спец-плане). Ветка у нас — живой процесс, не scale-to-zero | M |
+| 4 | **Целостность online-ветки**: online-снимок под записью → старт ветки → `CHECKSUM TABLE`/сверка с источником на момент снимка; повтор для offline | Закрывает вопрос скептика к §11.19, п. 4: пока доказано только «стартует» | M |
+| 5 | **Чтение/запись сразу после создания и после N записей**: sysbench на ветке против источника на Btrfs, XFS-reflink, thin; дополнительно `nodatacow`; фрагментация после серии веток | Заменяет негодный `write_slowdown_pct`. Первичных исследований InnoDB на Btrfs/ZFS/reflink мы не нашли — это открытый риск; [Percona](https://www.percona.com/blog/mysql-zfs-performance-update/) нашла ZFS сопоставимой с ext4 для MySQL TPC-C | M |
+| 6 | **Ветка от ветки и формы дерева**: глубина 1, 2, 8, 32; spine, fanout, bushy | Есть у BranchBench и Chronos; для агентов (MCTS) — основной сценарий | S–M |
+| 7 | **Конкурентное создание k веток (k = 1…16)** вместе с починкой гонки `is_alive` (§11.20) | Агенты будут ветвить параллельно; DBLab показывает деградацию до 30 с | S |
+| 8 | **Статистика**: n ≥ 30 на ключевые числа, p50/p95/p99 | Скептики; BranchBenchV2 даёт медиану 10 прогонов | S |
+| 9 | **TTL/авто-удаление и хук маскирования** в `branchctl` (маскирование стоит O(строк)); выставить предел числа веток | То, что ждут от ветки (E.2): TTL у всех вендоров, анонимизация у Neon и Xata | M |
+| 10 | **Сквозной сценарий в духе BranchBench** (1000 плоских коротких веток; MCTS): время сценария и место | Единственный способ встать в таблицу статей напрямую; Dolt говорит по MySQL-протоколу, адаптер для MariaDB реалистичен, но код [db-fork](https://github.com/ElaineAng/db-fork) заточен под другие системы и мы его не смотрели | L |
+
+Отдельно (в десятку не входит): экспорт построчного diff между ветками (E.5), трудоёмкость L.
+
+### E.5 Материал для вопроса Романа «нужен ли merge»
+
+**Что делают продукты** (по документации):
+
+| Продукт | Слияние |
 |---|---|
-| **BranchBench** — Columbia, arXiv [2604.17180](https://arxiv.org/abs/2604.17180), апрель 2026 | Бенчмарк ветвления БД под агентные нагрузки (MCTS, отладка, data curation). Оценивает Neon, DoltgreSQL, Tiger Data, Xata, PostgreSQL. Главный вывод: быстрый branch → чтение до 5–4000× медленнее, быстрые чтения → создание/переключение веток 25–1500× дороже. Таксономия по слою: block-level CoW (reflink; Tiger Fluid Storage, Xata NVMe-oF), page-level CoW (Minuet), content-addressed tree (Dolt) |
-| **PostgreSQL 18** — `CREATE DATABASE ... STRATEGY=FILE_COPY`, `file_copy_method=clone` | Reflink-клон 6 ГБ: **212 мс** против 67 с у WAL_LOG ([boringsql.com, 22.12.2025](https://boringsql.com/posts/instant-database-clones/)). Как и у нас — только offline: требует отсутствия соединений к источнику |
-| **Git4Data** — arXiv [2609.02106](https://arxiv.org/abs/2609.02106) | Database-native version control поверх MatrixOne: snapshot/branch/diff/merge через SQL, MVCC + immutable object storage; до 10× быстрее DoltDB на BranchBench |
-| **Xata** — [Neon vs Supabase vs Xata](https://xata.io/blog/neon-vs-supabase-vs-xata-postgres-branching-part-1) | Обзор трёх Postgres-branching-продуктов; полезен как список отличий (цена, copy-on-write, compute) |
+| Neon, Databricks Lakebase | Нет. Только [reset from parent](https://neon.com/docs/guides/reset-from-parent) (полная перезапись) и restore; Lakebase отсылает к миграциям ([doc](https://docs.databricks.com/aws/en/oltp/projects/branches)). Для Neon история — «ненаправленный граф с единственным путём между двумя точками» (инженер Neon, HN) |
+| Xata | Нет: «Branches do not merge or synchronize schema changes with each other» ([doc](https://xata.io/docs/core-concepts/branching)) |
+| Supabase | Только миграции: ветка пересобирается из них, merge применяет их к проду ([doc](https://supabase.com/docs/guides/deployment/branching)) |
+| PlanetScale | Только схема, через [deploy request](https://planetscale.com/docs/vitess/schema-changes/deploy-requests.md) |
+| Turso | Ветка — отдельная БД, перенос вручную миграциями ([doc](https://docs.turso.tech/features/branching.md)) |
+| Dolt | Трёхсторонний merge данных по ячейкам ([конфликты](https://docs.dolthub.com/concepts/dolt/git/conflicts)) |
+| MatrixOne (Git4Data) | Трёхсторонний merge по строкам, таблица за таблицей, нужен PK; открытые вопросы: эволюция схемы и нарушения ограничений после чистого merge |
+| Iceberg, Snowflake, RDS blue/green | «Повышение», не слияние: fast-forward ветки аудита ([Iceberg](https://iceberg.apache.org/docs/latest/branching/)), `SWAP WITH` ([Snowflake](https://docs.snowflake.com/en/sql-reference/sql/alter-table)), переключение зелёного окружения ([RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/blue-green-deployments-overview.html)) |
 
-Наши числа ложатся в картину: block-level CoW-снапшот Btrfs — слабо зависит от объёма (19–36 мс на образах 10–100 ГиБ и данных 3,63–47 ГиБ; ×1,5 при ×12,9 данных),
-но только offline; лимитирующая цена — старт второй базы (сотни мс) и число файлов (XFS-копия
-28 мс на 230 файлов ~ 122 мкс/файл). Ни один из проверенных систем не даёт и быстрый branch,
-и быстрые чтения — это тот самый tension из BranchBench.
+**Что говорят люди.**
+
+- За merge. CEO Dolt (вендор): ветки Neon — «hard forks», вернуть назад нельзя ([HN, 20.04.2026](https://news.ycombinator.com/item?id=47838669)). Git4Data (вендор): «ни одну ветку нельзя просто повысить», подмена таблицы молча потеряет параллельные записи. Пользовательские запросы: хотят diff, merge и revert, чтобы обойтись без миграций ([HN 2022](https://news.ycombinator.com/item?id=31755405), сниппет); хотят тонкие клоны плюс синхронизацию для переключения на ветку ([HN 2021](https://news.ycombinator.com/item?id=29247119)).
+- Против или «слишком сложно». «Merge — это очень сложно, непонятно, стоит ли усилий; чтобы получить одно состояние на двух ветках, придётся прогнать те же запросы» ([HN 2024](https://news.ycombinator.com/item?id=39630724)); инженер Neon: «мы ничего не рекламируем про слияние историй» ([HN 2024](https://news.ycombinator.com/item?id=40045048)). TDD-статья: данные тестовой ветки выбрасываются, схема идёт вперёд миграциями, «данные вообще не сливаются».
+- Сам Dolt: большинство пользователей сталкиваются с конфликтами «очень редко», а самый частый автоматический паттерн — «Bail»: откатить, перебазироваться на свежий main и повторить ([DoltHub, 27.05.2026](https://www.dolthub.com/blog/2026-05-27-conflicts-in-the-wild/)).
+- Измеренной потребности нет ни в одной работе: BranchBench считает merge возможностью, которой нет у большинства, Git4Data доказывает пользу, но не показывает наблюдаемого использования. В публичных issue-трекерах Neon, Supabase и Xata просьб о merge данных не нашли (слабое свидетельство).
+
+**Дешёвые альтернативы полному merge** (в порядке стоимости):
+
+1. Diff схемы ветки и main + миграция на main (Supabase, PlanetScale делают именно так).
+2. Повтор SQL ветки на main; для MariaDB источником может быть диапазон binlog/GTID ветки (моя идея, источника нет).
+3. Экспорт построчного diff (PK, до/после) без автоматического разрешения конфликтов.
+4. Promote-by-swap: ветка становится основной; работает, только пока main заморожен или реплицируется в ветку.
+5. Обновление ветки от родителя (reset/rebase) вместо merge main → ветка.
+
+**Вопросы читателям.** Что вы делаете с результатом ветки: (а) выбрасываете; (б) повторяете как миграцию или SQL на main;
+(в) нужен построчный merge данных; (г) нужно «повысить» ветку до main? На скольких ветках вы хотели бы запускать
+агентов одновременно, и устраивает ли вас цена «ветка = живой процесс» (≈ пул InnoDB + память на ветку)?
+
+### E.6 Оговорки исследования
+
+- Числа вендоров (Neon 80 %, Xata, DBLab, Tiger, Aurora, TiDB) заявлены самими вендорами и независимо не проверены; число «80 %» считает базы, не ветки.
+- Эффект hint-bit из BranchBenchV2 — свойство PostgreSQL; есть ли аналог у InnoDB на reflink/Btrfs, неизвестно — его надо мерить (предложение 5).
+- Данные Tiger о времени создания форка противоречивы («секунды» против «минут»).
+- Первичных исследований InnoDB на Btrfs/ZFS/XFS-reflink (nodatacow, фрагментация, write amplification) не найдено; старые замеры LVM-снапшотов ([Percona 2009](https://www.percona.com/blog/disaster-lvm-performance-in-snapshot-mode/): 159 → 25 io/s) относятся к обычному LVM, не к thin.
+- Не получено (источники не открылись или не нашлись): документация Galera SST, lakeFS, Nessie, DuckLake, Tiger fork, клоны Snowflake/BigQuery, песочницы E2B/Daytona/Fly/Modal, лимиты веток у Supabase, Delphix/Redgate.
+- «Не нашли» не означает «нет»: в частности, у MariaDB может существовать ветвление данных, которое мы не увидели.
+
+### E.7 Главные ссылки
+
+Статьи: [BranchBench](https://arxiv.org/abs/2604.17180), [BranchBenchV2](https://arxiv.org/abs/2612.09305), [Chronos](https://arxiv.org/abs/2609.14889), [Git4Data](https://arxiv.org/abs/2609.02106), [Branched-Database TDD](https://arxiv.org/abs/2612.12223).
+Продукты: [Neon pricing](https://neon.com/pricing), [Lakebase](https://docs.databricks.com/aws/en/oltp/projects/branches), [Xata](https://xata.io/blog/a-thousand-postgres-branches-for-1), [PlanetScale](https://planetscale.com/docs/vitess/schema-changes/branching), [Supabase](https://supabase.com/docs/guides/deployment/branching), [Tiger Data](https://www.tigerdata.com/blog/fast-zero-copy-database-forks), [DBLab](https://postgres.ai/docs/database-lab).
+MySQL/MariaDB и хранилище: [MySQL Clone](https://dev.mysql.com/doc/refman/8.4/en/clone-plugin.html), [MariaDB BACKUP STAGE](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/backup-commands/storage-snapshots-and-backup-stage-commands.md), [Btrfs subvolumes](https://btrfs.readthedocs.io/en/latest/Subvolumes.html), [LVM thin](https://www.kernel.org/doc/html/latest/admin-guide/device-mapper/thin-provisioning.html).
+Обсуждения: [HN 47838669](https://news.ycombinator.com/item?id=47838669), [39630724](https://news.ycombinator.com/item?id=39630724), [40045048](https://news.ycombinator.com/item?id=40045048), [29247119](https://news.ycombinator.com/item?id=29247119), [31755405](https://news.ycombinator.com/item?id=31755405).
 
 
 ## Приложение F. Стенд и окружение (15.12)
