@@ -47,6 +47,7 @@ RAND_SEED=1
 SYSBENCH_LUA_DIR=/usr/share/sysbench
 
 DO_BASELINE=on
+BASELINE_WARMUP_SECONDS=0
 DO_BACKUP_STAGE=on
 DO_RESTART_PROBE=on
 DO_PREPARE=1
@@ -86,6 +87,7 @@ Scenario:
   --rand-seed N         sysbench --rand-seed (default 1)
   --sysbench-lua-dir D  directory with the sysbench lua scripts (/usr/share/sysbench)
   --baseline on|off     measure write throughput on main before the first snapshot
+  --baseline-warmup N   seconds of unrecorded sysbench write on main before the baseline (default 0)
   --backup-stage on|off measure the BACKUP STAGE reference
   --restart-probe on|off stop and start the branch to time a cold branch start
 
@@ -169,6 +171,8 @@ while [ $# -gt 0 ]; do
     --mariadb-user=*) MDB_USER=${1#*=} ;;
     --baseline) shift; DO_BASELINE=${1:-} ;;
     --baseline=*) DO_BASELINE=${1#*=} ;;
+    --baseline-warmup) shift; BASELINE_WARMUP_SECONDS=${1:-} ;;
+    --baseline-warmup=*) BASELINE_WARMUP_SECONDS=${1#*=} ;;
     --backup-stage) shift; DO_BACKUP_STAGE=${1:-} ;;
     --backup-stage=*) DO_BACKUP_STAGE=${1#*=} ;;
     --restart-probe) shift; DO_RESTART_PROBE=${1:-} ;;
@@ -193,6 +197,7 @@ mb_require_range "$SIZE_GIB" "--size" 1 1024
 mb_require_positive "$RUNS" "--runs"
 mb_require_choice "$FILL_MODE" "--fill" sysbench dump
 mb_require_choice "$DO_BASELINE" "--baseline" on off
+mb_require_uint "$BASELINE_WARMUP_SECONDS" "--baseline-warmup"
 mb_require_choice "$DO_BACKUP_STAGE" "--backup-stage" on off
 mb_require_choice "$DO_RESTART_PROBE" "--restart-probe" on off
 mb_require_positive "$TABLES" "--tables"
@@ -754,6 +759,14 @@ lab_init_then_fill() {
   phase_fill "$socket" || return 1
   probe_space after-fill "main=$(mb_lab_field main datadir)" || return 1
   if [ "$DO_BASELINE" = on ] && [ "$FILL_MODE" = sysbench ]; then
+    if [ "$BASELINE_WARMUP_SECONDS" -gt 0 ]; then
+      # The baseline runs right after the fill, with a cold buffer pool; a branch
+      # starts warm. Warm the pool with an unrecorded write pass first.
+      mb_log "baseline warm-up write load on main (${BASELINE_WARMUP_SECONDS}s, not recorded)"
+      if ! mb_sysbench "$socket" "$ARTIFACT_DIR/sysbench-warmup.txt" "--threads=$WRITE_THREADS" "--time=$BASELINE_WARMUP_SECONDS" run; then
+        return 1
+      fi
+    fi
     mb_log "baseline write load on main"
     phase_write "$socket" "$ARTIFACT_DIR/sysbench-baseline.txt" baseline write_baseline || return 1
     probe_space after-baseline "main=$(mb_lab_field main datadir)" || return 1
@@ -836,6 +849,7 @@ main() {
   mb_meta_set fill_threads "$FILL_THREADS"
   mb_meta_set write_workload "$WRITE_WORKLOAD"
   mb_meta_set write_seconds "$WRITE_SECONDS"
+  mb_meta_set baseline_warmup_seconds "$BASELINE_WARMUP_SECONDS"
   mb_meta_set write_threads "$WRITE_THREADS"
   mb_meta_set rand_seed "$RAND_SEED"
   mb_meta_set started_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
