@@ -8,9 +8,6 @@
 # Provision only (no 80M-row sysbench prepare): add
 #   -e site_prepare_data=false
 #
-# ProxySQL placement: -e proxysql_placement=source|dedicated|client
-# (dedicated needs the proxy node of the Terraform shape, enable_proxy=true).
-#
 # Tags: common, mariadb, engine, cdc, proxysql, bench, collect
 - import_playbook: _secrets.yml  # noqa: name[play]
 

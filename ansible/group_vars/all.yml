@@ -98,7 +98,6 @@ mariadb_manage_service: true
 # before the restart instead of after it (R15).
 mariadb_server_user: mysql
 
-# --- engine and CDC plugin pair -------------------------------------------
 duckdb_pair_version: "2.0.1-3"
 duckdb_pair_api: 10
 duckdb_pair_tag: "{{ duckdb_pair_version }};duckdb-api={{ duckdb_pair_api }}"

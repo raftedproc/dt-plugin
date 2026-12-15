@@ -1230,7 +1230,7 @@ bench_proxy_rules_restore() { # file
   local file=$1 sql id active
   [ -r "$file" ] || return 1
   sql=
-  while IFS='\t' read -r id active; do
+  while IFS=$'\t' read -r id active; do
     case $id in
       ''|'#'*) continue ;;
       *[!0-9]*) continue ;;
