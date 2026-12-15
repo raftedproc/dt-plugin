@@ -13,7 +13,7 @@ TABLE_SIZE=${TABLE_SIZE:-1000001}
 TABLES=${TABLES:-8}
 THREADS=${THREADS:-8}
 ONLY=${ONLY:-}
-ARTIFACTS=${ARTIFACTS:-local/artifacts/bench}
+ARTIFACTS=${ARTIFACTS:-${BENCH_ARTIFACTS_ROOT:-local/artifacts/bench}}
 
 NAMES=(
   duckdb_cdc_exp_int_key

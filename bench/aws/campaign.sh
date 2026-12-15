@@ -23,6 +23,7 @@ Phases (each is recorded in the state file and skipped when done; use --redo to 
   estimate           minutes and cost of the whole stand campaign from the steps file
   doctor [--fix]     diagnose a stuck stand; --fix runs heal and clears a dead lock
   heal               stop leftover load and restore CDC hold and pacing
+  stop               ask a running campaign to end at the next step boundary and keep the stand (grace period)
   reset ID           forget the recorded state of a phase or step so it runs again
 
   start PHASE [options]   run a phase detached in tmux or screen (session cdcb-STAND), under caffeinate when present
@@ -106,27 +107,47 @@ state_put() {
   mv "$tmp" "$STATE"
 }
 
+tree_pids() {
+  local pid=$1 child
+  printf '%s\n' "$pid"
+  for child in $(pgrep -P "$pid" 2>/dev/null || true); do tree_pids "$child"; done
+}
+
 kill_tree() {
   local pid=$1 child
   for child in $(pgrep -P "$pid" 2>/dev/null || true); do kill_tree "$child"; done
   kill "$pid" 2>/dev/null || true
 }
 
+any_alive() {
+  local p
+  for p in "$@"; do kill -0 "$p" 2>/dev/null && return 0; done
+  return 1
+}
+
 stop_child() {
-  local pid=${CHILD_PID:-} waited=0
+  local pid=${CHILD_PID:-} waited=0 pids p
   [ -n "$pid" ] || return 0
   log "stopping the running job (pid $pid) before anything else"
-  kill_tree "$pid"
-  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 180 ]; do sleep 2; waited=$((waited + 2)); done
-  if kill -0 "$pid" 2>/dev/null; then log "job $pid did not stop in 180 s; terminating it"; kill -9 "$pid" 2>/dev/null || true; fi
+  pids=$(tree_pids "$pid")
+  # shellcheck disable=SC2086
+  for p in $pids; do kill "$p" 2>/dev/null || true; done
+  # shellcheck disable=SC2086
+  while any_alive $pids && [ "$waited" -lt 180 ]; do sleep 2; waited=$((waited + 2)); done
+  # shellcheck disable=SC2086
+  if any_alive $pids; then
+    log "the job did not stop in 180 s; terminating it"
+    for p in $pids; do kill -9 "$p" 2>/dev/null || true; done
+  fi
   wait "$pid" 2>/dev/null || true
   CHILD_PID=
 }
 
+RT_RC=0
 run_timeout() {
   local secs=$1 pid waited=0 rc=0
   shift
-  "$@" &
+  ( trap '' HUP; "$@" ) &
   pid=$!
   CHILD_PID=$pid
   while kill -0 "$pid" 2>/dev/null; do
@@ -134,14 +155,16 @@ run_timeout() {
       kill_tree "$pid"
       wait "$pid" 2>/dev/null || true
       CHILD_PID=
-      return 124
+      RT_RC=124
+      return 0
     fi
     sleep 2
     waited=$((waited + 2))
   done
   wait "$pid" || rc=$?
   CHILD_PID=
-  return "$rc"
+  RT_RC=$rc
+  return 0
 }
 
 lock_take() {
@@ -380,7 +403,7 @@ step_timeout_s() { echo $(( ($1 * ${STEP_TIMEOUT_FACTOR:-2} + 15) * 60 )); }
 
 run_one_attempt() {
   local id=$1 est=$2 gatekind=$3 valid=$4 cmd=$5 attempt=$6 label=$7 logf=$8
-  local t0 t1 rc=0 vrc=0 verdict window metrics_csv bdir real tmo='' kv
+  local t0 t1 rc=0 vrc=0 countsbad=0 verdict window metrics_csv bdir real tmo='' kv
   bdir=$STATE_DIR/bench/$label
   for kv in $(echo "$valid" | tr ',' ' '); do
     case $kv in timeout=*) tmo=${kv#timeout=} ;; esac
@@ -399,8 +422,9 @@ run_one_attempt() {
   real=${real//\{out\}/$bdir}
   if [ "${CAMPAIGN_FAIL_AT:-}" = "$id" ] && [ -z "${HOOK_FAIL_FIRED:-}" ]; then HOOK_FAIL_FIRED=1; real=false; fi
   log "step $id attempt $attempt: $real"
-  if [ -n "$tmo" ]; then run_timeout $((tmo * 60)) bash -c "$real" >> "$logf" 2>&1 || rc=$?
-  else run_timeout "$(step_timeout_s "$est")" bash -c "$real" >> "$logf" 2>&1 || rc=$?; fi
+  if [ -n "$tmo" ]; then run_timeout $((tmo * 60)) bash -c "$real" >> "$logf" 2>&1
+  else run_timeout "$(step_timeout_s "$est")" bash -c "$real" >> "$logf" 2>&1; fi
+  rc=$RT_RC
   t1=$(epoch)
   if [ "$gatekind" != none ] && [ "${CAMPAIGN_NO_METRICS:-0}" != 1 ]; then
     metrics mark "$label" end >> "$logf" 2>&1 || return 31
@@ -416,25 +440,26 @@ run_one_attempt() {
     echo none > "$logf.verdict"
     return 0
   fi
-  if [ "$gatekind" = run ]; then
-    check_counts "$logf.post" "${DRAIN_WAIT_S:-1800}" || { echo "post-run data verification failed" >> "$logf"; rc=3; }
+  if [ "$gatekind" != none ]; then
+    check_counts "$logf.post" "${DRAIN_WAIT_S:-1800}" || { echo "post-run data verification failed" >> "$logf"; rc=3; countsbad=1; }
   fi
   window=$((t1 - t0))
   metrics_csv=$STATE_DIR/metrics/reports/$label.csv
-  local rate=0 minpct=97 maxsteal=2 maxcli=85 reqm=1
+  local rate=0 minpct=97 maxsteal=2 maxcli=85 reqm=1 reqruns=0 reqfiles='' dirprefix=''
   for kv in $(echo "$valid" | tr ',' ' '); do
     case $kv in
       rate=*) rate=${kv#rate=} ;; minpct=*) minpct=${kv#minpct=} ;; steal=*) maxsteal=${kv#steal=} ;;
-      client=*) maxcli=${kv#client=} ;; metrics=*) reqm=${kv#metrics=} ;;
+      client=*) maxcli=${kv#client=} ;; metrics=*) reqm=${kv#metrics=} ;; files=*) reqfiles=${kv#files=} ;; siblings=1) dirprefix=$bdir- ;;
     esac
   done
   if [ "${CAMPAIGN_NO_METRICS:-0}" = 1 ]; then reqm=0; fi
+  if [ "$gatekind" = run ]; then reqruns=1; fi
   python3 -I "$HERE/validate_run.py" --label "$label" --dir "$bdir" --metrics-csv "$metrics_csv" --roles "$(role_map)" \
     --window-sec "$window" --rate "$rate" --min-tps-pct "$minpct" --max-steal "$maxsteal" --max-client-cpu "$maxcli" \
-    --require-metrics "$reqm" --out "$VALID/$label.json" >> "$logf" 2>&1 || vrc=$?
-  if [ "$rc" -eq 3 ] && [ "$vrc" -eq 0 ]; then vrc=10; fi
-  if [ "${CAMPAIGN_FORCE_INVALID:-}" = "$id" ] && [ -z "${HOOK_INVALID_FIRED:-}" ]; then HOOK_INVALID_FIRED=1; vrc=10; fi
+    --require-metrics "$reqm" --require-runs "$reqruns" --require-files "$reqfiles" --dir-prefix "$dirprefix" --out "$VALID/$label.json" >> "$logf" 2>&1 || vrc=$?
   verdict=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$VALID/$label.json" 2>/dev/null || echo invalid)
+  if [ "$countsbad" -eq 1 ] || { [ "$rc" -eq 3 ] && [ "$vrc" -eq 0 ] && [ "$verdict" != ceiling ] && [ "$verdict" != not_flat ]; }; then vrc=10; fi
+  if [ "${CAMPAIGN_FORCE_INVALID:-}" = "$id" ] && [ -z "${HOOK_INVALID_FIRED:-}" ]; then HOOK_INVALID_FIRED=1; vrc=10; fi
   [ "$vrc" -eq 0 ] || verdict=invalid
   echo "$verdict" > "$logf.verdict"
   [ "$verdict" = invalid ] && return 10
@@ -447,6 +472,7 @@ run_step() {
   attempt=$(state_attempts "step:$id")
   max=$((attempt + 1 + retry))
   while [ "$attempt" -lt "$max" ]; do
+    if [ "$(state_status "step:$id")" = invalid ] && ! budget_allows "$id" "$est" "$gatekind"; then log "no time left for another attempt of $id"; break; fi
     attempt=$((attempt + 1))
     while [ -e "$STATE_DIR/bench/$id-a$attempt" ] || [ -e "$LOGS/$id-a$attempt.log" ]; do attempt=$((attempt + 1)); max=$((max + 1)); done
     label=$(printf '%s-a%s' "$id" "$attempt")
@@ -489,7 +515,22 @@ phase_run() {
   for line in ${lines[@]+"${lines[@]}"}; do
     IFS='|' read -r id est retry gatekind valid cmd <<< "$line"
     [ -n "$id" ] || continue
+    if [ -e "$CDIR/stop" ]; then
+      rm -f "$CDIR/stop"
+      log "stop requested: ending the run phase before step $id"
+      final_export
+      return 50
+    fi
     if [ -n "$ONLY" ] && [ "$id" != "$ONLY" ]; then continue; fi
+    case $(state_status "step:$id") in
+      done | skipped | invalid) ;;
+      *)
+        if ! budget_allows "$id" "$est" "$gatekind"; then
+          final_export
+          return 51
+        fi
+        ;;
+    esac
     if [ -n "$FROM" ] && [ "$id" = "$FROM" ]; then started=1; fi
     [ "$started" -eq 1 ] || continue
     case ",$SKIP," in *",$id,"*) state_put "step:$id" skipped "$(now)" "$(now)" 0 0 "skipped by option"; continue ;; esac
@@ -525,7 +566,8 @@ phase_simple() {
   begin "phase:$name"
   state_put "phase:$name" running "$start" "" "" "$(( $(state_attempts "phase:$name") + 1 ))" ""
   log "phase $name"
-  run_timeout "$est" "$@" > "$logf" 2>&1 || rc=$?
+  run_timeout "$est" "$@" > "$logf" 2>&1
+  rc=$RT_RC
   if [ "$rc" -ne 0 ]; then
     state_put "phase:$name" failed "$start" "$(now)" "$rc" "$(state_attempts "phase:$name")" "log $logf"
     log "phase $name FAILED rc=$rc, last lines of $logf:"
@@ -535,6 +577,19 @@ phase_simple() {
   fi
   state_put "phase:$name" "done" "$start" "$(now)" 0 "$(state_attempts "phase:$name")" ""
   write_status
+}
+
+budget_allows() {
+  local id=$1 est=$2 gk=$3 up left need
+  up=$(sed -n 's/^UP_AT=//p' "$STATE_DIR/stand.env" 2>/dev/null | head -1)
+  [ -n "$up" ] || return 0
+  left=$(( up + MAX_HOURS * 3600 - $(epoch) ))
+  need=$(( (est + $(overhead_of "$gk")) * 60 + EST_down * 60 + 900 ))
+  if [ "$left" -lt "$need" ]; then
+    log "TIME BUDGET: step $id needs about $((need / 60)) min including the teardown, $((left / 60)) min of the $MAX_HOURS h lifetime are left: ending the run phase here (retries and gate waits used the margin)"
+    return 1
+  fi
+  return 0
 }
 
 ensure_safety() {
@@ -559,48 +614,57 @@ total_budget_min() {
 }
 
 do_preflight() {
-  local budget
-  budget=$(total_budget_min)
+  local budget with=() w
+  budget=$(total_budget_min) || return $?
   if [ "$budget" -gt $((MAX_HOURS * 60)) ]; then
     echo "time budget: the plan needs $budget min but MAX_HOURS=$MAX_HOURS allows $((MAX_HOURS * 60)); the watchdog would destroy the stand mid-run"
     return 1
   fi
   echo "time budget: $budget min planned, $((MAX_HOURS * 60)) min allowed"
-  stand preflight ${PROXY_FLAG:+--placement dedicated}
+  stand preflight ${PROXY_FLAG:+--placement dedicated} || return $?
   if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
-    stand awscheck
-    stand quota
+    stand awscheck || return $?
+    stand quota || return $?
     if [ -n "$PEAK_WITH" ]; then
-      local with=() w
       for w in $PEAK_WITH; do with+=(--with "$w"); done
-      stand quota "${with[@]}"
+      stand quota "${with[@]}" || return $?
     fi
-    stand credcheck 240
+    stand credcheck 240 || return $?
     stand credcheck "$((budget + 30))" || echo "WARN  credentials expire before the campaign ends: log in again before the steps that follow the expiry (the gate checks before every step)"
   fi
   if [ "${CAMPAIGN_NO_METRICS:-0}" != 1 ]; then [ -x "$METRICS_CMD" ] || { echo "metrics script $METRICS_CMD is missing"; return 1; }; fi
+  return 0
 }
 
 do_up() {
-  stand up --yes ${PROXY_FLAG:-}
+  stand up --yes ${PROXY_FLAG:-} || return $?
 }
 
 do_provision() {
-  ensure_safety
-  stand provision --placement "${FIRST_PLACEMENT:-client}"
+  ensure_safety || return $?
+  stand provision --placement "${FIRST_PLACEMENT:-client}" || return $?
 }
 
 do_metrics() {
-  ensure_safety
+  ensure_safety || return $?
   if [ "${CAMPAIGN_NO_METRICS:-0}" = 1 ]; then echo "metrics disabled"; return 0; fi
-  metrics install
-  metrics check
+  metrics install || return $?
+  metrics check || return $?
 }
 
 do_down() {
-  final_export
-  stand down --yes
-  stand leftovers || return $?
+  local rc=0
+  stand down --yes || rc=$?
+  if ! stand leftovers; then
+    echo "resources tagged with this cluster are left: removing them by exact tag"
+    stand sweep --yes || return $?
+    rc=1
+    for _ in $(seq 1 "${SWEEP_POLL_TRIES:-20}"); do
+      if stand leftovers > /dev/null 2>&1; then rc=0; break; fi
+      sleep "${SWEEP_POLL_S:-15}"
+    done
+  fi
+  return "$rc"
 }
 
 archive_state() {
@@ -616,15 +680,20 @@ teardown_on_exit() {
   trap - EXIT INT TERM HUP
   stop_child
   if [ "$TEARDOWN_ARMED" -eq 1 ] && [ "$KEEP" -eq 0 ]; then
-    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] && [ "$rc" -lt 128 ] && [ "$(state_status phase:up)" = "done" ]; then
+    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && [ "$(state_status phase:up)" = "done" ]; then
       CURRENT=
-      echo "phase failed rc=$rc at $(now); the stand stays up for $FAIL_GRACE_MIN min, then the watchdog destroys it. Fix the cause and run: $HERE/campaign.sh $STAND run  (or: $HERE/campaign.sh $STAND down)" > "$CDIR/attention"
+      echo "phase ended rc=$rc at $(now) (3 = invalid steps, 50 = stopped on request); the stand stays up for $FAIL_GRACE_MIN min, then the watchdog destroys it. Fix the cause and run: $HERE/campaign.sh $STAND run  (or: $HERE/campaign.sh $STAND down)" > "$CDIR/attention"
       log "ATTENTION: $(cat "$CDIR/attention")"
       stand grace "$FAIL_GRACE_MIN" >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime (see $LOGS/grace.log); the stand lives until the watchdog deadline"
     else
       log "teardown on exit (rc=$rc)"
+      if [ "$rc" -ge 128 ]; then
+        echo "campaign received signal $((rc - 128)) at $(now) and started the teardown; if it did not finish (the Mac may have been shut down) run: $HERE/campaign.sh $STAND down" > "$CDIR/attention"
+        log "ATTENTION: $(cat "$CDIR/attention")"
+      fi
       CURRENT=teardown
       REDO=1
+      final_export
       if phase_simple down $((EST_down * 60 * 3)) do_down; then archive_state; else
         log "TEARDOWN FAILED: instances may still be running. Run: $STAND_CMD $SHAPE $WS down --yes ; then $STAND_CMD $SHAPE $WS leftovers"
         [ "$rc" -ne 0 ] || rc=1
@@ -648,8 +717,8 @@ cmd_session() {
   fi
   [ $# -ge 1 ] || die "start needs a phase: campaign.sh $STAND start all"
   if [ "$runner" = tmux ]; then tmux has-session -t "$name" 2> /dev/null && die "session $name is already running"; else screen -ls 2> /dev/null | grep -q "[0-9]\.${name}[[:space:]]" && die "session $name is already running"; fi
-  inner=$(printf '%q ' bash "$HERE/campaign.sh" "$STAND" "$@")
-  if command -v caffeinate > /dev/null 2>&1; then inner="caffeinate -i $inner"; fi
+  inner=$(printf '%q ' env ${CDC_BENCH_AWS_ACCOUNT:+"CDC_BENCH_AWS_ACCOUNT=$CDC_BENCH_AWS_ACCOUNT"} ${BENCH_SSH_KEY:+"BENCH_SSH_KEY=$BENCH_SSH_KEY"} ${ANSIBLE_PRIVATE_KEY_FILE:+"ANSIBLE_PRIVATE_KEY_FILE=$ANSIBLE_PRIVATE_KEY_FILE"} ${AWS_PROFILE:+"AWS_PROFILE=$AWS_PROFILE"} ${AWS_REGION:+"AWS_REGION=$AWS_REGION"} bash "$HERE/campaign.sh" "$STAND" "$@")
+  if command -v caffeinate > /dev/null 2>&1; then inner="caffeinate -dimsu $inner"; fi
   inner="$inner >> $(printf '%q' "$CDIR/session.log") 2>&1; echo \"session exit=\$?\" >> $(printf '%q' "$CDIR/session.log")"
   if [ "$runner" = tmux ]; then tmux new-session -d -s "$name" "bash -c $(printf '%q' "$inner")"; else screen -dmS "$name" bash -c "$inner"; fi
   echo "started $runner session $name; log: $CDIR/session.log; progress: bench/aws/campaign.sh $STAND status"
@@ -660,7 +729,7 @@ cmd_status() {
   cat "$STATUS"
   if command -v aws >/dev/null 2>&1 && [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
     printf 'aws_now='
-    ( run_timeout 30 stand count 2>&1 ) || echo "unavailable"
+    ( timeout 30 "$STAND_CMD" "$SHAPE" "$WS" count 2>&1 ) || echo "unavailable"
   fi
   if [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then echo "campaign_process=alive pid $(cat "$LOCK/pid")"; else echo "campaign_process=none"; fi
   echo "--- last events"
@@ -719,7 +788,7 @@ cmd_doctor() {
   echo "== aws"
   if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
     if stand credcheck 30 >/dev/null 2>&1; then say PASS "credentials valid for at least 30 min"; else say FAIL "credentials missing or about to expire: log in again (aws sso login)"; fi
-    n=$(run_timeout 40 stand count 2>&1) && say PASS "aws sees $n" || say FAIL "cannot query aws: $n"
+    n=$(timeout 40 "$STAND_CMD" "$SHAPE" "$WS" count 2>&1) && say PASS "aws sees $n" || say FAIL "cannot query aws: $n"
     [ ! -f "$STATE_DIR/watchdog-alarm" ] || say FAIL "watchdog alarm: $(cat "$STATE_DIR/watchdog-alarm")"
     if [ -f "$STATE_DIR/watchdog.pid" ] && kill -0 "$(cat "$STATE_DIR/watchdog.pid")" 2>/dev/null; then say PASS "watchdog alive"; elif [ -f "$STATE_DIR/stand.env" ]; then say FAIL "stand is up but no watchdog is running: $STAND_CMD $SHAPE $WS watchdog $MAX_HOURS &"; fi
   fi
@@ -772,6 +841,12 @@ case $PHASE in
   start | attach) cmd_session "$PHASE" ${REST[@]+"${REST[@]}"}; exit $? ;;
   status) cmd_status; exit 0 ;;
   steps) cmd_steps; exit 0 ;;
+  stop)
+    mkdir -p "$CDIR"
+    : > "$CDIR/stop"
+    echo "stop requested: the campaign ends at the next step boundary (the running step finishes first) and the stand stays up for $FAIL_GRACE_MIN min"
+    exit 0
+    ;;
   estimate) cmd_estimate; exit 0 ;;
   doctor) cmd_doctor; exit $? ;;
   reset)
@@ -801,7 +876,7 @@ case $PHASE in
   provision) phase_simple provision $((EST_provision * 60 * 2)) do_provision ;;
   metrics) phase_simple metrics $((EST_metrics * 60 * 3)) do_metrics ;;
   run) rm -f "$CDIR/attention"; phase_run ;;
-  down) REDO=1; phase_simple down $((EST_down * 60 * 3)) do_down; archive_state ;;
+  down) REDO=1; final_export; phase_simple down $((EST_down * 60 * 3)) do_down; archive_state ;;
   heal) heal ;;
   all)
     phase_simple preflight 900 do_preflight

@@ -46,6 +46,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
+[ "$(sql_source "select count(*) from seq_1_to_3")" = 3 ] || { log "FAIL: the sequence engine (seq_N_to_M) is not available on the source"; exit 1; }
+
 log "create $TABLE with $ROWS rows on the source"
 sql_source "drop table if exists $DB.$TABLE"
 sql_source "create table $DB.$TABLE (id bigint not null primary key, k int not null, c char(120) not null, pad char(60) not null) engine=InnoDB"
@@ -67,7 +69,7 @@ log "duckdb bytes before: $before"
 
 sampler_start
 log "reader holding a snapshot for ${HOLD_S}s"
-run replica "sudo -n bash -c 'nohup mariadb -e \"start transaction with consistent snapshot; select count(*), sleep($HOLD_S) from $DB.$TABLE\" >/tmp/compact_reader.out 2>&1 & echo \$! > /tmp/compact_reader.pid'"
+run replica "sudo -n bash -c 'nohup mariadb -e \"start transaction with consistent snapshot; select count(*) from $DB.$TABLE; select sleep($HOLD_S)\" >/tmp/compact_reader.out 2>&1 & echo \$! > /tmp/compact_reader.pid'"
 log "deleting half of the rows in chunks"
 i=0
 while [ $((i * CHUNK)) -lt "$ROWS" ]; do

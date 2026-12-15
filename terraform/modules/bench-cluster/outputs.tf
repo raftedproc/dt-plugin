@@ -51,3 +51,8 @@ output "security_group_id" {
   description = "Id of the shared security group."
   value       = aws_security_group.cluster.id
 }
+
+output "backstop_user_data" {
+  description = "User data given to every node (the power-off backstop), null when no lifetime is set."
+  value       = local.backstop_user_data
+}

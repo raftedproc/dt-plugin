@@ -36,7 +36,15 @@ out=$("$ROOT/bench/lib/ssh_docker.sh" exec -e SECRET_X client sh -c 'echo "$SECR
 rc=$?
 if [ "$rc" -eq 7 ] && [ "$out" = 's3cr3t value' ]; then pass "ssh_docker passes the environment and the exit status"; else fail "ssh_docker env/exit (rc=$rc out=$out)"; fi
 if grep -q 's3cr3t' "$tmp/cmdline"; then fail "a secret appears in the ssh command line"; else pass "no secret in the ssh command line"; fi
-if [ "$(printf '/tmp/cdcb-501/%s' "$(printf 'a%.0s' $(seq 1 40))" | wc -c)" -lt 104 ]; then pass "control path stays under the 104 byte socket limit"; else fail "control path too long"; fi
+cat > "$tmp/ssh-args" <<'X'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$FAKE_SSH_ARGS"
+X
+chmod +x "$tmp/ssh-args"
+FAKE_SSH_ARGS=$tmp/argv BENCH_SSH_BIN=$tmp/ssh-args BENCH_SSH_HOST_CLIENT=u@h env -u BENCH_SSH_CONTROL_DIR "$ROOT/bench/lib/ssh_docker.sh" exec client true > /dev/null 2>&1
+ctlpath=$(sed -n 's/^ControlPath=//p' "$tmp/argv" | head -1)
+resolved=${ctlpath/\%C/0123456789012345678901234567890123456789}
+if [ -n "$ctlpath" ] && [ "${#resolved}" -lt 104 ]; then pass "the control path that ssh_docker really builds fits the 104 byte socket limit (${#resolved})"; else fail "control path '$ctlpath' resolves to ${#resolved} bytes"; fi
 
 mkdir -p "$tmp/run-1"
 cat > "$tmp/run-1/meta.json" <<'X'
@@ -57,7 +65,11 @@ if "$AWS_DIR/stand.sh" arm-article wrong-name status > "$tmp/s.txt" 2>&1; then f
 types=$("$AWS_DIR/stand.sh" fast-x86 htap-cdc2 types)
 if [ "$(printf '%s\n' "$types" | grep -c .)" -eq 3 ]; then pass "stand.sh types lists the planned nodes"; else fail "stand.sh types: $types"; fi
 if "$AWS_DIR/campaign.sh" s2 estimate | grep -q 'hourly cost'; then pass "campaign.sh estimate"; else fail "campaign.sh estimate"; fi
-if "$AWS_DIR/stand.sh" arm-article htap-cdc4 provision -e proxysql_placement=source > "$tmp/p.txt" 2>&1; then fail "provision accepted a hand-written proxysql_placement"; else pass "provision needs a state file before it does anything"; fi
+mkdir -p "$tmp/st/htap-cdc4" "$tmp/inv"
+printf 'SHAPE=arm-article\nWORKSPACE=htap-cdc4\nCLUSTER=htap-cdc4\nREGION=us-east-1\nUP_AT=1\nPLACEMENT=client\nPLACEMENT_OK=1\nPROXY=false\n' > "$tmp/st/htap-cdc4/stand.env"
+: > "$tmp/inv/htap-cdc4.yml"
+CDC_BENCH_STATE_ROOT=$tmp/st CDC_BENCH_INVENTORY_DIR=$tmp/inv "$AWS_DIR/stand.sh" arm-article htap-cdc4 provision -e proxysql_placement=source > "$tmp/p.txt" 2>&1
+if grep -q 'do not pass proxysql_placement' "$tmp/p.txt"; then pass "provision refuses a hand-written proxysql_placement"; else fail "the placement guard was not reached: $(head -3 "$tmp/p.txt")"; fi
 
 for steps in "$AWS_DIR"/campaign/s2.steps "$AWS_DIR"/campaign/s3.steps; do
   name=$(basename "$steps")
@@ -104,6 +116,19 @@ while i < len(args):
             i += 1
         continue
     i += 1
+if "sts" in args:
+    print("000000000000")
+    sys.exit(0)
+if "configure" in args and "list" in args:
+    print("      access_key     ****************ABCD %s" % os.environ.get("FAKE_CRED_TYPE", "env"))
+    sys.exit(0)
+if "configure" in args:
+    sys.exit(1)
+if "cloudwatch" in args:
+    if os.environ.get("FAKE_CW"):
+        print(os.environ["FAKE_CW"])
+        sys.exit(0)
+    sys.exit(1)
 if "service-quotas" in args:
     print(os.environ.get("FAKE_QUOTA", "256"))
     sys.exit(0)
@@ -149,10 +174,77 @@ if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'other clusters in the acco
 out=$(FAKE_QUOTA=1000 PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 quota 2>&1)
 if [ "$?" -eq 0 ]; then pass "quota passes when the foreign load leaves room"; else fail "quota: $out"; fi
 
+collide=$(python3 - "$ROOT" <<'PY'
+import glob, re, sys
+root = sys.argv[1]
+regs = set()
+for f in glob.glob(root + "/ansible/**/*.yml", recursive=True):
+    regs.update(re.findall(r"register:\s*(\w+)", open(f).read()))
+extra = set()
+for f in glob.glob(root + "/bench/aws/campaign/*.steps"):
+    extra.update(re.findall(r"-e\s+(\w+)=", open(f).read()))
+print(" ".join(sorted(regs & extra)))
+PY
+)
+if [ -z "$collide" ]; then pass "no -e variable of the steps files is also a registered variable in the roles"; else fail "extra-vars override registered variables: $collide"; fi
+
+bad=$(grep -h '^drain' "$AWS_DIR"/campaign/s2.steps "$AWS_DIR"/campaign/s3.steps | grep -vF 'files=run_*.json' | cut -d'|' -f1 | tr '\n' ' ')
+if [ -z "$bad" ]; then pass "drain steps demand their result files"; else fail "drain steps without files=run_*.json: $bad"; fi
+
+mkdir -p "$tmp/c-1/run-1" "$tmp/s-1/run-1" "$tmp/n-1"
+echo '{"status": "partial", "ceiling_hit": "1"}' > "$tmp/c-1/run-1/meta.json"
+python3 -I "$AWS_DIR/validate_run.py" --label c --dir "$tmp/c-1" --rate 8000 --require-metrics 0 --require-runs 1 --out "$tmp/c.json" > /dev/null
+if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["verdict"] == "ceiling" else 1)' "$tmp/c.json"; then pass "validate_run: a run that hit the source ceiling is a ceiling, not invalid"; else fail "ceiling verdict: $(cat "$tmp/c.json")"; fi
+echo '{"status": "partial", "steady_flat": "0"}' > "$tmp/s-1/run-1/meta.json"
+python3 -I "$AWS_DIR/validate_run.py" --label s --dir "$tmp/s-1" --require-metrics 0 --require-runs 1 --out "$tmp/s.json" > /dev/null
+if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["verdict"] == "not_flat" else 1)' "$tmp/s.json"; then pass "validate_run: a steady run that does not hold is its own verdict"; else fail "not_flat verdict: $(cat "$tmp/s.json")"; fi
+python3 -I "$AWS_DIR/validate_run.py" --label n --dir "$tmp/n-1" --require-metrics 0 --require-runs 1 --out "$tmp/n.json" > /dev/null
+if [ "$?" -eq 10 ]; then pass "validate_run: a run step without any harness result is invalid"; else fail "missing results accepted"; fi
+python3 -I "$AWS_DIR/validate_run.py" --label n --dir "$tmp/n-1" --require-metrics 0 --require-files 'run_*.json' --out "$tmp/n.json" > /dev/null
+if [ "$?" -eq 10 ]; then pass "validate_run: a role step without its result file is invalid"; else fail "missing result file accepted"; fi
+mkdir -p "$tmp/r-1" && echo '{"sysbench": {"tps": 20000}}' > "$tmp/r-1/summary.json"
+python3 -I "$AWS_DIR/validate_run.py" --label r --dir "$tmp/r-1" --rate 40000 --require-metrics 0 --out "$tmp/r.json" > /dev/null
+if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["verdict"] == "ceiling" else 1)' "$tmp/r.json"; then pass "validate_run: a role step that delivered half of its rate is a ceiling"; else fail "role rate: $(cat "$tmp/r.json")"; fi
+mkdir -p "$tmp/h-1/run-1"
+echo '{"status": "ok"}' > "$tmp/h-1/run-1/meta.json"
+printf '{"event":"release","epoch":1010}\n' > "$tmp/h-1/run-1/events.jsonl"
+printf 'epoch,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000,10,5\n1005,10,5\n1009,10,5\n1010,10,5\n1011,20,5\n1012,30,5\n' > "$tmp/h-1/run-1/samples.csv"
+python3 -I "$AWS_DIR/validate_run.py" --label h --dir "$tmp/h-1" --require-metrics 0 --out "$tmp/h.json" > /dev/null
+if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["pauses"][0]["stall_count"] == 0 else 1)' "$tmp/h.json"; then pass "validate_run: the deliberate hold before release is not a stall"; else fail "hold counted as stall: $(cat "$tmp/h.json")"; fi
+
+mkdir -p "$tmp/sb"
+printf 'FATAL: The event queue is full and only 0 workers are idle\n' > "$tmp/sb/out.txt"
+(
+  . "$ROOT/bench/lib/common.sh"
+  export BENCH_RUN_DIR=$tmp/sb
+  bench_sysbench_failed "$tmp/sb/out.txt" 8000
+) > /dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 3 ] && grep -q 'ceiling_hit=1' "$tmp/sb/meta.env"; then pass "sysbench 'event queue is full' becomes a partial run with ceiling_hit"; else fail "event queue handling (rc=$rc): $(cat "$tmp/sb/meta.env" 2>&1)"; fi
+printf 'FATAL: some other failure\n' > "$tmp/sb/out2.txt"
+(
+  . "$ROOT/bench/lib/common.sh"
+  export BENCH_RUN_DIR=$tmp/sb
+  bench_sysbench_failed "$tmp/sb/out2.txt" 8000
+) > /dev/null 2>&1
+if [ "$?" -eq 1 ]; then pass "any other sysbench failure stays a hard failure"; else fail "other sysbench failures must exit 1"; fi
+
+: > "$tmp/aws.log"
+out=$(FAKE_CW="150	150" FAKE_QUOTA=1000 PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 quota 2>&1)
+if printf '%s\n' "$out" | grep -q 'occupy 118' && ! grep -E 'describe-instances' "$tmp/aws.log" | grep -v 'tag:cluster,Values=htap-cdc2' | grep -q .; then pass "quota reads the account vCPU usage from the AWS/Usage metric and lists no foreign instance"; else fail "usage metric path: $out"; fi
+
+soon=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+AWS_CREDENTIAL_EXPIRATION=$soon PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 credcheck 240 > "$tmp/cc.txt" 2>&1
+if [ "$?" -ne 0 ] && grep -q 'expire in' "$tmp/cc.txt"; then pass "credcheck fails when static session credentials expire before the step"; else fail "credcheck accepted expiring credentials: $(cat "$tmp/cc.txt")"; fi
+env -u AWS_CREDENTIAL_EXPIRATION FAKE_CRED_TYPE=sso PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 credcheck 240 > "$tmp/cc.txt" 2>&1
+if [ "$?" -eq 0 ] && grep -q 'refreshed by the cli' "$tmp/cc.txt"; then pass "credcheck does not demand a long session from credentials the cli refreshes"; else fail "credcheck on sso credentials: $(cat "$tmp/cc.txt")"; fi
+env -u AWS_CREDENTIAL_EXPIRATION FAKE_CRED_TYPE=env PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 credcheck 240 > "$tmp/cc.txt" 2>&1
+if [ "$?" -eq 0 ] && grep -q 'unlimited' "$tmp/cc.txt"; then pass "credcheck treats an unreadable expiry as unlimited and says so"; else fail "credcheck with unknown expiry: $(cat "$tmp/cc.txt")"; fi
+
 mkdir -p "$tmp/p-1"
 printf 'epoch,iso_utc,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000.0,x,10,5\n1001.0,x,10,5\n1002.0,x,10,5\n1003.0,x,10,5\n1004.0,x,20,5\n' > "$tmp/p-1/samples.csv"
 echo '{"status": "ok"}' > "$tmp/p-1/meta.json"
-python3 -I "$AWS_DIR/validate_run.py" --label p --dir "$tmp" --require-metrics 0 --out "$tmp/p.json" > /dev/null
+python3 -I "$AWS_DIR/validate_run.py" --label p --dir "$tmp/p-1" --require-metrics 0 --out "$tmp/p.json" > /dev/null
 if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["pauses"] and d["pauses"][0]["stall_count"] == 1 else 1)' "$tmp/p.json"; then pass "validate_run finds stalls in the capitalised sampler columns"; else fail "validate_run misses the stall: $(cat "$tmp/p.json")"; fi
 
 printf '\n'

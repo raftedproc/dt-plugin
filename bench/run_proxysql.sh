@@ -796,17 +796,26 @@ trap cleanup EXIT INT TERM
 bench_prepare_base_dir "$BASE_DIR"
 preflight
 
-for scenario in "${SCENARIOS[@]}"; do
+label_dir_of() { # scenario
   if [ ${#SCENARIOS[@]} -eq 1 ]; then
-    LABEL_DIR=$BASE_DIR
+    printf '%s' "$BASE_DIR"
   else
-    LABEL_DIR="$BASE_DIR/$scenario"
+    printf '%s' "$BASE_DIR/$1"
   fi
-  mkdir -p "$LABEL_DIR"
-  for RUN_INDEX in $(seq 1 "$RUNS"); do
-    run_one "$scenario" "$RUN_INDEX" "$LABEL_DIR"
+}
+
+# The scenarios alternate inside every repeat (A B C D E, A B C D E) so a drift
+# of the host or the disk lands on every scenario, not on the last one.
+for scenario in "${SCENARIOS[@]}"; do
+  mkdir -p "$(label_dir_of "$scenario")"
+done
+for RUN_INDEX in $(seq 1 "$RUNS"); do
+  for scenario in "${SCENARIOS[@]}"; do
+    run_one "$scenario" "$RUN_INDEX" "$(label_dir_of "$scenario")"
   done
-  if ! python3 "$BENCH_DIR/summarize.py" "$LABEL_DIR" --quiet; then
+done
+for scenario in "${SCENARIOS[@]}"; do
+  if ! python3 "$BENCH_DIR/summarize.py" "$(label_dir_of "$scenario")" --quiet; then
     bench_warn 'summarize.py failed for this label'
     FINAL_RC=3
   fi

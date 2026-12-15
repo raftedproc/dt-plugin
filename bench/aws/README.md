@@ -23,7 +23,7 @@
 
 - `повтор`: 1 — invalid-прогон повторяется с новой меткой `<id>-a<N>`.
 - `gate`: `run` (с marks и проверкой), `plain` (с gate, без проверки tps), `none` (без gate).
-- `валидность`: `rate=N,minpct=P,steal=S,metrics=0|1,timeout=МИН` или `-`; `timeout` — потолок шага (по умолчанию `2×оценка+15` мин).
+- `валидность`: `rate=N,minpct=P,steal=S,client=ПОРОГ_CPU,metrics=0|1,files=ШАБЛОН,siblings=1,timeout=МИН` или `-`; `files` — результат шага роли обязан существовать, `siblings=1` — искать прогоны в `bench/<метка>-*` (toggle); вердикты `valid|ceiling|not_flat|invalid`; `timeout` — потолок шага (по умолчанию `2×оценка+15` мин).
 - В команде подставляются `{stand}`, `{metrics}` (вызов `metrics.sh` с нужным инвентарём), `{label}`, `{stand_cmd}`, `{shape}`, `{ws}`, `{out}`.
 - Шаги роли `bench` обязаны нести `--skip-tags collect`: окно метрик открывает кампания, роль не должна открывать то же окно второй раз. Смена размещения ProxySQL обязана идти с `&& {metrics} install`: цели сбора привязаны к узлу ProxySQL. Обе проверки есть в `tests/static.sh`.
 
@@ -38,7 +38,7 @@ bench/aws/tests/dryrun.sh
 ```
 
 `tests/fake_stand.sh` и `tests/fake_metrics.sh` реализуют интерфейс `stand.sh` и
-`metrics.sh` поверх `docker exec`. Хуки сбоев: `CAMPAIGN_FAIL_AT=ID`,
+`metrics.sh` поверх `docker exec`. Дополнительные сценарии: `local-ceiling.steps` (ставка выше потолка → вердикт `ceiling`), `stop` и `all` с невалидным шагом (стенд живёт льготный срок). Хуки сбоев: `CAMPAIGN_FAIL_AT=ID`,
 `CAMPAIGN_FORCE_INVALID=ID`; `CAMPAIGN_STEPS_FILE` подменяет файл шагов (отрицательные сценарии `local-collide.steps` и `local-stale.steps`). Сухой прогон проверяет в том числе: шаг роли `bench` с собственным окном метрик падает, смена размещения без `metrics install` останавливает следующий gate, `all` после сбоя оставляет стенд на льготный срок и продолжается повторным запуском. После прогона остановить стенд: `local/down.sh --volumes`.
 
 Статические проверки без docker: `bench/aws/tests/static.sh`.

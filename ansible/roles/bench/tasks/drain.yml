@@ -225,7 +225,7 @@
       loop: "{{ range(1, bench_drain_runs | int + 1) | list }}"
       async: "{{ bench_drain_timeout | int + 600 }}"
       poll: 5
-      register: bench_drain_runs
+      register: bench_drain_results
       changed_when: true
       delegate_to: "{{ replica_host }}"
 
@@ -234,9 +234,14 @@
         dest: "{{ bench_results_root }}/{{ bench_drain_label }}/run_{{ item.item }}.json"
         content: "{{ item.stdout }}\n"
         mode: "0644"
-      loop: "{{ bench_drain_runs.results }}"
+      loop: "{{ bench_drain_results.results }}"
       loop_control:
         label: "run {{ item.item }}"
+
+    - name: Publish the drain results to the control host
+      ansible.builtin.import_tasks: publish.yml
+      vars:
+        bench_publish_label: "{{ bench_drain_label }}"
 
   always:
     - name: Remove the drain experiment configuration
