@@ -585,9 +585,27 @@ bench/branching/
   run_branch_bench.sh    сценарий: fill, snapshot, branch, restart, write
   run_raw_branch.sh      без branchctl: CoW-снапшот, старт второй базы, место, sysbench
   run_xfs_branch.sh      XFS-плечо: reflink-копия датадира, старт второй базы, место, sysbench
+  run_lvm_thin_branch.sh LVM thin snapshot: ext4 на thin-LV, lvcreate -s + активация, старт, место
+  build_scaled_fixture.sh собирает большой InnoDB-датадир (удвоение) для --datadir-src
   measure.py             метрики: probe, sample, watch, backup-stage, sysbench, lab, versions, meta
   summarize.py           сводка «размер × ФС × метрика», медиана/IQR
   check_env.sh           предусловия с подсказками
   dry_run.sh             матрица команд без выполнения
   tests/smoke.sh         статические проверки без root и без нагрузки
 ```
+
+## 11. Что добавилось 15.12 (SSD-серия)
+
+Серия на выделенном SSD (docs/branching.md §11.8–11.16) добавила к харнессу:
+
+| Что | Где |
+|---|---|
+| `--datadir-src DIR` у `run_raw_branch.sh` / `run_xfs_branch.sh` — копия датадира с диска вместо `docker cp` (контейнер не трогаем) | §11.11, §11.13, §11.15 |
+| `run_lvm_thin_branch.sh` — третье плечо: LVM thin snapshot (ext4 на thin-LV) | §11.10 |
+| `--baseline-warmup N` у `run_branch_bench.sh` — N секунд прогрева перед baseline; гэп `write_slowdown_pct` не закрывает, для статьи не годится | §11.14 |
+| `build_scaled_fixture.sh` — сборка большого датадира (mariadb-install-db → sysbench 8×100k → удвоение) под `--datadir-src` | §11.11–11.15 |
+| 5000 мелких таблиц (`branch_big.t1..t5000`) — отдельный ad-hoc шаг, см. §11.12 | §11.12 |
+
+Подробности, числа и оговорки — `docs/branching.md` §11.8–11.16; окружение (какой SSD, ядро,
+какие версии) — Приложение F там же. Артефакты: `bench/branching/artifacts/`,
+`local/artifacts/branching/`.
