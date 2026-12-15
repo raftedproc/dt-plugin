@@ -1,4 +1,6 @@
 live-300-a|3|1|run|rate=300,minpct=50|{stand} harness run_cdc_apply.sh --scenario live --rate 300 --duration 20 --warmup 3 --threads 4 --tables 8 --table-size 20000 --label {label}
 live-600-a|3|1|run|rate=600,minpct=50|{stand} harness run_cdc_apply.sh --scenario live --rate 600 --duration 20 --warmup 3 --threads 4 --tables 8 --table-size 20000 --label {label}
 drain-a|4|0|run|-|{stand} harness run_cdc_apply.sh --scenario drain --fill-seconds 10 --threads 4 --tables 8 --table-size 20000 --label {label}
-placement-client|1|0|none|-|{stand} placement client
+bench-drain-a|2|0|plain|metrics=1|{stand} bench drain -e bench_drain_label={label} --skip-tags collect
+placement-dedicated|1|0|none|-|{stand} placement dedicated && {metrics} install && {metrics} check
+after-placement-a|3|0|run|rate=300,minpct=50|{stand} harness run_cdc_apply.sh --scenario live --rate 300 --duration 20 --warmup 3 --threads 4 --tables 8 --table-size 20000 --label {label}

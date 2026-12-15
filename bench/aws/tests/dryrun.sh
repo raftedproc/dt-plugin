@@ -34,18 +34,39 @@ expect "resume finishes the remaining steps" "$?" 0
 grep -q 'step live-300-a already done' "$CDIR/run2.log" && pass "resume skips the step that is done" || fail "resume did not skip live-300-a"
 att=$(awk -F'\t' '$1=="step:live-600-a"{print $6}' "$CDIR/state.tsv")
 [ "${att:-0}" -ge 3 ] && pass "an invalid attempt is retried with a new label (attempts=$att)" || fail "no retry after an invalid attempt (attempts=$att)"
-for id in live-300-a live-600-a drain-a placement-client; do
+for id in live-300-a live-600-a drain-a bench-drain-a placement-dedicated after-placement-a; do
   st=$(awk -F'\t' -v k="step:$id" '$1==k{print $2}' "$CDIR/state.tsv")
   expect "step $id is done" "$st" "done"
 done
 statout=$("$CAMP" local status 2>&1)
-printf '%s\n' "$statout" | grep -q '^steps=4/4' && pass "status reports 4/4 steps" || fail "status steps"
+printf '%s\n' "$statout" | grep -q '^steps=6/6' && pass "status reports 6/6 steps" || fail "status steps"
 "$CAMP" local doctor > "$CDIR/doctor.txt" 2>&1
 expect "doctor finds no failing check on a healthy stand" "$?" 0
+
+CAMPAIGN_STEPS_FILE=$ROOT/bench/aws/campaign/local-collide.steps "$CAMP" local run > "$CDIR/collide.log" 2>&1
+expect "a bench-role step that opens its own metrics window is caught (rc 31)" "$?" 31
+grep -q 'no open window' "$CDIR/logs/bench-collide-a-a1.log" && pass "the double window is the reported cause" || fail "collision cause not in the log"
+
+CAMPAIGN_STEPS_FILE=$ROOT/bench/aws/campaign/local-stale.steps "$CAMP" local run > "$CDIR/stale.log" 2>&1
+expect "a placement change without re-installing the metrics targets stops the next gate (rc 30)" "$?" 30
+grep -q 'scrape target' "$CDIR/logs/after-stale-a-a1.log.gate" && pass "the gate names the stale scrape target" || fail "stale target not named"
 
 "$CAMP" local down > /dev/null 2>&1
 expect "down phase" "$?" 0
 ls "$CDIR"/state.tsv.destroyed.* > /dev/null 2>&1 && pass "state is archived after down" || fail "state not archived"
+
+rm -rf "$CDIR" "$ROOT/local/artifacts/aws/$WS/bench"
+mkdir -p "$CDIR"
+CAMPAIGN_FAIL_AT=live-300-a "$CAMP" local all > "$CDIR/all1.log" 2>&1
+expect "all: a failing step ends the campaign with rc 40" "$?" 40
+[ -f "$CDIR/attention" ] && pass "all: the failure leaves an attention note instead of destroying the stand" || fail "all: no attention note"
+[ -f "$ROOT/local/artifacts/aws/$WS/stand.env" ] && pass "all: the stand is still up for the grace period" || fail "all: the stand was torn down at once"
+statout=$("$CAMP" local status 2>&1)
+printf '%s\n' "$statout" | grep -q 'phase failed' && pass "status shows the attention note" || fail "status hides the attention note"
+"$CAMP" local all > "$CDIR/all2.log" 2>&1
+expect "all: the second run resumes and finishes" "$?" 0
+[ ! -f "$ROOT/local/artifacts/aws/$WS/stand.env" ] && pass "all: the stand is torn down after a successful run" || fail "all: stand left up"
+[ ! -f "$CDIR/attention" ] && pass "all: the attention note is gone after the resume" || fail "all: stale attention note"
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: campaign dry run passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

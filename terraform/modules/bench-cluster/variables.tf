@@ -149,3 +149,9 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "max_lifetime_minutes" {
+  description = "Minutes after first boot at which every node powers itself off; 0 disables the timer."
+  type        = number
+  default     = 0
+}

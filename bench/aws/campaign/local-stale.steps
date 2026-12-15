@@ -1,0 +1,2 @@
+placement-stale|1|0|none|-|{stand} placement source
+after-stale-a|3|0|run|rate=300,minpct=50|{stand} harness run_cdc_apply.sh --scenario live --rate 300 --duration 20 --warmup 3 --threads 4 --tables 8 --table-size 20000 --label {label}

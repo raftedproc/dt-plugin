@@ -36,6 +36,16 @@ db_bytes() { "$STAND" "$SHAPE" "$WS" script replica "$here/compact_probe.sh" | t
 
 sampler_start() { "$STAND" "$SHAPE" "$WS" script replica "$here/compact_sampler_start.sh"; }
 
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  run replica "sudo -n bash -c 'kill \$(cat /tmp/compact_big.pid) 2>/dev/null; kill \$(cat /tmp/compact_reader.pid) 2>/dev/null; true'" || true
+  sql_source "drop table if exists $DB.$TABLE" || log "WARNING: could not drop $DB.$TABLE on the source"
+  wait_backlog_zero || log "WARNING: the backlog did not clear after dropping $TABLE"
+  exit "$rc"
+}
+trap cleanup EXIT
+
 log "create $TABLE with $ROWS rows on the source"
 sql_source "drop table if exists $DB.$TABLE"
 sql_source "create table $DB.$TABLE (id bigint not null primary key, k int not null, c char(120) not null, pad char(60) not null) engine=InnoDB"
@@ -57,7 +67,7 @@ log "duckdb bytes before: $before"
 
 sampler_start
 log "reader holding a snapshot for ${HOLD_S}s"
-run replica "sudo -n bash -c 'nohup mariadb -e \"start transaction with consistent snapshot; select count(*), sleep($HOLD_S) from $DB.$TABLE\" >/tmp/compact_reader.out 2>&1 &'"
+run replica "sudo -n bash -c 'nohup mariadb -e \"start transaction with consistent snapshot; select count(*), sleep($HOLD_S) from $DB.$TABLE\" >/tmp/compact_reader.out 2>&1 & echo \$! > /tmp/compact_reader.pid'"
 log "deleting half of the rows in chunks"
 i=0
 while [ $((i * CHUNK)) -lt "$ROWS" ]; do

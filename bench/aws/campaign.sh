@@ -15,7 +15,7 @@ Phases (each is recorded in the state file and skipped when done; use --redo to 
   up                 terraform apply, inventory, ssh and cloud-init wait, power-off backstop, detached watchdog
   provision          site.yml: OS, MariaDB, pair, fixture, snapshot, CDC, ProxySQL
   metrics            install and check the metrics stack
-  run [--only ID] [--from ID] [--skip ID,ID]   the experiment steps of the stand, with gate, marks, export and validation
+  run [--only ID] [--from ID] [--to ID] [--skip ID,ID]   the experiment steps of the stand, with gate, marks, export and validation
   down               destroy and verify through terraform state and the AWS instance list
   all                preflight, up, provision, metrics, run, down; teardown is attempted on any exit
   status             one-screen progress: phase, last result, ETA, instances, cost, alarms (reads files, one cheap AWS call)
@@ -53,7 +53,14 @@ EST_up=${EST_up:-10}
 EST_provision=${EST_provision:-240}
 EST_metrics=${EST_metrics:-15}
 EST_down=${EST_down:-10}
-STEPS_FILE=$HERE/campaign/$STAND.steps
+FAIL_GRACE_MIN=${FAIL_GRACE_MIN:-180}
+STEP_OVERHEAD_MIN=${STEP_OVERHEAD_MIN:-6}
+GATE_LOAD_WAIT=${GATE_LOAD_WAIT:-1200}
+GATE_BACKLOG_WAIT=${GATE_BACKLOG_WAIT:-3600}
+PEAK_WITH=${PEAK_WITH:-}
+PROXY=${PROXY:-false}
+export CDC_BENCH_MAX_HOURS=$MAX_HOURS CDC_BENCH_PLAN_PROXY=$PROXY
+STEPS_FILE=${CAMPAIGN_STEPS_FILE:-$HERE/campaign/$STAND.steps}
 STAND_CMD=${CAMPAIGN_STAND_CMD:-${STAND_CMD:-$HERE/stand.sh}}
 METRICS_CMD=${CAMPAIGN_METRICS_CMD:-${METRICS_CMD:-$HERE/metrics.sh}}
 
@@ -79,10 +86,14 @@ FIX=0
 KEEP=0
 FORCE_ACCEPT_DRIFT=0
 ARG=
+TO=
 TEARDOWN_ARMED=0
+CHILD_PID=
 
 stand() { "$STAND_CMD" "$SHAPE" "$WS" "$@"; }
 metrics() { CDC_BENCH_INVENTORY=$INVENTORY "$METRICS_CMD" "$SHAPE" "$WS" "$@"; }
+metrics_prefix() { printf '%q ' env "CDC_BENCH_INVENTORY=$INVENTORY" "$METRICS_CMD" "$SHAPE" "$WS"; }
+alive() { [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; }
 log() { printf '%s %s\n' "$(now)" "$*" | tee -a "$EVENTS" >&2; }
 
 state_line() { grep -m1 "^$1	" "$STATE" || true; }
@@ -101,21 +112,35 @@ kill_tree() {
   kill "$pid" 2>/dev/null || true
 }
 
+stop_child() {
+  local pid=${CHILD_PID:-} waited=0
+  [ -n "$pid" ] || return 0
+  log "stopping the running job (pid $pid) before anything else"
+  kill_tree "$pid"
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 180 ]; do sleep 2; waited=$((waited + 2)); done
+  if kill -0 "$pid" 2>/dev/null; then log "job $pid did not stop in 180 s; terminating it"; kill -9 "$pid" 2>/dev/null || true; fi
+  wait "$pid" 2>/dev/null || true
+  CHILD_PID=
+}
+
 run_timeout() {
   local secs=$1 pid waited=0 rc=0
   shift
   "$@" &
   pid=$!
+  CHILD_PID=$pid
   while kill -0 "$pid" 2>/dev/null; do
     if [ "$waited" -ge "$secs" ]; then
       kill_tree "$pid"
       wait "$pid" 2>/dev/null || true
+      CHILD_PID=
       return 124
     fi
     sleep 2
     waited=$((waited + 2))
   done
   wait "$pid" || rc=$?
+  CHILD_PID=
   return "$rc"
 }
 
@@ -153,6 +178,8 @@ steps_list() {
   grep -v '^[[:space:]]*$' "$STEPS_FILE"
 }
 
+overhead_of() { if [ "$1" = none ]; then echo 0; else echo "$STEP_OVERHEAD_MIN"; fi; }
+
 pending_eta_min() {
   local total=0 est id key
   for key in up provision metrics down; do
@@ -161,9 +188,9 @@ pending_eta_min() {
       total=$((total + est))
     fi
   done
-  while IFS='|' read -r id est _; do
+  while IFS='|' read -r id est _ gk _; do
     [ -n "$id" ] || continue
-    if [ "$(state_status "step:$id")" != "done" ] && [ "$(state_status "step:$id")" != skipped ]; then total=$((total + est)); fi
+    if [ "$(state_status "step:$id")" != "done" ] && [ "$(state_status "step:$id")" != skipped ]; then total=$((total + est + $(overhead_of "$gk"))); fi
   done < <(steps_list)
   echo "$total"
 }
@@ -180,7 +207,10 @@ counts_steps() {
 }
 
 write_status() {
-  local last up_at age hourly acc eta alarm=""
+  local last up_at age hourly acc eta alarm="" running
+  if [ -n "${CURRENT:-}" ]; then running="$CURRENT since ${CURRENT_START:-}"
+  elif alive; then running=$(awk -F'\t' '$2=="running"{printf "%s since %s", $1, $3; exit}' "$STATE"); running=${running:-between steps}
+  else running=idle; fi
   last=$(sort -t"$(printf '\t')" -k4,4 "$STATE" | awk -F'\t' '$4 != "" {l=$0} END{print l}')
   up_at=$(sed -n 's/^UP_AT=//p' "$STATE_DIR/stand.env" 2>/dev/null | head -1 || true)
   age=n/a; acc=n/a
@@ -189,11 +219,12 @@ write_status() {
   if [ -n "$up_at" ] && [ "$hourly" != unknown ]; then acc=$(python3 -I -c 'import sys; print("%.2f" % (float(sys.argv[1]) * int(sys.argv[2]) / 60.0))' "$hourly" "$age"); fi
   eta=$(pending_eta_min)
   [ -f "$STATE_DIR/watchdog-alarm" ] && alarm="watchdog: $(cat "$STATE_DIR/watchdog-alarm")"
-  [ -f "$STATE_DIR/destroyed-by-watchdog" ] && alarm="$alarm; stand was destroyed by the watchdog"
+  [ -f "$STATE_DIR/destroyed-by-watchdog" ] && alarm="${alarm:+$alarm; }stand was destroyed by the watchdog"
+  [ -f "$CDIR/attention" ] && alarm="${alarm:+$alarm; }$(cat "$CDIR/attention")"
   {
     echo "updated=$(now)"
     echo "stand=$STAND shape=$SHAPE workspace=$WS"
-    echo "running=${CURRENT:-idle} since=${CURRENT_START:-}"
+    echo "running=$running"
     echo "last_result=$(printf '%s' "$last" | awk -F'\t' '{print $1 " " $2 " rc=" $5 " " $7}')"
     echo "steps=$(counts_steps)"
     echo "failed_or_invalid=$(awk -F'\t' '$2=="failed"||$2=="invalid"{printf "%s ", $1}' "$STATE")"
@@ -262,8 +293,8 @@ gate() {
     case $role in
       source | replica) [ "$(pv "$prefix.$role" mariadb)" = active ] || { echo "GATE FAIL: mariadb is not active on $role" | tee -a "$out" >&2; fails=1; } ;;
     esac
-    n=$(pv "$prefix.$role" root_free_pct); [ "${n:-0}" -ge 20 ] || { echo "GATE FAIL: root disk of $role has ${n:-?}% free" | tee -a "$out" >&2; fails=1; }
-    n=$(pv "$prefix.$role" data_free_pct); [ -z "$n" ] || [ "$n" -ge 25 ] || { echo "GATE FAIL: data disk of $role has $n% free" | tee -a "$out" >&2; fails=1; }
+    n=$(pv "$prefix.$role" root_free_pct); [ "${n:-0}" -ge "${GATE_MIN_ROOT_FREE:-20}" ] || { echo "GATE FAIL: root disk of $role has ${n:-?}% free" | tee -a "$out" >&2; fails=1; }
+    n=$(pv "$prefix.$role" data_free_pct); [ -z "$n" ] || [ "$n" -ge "${GATE_MIN_DATA_FREE:-25}" ] || { echo "GATE FAIL: data disk of $role has $n% free" | tee -a "$out" >&2; fails=1; }
     n=$(pv "$prefix.$role" sysbench); [ "${n:-0}" = 0 ] || { echo "GATE FAIL: sysbench still runs on $role" | tee -a "$out" >&2; fails=1; }
     n=$(pv "$prefix.$role" apt_lock); [ "$n" != held ] || { echo "GATE FAIL: dpkg lock is held on $role" | tee -a "$out" >&2; fails=1; }
     n=$(pv "$prefix.$role" chrony_offset_ms)
@@ -277,13 +308,25 @@ gate() {
   if [ -f "$prefix.replica" ]; then
     [ "$(pv "$prefix.replica" var_duckdb_cdc_apply_hold)" != ON ] || { echo "GATE FAIL: duckdb_cdc_apply_hold is ON" | tee -a "$out" >&2; fails=1; }
     n=$(pv "$prefix.replica" var_duckdb_cdc_reader_max_tps); [ -z "$n" ] || [ "$n" = 0 ] || { echo "GATE FAIL: reader_max_tps is $n" | tee -a "$out" >&2; fails=1; }
-    n=$(pv "$prefix.replica" status_duckdb_cdc_backlog_records); [ -z "$n" ] || [ "$n" -le 1000 ] || { echo "GATE FAIL: CDC backlog is $n" | tee -a "$out" >&2; fails=1; }
   fi
   [ "$fails" -eq 0 ] || return 1
+  if [ -f "$prefix.replica" ]; then
+    waited=0
+    n=$(pv "$prefix.replica" status_duckdb_cdc_backlog_records)
+    while [ -n "$n" ] && [ "$n" -gt 1000 ]; do
+      if [ "$waited" -ge "$GATE_BACKLOG_WAIT" ]; then echo "GATE FAIL: CDC backlog is still $n after $waited s" | tee -a "$out" >&2; return 1; fi
+      echo "waiting for the CDC backlog ($n records)" >> "$out"
+      sleep 20
+      waited=$((waited + 20))
+      stand script replica "$HERE/node_probe.sh" > "$prefix.replica" 2>>"$prefix.err"
+      n=$(pv "$prefix.replica" status_duckdb_cdc_backlog_records)
+    done
+  fi
+  waited=0
   for role in source replica; do
     n=$(pv "$prefix.$role" load1)
     while [ -n "$n" ] && ! awk -v v="$n" -v m="${GATE_MAX_LOAD:-1.5}" 'BEGIN{exit !(v < m)}'; do
-      if [ "$waited" -ge 300 ]; then echo "GATE FAIL: load average on $role stays at $n" | tee -a "$out" >&2; return 1; fi
+      if [ "$waited" -ge "$GATE_LOAD_WAIT" ]; then echo "GATE FAIL: load average on $role stays at $n" | tee -a "$out" >&2; return 1; fi
       sleep 20
       waited=$((waited + 20))
       stand script "$role" "$HERE/node_probe.sh" > "$prefix.$role" 2>>"$prefix.err"
@@ -294,7 +337,7 @@ gate() {
     [ -x "$METRICS_CMD" ] || { echo "GATE FAIL: $METRICS_CMD is missing (CAMPAIGN_NO_METRICS=1 only for a run without metrics)" | tee -a "$out" >&2; return 1; }
     metrics check >> "$out" 2>&1 || { echo "GATE FAIL: metrics check" | tee -a "$out" >&2; return 1; }
   fi
-  check_counts "$out" 0 || return 1
+  check_counts "$out" "$GATE_BACKLOG_WAIT" || return 1
   echo "GATE PASS" >> "$out"
 }
 
@@ -337,8 +380,11 @@ step_timeout_s() { echo $(( ($1 * ${STEP_TIMEOUT_FACTOR:-2} + 15) * 60 )); }
 
 run_one_attempt() {
   local id=$1 est=$2 gatekind=$3 valid=$4 cmd=$5 attempt=$6 label=$7 logf=$8
-  local t0 t1 rc=0 vrc=0 verdict window metrics_csv bdir real
+  local t0 t1 rc=0 vrc=0 verdict window metrics_csv bdir real tmo='' kv
   bdir=$STATE_DIR/bench/$label
+  for kv in $(echo "$valid" | tr ',' ' '); do
+    case $kv in timeout=*) tmo=${kv#timeout=} ;; esac
+  done
   if [ "$gatekind" != none ]; then
     gate "$id" "$est" "$logf.gate" || { heal; gate "$id" "$est" "$logf.gate" || return 30; }
   fi
@@ -346,17 +392,19 @@ run_one_attempt() {
   t0=$(epoch)
   real=${cmd//\{label\}/$label}
   real=${real//\{stand\}/$(printf '%q ' "$STAND_CMD" "$SHAPE" "$WS")}
+  real=${real//\{metrics\}/$(metrics_prefix)}
   real=${real//\{stand_cmd\}/$STAND_CMD}
   real=${real//\{shape\}/$SHAPE}
   real=${real//\{ws\}/$WS}
   real=${real//\{out\}/$bdir}
   if [ "${CAMPAIGN_FAIL_AT:-}" = "$id" ] && [ -z "${HOOK_FAIL_FIRED:-}" ]; then HOOK_FAIL_FIRED=1; real=false; fi
   log "step $id attempt $attempt: $real"
-  run_timeout "$(step_timeout_s "$est")" bash -c "$real" >> "$logf" 2>&1 || rc=$?
+  if [ -n "$tmo" ]; then run_timeout $((tmo * 60)) bash -c "$real" >> "$logf" 2>&1 || rc=$?
+  else run_timeout "$(step_timeout_s "$est")" bash -c "$real" >> "$logf" 2>&1 || rc=$?; fi
   t1=$(epoch)
   if [ "$gatekind" != none ] && [ "${CAMPAIGN_NO_METRICS:-0}" != 1 ]; then
     metrics mark "$label" end >> "$logf" 2>&1 || return 31
-    metrics export >> "$logf" 2>&1 || return 32
+    metrics export --server-only >> "$logf" 2>&1 || return 32
     metrics report "$label" >> "$logf" 2>&1 || return 32
   fi
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
@@ -373,7 +421,7 @@ run_one_attempt() {
   fi
   window=$((t1 - t0))
   metrics_csv=$STATE_DIR/metrics/reports/$label.csv
-  local rate=0 minpct=97 maxsteal=2 maxcli=85 reqm=1 kv
+  local rate=0 minpct=97 maxsteal=2 maxcli=85 reqm=1
   for kv in $(echo "$valid" | tr ',' ' '); do
     case $kv in
       rate=*) rate=${kv#rate=} ;; minpct=*) minpct=${kv#minpct=} ;; steal=*) maxsteal=${kv#steal=} ;;
@@ -437,7 +485,8 @@ phase_run() {
   [ -z "$FROM" ] && started=1
   local lines=() line
   while IFS= read -r line; do lines+=("$line"); done < <(steps_list)
-  for line in "${lines[@]}"; do
+  ensure_safety
+  for line in ${lines[@]+"${lines[@]}"}; do
     IFS='|' read -r id est retry gatekind valid cmd <<< "$line"
     [ -n "$id" ] || continue
     if [ -n "$ONLY" ] && [ "$id" != "$ONLY" ]; then continue; fi
@@ -450,11 +499,14 @@ phase_run() {
     sk=0
     run_step "$id" "$est" "$retry" "$gatekind" "$valid" "$cmd" || sk=$?
     if [ "$sk" -ne 0 ]; then
-      log "run phase stops at step $id (rc=$sk); the stand is left as it is"
+      log "run phase stops at step $id (rc=$sk)"
+      final_export
       return "$sk"
     fi
     [ "$(state_status "step:$id")" != invalid ] || invalid=$((invalid + 1))
+    if [ -n "$TO" ] && [ "$id" = "$TO" ]; then log "stopping after step $id (--to)"; break; fi
   done
+  final_export
   if [ "$invalid" -gt 0 ]; then
     log "run phase finished with $invalid invalid step(s): see steps"
     return 3
@@ -485,30 +537,68 @@ phase_simple() {
   write_status
 }
 
+ensure_safety() {
+  [ "${CAMPAIGN_NO_AWS:-0}" != 1 ] || return 0
+  [ -f "$STATE_DIR/stand.env" ] || return 0
+  stand ensure "$MAX_HOURS"
+}
+
+final_export() {
+  [ "${CAMPAIGN_NO_METRICS:-0}" != 1 ] || return 0
+  [ -f "$STATE_DIR/stand.env" ] || return 0
+  metrics export >> "$LOGS/final-export.log" 2>&1 || log "WARNING: the full metrics export failed (see $LOGS/final-export.log); run: $METRICS_CMD $SHAPE $WS export"
+}
+
+total_budget_min() {
+  local total=0 est id gk
+  while IFS='|' read -r id est _ gk _; do
+    [ -n "$id" ] || continue
+    total=$((total + est + $(overhead_of "$gk")))
+  done < <(steps_list)
+  echo $((total + EST_up + EST_provision + EST_metrics + EST_down))
+}
+
 do_preflight() {
+  local budget
+  budget=$(total_budget_min)
+  if [ "$budget" -gt $((MAX_HOURS * 60)) ]; then
+    echo "time budget: the plan needs $budget min but MAX_HOURS=$MAX_HOURS allows $((MAX_HOURS * 60)); the watchdog would destroy the stand mid-run"
+    return 1
+  fi
+  echo "time budget: $budget min planned, $((MAX_HOURS * 60)) min allowed"
   stand preflight ${PROXY_FLAG:+--placement dedicated}
-  if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then stand awscheck; stand quota; fi
+  if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
+    stand awscheck
+    stand quota
+    if [ -n "$PEAK_WITH" ]; then
+      local with=() w
+      for w in $PEAK_WITH; do with+=(--with "$w"); done
+      stand quota "${with[@]}"
+    fi
+    stand credcheck 240
+    stand credcheck "$((budget + 30))" || echo "WARN  credentials expire before the campaign ends: log in again before the steps that follow the expiry (the gate checks before every step)"
+  fi
   if [ "${CAMPAIGN_NO_METRICS:-0}" != 1 ]; then [ -x "$METRICS_CMD" ] || { echo "metrics script $METRICS_CMD is missing"; return 1; }; fi
 }
 
 do_up() {
-  export CDC_BENCH_BACKSTOP_HOURS=$((MAX_HOURS + 2))
   stand up --yes ${PROXY_FLAG:-}
-  if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
-    nohup "$STAND_CMD" "$SHAPE" "$WS" watchdog "$MAX_HOURS" > /dev/null 2>&1 < /dev/null &
-    echo "watchdog started: pid $!, max lifetime $MAX_HOURS h"
-  fi
 }
 
-do_provision() { stand provision --placement "${FIRST_PLACEMENT:-client}"; }
+do_provision() {
+  ensure_safety
+  stand provision --placement "${FIRST_PLACEMENT:-client}"
+}
 
 do_metrics() {
+  ensure_safety
   if [ "${CAMPAIGN_NO_METRICS:-0}" = 1 ]; then echo "metrics disabled"; return 0; fi
   metrics install
   metrics check
 }
 
 do_down() {
+  final_export
   stand down --yes
   stand leftovers || return $?
 }
@@ -523,15 +613,22 @@ archive_state() {
 
 teardown_on_exit() {
   local rc=$?
-  trap - EXIT INT TERM
+  trap - EXIT INT TERM HUP
+  stop_child
   if [ "$TEARDOWN_ARMED" -eq 1 ] && [ "$KEEP" -eq 0 ]; then
-    log "teardown on exit (rc=$rc)"
-    CURRENT=teardown
-    REDO=1
-    if phase_simple down $((EST_down * 60 * 3)) do_down; then archive_state; else
-      log "TEARDOWN FAILED: instances may still be running. Run: $STAND_CMD $SHAPE $WS down --yes ; then $STAND_CMD $SHAPE $WS leftovers"
-      rc=${rc:-1}
-      [ "$rc" -ne 0 ] || rc=1
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] && [ "$rc" -lt 128 ] && [ "$(state_status phase:up)" = "done" ]; then
+      CURRENT=
+      echo "phase failed rc=$rc at $(now); the stand stays up for $FAIL_GRACE_MIN min, then the watchdog destroys it. Fix the cause and run: $HERE/campaign.sh $STAND run  (or: $HERE/campaign.sh $STAND down)" > "$CDIR/attention"
+      log "ATTENTION: $(cat "$CDIR/attention")"
+      stand grace "$FAIL_GRACE_MIN" >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime (see $LOGS/grace.log); the stand lives until the watchdog deadline"
+    else
+      log "teardown on exit (rc=$rc)"
+      CURRENT=teardown
+      REDO=1
+      if phase_simple down $((EST_down * 60 * 3)) do_down; then archive_state; else
+        log "TEARDOWN FAILED: instances may still be running. Run: $STAND_CMD $SHAPE $WS down --yes ; then $STAND_CMD $SHAPE $WS leftovers"
+        [ "$rc" -ne 0 ] || rc=1
+      fi
     fi
   fi
   CURRENT=
@@ -584,16 +681,30 @@ cmd_steps() {
 cmd_estimate() {
   local total=0 est id fixed hourly
   fixed=$((EST_up + EST_provision + EST_metrics + EST_down))
-  while IFS='|' read -r id est _; do
+  while IFS='|' read -r id est _ gk _; do
     [ -n "$id" ] || continue
-    total=$((total + est))
+    total=$((total + est + $(overhead_of "$gk")))
   done < <(steps_list)
   hourly=$(hourly_cost)
-  printf 'stand %s: %s steps, %s min of steps + %s min of up/provision/metrics/down = %s min (%s h)\n' \
-    "$STAND" "$(steps_list | grep -c .)" "$total" "$fixed" "$((total + fixed))" "$(python3 -I -c 'import sys; print("%.1f" % ((int(sys.argv[1]) + int(sys.argv[2])) / 60.0))' "$total" "$fixed")"
+  printf 'stand %s: %s steps, %s min of steps (each gated step includes %s min of gate, export and checks) + %s min of up/provision/metrics/down = %s min (%s h)\n' \
+    "$STAND" "$(steps_list | grep -c .)" "$total" "$STEP_OVERHEAD_MIN" "$fixed" "$((total + fixed))" "$(python3 -I -c 'import sys; print("%.1f" % ((int(sys.argv[1]) + int(sys.argv[2])) / 60.0))' "$total" "$fixed")"
   printf 'hourly cost of the planned stand: %s USD; campaign cost at that rate: %s USD (a saturation resize adds its own hours)\n' \
     "$hourly" "$(python3 -I -c 'import sys; print(sys.argv[1] if sys.argv[1]=="unknown" else "%.0f" % (float(sys.argv[1]) * (int(sys.argv[2]) + int(sys.argv[3])) / 60.0))' "$hourly" "$total" "$fixed")"
+  if [ -n "$PEAK_WITH" ] && [ -n "${RESIZE_STEP:-}" ]; then
+    local after=0 seen=0 peak extra
+    while IFS='|' read -r id est _ gk _; do
+      [ -n "$id" ] || continue
+      if [ "$seen" -eq 1 ]; then after=$((after + est + $(overhead_of "$gk"))); fi
+      if [ "$id" = "$RESIZE_STEP" ]; then seen=1; fi
+    done < <(steps_list)
+    peak=$(PLAN_WITH="$PEAK_WITH" hourly_cost)
+    if [ "$peak" != unknown ] && [ "$hourly" != unknown ]; then
+      extra=$(python3 -I -c 'import sys; print("%.0f" % ((float(sys.argv[1]) - float(sys.argv[2])) * int(sys.argv[3]) / 60.0))' "$peak" "$hourly" "$after")
+      printf 'after %s the stand costs %s USD/h for %s min: %s USD more than the rate above\n' "$RESIZE_STEP" "$peak" "$after" "$extra"
+    fi
+  fi
   printf 'watchdog destroys the stand after %s h\n' "$MAX_HOURS"
+  [ "$((total + fixed))" -le $((MAX_HOURS * 60)) ] || printf 'WARNING: the plan needs %s min but MAX_HOURS allows %s\n' "$((total + fixed))" "$((MAX_HOURS * 60))"
 }
 
 cmd_doctor() {
@@ -643,6 +754,7 @@ cmd_doctor() {
 while [ $# -gt 0 ]; do
   case $1 in
     --only) ONLY=${2:?}; shift 2 ;;
+    --to) TO=${2:?}; shift 2 ;;
     --from) FROM=${2:?}; shift 2 ;;
     --skip) SKIP=${2:?}; shift 2 ;;
     --redo) REDO=1; shift ;;
@@ -672,16 +784,23 @@ case $PHASE in
     ;;
 esac
 
+if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
+  [ -n "${CDC_BENCH_AWS_ACCOUNT:-}" ] || die "set CDC_BENCH_AWS_ACCOUNT to the 12-digit account id this campaign may use; nothing else is ever touched"
+  export CDC_BENCH_AWS_ACCOUNT
+fi
 cd "$ROOT"
 lock_take
-trap teardown_on_exit EXIT INT TERM
+trap teardown_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 case $PHASE in
   preflight) phase_simple preflight 900 do_preflight ;;
   up) phase_simple up $((EST_up * 60 * 3)) do_up ;;
   provision) phase_simple provision $((EST_provision * 60 * 2)) do_provision ;;
   metrics) phase_simple metrics $((EST_metrics * 60 * 3)) do_metrics ;;
-  run) phase_run ;;
+  run) rm -f "$CDIR/attention"; phase_run ;;
   down) REDO=1; phase_simple down $((EST_down * 60 * 3)) do_down; archive_state ;;
   heal) heal ;;
   all)
@@ -690,6 +809,7 @@ case $PHASE in
     phase_simple up $((EST_up * 60 * 3)) do_up
     phase_simple provision $((EST_provision * 60 * 2)) do_provision
     phase_simple metrics $((EST_metrics * 60 * 3)) do_metrics
+    rm -f "$CDIR/attention"
     phase_run
     ;;
   *) usage >&2; exit 2 ;;

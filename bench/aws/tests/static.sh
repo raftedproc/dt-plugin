@@ -59,5 +59,38 @@ if [ "$(printf '%s\n' "$types" | grep -c .)" -eq 3 ]; then pass "stand.sh types 
 if "$AWS_DIR/campaign.sh" s2 estimate | grep -q 'hourly cost'; then pass "campaign.sh estimate"; else fail "campaign.sh estimate"; fi
 if "$AWS_DIR/stand.sh" arm-article htap-cdc4 provision -e proxysql_placement=source > "$tmp/p.txt" 2>&1; then fail "provision accepted a hand-written proxysql_placement"; else pass "provision needs a state file before it does anything"; fi
 
+for steps in "$AWS_DIR"/campaign/s2.steps "$AWS_DIR"/campaign/s3.steps; do
+  name=$(basename "$steps")
+  bad=$(grep -F '{stand} bench ' "$steps" | grep -vF -e '--skip-tags collect' | cut -d'|' -f1 | tr '\n' ' ')
+  if [ -n "$bad" ]; then fail "$name: bench-role steps without --skip-tags collect (the role would open the same metrics window as the campaign): $bad"; else pass "$name: bench-role steps leave the metrics window to the campaign"; fi
+  bad=$(grep '^placement-' "$steps" | grep -vF '{metrics} install' | cut -d'|' -f1 | tr '\n' ' ')
+  if [ -n "$bad" ]; then fail "$name: placement steps that do not re-install the metrics targets: $bad"; else pass "$name: every placement step re-installs the metrics targets"; fi
+done
+
+types=$(CDC_BENCH_PLAN_PROXY=true "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 types)
+if printf '%s\n' "$types" | grep -q '^prx '; then pass "stand.sh plans the proxy node when asked (cost and quota include it)"; else fail "no prx in the planned types: $types"; fi
+types=$(PLAN_WITH="src=m7i.24xlarge" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 types)
+if printf '%s\n' "$types" | grep -q '^src m7i.24xlarge '; then pass "stand.sh plans a resized state"; else fail "PLAN_WITH ignored: $types"; fi
+
+mkdir -p "$tmp/fakebin" "$tmp/inv"
+cat > "$tmp/fakebin/ansible-playbook" <<'X'
+#!/usr/bin/env bash
+{ printf 'key=%s\n' "${ANSIBLE_PRIVATE_KEY_FILE:-}"; printf 'args=%s\n' "$*"; } > "$FAKE_PLAYBOOK_LOG"
+X
+chmod +x "$tmp/fakebin/ansible-playbook"
+mkdir -p "$ROOT/local/artifacts/aws/htap-statictest"
+printf 'PLACEMENT=dedicated\n' > "$ROOT/local/artifacts/aws/htap-statictest/stand.env"
+: > "$tmp/inv/htap-statictest.yml"
+FAKE_PLAYBOOK_LOG=$tmp/pb.log PATH="$tmp/fakebin:$PATH" BENCH_SSH_KEY=/k/key.pem CDC_BENCH_INVENTORY=$tmp/inv/htap-statictest.yml "$AWS_DIR/metrics.sh" fast-x86 htap-statictest check > /dev/null 2>&1
+rm -rf "$ROOT/local/artifacts/aws/htap-statictest"
+if grep -q '^key=/k/key.pem' "$tmp/pb.log"; then pass "metrics.sh hands BENCH_SSH_KEY to ansible"; else fail "metrics.sh ignores BENCH_SSH_KEY: $(cat "$tmp/pb.log" 2>&1)"; fi
+if grep -q 'proxysql_placement=dedicated' "$tmp/pb.log"; then pass "metrics.sh passes the recorded ProxySQL placement"; else fail "metrics.sh does not pass the placement: $(cat "$tmp/pb.log" 2>&1)"; fi
+
+mkdir -p "$tmp/p-1"
+printf 'epoch,iso_utc,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000.0,x,10,5\n1001.0,x,10,5\n1002.0,x,10,5\n1003.0,x,10,5\n1004.0,x,20,5\n' > "$tmp/p-1/samples.csv"
+echo '{"status": "ok"}' > "$tmp/p-1/meta.json"
+python3 -I "$AWS_DIR/validate_run.py" --label p --dir "$tmp" --require-metrics 0 --out "$tmp/p.json" > /dev/null
+if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["pauses"] and d["pauses"][0]["stall_count"] == 1 else 1)' "$tmp/p.json"; then pass "validate_run finds stalls in the capitalised sampler columns"; else fail "validate_run misses the stall: $(cat "$tmp/p.json")"; fi
+
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: aws orchestration static checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

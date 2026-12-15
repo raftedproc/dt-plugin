@@ -44,8 +44,8 @@ def pauses(run_dir, threshold):
     if not os.path.exists(path):
         return None
     with open(path, encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    if not rows or "duckdb_cdc_applied" not in rows[0]:
+        rows = [{k.lower(): v for k, v in row.items()} for row in csv.DictReader(handle)]
+    if not rows or "duckdb_cdc_applied" not in rows[0] or "epoch" not in rows[0]:
         return None
     result = {"max_sample_gap_s": 0.0, "stalls": [], "samples": len(rows)}
     prev = None
@@ -105,6 +105,9 @@ def main():
     if args.rate and achieved is not None and achieved < args.rate * args.min_tps_pct / 100.0:
         notes.append("source delivered %.0f tx/s of the requested %.0f: ceiling, not a headroom verdict" % (achieved, args.rate))
         verdict = "ceiling"
+
+    if args.rate and not runs:
+        notes.append("no harness run in %s: the requested rate was not compared with the achieved one" % args.dir)
 
     metrics = load_metrics(args.metrics_csv)
     if not metrics:

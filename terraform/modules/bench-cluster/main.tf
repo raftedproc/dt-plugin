@@ -81,6 +81,8 @@ resource "aws_instance" "node" {
 
   instance_initiated_shutdown_behavior = "terminate"
 
+  user_data = var.max_lifetime_minutes > 0 ? "#!/bin/bash\nshutdown -P +${var.max_lifetime_minutes} 'cdc-bench max lifetime'\n" : null
+
   metadata_options {
     http_endpoint = "enabled"
     http_tokens   = "required" # IMDSv2 only

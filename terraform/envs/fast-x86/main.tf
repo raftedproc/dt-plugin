@@ -10,7 +10,8 @@ terraform {
 }
 
 provider "aws" {
-  region = var.region
+  region              = var.region
+  allowed_account_ids = var.allowed_account_ids
 
   default_tags {
     tags = local.default_tags
@@ -95,6 +96,8 @@ module "cluster" {
   ssh_cidrs     = var.ssh_cidrs
   nodes         = local.nodes
   extra_volumes = var.extra_volumes
+
+  max_lifetime_minutes = var.max_lifetime_minutes
 
   vpc_id              = var.vpc_id
   subnet_id           = var.subnet_id

@@ -5,4 +5,4 @@ collect_metrics_host: "{{ groups['metrics'][0] if groups.get('metrics', []) | le
 collect_cli: /usr/local/bin/cdc-metrics
 collect_gate: true
 collect_report_dir: /var/lib/cdc-metrics/reports
-collect_controller_results: "{{ repo_root }}/results"
+collect_controller_results: "{{ repo_root }}/local/artifacts/aws/{{ cluster | default('stand') }}/results"

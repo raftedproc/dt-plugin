@@ -18,7 +18,7 @@ docker-стенд), роль печатает сообщение и ничего
 | `collect_run_label` | `manual` | метка окна |
 | `collect_gate` | `true` | не открывать окно, если сбор нездоров |
 | `collect_metrics_host` | `groups.metrics[0]` или `groups.client[0]` | где лежит VictoriaMetrics |
-| `collect_controller_results` | `results` | куда складывать отчёт |
+| `collect_controller_results` | `local/artifacts/aws/<cluster>/results` | куда складывать отчёт |
 
 Длительность окна не задаётся: оно кончается отметкой `end`, поэтому
 короткие `collect_seconds` больше не обрезают paced-прогоны.

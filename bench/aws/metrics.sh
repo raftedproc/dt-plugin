@@ -9,14 +9,17 @@ usage() {
   cat <<'USAGE'
 Usage: bench/aws/metrics.sh SHAPE WORKSPACE COMMAND [args]
 
-Inventory: ansible/inventories/aws/SHAPE-WORKSPACE.yml, or the file in
-CDC_BENCH_INVENTORY.
+Inventory: ansible/inventories/aws/WORKSPACE.yml, or the file in CDC_BENCH_INVENTORY.
+SSH key: BENCH_SSH_KEY or ANSIBLE_PRIVATE_KEY_FILE. ProxySQL placement: PLACEMENT of
+local/artifacts/aws/WORKSPACE/stand.env (CDC_BENCH_PROXYSQL_PLACEMENT overrides).
 
 Commands
   install [ansible args]        install and start exporters, sar and VictoriaMetrics (idempotent)
   check [ansible args]          readiness gate: every target up and fresh, sar files grow; exit 1 otherwise
   mark LABEL start|end          write the bench_run marker on the metrics server now
-  export [ansible args]         incremental pull of VictoriaMetrics chunks, markers and sar files
+  export [--server-only] [ansible args]
+                                incremental pull of VictoriaMetrics chunks and markers, and the sar files of every node;
+                                --server-only skips the node files (they are re-fetched whole each time)
   report LABEL [ansible args]   p50/p95/p99/max of the key series for the marked window
   status                        print the metrics server, the inventory and the artifact directory
 USAGE
@@ -24,12 +27,22 @@ USAGE
 
 [ $# -ge 3 ] || { usage >&2; exit 2; }
 SHAPE=$1
+export CDC_BENCH_SHAPE=$SHAPE
 WORKSPACE=$2
 CMD=$3
 shift 3
 
-INVENTORY=${CDC_BENCH_INVENTORY:-$PLAYBOOK_DIR/inventories/aws/$SHAPE-$WORKSPACE.yml}
+INVENTORY=${CDC_BENCH_INVENTORY:-$PLAYBOOK_DIR/inventories/aws/$WORKSPACE.yml}
 [ -f "$INVENTORY" ] || { echo "inventory not found: $INVENTORY" >&2; exit 2; }
+
+if [ -z "${BENCH_SSH_KEY:-}" ] && [ -n "${ANSIBLE_PRIVATE_KEY_FILE:-}" ]; then export BENCH_SSH_KEY=$ANSIBLE_PRIVATE_KEY_FILE; fi
+if [ -n "${BENCH_SSH_KEY:-}" ]; then export ANSIBLE_PRIVATE_KEY_FILE=$BENCH_SSH_KEY; fi
+export ANSIBLE_HOST_KEY_CHECKING=False
+STATE_ENV=$ROOT/local/artifacts/aws/$WORKSPACE/stand.env
+PLACEMENT=${CDC_BENCH_PROXYSQL_PLACEMENT:-}
+if [ -z "$PLACEMENT" ] && [ -f "$STATE_ENV" ]; then PLACEMENT=$(sed -n 's/^PLACEMENT=//p' "$STATE_ENV" | head -1); fi
+PLACEMENT_ARGS=()
+if [ -n "$PLACEMENT" ]; then PLACEMENT_ARGS=(-e "proxysql_placement=$PLACEMENT"); fi
 
 metrics_host() {
   ansible-inventory -i "$INVENTORY" --list | python3 -I -c '
@@ -45,7 +58,7 @@ sys.exit(1)
 }
 
 playbook() {
-  (cd "$PLAYBOOK_DIR" && ansible-playbook -i "$INVENTORY" playbooks/metrics.yml "$@")
+  (cd "$PLAYBOOK_DIR" && ansible-playbook -i "$INVENTORY" playbooks/metrics.yml ${PLACEMENT_ARGS[@]+"${PLACEMENT_ARGS[@]}"} "$@")
 }
 
 case "$CMD" in
@@ -56,7 +69,9 @@ case "$CMD" in
     playbook --tags check "$@"
     ;;
   export)
-    playbook --tags export "$@"
+    export_tags='export'
+    if [ "${1:-}" = --server-only ]; then export_tags=export_server; shift; fi
+    playbook --tags "$export_tags" "$@"
     ;;
   report)
     [ $# -ge 1 ] || { usage >&2; exit 2; }
@@ -73,6 +88,7 @@ case "$CMD" in
     ;;
   status)
     echo "inventory: $INVENTORY"
+    echo "proxysql placement: ${PLACEMENT:-default}"
     echo "metrics server: $(metrics_host)"
     ;;
   *)
