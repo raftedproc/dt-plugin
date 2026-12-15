@@ -109,10 +109,11 @@ if [ -n "$SHAPE" ]; then
   if [ -d "$envdir" ]; then pass "terraform/envs/$SHAPE"; else fail "terraform/envs/$SHAPE does not exist"; fi
   if [ -n "${TF_VAR_ssh_cidrs:-}" ] || ls "$envdir"/*.auto.tfvars >/dev/null 2>&1; then
     if [ -n "${TF_VAR_ssh_cidrs:-}" ]; then
-      case $TF_VAR_ssh_cidrs in
-        *0.0.0.0/0*) fail "ssh_cidrs contains 0.0.0.0/0" ;;
-        *) pass "ssh_cidrs is set through TF_VAR_ssh_cidrs" ;;
-      esac
+      if printf '%s' "$TF_VAR_ssh_cidrs" | grep -Eq '/0([^0-9]|$)'; then
+        fail "ssh_cidrs contains a /0 block: SSH must not be open to the world"
+      else
+        pass "ssh_cidrs is set through TF_VAR_ssh_cidrs"
+      fi
     else
       if grep -q 'ssh_cidrs' "$envdir"/*.auto.tfvars 2>/dev/null; then pass "ssh_cidrs is set in an auto.tfvars file"; else fail "ssh_cidrs is not set (TF_VAR_ssh_cidrs or $envdir/local.auto.tfvars)"; fi
     fi

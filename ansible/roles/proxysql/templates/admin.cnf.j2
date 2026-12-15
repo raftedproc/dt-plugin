@@ -1,5 +1,6 @@
 # Managed by Ansible (role proxysql). Contains the admin password: 0600.
 [client]
+skip-ssl
 host=127.0.0.1
 port={{ proxysql_admin_port }}
 user={{ proxysql_admin_user }}

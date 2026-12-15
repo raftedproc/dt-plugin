@@ -101,6 +101,13 @@
       ansible.builtin.assert:
         that:
           - proxysql_placement in ['source', 'dedicated', 'client']
+        fail_msg: "proxysql_placement must be source, dedicated or client, got {{ proxysql_placement }}."
+        quiet: true
+      run_once: true
+
+    - name: Require exactly one host for the chosen placement
+      ansible.builtin.assert:
+        that:
           - groups.get(proxysql_host_group, []) | length == 1
         fail_msg: >-
           proxysql_placement={{ proxysql_placement }} needs exactly one host in the
