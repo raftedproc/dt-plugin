@@ -564,6 +564,12 @@ phase_run() {
     fi
     if [ -n "$TO" ] && [ "$id" = "$TO" ]; then log "stopping after step $id (--to)"; break; fi
   done
+  if [ -e "$CDIR/stop" ]; then
+    rm -f "$CDIR/stop"
+    log "stop requested during the last step: the run phase ends and the stand stays up"
+    final_export || true
+    return 50
+  fi
   final_export || true
   if [ "$invalid" -gt 0 ]; then
     log "run phase finished with $invalid invalid step(s): see steps"
