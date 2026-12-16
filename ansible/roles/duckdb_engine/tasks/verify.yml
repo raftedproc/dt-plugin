@@ -45,10 +45,12 @@
     duckdb_engine_live: "{{ duckdb_engine_tuning_live.query_result[0] | items2dict(key_name='name', value_name='value') }}"
   ansible.builtin.assert:
     that:
-      - not duckdb_engine_memory_limit or (duckdb_engine_live.DUCKDB_MEMORY_LIMIT | default('') | string) == (duckdb_engine_memory_limit | string)
+      - >-
+        not duckdb_engine_memory_limit
+        or (duckdb_engine_live.DUCKDB_MEMORY_LIMIT | default('0') | human_to_bytes) == (duckdb_engine_memory_limit | string | human_to_bytes)
       - >-
         not duckdb_engine_checkpoint_threshold
-        or (duckdb_engine_live.DUCKDB_CHECKPOINT_THRESHOLD | default('') | string) == (duckdb_engine_checkpoint_threshold | string)
+        or (duckdb_engine_live.DUCKDB_CHECKPOINT_THRESHOLD | default('0') | human_to_bytes) == (duckdb_engine_checkpoint_threshold | string | human_to_bytes)
       - (duckdb_engine_live.DUCKDB_DISABLED_COMPRESSION_METHODS | default('')) == duckdb_engine_disabled_compression_methods
       - (duckdb_engine_live.DUCKDB_DML_IN_BATCH | default('')) == ('ON' if duckdb_engine_dml_in_batch | bool else 'OFF')
     fail_msg: "the server does not run with the DuckDB tuning file: {{ duckdb_engine_live }}"
