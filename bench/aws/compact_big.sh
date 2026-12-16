@@ -32,9 +32,8 @@ replica_status() {
 
 wait_backlog_zero() {
   local waited=0 token st b a r s seen prev=""
-  token=$(date +%s%N)
-  sql_source "create table if not exists $DB.$MARKER (id int not null primary key, token bigint not null) engine=InnoDB; insert into $DB.$MARKER values (1, $token) on duplicate key update token=$token" \
-    || { log "FAIL: could not write the marker row to $DB.$MARKER on the source"; return 1; }
+  token=$(sql_source "create table if not exists $DB.$MARKER (id int not null primary key, token bigint not null) engine=InnoDB; insert into $DB.$MARKER values (1, 1) on duplicate key update token = token + 1; select token from $DB.$MARKER where id = 1") \
+    && [ -n "$token" ] || { log "FAIL: could not write the marker row to $DB.$MARKER on the source"; return 1; }
   while :; do
     st=$(replica_status)
     b=$(awk '$1=="Duckdb_cdc_backlog_records"{print $2}' <<<"$st")
