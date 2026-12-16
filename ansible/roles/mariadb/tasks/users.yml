@@ -20,6 +20,7 @@
     tls_requires: "{{ item.tls_requires | default(omit) }}"
     state: present
     update_password: always
+    sql_log_bin: false
     login_user: root
     login_unix_socket: "{{ mariadb_socket }}"
     config_file: ""
