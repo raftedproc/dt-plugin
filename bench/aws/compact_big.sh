@@ -16,6 +16,7 @@ SHAPE=${1:?usage: compact_big.sh SHAPE WORKSPACE}
 WS=${2:?usage: compact_big.sh SHAPE WORKSPACE}
 run() { "$STAND" "$SHAPE" "$WS" ssh "$@"; }
 sql_source() { run source "sudo -n mariadb -D $DB -NBe \"$1\""; }
+run_script() { local role=$1 f rc; f=$(mktemp); cat > "$f"; "$STAND" "$SHAPE" "$WS" script "$role" "$f" && rc=0 || rc=$?; rm -f "$f"; return "$rc"; }
 sql_replica() { run replica "sudo -n mariadb -NBe \"$1\""; }
 
 mkdir -p "$OUT"
@@ -73,14 +74,16 @@ fi
 log "create $TABLE with $ROWS rows on the source"
 sql_source "drop table if exists $DB.$TABLE"
 sql_source "create table $DB.$TABLE (id bigint not null primary key, k int not null, c char(120) not null, pad char(60) not null) engine=InnoDB"
-i=0
-while [ $((i * CHUNK)) -lt "$ROWS" ]; do
-  lo=$((i * CHUNK + 1))
-  hi=$(( (i + 1) * CHUNK ))
-  [ "$hi" -le "$ROWS" ] || hi=$ROWS
-  sql_source "insert into $DB.$TABLE select seq, seq % 1000, repeat('x', 100), repeat('y', 50) from seq_${lo}_to_${hi}"
-  i=$((i + 1))
+run_script source <<EOF
+set -euo pipefail
+lo=1
+while [ \$lo -le $ROWS ]; do
+  hi=\$((lo + $CHUNK - 1))
+  [ \$hi -le $ROWS ] || hi=$ROWS
+  sudo -n mariadb -D $DB -e "insert into $TABLE select seq, seq % 1000, repeat('x', 100), repeat('y', 50) from seq_\${lo}_to_\${hi}"
+  lo=\$((hi + 1))
 done
+EOF
 wait_backlog_zero
 src=$(sql_source "select count(*) from $DB.$TABLE")
 rep=$(sql_replica "select count(*) from $DB.$TABLE")
@@ -93,13 +96,15 @@ sampler_start
 log "reader holding a snapshot for ${HOLD_S}s"
 run replica "sudo -n bash -c 'nohup mariadb -e \"start transaction with consistent snapshot; select count(*) from $DB.$TABLE; select sleep($HOLD_S)\" >/tmp/compact_reader.out 2>&1 & echo \$! > /tmp/compact_reader.pid'"
 log "deleting half of the rows in chunks"
-i=0
-while [ $((i * CHUNK)) -lt "$ROWS" ]; do
-  lo=$((i * CHUNK + 1))
-  hi=$(( (i + 1) * CHUNK ))
-  sql_source "delete from $DB.$TABLE where id between $lo and $hi and id % 2 = 0"
-  i=$((i + 1))
+run_script source <<EOF
+set -euo pipefail
+lo=1
+while [ \$lo -le $ROWS ]; do
+  hi=\$((lo + $CHUNK - 1))
+  sudo -n mariadb -D $DB -e "delete from $TABLE where id between \$lo and \$hi and id % 2 = 0"
+  lo=\$((hi + 1))
 done
+EOF
 wait_backlog_zero
 mid=$(db_bytes)
 log "duckdb bytes after deletes, reader still open: $mid"
