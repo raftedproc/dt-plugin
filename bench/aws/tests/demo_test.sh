@@ -23,7 +23,15 @@ case $cmd in
   up)
     mkdir -p "$FAKE_STATE/$ws"
     printf 'SHAPE=%s\nWORKSPACE=%s\nUP_AT=%s\nWATCHDOG_DEADLINE=%s\n' "$shape" "$ws" "$(date +%s)" "$(( $(date +%s) + ${CDC_BENCH_MAX_HOURS:-0} * 3600 ))" > "$sf"
+    exit "${FAKE_UP_RC:-0}"
     ;;
+  ensure)
+    up_at=$(sed -n 's/^UP_AT=//p' "$sf")
+    grep -v '^WATCHDOG_DEADLINE=' "$sf" > "$sf.tmp"
+    printf 'WATCHDOG_DEADLINE=%s\n' "$(( up_at + $1 * 3600 ))" >> "$sf.tmp"
+    mv "$sf.tmp" "$sf"
+    ;;
+  count) [ "${FAKE_COUNT_RC:-0}" = 0 ] || exit 3; echo "${FAKE_COUNT:-instances=0 volumes=0}"; exit 0 ;;
   down) rm -f "$sf" ;;
   status) cat "$sf" 2>/dev/null || echo "no state file" ;;
 esac
@@ -66,15 +74,20 @@ cat > "$tmp/bin/aws" <<'X'
 #!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE_LOG"
 case " $* " in
-  *" head-object "*) [ "${FAKE_DATASET:-0}" = 1 ]; exit ;;
+  *" head-object "*)
+    [ -z "${FAKE_HEAD_ERROR:-}" ] || { echo "An error occurred ($FAKE_HEAD_ERROR) when calling the HeadObject operation: Forbidden" >&2; exit 254; }
+    [ "${FAKE_DATASET:-0}" = 1 ] || { echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2; exit 254; }
+    exit 0
+    ;;
+  *" get-bucket-tagging "*) echo "${FAKE_BUCKET_TAG:-htap-demo-data}" ;;
   *" s3 cp "*)
     [ "${FAKE_DATASET:-0}" = 1 ] || exit 1
-    cat <<'J'
-{"schema": 1, "name": "sb8x10000000", "created_at": "2026-12-16T10:00:00Z", "cluster": "htap-demo", "mariadb_package_version": "1:13.2.1+maria~ubu2404", "duckdb_pair_tag": "2.0.1-3;duckdb-api=10", "arch": "arm64", "tables": ["sbtest1"], "table_size": 10000000, "cdc": {"bootstrap_file": "source-bin.000021", "bootstrap_position": "389"}, "parts": {"source": {"key": "datasets/sb8x10000000/x/source.tar.zst", "bytes": 12884901888}, "replica": {"key": "datasets/sb8x10000000/x/replica.tar.zst", "bytes": 4294967296}}}
+    sed "s/13[.]2[.]1+maria/${FAKE_MANIFEST_MARIADB:-13.2.1+maria}/" <<'J'
+{"schema": 1, "name": "sb8x10000000", "created_at": "2026-12-16T10:00:00Z", "cluster": "htap-demo", "mariadb_package_version": "1:13.2.1+maria~ubu2404", "duckdb_pair_tag": "2.0.1-3;duckdb-api=10", "arch": "arm64", "tables": ["sbtest1"], "table_size": 10000000, "cdc": {"bootstrap_file": "source-bin.000021", "bootstrap_position": "389"}, "parts": {"source": {"key": "datasets/sb8x10000000/x/source.tar.zst", "bytes": 12884901888}, "replica": {"key": "datasets/sb8x10000000/x/replica.tar.zst", "bytes": "4294967296"}}}
 J
     ;;
   *" list-objects-v2 "*) echo 17179869184 ;;
-  *" list-multipart-uploads "*) echo None ;;
+  *" list-multipart-uploads "*) [ -z "${FAKE_MULTIPART_FAIL:-}" ] || exit 255; echo None ;;
 esac
 exit 0
 X
@@ -82,6 +95,7 @@ X
 cat > "$tmp/bin/ansible-playbook" <<'X'
 #!/usr/bin/env bash
 printf 'playbook %s\n' "$*" >> "$FAKE_LOG"
+case " $* " in *" --tags resume "*) exit 0 ;; esac
 exit "${FAKE_PLAYBOOK_RC:-0}"
 X
 
@@ -169,21 +183,88 @@ reset
 FAKE_PLAYBOOK_RC=2 "$DEMO" up --yes > "$tmp/o.txt" 2>&1
 rc=$?
 if [ "$rc" -ne 0 ] && grep -q '^stand demo htap-demo grace 90' "$LOG"; then pass "a failed provisioning shortens the stand's life to 90 minutes"; else fail "failure grace (rc=$rc): $(cat "$LOG")"; fi
+: > "$LOG"
+"$DEMO" provision > "$tmp/o.txt" 2>&1
+if grep -q '^stand demo htap-demo ensure 4 ' "$LOG" && grep -q 'destroys itself at' "$tmp/o.txt"; then pass "a successful provision after a failed up gives the stand its 4 h lifetime back"; else fail "lifetime after provision: $(cat "$LOG")"; fi
+: > "$LOG"
+"$DEMO" provision > /dev/null 2>&1
+case $(grep '^playbook ' "$LOG") in *demo_dataset_restore=false*demo_prepare_data=false*) pass "provision on a provisioned stand keeps its data" ;; *) fail "second provision: $(grep '^playbook ' "$LOG")" ;; esac
+
+reset
+FAKE_UP_RC=1 "$DEMO" up --yes > "$tmp/o.txt" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^stand demo htap-demo grace 90' "$LOG" && ! grep -q '^playbook ' "$LOG"; then pass "a failure while the machines come up also shortens the stand's life to 90 minutes"; else fail "stand up failure (rc=$rc): $(cat "$LOG")"; fi
+
+reset
+out=$(FAKE_COUNT="instances=3 volumes=3" "$DEMO" up --yes 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && printf '%s\n' "$out" | grep -q 'does not know'; then pass "up refuses when AWS already has demo machines this checkout does not know"; else fail "foreign demo machines: $out"; fi
+reset
+out=$(FAKE_COUNT_RC=1 "$DEMO" up --yes 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG"; then pass "up refuses when AWS cannot be asked about existing machines"; else fail "count failure: $out"; fi
+
+reset
+out=$(FAKE_DATASET=1 FAKE_HEAD_ERROR=403 "$DEMO" up --yes 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && printf '%s\n' "$out" | grep -q 'cannot check'; then pass "an S3 error other than 404 stops up instead of loading the data from scratch"; else fail "head-object 403: $out"; fi
+reset
+out=$(FAKE_DATASET=1 FAKE_MANIFEST_MARIADB=13.3.0+maria "$DEMO" up --yes 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && printf '%s\n' "$out" | grep -q 'mariadb_package_version'; then pass "a saved dataset from another MariaDB version is refused before any machine starts"; else fail "manifest mismatch: $out"; fi
+
+reset
+"$DEMO" up --hours 08 --yes > /dev/null 2>&1
+case $(grep '^stand demo htap-demo up' "$LOG") in *"max=8 "*) pass "--hours 08 is read as 8 hours" ;; *) fail "--hours 08: $(cat "$LOG")" ;; esac
+reset
+out=$("$DEMO" up --hours 2>&1)
+if [ "$?" -ne 0 ] && printf '%s\n' "$out" | grep -q -- '--hours needs'; then pass "--hours without a value is refused with a message"; else fail "--hours without value: $out"; fi
+reset
+sed '/^cdc_password/d' "$tmp/secrets.yml" > "$tmp/secrets-nocdc.yml"
+out=$(CDC_BENCH_SECRETS=$tmp/secrets-nocdc.yml "$DEMO" up --yes 2>&1)
+if [ "$?" -ne 0 ] && printf '%s\n' "$out" | grep -q cdc_password && ! grep -q '^stand ' "$LOG"; then pass "up refuses to start without the database passwords"; else fail "missing cdc_password: $out"; fi
+
+reset
+FAKE_DATASET=1 "$DEMO" up --yes > /dev/null 2>&1
+: > "$LOG"
+out=$("$DEMO" provision --fresh 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q '^playbook ' "$LOG"; then pass "provision --fresh is refused on a stand with a restored dataset"; else fail "provision --fresh on restored: $out"; fi
+"$DEMO" status > "$tmp/o.txt" 2>&1
+grep -q '^AWS: instances=0 volumes=0' "$tmp/o.txt" && grep -q '^WATCHDOG=NOT RUNNING' "$tmp/o.txt" && pass "status asks AWS and says whether the watchdog runs" || fail "status: $(cat "$tmp/o.txt")"
+
+set_age() {
+  local up_at=$(( $(date +%s) - $1 * 60 ))
+  printf 'SHAPE=demo\nWORKSPACE=htap-demo\nUP_AT=%s\nWATCHDOG_DEADLINE=%s\n' "$up_at" "$(( up_at + $2 * 60 ))" > "$SF"
+}
+deadline_h() { echo $(( ($(sed -n 's/^WATCHDOG_DEADLINE=//p' "$SF") - $(sed -n 's/^UP_AT=//p' "$SF")) / 3600 )); }
 
 reset
 "$DEMO" up --yes > /dev/null 2>&1
-up_at=$(( $(date +%s) - 5400 ))
-sed -i.bak "s/^UP_AT=.*/UP_AT=$up_at/" "$SF"
+set_age 59 240
 : > "$LOG"
-"$DEMO" extend 3 > "$tmp/o.txt" 2>&1
-case $(grep '^stand ' "$LOG") in *"ensure 5 max=5"*) pass "extend 3 after 1.5 h moves the deadline to 5 h since up" ;; *) fail "extend: $(cat "$LOG")" ;; esac
+"$DEMO" extend 1 > "$tmp/o.txt" 2>&1
+if grep -q 'ensure 4 ' "$LOG" && [ "$(deadline_h)" -eq 4 ]; then pass "extend 1 one hour into a 4 h stand never shortens its life"; else fail "extend 1: $(cat "$LOG") deadline $(deadline_h) h"; fi
+: > "$LOG"
+"$DEMO" extend 8 > "$tmp/o.txt" 2>&1
+if grep -q 'ensure 9 ' "$LOG" && [ "$(deadline_h)" -eq 9 ]; then pass "extend 8 one hour after up keeps the stand 8 h from now (9 h since up)"; else fail "extend 8: $(cat "$LOG") deadline $(deadline_h) h"; fi
+grep -q '^HOURS=9$' "$tmp/state/htap-demo/demo.env" && pass "extend records the new lifetime for later provisioning" || fail "HOURS after extend: $(cat "$tmp/state/htap-demo/demo.env")"
+: > "$LOG"
+out=$("$DEMO" extend 0 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q 'ensure' "$LOG"; then pass "extend 0 is refused"; else fail "extend 0: $out"; fi
+: > "$LOG"
+"$DEMO" extend 08 > "$tmp/o.txt" 2>&1
+grep -q 'ensure 9 ' "$LOG" && pass "extend 08 is read as 8 hours, not as an octal number" || fail "extend 08: $(cat "$tmp/o.txt")"
 : > "$LOG"
 out=$("$DEMO" extend 20 2>&1)
 if [ "$?" -ne 0 ] && ! grep -q 'ensure' "$LOG"; then pass "extend beyond DEMO_MAX_HOURS is refused"; else fail "extend 20: $out"; fi
 : > "$LOG"
 DEMO_MAX_HOURS=30 "$DEMO" extend 20 > /dev/null 2>&1
-grep -q 'ensure 22' "$LOG" && pass "a deliberate DEMO_MAX_HOURS allows a longer stand" || fail "extend with DEMO_MAX_HOURS: $(cat "$LOG")"
+grep -q 'ensure 21 ' "$LOG" && pass "a deliberate DEMO_MAX_HOURS allows a longer stand" || fail "extend with DEMO_MAX_HOURS: $(cat "$LOG")"
 
+set_age 59 60
+: > "$LOG"
+out=$("$DEMO" save --yes 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q '^playbook ' "$LOG" && printf '%s\n' "$out" | grep -q 'extend'; then pass "save is refused with less than an hour of lifetime left"; else fail "save near the deadline: $out"; fi
+set_age 59 600
+: > "$LOG"
+out=$(FAKE_PLAYBOOK_RC=2 "$DEMO" save --yes 2>&1)
+if [ "$?" -ne 0 ] && grep -q '^playbook .*demo_dataset.yml.*--tags resume' "$LOG"; then pass "a failed save restarts the live load and reports the failure"; else fail "failed save: $(cat "$LOG") $out"; fi
 : > "$LOG"
 "$DEMO" save --yes > "$tmp/o.txt" 2>&1
 case $(grep '^playbook ' "$LOG") in *playbooks/demo_dataset.yml*demo_dataset_bucket=htap-demo-data-123456789012*) pass "save runs the dataset playbook against our bucket" ;; *) fail "save: $(cat "$LOG")" ;; esac
@@ -210,6 +291,13 @@ if [ "$?" -ne 0 ] && ! grep -q '^aws ' "$LOG"; then pass "a bucket outside htap-
 : > "$LOG"
 out=$("$DEMO" data-destroy 2>&1)
 if [ "$?" -ne 0 ] && ! grep -q 's3 rm' "$LOG"; then pass "data-destroy needs --yes"; else fail "data-destroy without --yes: $out"; fi
+: > "$LOG"
+out=$(FAKE_BUCKET_TAG=twin-y "$DEMO" data-destroy --yes 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q 's3 rm' "$LOG"; then pass "data-destroy refuses a bucket whose cluster tag is not htap-demo-data"; else fail "foreign bucket tag: $out"; fi
+: > "$LOG"
+out=$(FAKE_MULTIPART_FAIL=1 "$DEMO" data-destroy --yes 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q '^terraform demo-data ws=htap-demo-data destroy' "$LOG"; then pass "data-destroy stops when unfinished uploads cannot be listed"; else fail "multipart failure: $out"; fi
+: > "$LOG"
 "$DEMO" data-destroy --yes > "$tmp/o.txt" 2>&1
 if grep -q '^aws --region us-east-1 s3 rm s3://htap-demo-data-123456789012/ --recursive' "$LOG" && grep -q '^terraform demo-data ws=htap-demo-data destroy' "$LOG"; then pass "data-destroy empties exactly our bucket and destroys envs/demo-data"; else fail "data-destroy: $(cat "$LOG")"; fi
 
@@ -230,6 +318,12 @@ assert "demo_dataset_restore | bool" in restore["when"]
 for name in ("Demo fixture on the client (sysbench prepare)", "Initial CDC snapshot and stream on the analytics server"):
     assert "not demo_dataset_restore | bool" in plays[name]["roles"][0]["when"], name
 assert "demo_live_load | bool" in plays["Live demo load through ProxySQL"]["roles"][0]["when"]
+assert plays["Restore the saved demo dataset on the OLTP and analytics servers"].get("any_errors_fatal") is True
+names = list(plays)
+assert names.index("Prove that CDC resumed on the restored replica") > names.index("Live demo load through ProxySQL")
+save = {p.get("name"): p for p in yaml.safe_load(open(root + "/ansible/playbooks/demo_dataset.yml")) if isinstance(p, dict)}
+assert save["Save the demo dataset"].get("any_errors_fatal") is True
+assert save["Resume the live demo load"].get("tags") == ["resume"]
 PY
 
 mkdir -p "$tmp/py/boto3/s3"
@@ -240,6 +334,54 @@ helper=$ROOT/ansible/roles/demo_dataset/files/cdc-demo-dataset.py
 for key in other/x datasets/../x datasetsx/y; do
   if PYTHONPATH=$tmp/py python3 "$helper" --bucket b --region r --prefix datasets get "$key" > /dev/null 2>&1; then fail "the transfer helper accepted key $key"; else pass "the transfer helper refuses key $key outside its prefix"; fi
 done
+
+python3 - "$ROOT/ansible/roles/demo_dataset/files/cdc-demo-drained.py" <<'PYEOF' && pass "the drain check waits for every source transaction and ignores rotate and checkpoint events" || fail "drain check logic"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("drained", sys.argv[1])
+d = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(d)
+def status(rf, rp, ap=None, state="RUNNING", pending="0"):
+    return {"Duckdb_cdc_state": state, "Duckdb_cdc_pending_records": pending, "Duckdb_cdc_buffered_records": "0",
+            "Duckdb_cdc_received_file": rf, "Duckdb_cdc_received_position": str(rp),
+            "Duckdb_cdc_applied_file": rf, "Duckdb_cdc_applied_position": str(ap if ap is not None else rp)}
+logs = {("b.1", 900): ["Rotate"], ("b.2", 4): ["Format_desc", "Gtid_list", "Binlog_checkpoint"]}
+events = lambda name, pos, limit: logs.get((name, pos), [])
+assert d.judge(status("b.1", 900), ["b.1", "b.2"], events, 2000)[0] == d.DRAINED
+assert d.judge(status("b.2", 4), ["b.1", "b.2"], events, 2000)[0] == d.DRAINED
+logs[("b.2", 4)] = ["Format_desc", "Gtid_list", "Gtid", "Query", "Xid"]
+assert d.judge(status("b.1", 900), ["b.1", "b.2"], events, 2000)[0] == d.WAITING
+assert d.judge(status("b.1", 900, ap=800), ["b.1", "b.2"], events, 2000)[0] == d.WAITING
+assert d.judge(status("b.1", 900, pending="3"), ["b.1", "b.2"], events, 2000)[0] == d.WAITING
+assert d.judge(status("b.1", 900, state="CONNECTING"), ["b.1", "b.2"], events, 2000)[0] == d.WAITING
+assert d.judge(status("b.0", 900), ["b.1", "b.2"], events, 2000)[0] == d.BROKEN
+assert d.judge(status("b.1", 900), ["b.1"], lambda n, p, l: ["Write_rows_v1"] * l, 5)[0] == d.WAITING
+PYEOF
+
+mkdir -p "$tmp/py2/boto3/s3"
+cat > "$tmp/py2/boto3/__init__.py" <<'PYEOF'
+import os
+class _Pages:
+    def paginate(self, Bucket, Prefix):
+        keys = [Prefix + k for k in ("s1/source.tar.zst", "s2/source.tar.zst", "s3/source.tar.zst", "s3/manifest.json", "current.json")]
+        return [{"Contents": [{"Key": k, "Size": 1} for k in keys]}]
+class _Client:
+    def get_paginator(self, name):
+        return _Pages()
+    def delete_objects(self, Bucket, Delete):
+        with open(os.environ["FAKE_DELETED"], "a") as f:
+            for o in Delete["Objects"]:
+                f.write(o["Key"] + "\n")
+        if os.environ.get("FAKE_DELETE_ERROR"):
+            return {"Errors": [{"Key": Delete["Objects"][0]["Key"], "Code": "AccessDenied", "Message": "denied"}]}
+        return {}
+def client(*a, **k):
+    return _Client()
+PYEOF
+cp "$tmp/py/boto3/s3/__init__.py" "$tmp/py/boto3/s3/transfer.py" "$tmp/py2/boto3/s3/"
+: > "$tmp/deleted"
+pruned=$(FAKE_DELETED=$tmp/deleted PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets prune datasets/sb8 s3 s2)
+if [ "$pruned" = 1 ] && [ "$(cat "$tmp/deleted")" = datasets/sb8/s1/source.tar.zst ]; then pass "prune keeps the new dataset and the previous one as a spare"; else fail "prune deleted: $(cat "$tmp/deleted")"; fi
+if FAKE_DELETED=$tmp/deleted FAKE_DELETE_ERROR=1 PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets prune datasets/sb8 s3 > /dev/null 2>&1; then fail "prune hid a failed delete"; else pass "prune reports objects S3 refused to delete"; fi
 
 q=$ROOT/ansible/roles/demo_load/files/cdc-demo-queries.sh
 pattern=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["proxysql_report_pattern"])' "$ROOT/ansible/roles/proxysql/defaults/main.yml")

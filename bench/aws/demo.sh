@@ -36,11 +36,12 @@ Commands
                              or when none is saved), start the live load and print the Grafana address;
                              the stand destroys itself after H hours (default 4)
   provision [--fresh | --restore | --skip-data] [ansible args]
-                             run the demo playbook again on the running stand
+                             run the demo playbook again on the running stand; once the data is in place
+                             it is kept unless --restore or --fresh is given, and the lifetime is renewed
   url                        Grafana address, viewer login and the ssh tunnel command
   tunnel                     open the ssh tunnel to Grafana on localhost:3000 (stays in the foreground)
   status                     stand state, time left, dataset mode, Grafana address
-  extend HOURS               keep the stand HOURS longer from now (never beyond DEMO_MAX_HOURS since up, default 12)
+  extend HOURS               keep the stand at least HOURS from now; never shortens it, never beyond DEMO_MAX_HOURS since up (default 12)
   save [--yes]               store the running stand's data as the saved dataset (the demo pauses for a few minutes)
   down [--yes]               destroy the stand and verify; the saved dataset stays
   data-destroy --yes         delete the saved dataset, the bucket and the node role
@@ -61,6 +62,7 @@ DATA_DIR=$ROOT/terraform/envs/$DATA_ENV
 tfvar_of() { sed -n "s/^$2 *= *\"\\(.*\\)\"/\\1/p" "$1" | head -1; }
 CLUSTER=$(tfvar_of "$ENVDIR/terraform.tfvars" cluster)
 REGION=$(tfvar_of "$ENVDIR/terraform.tfvars" region)
+ARCH=$(tfvar_of "$ENVDIR/terraform.tfvars" arch)
 DATA_CLUSTER=$(tfvar_of "$DATA_DIR/terraform.tfvars" cluster)
 DATA_REGION=$(tfvar_of "$DATA_DIR/terraform.tfvars" region)
 for name in "$CLUSTER" "$DATA_CLUSTER"; do
@@ -115,7 +117,29 @@ require_data() {
 
 dataset_manifest() { aws_cli s3 cp "s3://$BUCKET/$CURRENT_KEY" - 2>/dev/null; }
 
-dataset_exists() { aws_cli s3api head-object --bucket "$BUCKET" --key "$CURRENT_KEY" > /dev/null 2>&1; }
+dataset_exists() {
+  local out
+  if out=$(aws_cli s3api head-object --bucket "$BUCKET" --key "$CURRENT_KEY" 2>&1 > /dev/null); then return 0; fi
+  case $out in *"(404)"* | *"Not Found"* | *NoSuchKey*) return 1 ;; esac
+  die "cannot check s3://$BUCKET/$CURRENT_KEY: $out"
+}
+
+group_var() { sed -n "s/^$1: *\"\{0,1\}\([^\"]*\)\"\{0,1\} *$/\\1/p" "$PLAYBOOK_DIR/group_vars/all.yml" | head -1; }
+
+pair_sha() { sed -n "s/^\([0-9a-f]\{64\}\)[ ]*[*]\{0,1\}$1[ ]*$/\\1/p" "$ROOT/local/artifacts/pair/$ARCH/SHA256SUMS" 2>/dev/null | head -1; }
+
+dataset_mismatch() {
+  local manifest
+  manifest=$(dataset_manifest) || { echo "the manifest s3://$BUCKET/$CURRENT_KEY cannot be read"; return 0; }
+  printf '%s\n' "$manifest" | python3 -I -c '
+import json, sys
+m = json.load(sys.stdin)
+want = dict(zip(["name", "mariadb_package_version", "duckdb_pair_tag", "arch", "engine_sha256", "cdc_sha256"], sys.argv[1:]))
+bad = ["%s: saved %s, this stand %s" % (k, m.get(k, "?"), v) for k, v in want.items() if v and str(m.get(k, "")) != v]
+print("; ".join(bad))
+' "$DATASET_NAME" "$(group_var mariadb_package_version)" "$(group_var duckdb_pair_version);duckdb-api=$(group_var duckdb_pair_api)" \
+    "$ARCH" "$(pair_sha ha_duckdb[.]so)" "$(pair_sha duckdb_cdc[.]so)"
+}
 
 secret_ok() {
   local v
@@ -126,16 +150,26 @@ secret_ok() {
 require_secrets() {
   [ -f "$SECRETS" ] || die "no secrets file $SECRETS (copy ansible/secrets.example.yml, fill it in, chmod 600)"
   local missing=
+  for s in bench_password cdc_password monitor_password proxy_admin_password; do secret_ok "$s" 8 || missing="$missing $s"; done
   secret_ok demo_password 12 || missing="$missing demo_password"
   secret_ok grafana_admin_password 10 || missing="$missing grafana_admin_password"
   secret_ok grafana_viewer_password 10 || missing="$missing grafana_viewer_password"
-  [ -z "$missing" ] || die "$SECRETS lacks the demo secrets:$missing (see ansible/secrets.example.yml)"
+  [ -z "$missing" ] || die "$SECRETS lacks the secrets:$missing (see ansible/secrets.example.yml)"
 }
 
 ensure_local_tfvars() {
   local own=$ENVDIR/local.auto.tfvars base=${DEMO_TFVARS_SOURCE:-$ROOT/terraform/envs/arm-article/local.auto.tfvars}
   if [ ! -f "$own" ] && [ -f "$base" ]; then
-    cp "$base" "$own"
+    python3 -I -c '
+import re, sys
+text = open(sys.argv[1]).read()
+keep = []
+for name in ("ssh_cidrs", "key_name"):
+    m = re.search(r"(?ms)^%s\s*=\s*(\[.*?\]|\"[^\"\n]*\")" % name, text)
+    if m:
+        keep.append("%s = %s" % (name, m.group(1)))
+open(sys.argv[2], "w").write("\n".join(keep) + "\n")
+' "$base" "$own"
     echo "copied ssh_cidrs and key_name from $base to $own (git-ignored)"
   fi
 }
@@ -180,6 +214,24 @@ deadline_text() {
   echo "$(date -u -d "@$d" +%FT%TZ 2>/dev/null || date -u -r "$d" +%FT%TZ) ($(( (d - $(epoch)) / 60 )) min left)"
 }
 
+whole_hours() {
+  case $1 in '' | *[!0-9]*) die "$2 needs a whole number of hours, got '$1'" ;; esac
+  echo $(( 10#$1 ))
+}
+
+watchdog_text() {
+  local p
+  p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || p=
+  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "alive (pid $p)"; else echo "NOT RUNNING on this machine: only the node backstop will stop the stand"; fi
+}
+
+keep_lifetime() {
+  local hours
+  hours=$(demo_get HOURS)
+  [ -n "$hours" ] || hours=$DEFAULT_HOURS
+  CDC_BENCH_MAX_HOURS=$MAX_HOURS stand ensure "$hours" || echo "the $hours h lifetime has run out: the stand is destroyed at the current deadline; '$SELF extend HOURS' keeps it longer" >&2
+}
+
 run_demo_playbook() {
   local mode=$1
   shift
@@ -217,9 +269,9 @@ case $CMD in
 import json, sys
 m = json.load(sys.stdin)
 print("saved %s from stand %s, MariaDB %s, pair %s, %s" % (m["created_at"], m.get("cluster", "?"), m["mariadb_package_version"], m["duckdb_pair_tag"], m["arch"]))
-print("tables %s x %s rows, CDC bootstrap %s:%s" % (len(m["tables"]), m["table_size"], m["cdc"]["bootstrap_file"], m["cdc"]["bootstrap_position"]))
+print("tables %s x %s rows, CDC bootstrap %s:%s, applied %s:%s" % (len(m["tables"]), m["table_size"], m["cdc"]["bootstrap_file"], m["cdc"]["bootstrap_position"], m["cdc"].get("applied_file", "?"), m["cdc"].get("applied_position", "?")))
 for part, p in sorted(m["parts"].items()):
-    print("  %-8s %7.2f GiB  %s" % (part, p["bytes"] / 2**30, p["key"]))
+    print("  %-8s %7.2f GiB  %s" % (part, int(p["bytes"]) / 2**30, p["key"]))
 '
     fi
     total=$(aws_cli s3api list-objects-v2 --bucket "$BUCKET" --prefix "$PREFIX/" --query 'sum(Contents[].Size)' --output text 2>/dev/null) || total=0
@@ -236,12 +288,12 @@ for part, p in sorted(m["parts"].items()):
       case $1 in
         --fresh) fresh=1; shift ;;
         --yes) yes=1; shift ;;
-        --hours) hours=${2:-}; shift 2 ;;
-        --grafana-cidr) cidrs="$cidrs ${2:-}"; shift 2 ;;
+        --hours) [ $# -ge 2 ] || die "--hours needs a number of hours"; hours=$(whole_hours "$2" --hours); shift 2 ;;
+        --grafana-cidr) [ $# -ge 2 ] || die "--grafana-cidr needs an address block"; cidrs="$cidrs $2"; shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
       esac
     done
-    case $hours in '' | *[!0-9]*) die "--hours needs a whole number" ;; esac
+    hours=$(whole_hours "$hours" --hours)
     [ "$hours" -ge 1 ] && [ "$hours" -le "$MAX_HOURS" ] || die "--hours must be 1..$MAX_HOURS (DEMO_MAX_HOURS)"
     json=
     for c in $cidrs; do
@@ -253,10 +305,14 @@ for part, p in sorted(m["parts"].items()):
     require_data
     ensure_local_tfvars
     if [ -f "$STATE_FILE" ] && [ "$(kv_get "$DEMO_ENV" PROVISIONED)" = 1 ]; then die "a demo stand is already recorded ($STATE_FILE): '$SELF status', or '$SELF down' first"; fi
+    count=$(stand count) || die "cannot ask AWS whether $WS already has machines; nothing was started"
+    [ "$count" = "instances=0 volumes=0" ] || [ -f "$STATE_FILE" ] || die "AWS already has machines or disks tagged cluster=$WS ($count) that this checkout does not know: someone else may be running the demo. Check with '$SELF status' on that machine, or '$HERE/stand.sh $SHAPE $WS leftovers'"
     if [ "$fresh" -eq 1 ]; then
       mode=fresh
     elif dataset_exists; then
       mode=restore
+      mismatch=$(dataset_mismatch)
+      [ -z "$mismatch" ] || die "the saved dataset $DATASET_NAME does not fit this stand ($mismatch): 'up --fresh' and then 'save' to replace it"
     else
       mode=fresh
       echo "no saved dataset $DATASET_NAME in s3://$BUCKET/$PREFIX/: the data is loaded from scratch (about 30 min); run '$SELF save' afterwards"
@@ -265,7 +321,11 @@ for part, p in sorted(m["parts"].items()):
     up_args=()
     if [ "$yes" -eq 1 ]; then up_args+=(--yes); fi
     started=$(epoch)
-    stand up ${up_args[@]+"${up_args[@]}"}
+    demo_set HOURS "$hours"
+    if ! stand up ${up_args[@]+"${up_args[@]}"}; then
+      if [ -f "$STATE_FILE" ]; then stand grace "$FAIL_GRACE_MIN" || true; fi
+      die "bringing the machines up failed: whatever was created is destroyed within $FAIL_GRACE_MIN min. '$SELF status' shows it, '$SELF down' ends it now"
+    fi
     demo_set MODE "$mode"
     demo_set BUCKET "$BUCKET"
     demo_set GRAFANA_CIDRS "$(printf '%s' "$json" | tr -d '"')"
@@ -277,6 +337,7 @@ for part, p in sorted(m["parts"].items()):
     fi
     demo_set PROVISIONED 1
     demo_set READY_AT "$(epoch)"
+    keep_lifetime
     echo
     echo "demo is live ($mode): nodes in $(( (nodes_ready - started) / 60 )) min, software and data in $(( ($(epoch) - nodes_ready) / 60 )) min"
     export_ssh_env
@@ -289,6 +350,7 @@ for part, p in sorted(m["parts"].items()):
     require_secrets
     require_data
     mode=$(demo_get MODE)
+    if [ "$(demo_get PROVISIONED)" = 1 ]; then mode=skip; fi
     args=()
     while [ $# -gt 0 ]; do
       case $1 in
@@ -298,13 +360,18 @@ for part, p in sorted(m["parts"].items()):
         *) args+=("$1"); shift ;;
       esac
     done
+    if [ "$mode" = fresh ] && [ "$(demo_get MODE)" = restore ]; then
+      die "this stand holds a restored dataset: loading the data from scratch would run under a restored CDC replica. '$SELF down' and '$SELF up --fresh' instead"
+    fi
     case $mode in
       skip) run_demo_playbook fresh -e demo_prepare_data=false ${args[@]+"${args[@]}"} ;;
       restore | fresh) run_demo_playbook "$mode" ${args[@]+"${args[@]}"} ;;
       *) die "unknown data mode '$mode': pass --fresh, --restore or --skip-data" ;;
     esac
     demo_set PROVISIONED 1
+    keep_lifetime
     print_url
+    echo "the stand destroys itself at $(deadline_text)"
     ;;
 
   url)
@@ -323,7 +390,9 @@ for part, p in sorted(m["parts"].items()):
 
   status)
     stand status
+    if count=$(stand count 2>/dev/null); then echo "AWS: $count tagged cluster=$WS"; else echo "AWS: cannot be asked (credentials?)"; fi
     if [ -f "$STATE_FILE" ]; then
+      echo "WATCHDOG=$(watchdog_text)"
       echo "DATA_MODE=$(demo_get MODE)"
       echo "PROVISIONED=$(demo_get PROVISIONED)"
       echo "DESTROYS_AT=$(deadline_text)"
@@ -334,13 +403,20 @@ for part, p in sorted(m["parts"].items()):
 
   extend)
     [ $# -eq 1 ] || { echo "extend needs HOURS" >&2; exit 2; }
-    case $1 in '' | *[!0-9]*) die "extend needs a whole number of hours" ;; esac
+    more=$(whole_hours "$1" extend)
+    [ "$more" -ge 1 ] || die "extend needs at least 1 hour"
     [ -f "$STATE_FILE" ] || die "no demo stand"
     up_at=$(kv_get "$STATE_FILE" UP_AT)
     [ -n "$up_at" ] || die "the state file has no UP_AT"
-    total=$(( ($(epoch) - up_at + 3599) / 3600 + $1 ))
+    now=$(epoch)
+    current=$(kv_get "$STATE_FILE" WATCHDOG_DEADLINE)
+    [ -n "$current" ] || current=$now
+    target=$(( now + more * 3600 ))
+    if [ "$current" -gt "$target" ]; then target=$current; fi
+    total=$(( (target - up_at + 3599) / 3600 ))
     [ "$total" -le "$MAX_HOURS" ] || die "that makes $total h since up, more than DEMO_MAX_HOURS=$MAX_HOURS; raise DEMO_MAX_HOURS on purpose if you really need it"
-    CDC_BENCH_MAX_HOURS=$total stand ensure "$total"
+    demo_set HOURS "$total"
+    CDC_BENCH_MAX_HOURS=$MAX_HOURS stand ensure "$total"
     echo "the stand now destroys itself at $(deadline_text)"
     ;;
 
@@ -349,6 +425,8 @@ for part, p in sorted(m["parts"].items()):
     for a in "$@"; do case $a in --yes) yes=1 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
     [ -f "$STATE_FILE" ] || die "no demo stand: the dataset is saved from a running stand"
     [ "$(demo_get PROVISIONED)" = 1 ] || die "the stand is not provisioned: '$SELF provision' first"
+    deadline=$(kv_get "$STATE_FILE" WATCHDOG_DEADLINE)
+    if [ -z "$deadline" ] || [ $(( deadline - $(epoch) )) -lt 3600 ]; then die "less than 60 min left before the stand destroys itself ($(deadline_text)): '$SELF extend 2' first, a save takes up to an hour"; fi
     require_data
     if [ "$yes" -ne 1 ]; then
       printf 'Save the data as %s? The live load and both databases stop for several minutes. Type yes: ' "$DATASET_NAME"
@@ -356,9 +434,12 @@ for part, p in sorted(m["parts"].items()):
       [ "$answer" = yes ] || { echo "not saved"; exit 1; }
     fi
     export_ssh_env
-    ( cd "$PLAYBOOK_DIR" && ansible-playbook -i "$INVENTORY" playbooks/demo_dataset.yml \
-        -e "@$SECRETS" -e "@$DEMO_VARS" -e "demo_dataset_bucket=$BUCKET" -e "demo_dataset_prefix=$PREFIX" \
-        -e "demo_dataset_region=$REGION" -e proxysql_placement=client )
+    save_args=(-i "$INVENTORY" playbooks/demo_dataset.yml -e "@$SECRETS" -e "@$DEMO_VARS" -e "demo_dataset_bucket=$BUCKET"
+      -e "demo_dataset_prefix=$PREFIX" -e "demo_dataset_region=$REGION" -e proxysql_placement=client)
+    if ! ( cd "$PLAYBOOK_DIR" && ansible-playbook "${save_args[@]}" ); then
+      ( cd "$PLAYBOOK_DIR" && ansible-playbook "${save_args[@]}" --tags resume ) || echo "the live load did not restart: '$SELF provision --skip-data --tags load'" >&2
+      die "the dataset was not saved; the previous one, if any, is still the current one ('$SELF data-status')"
+    fi
     "$SELF" data-status
     ;;
 
@@ -374,12 +455,16 @@ for part, p in sorted(m["parts"].items()):
     [ "${1:-}" = --yes ] || die "data-destroy deletes the saved dataset, the bucket and the node role of $DATA_WS: pass --yes"
     [ ! -f "$STATE_FILE" ] || die "a demo stand is recorded ($STATE_FILE): '$SELF down' first"
     require_data
+    owner=$(aws_cli s3api get-bucket-tagging --bucket "$BUCKET" --query "TagSet[?Key=='cluster'].Value | [0]" --output text) \
+      || die "cannot read the tags of s3://$BUCKET: nothing deleted"
+    [ "$owner" = "$DATA_WS" ] || die "s3://$BUCKET carries cluster=$owner, not $DATA_WS: nothing deleted"
     aws_cli s3 rm "s3://$BUCKET/" --recursive
-    aws_cli s3api list-multipart-uploads --bucket "$BUCKET" --query 'Uploads[].[Key,UploadId]' --output text 2>/dev/null \
-      | while read -r key id; do
-        case $key in '' | None) continue ;; esac
-        aws_cli s3api abort-multipart-upload --bucket "$BUCKET" --key "$key" --upload-id "$id"
-      done
+    uploads=$(aws_cli s3api list-multipart-uploads --bucket "$BUCKET" --query 'Uploads[].[Key,UploadId]' --output text) \
+      || die "cannot list unfinished uploads in s3://$BUCKET: the bucket is kept, run data-destroy again"
+    printf '%s\n' "$uploads" | while read -r key id; do
+      case $key in '' | None) continue ;; esac
+      aws_cli s3api abort-multipart-upload --bucket "$BUCKET" --key "$key" --upload-id "$id"
+    done
     data_make destroy AUTO_APPROVE=1
     echo "dataset store $DATA_WS destroyed"
     ;;
