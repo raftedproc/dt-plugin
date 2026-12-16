@@ -410,7 +410,7 @@ step_timeout_s() { echo $(( ($1 * ${STEP_TIMEOUT_FACTOR:-2} + 15) * 60 )); }
 
 run_one_attempt() {
   local id=$1 est=$2 gatekind=$3 valid=$4 cmd=$5 attempt=$6 label=$7 logf=$8
-  local t0 t1 rc=0 vrc=0 countsbad=0 verdict window metrics_csv bdir real tmo='' kv
+  local partial_rc t0 t1 rc=0 vrc=0 countsbad=0 verdict window metrics_csv bdir real tmo='' kv
   bdir=$STATE_DIR/bench/$label
   for kv in $(echo "$valid" | tr ',' ' '); do
     case $kv in timeout=*) tmo=${kv#timeout=} ;; esac
@@ -438,7 +438,8 @@ run_one_attempt() {
     metrics export --server-only >> "$logf" 2>&1 || return 32
     metrics report "$label" >> "$logf" 2>&1 || return 32
   fi
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+  case $cmd in *"{stand} bench "*) partial_rc=none ;; *) partial_rc=3 ;; esac
+  if [ "$rc" -ne 0 ] && [ "$rc" != "$partial_rc" ]; then
     log "step $id attempt $attempt failed rc=$rc (log $logf)"
     heal
     return 40
@@ -551,7 +552,16 @@ phase_run() {
       final_export || true
       return "$sk"
     fi
-    [ "$(state_status "step:$id")" != invalid ] || invalid=$((invalid + 1))
+    if [ "$(state_status "step:$id")" = invalid ]; then
+      case $id in
+        *-canary*)
+          log "the canary $id is invalid: the run phase stops here, the stand stays up for the grace period"
+          final_export || true
+          return 40
+          ;;
+      esac
+      invalid=$((invalid + 1))
+    fi
     if [ -n "$TO" ] && [ "$id" = "$TO" ]; then log "stopping after step $id (--to)"; break; fi
   done
   final_export || true

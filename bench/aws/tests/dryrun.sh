@@ -114,6 +114,12 @@ CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local up > /dev/nul
 FAKE_LEFTOVERS=1 SWEEP_POLL_TRIES=1 SWEEP_POLL_S=1 timeout 120 env CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local down > /dev/null 2>&1
 grep -q '^sweep' "$ROOT/local/artifacts/aws/$WS/fake-calls.log" && pass "down sweeps by exact tag when resources are left" || fail "down did not sweep leftover resources"
 
+rm -rf "$CDIR"
+for ph in preflight up provision metrics; do "$CAMP" local "$ph" > /dev/null 2>&1 || fail "phase $ph (canary scenario)"; done
+CAMPAIGN_STEPS_FILE=$ROOT/bench/aws/campaign/local-canary.steps "$CAMP" local run > "$CDIR/canary.log" 2>&1
+expect "an invalid canary stops the run phase (rc 40)" "$?" 40
+grep -q 'after-canary' "$CDIR/state.tsv" && fail "a step after the invalid canary ran" || pass "no step runs after the invalid canary"
+
 role() {
   ( cd "$ROOT/ansible" && ansible-playbook -i inventories/local/hosts.yml playbooks/bench.yml -e local_stand=orch -e cluster=orch -e "@$ROOT/local/secrets.yml" -e bench_tables=8 -e bench_table_size=20000 -e bench_threads=4 --skip-tags collect "$@" )
 }
@@ -129,11 +135,11 @@ expect "the real bench role runs the paced action end to end" "$?" 0
 [ -s "$RBASE/$RT-paced/summary.json" ] && pass "the paced result was published" || fail "the paced result is missing"
 role -e bench_action=run -e bench_run_label=$RT-run -e bench_rate=300 -e bench_seconds=15 > "$CDIR/role-run.log" 2>&1
 expect "the real bench role runs the run action end to end" "$?" 0
-role -e bench_action=drain -e bench_drain_label=$RT-drain -e bench_drain_tx=3000 -e bench_drain_runs=1 -e bench_drain_threads=4 > "$CDIR/role-drain.log" 2>&1
-if grep -q "Run the drain measurements" "$CDIR/role-drain.log" && ! grep -q "can't open file" "$CDIR/role-drain.log" && grep -q "No such file or directory: 'systemctl'" "$CDIR/role-drain.log"; then
-  pass "the drain action reaches drain_node.py on the replica (the container has no systemctl, so the measurement itself cannot run here)"
+role -e bench_action=drain -e bench_drain_label=$RT-drain -e bench_drain_tx=3000 -e bench_drain_runs=1 -e bench_drain_threads=4 -e bench_drain_extra_cnf=duckdb-cdc-spool-bytes=25769803776 > "$CDIR/role-drain.log" 2>&1
+if grep -q "No such file or directory: 'systemctl'" "$RBASE/$RT-drain/run_1.json" 2> /dev/null && ! grep -q "can't open file" "$CDIR/role-drain.log"; then
+  pass "a failing drain leaves the error in run_1.json and reaches drain_node.py on the replica (the container has no systemctl, so the measurement itself cannot run here)"
 else
-  fail "the drain action did not reach drain_node.py on the replica, see $CDIR/role-drain.log"
+  fail "the drain action did not leave a diagnosable run_1.json, see $CDIR/role-drain.log"
 fi
 docker exec orch-replica sh -c 'rm -rf /srv/cdc-bench/drain_snapshot' > /dev/null 2>&1
 docker exec orch-replica mariadb -e "SET GLOBAL duckdb_cdc_apply_hold=OFF; SET GLOBAL duckdb_cdc_enabled=ON" > /dev/null 2>&1
