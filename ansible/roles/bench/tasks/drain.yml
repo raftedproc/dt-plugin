@@ -246,6 +246,19 @@
       delegate_to: "{{ replica_host }}"
       changed_when: true
 
+    - name: Plan the runs, rotating the variant order every round
+      ansible.builtin.set_fact:
+        bench_drain_plan: >-
+          {%- set variants = bench_drain_variants or [{'name': '', 'cnf': ''}] -%}
+          {%- set plan = [] -%}
+          {%- for round in range(1, bench_drain_runs | int + 1) -%}
+          {%- set shift = (round - 1) % (variants | length) -%}
+          {%- for variant in variants[shift:] + variants[:shift] -%}
+          {%- set _ = plan.append({'round': round, 'position': loop.index, 'variant': variant}) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ plan }}
+
     - name: Run the drain measurements
       ansible.builtin.command:
         argv:
@@ -253,6 +266,12 @@
           - "{{ bench_workdir }}/drain_node.py"
           - --name
           - "{{ bench_drain_label }}_r{{ bench_drain_run_id }}"
+          - --round
+          - "{{ item.round }}"
+          - --position
+          - "{{ item.position }}"
+          - --variant
+          - "{{ item.variant.name }}"
           # R12: the number of records this fill produced; drain_node.py waits
           # for the delta, not for the cumulative counter.
           - --target-records
@@ -260,16 +279,16 @@
           - --snapshot
           - "{{ bench_drain_snapshot_dir }}"
           - --extra-cnf
-          - "{{ [bench_drain_extra_cnf, item.1.cnf | default('')] | select | join(';') }}"
+          - "{{ [bench_drain_extra_cnf, item.variant.cnf | default('')] | select | join(';') }}"
           - --timeout
           - "{{ bench_drain_timeout }}"
           - --profile-dir
           - "{{ (bench_results_root ~ '/' ~ bench_drain_label ~ '/profile') if bench_drain_profile | bool else '' }}"
-      loop: "{{ range(1, bench_drain_runs | int + 1) | product(bench_drain_variants or [{'name': '', 'cnf': ''}]) | list }}"
+      loop: "{{ bench_drain_plan }}"
       loop_control:
         label: "run {{ bench_drain_run_id }}"
       vars:
-        bench_drain_run_id: "{{ ((item.1.name ~ '_') if item.1.name else '') ~ item.0 }}"
+        bench_drain_run_id: "{{ ((item.variant.name ~ '_') if item.variant.name else '') ~ item.round }}"
       async: "{{ bench_drain_timeout | int + 600 }}"
       poll: 5
       register: bench_drain_results
@@ -305,11 +324,12 @@
       loop_control:
         label: "run {{ bench_drain_run_id }}"
       vars:
-        bench_drain_run_id: "{{ ((item.item.1.name ~ '_') if item.item.1.name else '') ~ item.item.0 }}"
+        bench_drain_run_id: "{{ ((item.item.variant.name ~ '_') if item.item.variant.name else '') ~ item.item.round }}"
         bench_drain_run_json: >-
           {{ item.stdout
              if (item.stdout | default('') | trim) is match('^\{.*\}$')
              else ({'name': bench_drain_label ~ '_r' ~ bench_drain_run_id,
+                    'round': item.item.round, 'position': item.item.position, 'variant': item.item.variant.name,
                     'error': 'drain_node.py left no JSON, rc ' ~ (item.rc | default('unknown') | string)
                              ~ ', stdout: ' ~ (item.stdout | default('') | string)
                              ~ ', stderr: ' ~ (item.stderr | default('') | string)
@@ -334,7 +354,7 @@
       loop_control:
         label: "run {{ bench_drain_run_id }}"
       vars:
-        bench_drain_run_id: "{{ ((item.item.1.name ~ '_') if item.item.1.name else '') ~ item.item.0 }}"
+        bench_drain_run_id: "{{ ((item.item.variant.name ~ '_') if item.item.variant.name else '') ~ item.item.round }}"
         bench_drain_published: "{{ bench_controller_results }}/{{ bench_drain_label }}"
         bench_drain_run: "{{ lookup('ansible.builtin.file', bench_drain_published ~ '/run_' ~ bench_drain_run_id ~ '.json') | from_json }}"
       delegate_to: localhost

@@ -43,10 +43,26 @@ if sql.startswith("SET GLOBAL duckdb_cdc_enabled=ON"):
     wr("enabled", 1)
     wr("calls", 0)
     sys.exit(0)
+def stage(event):
+    proc, stages = os.environ.get("STUB_PROC"), os.environ.get("STUB_STAGES")
+    if not proc or not stages:
+        return
+    import json, shutil
+    tasks = json.load(open(stages)).get(event)
+    if tasks is None:
+        return
+    base = os.path.join(proc, os.environ["STUB_PID"], "task")
+    shutil.rmtree(base, ignore_errors=True)
+    for tid, (comm, user, system) in tasks.items():
+        os.makedirs(os.path.join(base, tid))
+        open(os.path.join(base, tid, "comm"), "w").write(comm + "\n")
+        open(os.path.join(base, tid, "stat"), "w").write(f"{tid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 {user} {system} 0 0 20 0 1 0 1 0 0\n")
 if sql.startswith("SET GLOBAL duckdb_cdc_apply_hold=OFF"):
     wr("hold_off", 1)
+    stage("hold_off")
     sys.exit(0)
 if sql.startswith("SELECT duckdb_checkpoint(1)"):
+    stage("checkpoint")
     wr("checkpoint_applied", rd("applied", "none"))
     if os.environ.get("STUB_CHECKPOINT_FAILS"):
         print("ERROR 1105 (HY000): Cannot CHECKPOINT: there are other write transactions active", file=sys.stderr)
@@ -98,7 +114,7 @@ new_datadir() {
 
 run_drain() {
   PATH="$tmp/bin:$PATH" STUB_DIR="$tmp/state" STUB_PID=$$ "$@" python3 -I "$SCRIPT" --name t --target-records 3000 \
-    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}" --extra-cnf "${DRAIN_CNF:-}" --poll 0.01
+    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}" --extra-cnf "${DRAIN_CNF:-}" --poll 0.01 ${DRAIN_PROC:+--proc-root "$DRAIN_PROC"} ${DRAIN_ROUND:+--round "$DRAIN_ROUND" --position 2 --variant knob}
 }
 
 python3 -I - "$SCRIPT" <<'CHECK' && pass "end and half times are interpolated from the hold point, also when the first poll crosses the target" || fail "interpolation of the end and half times"
@@ -200,13 +216,64 @@ if python3 -I "$ROOT/bench/aws/validate_run.py" --label t --dir "$tmp/v/step" --
 else
   fail "validate_run rejects the drain_node output: $(cat "$tmp/v/v.json")"
 fi
+[ "$(tail -n 1 "$tmp/state/systemctl.log")" = "start mariadb" ] && pass "the server is not stopped after the measurement: the checkpoint is the last thing the script does to it" || fail "systemctl after the measurement: $(tail -n 1 "$tmp/state/systemctl.log")"
 [ "$(cat "$tmp/state/checkpoint_applied")" = 1000000 ] && pass "the checkpoint starts only after every record is applied" || fail "the checkpoint ran before the drain finished: $(cat "$tmp/state/checkpoint_applied")"
+
+new_datadir
+mkdir -p "$tmp/proc"
+python3 -I - "$tmp" <<'FAKE'
+import json, os, sys
+tmp = sys.argv[1]
+first = {"101": ["mariadbd", 100, 20], "102": ["cdc_apply", 50, 10], "103": ["cdc_apply", 40, 0], "104": ["worker", 5, 5]}
+stages = {
+    "hold_off": {"101": ["mariadbd", 110, 22], "102": ["cdc_apply", 250, 10], "103": ["cdc_apply", 100, 0], "105": ["cdc_apply", 30, 0]},
+    "checkpoint": {"101": ["mariadbd", 111, 22], "102": ["cdc_apply", 251, 10], "105": ["cdc_apply", 40, 0], "106": ["ck) pt", 20, 5]},
+}
+json.dump(stages, open(os.path.join(tmp, "stages.json"), "w"))
+FAKE
+PID=$$
+python3 -I - "$tmp/proc" "$PID" <<'FIRST'
+import os, sys
+proc, pid = sys.argv[1], sys.argv[2]
+first = {"101": ("mariadbd", 100, 20), "102": ("cdc_apply", 50, 10), "103": ("cdc_apply", 40, 0), "104": ("worker", 5, 5)}
+for tid, (comm, user, system) in first.items():
+    base = os.path.join(proc, pid, "task", tid)
+    os.makedirs(base)
+    open(os.path.join(base, "comm"), "w").write(comm + "\n")
+    open(os.path.join(base, "stat"), "w").write(f"{tid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 {user} {system} 0 0 20 0 1 0 1 0 0\n")
+FIRST
+out=$(DRAIN_PROC="$tmp/proc" DRAIN_ROUND=3 STUB_PROC="$tmp/proc" STUB_STAGES="$tmp/stages.json" STUB_CHECKPOINT_S=0.2 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+CLK=$(python3 -I -c "import os; print(os.sysconf('SC_CLK_TCK'))")
+python3 -I - "$out" "$CLK" <<'CHECK' && pass "per-thread CPU: deltas by thread name, appearing threads from zero, vanished threads to their last value, in both windows" || fail "per-thread CPU: $out"
+import json, sys
+r = json.loads(sys.argv[1])
+clk = int(sys.argv[2])
+assert 'error' not in r, r
+assert r['round'] == 3 and r['position'] == 2 and r['variant'] == 'knob', r
+a, d = r['threads'], r['threads_durable']
+def by_name(report):
+    return {row['name']: row for row in report['top']}
+ga, gd = by_name(a), by_name(d)
+assert a['clk_tck'] == clk
+assert ga['cdc_apply']['cpu_s'] == round((200 + 60 + 30) / clk, 3) and ga['cdc_apply']['threads'] == 3, ga
+assert ga['mariadbd']['cpu_s'] == round(12 / clk, 3), ga
+assert 'worker' not in ga or ga['worker']['cpu_s'] == 0, ga
+assert a['appeared'] == 1 and a['vanished'] == 1, a
+assert [row['name'] for row in a['top']][0] == 'cdc_apply', a
+assert abs(ga['cdc_apply']['share'] * a['window_s'] / ga['cdc_apply']['cpu_s'] - 1) < 0.02, a
+assert gd['cdc_apply']['cpu_s'] == round((201 + 60 + 40) / clk, 3) and gd['cdc_apply']['threads'] == 3, gd
+assert gd['mariadbd']['cpu_s'] == round(13 / clk, 3), gd
+assert gd['ck) pt']['cpu_s'] == round(25 / clk, 3), gd
+assert d['window_s'] >= a['window_s'] + 0.2 and d['appeared'] == 2 and d['vanished'] == 2, d
+assert abs(a['total_cpu_s'] - sum(row['cpu_s'] for row in a['top']) - a['other_cpu_s']) < 0.002, a
+CHECK
 
 new_datadir
 out=$(STUB_CHECKPOINT_FAILS=1 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
 rc=$?
 if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'Cannot CHECKPOINT' in r['error'] and 'durable_secs' not in r, r" "$out"; then
   pass "a failed checkpoint fails the run instead of reporting a durable time without the write"
+  [ "$(tail -n 1 "$tmp/state/systemctl.log")" = "start mariadb" ] && pass "a failed checkpoint leaves the server running, no stop follows the failure" || fail "systemctl after the failed checkpoint: $(tail -n 1 "$tmp/state/systemctl.log")"
 else
   fail "a failed checkpoint was accepted (rc $rc): $out"
 fi

@@ -200,6 +200,59 @@ def cpu_seconds(pid):
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
+def thread_ticks(pid, proc_root):
+    base = os.path.join(proc_root, str(pid), "task")
+    threads = {}
+    for tid in os.listdir(base):
+        try:
+            with open(os.path.join(base, tid, "stat"), encoding="utf-8") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+            with open(os.path.join(base, tid, "comm"), encoding="utf-8") as handle:
+                comm = handle.read().strip()
+        except (OSError, IndexError):
+            continue
+        threads[tid] = (comm, int(fields[11]) + int(fields[12]))
+    return threads
+
+
+def thread_report(first, last, alive, window_s, ticks_per_s, top=12):
+    groups = {}
+    appeared = 0
+    for tid, (comm, ticks) in last.items():
+        if tid in first:
+            delta = ticks - first[tid][1]
+        else:
+            delta = ticks
+            appeared += 1
+        entry = groups.setdefault(comm, [0, 0])
+        entry[0] += 1
+        entry[1] += max(delta, 0)
+    vanished = sum(1 for tid in last if tid not in alive)
+    window = max(window_s, 0.001)
+    ranked = sorted(groups.items(), key=lambda item: item[1][1], reverse=True)
+    rows = [
+        {
+            "name": name,
+            "threads": count,
+            "cpu_s": round(ticks / ticks_per_s, 3),
+            "share": round(ticks / ticks_per_s / window, 3),
+        }
+        for name, (count, ticks) in ranked[:top]
+    ]
+    total = sum(ticks for _count, ticks in groups.values())
+    other = sum(ticks for _name, (_count, ticks) in ranked[top:])
+    return {
+        "window_s": round(window_s, 3),
+        "clk_tck": ticks_per_s,
+        "total_cpu_s": round(total / ticks_per_s, 3),
+        "total_share": round(total / ticks_per_s / window, 3),
+        "other_cpu_s": round(other / ticks_per_s, 3),
+        "appeared": appeared,
+        "vanished": vanished,
+        "top": rows,
+    }
+
+
 def start_profiler(profile_dir, name, pid):
     os.makedirs(profile_dir, exist_ok=True)
     data = os.path.join(profile_dir, name + ".perf.data")
@@ -348,10 +401,21 @@ def main():
     parser.add_argument("--timeout", type=int, default=3600)
     parser.add_argument("--profile-dir", default="")
     parser.add_argument("--poll", type=float, default=0.05)
+    parser.add_argument("--proc-root", default="/proc")
+    parser.add_argument("--round", type=int, default=None)
+    parser.add_argument("--position", type=int, default=None)
+    parser.add_argument("--variant", default=None)
     args = parser.parse_args()
 
     result = {"name": args.name}
+    if args.round is not None:
+        result["round"] = args.round
+    if args.position is not None:
+        result["position"] = args.position
+    if args.variant is not None:
+        result["variant"] = args.variant
     backup = ""
+    profiler = None
     try:
         staging = stage_datadir(args.snapshot, args.datadir)
         run(["systemctl", "stop", args.service])
@@ -421,6 +485,9 @@ def main():
         cpu0 = cpu_seconds(pid)
         io0 = written_bytes(pid)
         host0 = host_sample()
+        ticks_per_s = os.sysconf("SC_CLK_TCK")
+        threads0 = thread_ticks(pid, args.proc_root)
+        latest = dict(threads0)
         start_ts = time.time()
         started = time.monotonic()
         query("SET GLOBAL duckdb_cdc_apply_hold=OFF")
@@ -437,6 +504,10 @@ def main():
                 cpu1 = cpu_seconds(pid)
                 io1 = written_bytes(pid)
                 host1 = host_sample()
+                threads1_at = time.monotonic()
+                alive1 = thread_ticks(pid, args.proc_root)
+                latest.update(alive1)
+                threads1 = dict(latest)
                 break
             time.sleep(args.poll)
         else:
@@ -450,6 +521,10 @@ def main():
         cpu2 = cpu_seconds(pid)
         io2 = written_bytes(pid)
         host2 = host_sample()
+        threads2_at = time.monotonic()
+        alive2 = thread_ticks(pid, args.proc_root)
+        latest.update(alive2)
+        threads2 = dict(latest)
         durable = checkpointed - started
         checkpoint_secs = checkpointed - checkpoint_started
         wal_after = file_bytes(wal)
@@ -481,6 +556,8 @@ def main():
             "durable_write_bytes": io2 - io0,
             "checkpoint_secs": round(checkpoint_secs, 3),
             "checkpoint": checkpoint_report,
+            "threads": thread_report(threads0, threads1, alive1, threads1_at - started, ticks_per_s),
+            "threads_durable": thread_report(threads0, threads2, alive2, threads2_at - started, ticks_per_s),
             "wal_bytes_before_checkpoint": wal_before,
             "wal_bytes_after_checkpoint": wal_after,
             "checkpoint_counters": counter_deltas(state, written),
@@ -506,6 +583,11 @@ def main():
             "counters": deltas,
         })
     except Exception as exc:  # noqa: BLE001 - the JSON error is the contract
+        if profiler and profiler[0].poll() is None:
+            profiler[0].kill()
+            profiler[0].wait()
+            if os.path.exists(profiler[1]):
+                os.remove(profiler[1])
         if backup:
             # Put the previous datadir back before reporting: the next run (and
             # the always: block in drain.yml) must find a working replica.
