@@ -73,7 +73,7 @@ bench_use_proxysql: false
 common_install_packages: true
 common_install_perf: true
 common_install_mariadb_test: true
-common_tls_mode: mariadb_test
+common_tls_mode: generate
 common_tls_dir: /etc/mysql/tls
 common_sysctl_settings:
   kernel.perf_event_paranoid: "-1"
