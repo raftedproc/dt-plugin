@@ -2209,7 +2209,8 @@ Btrfs атомарен, и это тот же сценарий, что «про�
 - **Гонка `is_alive`** найдена, объяснена и исправлена локально (0/260 против 11/260); upstream не отправляли.
 
 Как повторить: `sudo bash bench/branching/run_e4_all.sh` (нужны `/mnt/branch-ssd`, фикстуры в
-`/var/tmp/branch-fixture`, префикс 13.2.2 в `/mnt/branch-ssd/mariadb-13.2.2` и исправленный `branchctl`;
+`/var/tmp/branch-fixture` из `build_scaled_fixture.sh`, префикс 13.2.2 из `build_mariadb_13_2.sh`, скопированный
+в `/mnt/branch-ssd/mariadb-13.2.2`, и исправленный `branchctl`; после замеров всё это удалено;
 переменная `ONLY` выбирает шаги), затем `python3 bench/branching/summarize_e4.py bench/branching/artifacts/e4`.
 
 ## Приложение A. Шпаргалка команд
