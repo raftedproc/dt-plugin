@@ -32,7 +32,7 @@ RATE=0
 THREADS=8
 TABLES=8
 TABLE_SIZE=100000
-REPEATS=3
+REPEATS=20
 QUERY_WARMUP=1
 QUERY_CONCURRENCY=1
 SEED=
@@ -78,9 +78,11 @@ OLTP scenarios (a, b, c):
   --seed N            sysbench rand seed (default: timestamp + run number)
 
 Report scenarios (c, d, e):
-  --repeats N         measurement passes over the query set (default: 3)
-  --query-warmup N    warmup passes excluded from the report (default: 1)
-  --query-concurrency N  parallel report workers (default: 1)
+  --repeats N         measurement passes over the query set (default: 20; p95 is
+                      reported only from 20 samples)
+  --query-warmup N    untimed warm-up executions per query and connection (default: 1)
+  --query-concurrency N  parallel report workers (default: 1; the direct/proxy and
+                      other paired comparisons always run with 1)
   --c-queries LIST    query stems routed in scenario C
                       (default: 01_group_by_bucket,03_order_by_k,06_group_by_k1000,07_top_n_by_sum)
   --e-via-proxy       also run the E query set through ProxySQL with rules
@@ -214,8 +216,8 @@ EOF
       a) echo "  a: prepare -> warmup ${WARMUP}s -> measure ${DURATION}s, sysbench -> source:${BENCH_SOURCE_PORT} -> collect" ;;
       b) echo '  b: prepare (snapshot and disable rules) -> warmup -> measure, sysbench -> proxysql -> restore rules' ;;
       c) echo "  c: prepare (rule 1 active, route verified) -> sysbench warmup -> concurrent reports + ${DURATION}s sysbench -> collect" ;;
-      d) echo '  d: prepare -> DuckDB reports direct -> DuckDB reports via ProxySQL (temporary rule 90, hostgroup 30) -> collect' ;;
-      e) echo '  e: prepare -> InnoDB reports direct (rules disabled via ProxySQL when --e-via-proxy) -> collect' ;;
+      d) echo "  d: prepare -> DuckDB reports direct and via ProxySQL (temporary rule 90, hostgroup 30), interleaved ABBA, ${REPEATS} rounds, concurrency 1 -> collect" ;;
+      e) echo "  e: prepare -> InnoDB reports direct (interleaved ABBA with ProxySQL, rules disabled, when --e-via-proxy), ${REPEATS} rounds -> collect" ;;
     esac
   done
   if [ ${#SCENARIOS[@]} -eq 1 ]; then
@@ -516,6 +518,29 @@ run_reports() { # target host port outfile queries repeats duration
   bench_remote_python "$BENCH_PASSWORD" "${args[@]}" >"$outfile" 2>"$outfile.log"
 }
 
+run_reports_paired() { # first_target first_host first_port second_target second_host second_port outfile
+  local first=$1 first_host=$2 first_port=$3 second=$4 second_host=$5 second_port=$6 outfile=$7
+  local args
+  if [ "$QUERY_CONCURRENCY" -ne 1 ]; then
+    bench_warn "paired comparison $first vs $second runs with concurrency 1, --query-concurrency $QUERY_CONCURRENCY is ignored"
+  fi
+  args=(run_queries.py --host "$first_host" --port "$first_port" --user app --database "$BENCH_DATABASE"
+    --target "$first" --also "$second=$second_host:$second_port"
+    --queries-dir "$BENCH_REMOTE_DIR/queries"
+    --repeats "$REPEATS" --warmup "$QUERY_WARMUP" --concurrency 1
+    --seed "$SEED_VALUE" --ratio "$second/$first")
+  bench_remote_python "$BENCH_PASSWORD" "${args[@]}" >"$outfile" 2>"$outfile.log"
+}
+
+write_query_comparison() { # outprefix ratio csv...
+  local prefix=$1 ratio=$2
+  shift 2
+  if ! python3 "$BENCH_DIR/remote/run_queries.py" --report "$@" --ratio "$ratio" --seed "${SEED_VALUE:-1}" \
+      --stats-output "$prefix.json" >"$prefix.md"; then
+    bench_warn "could not write the comparison $prefix"
+  fi
+}
+
 scenario_a() {
   bench_require_no_sysbench
   bench_event prepare_done 'source-direct'
@@ -560,7 +585,7 @@ scenario_c() {
   fi
   args=(run_queries.py --host proxysql --port "$BENCH_PROXY_PORT" --user app --database "$BENCH_DATABASE"
     --target proxy-reports --queries-dir "$BENCH_REMOTE_DIR/queries"
-    --queries "$C_QUERIES" --repeats 1000 --warmup 0
+    --queries "$C_QUERIES" --repeats 1000 --warmup "$QUERY_WARMUP"
     --concurrency "$QUERY_CONCURRENCY" --duration "$DURATION")
   bench_remote_python "$BENCH_PASSWORD" "${args[@]}" \
     >"$RUN_DIR/queries-proxy-reports.csv" 2>"$RUN_DIR/queries-proxy-reports.log" &
@@ -588,28 +613,20 @@ scenario_d() {
   local rc bad
   bench_require_stand proxysql
   bench_event prepare_done 'replica-direct'
-  set +e
-  run_reports replica-direct replica "$BENCH_REPLICA_PORT" "$RUN_DIR/queries-replica-direct.csv" "" "$REPEATS" 0
-  rc=$?
-  set -e
-  case $rc in
-    0) ;;
-    3) bench_partial 'scenario D: the direct DuckDB query set reported query errors' ;;
-    *) bench_die 'scenario D: the direct DuckDB query set failed' ;;
-  esac
   bench_proxy_digest_reset
   PROXY_CATCHALL=1
   bench_proxy_catchall_add 30
-  bench_event measure_start 'proxy-routed'
+  bench_event measure_start 'replica-direct-vs-proxy-routed'
   set +e
-  run_reports proxy-routed proxysql "$BENCH_PROXY_PORT" "$RUN_DIR/queries-proxy-routed.csv" "" "$REPEATS" 0
+  run_reports_paired replica-direct replica "$BENCH_REPLICA_PORT" proxy-routed proxysql "$BENCH_PROXY_PORT" "$RUN_DIR/queries-paired-d.csv"
   rc=$?
   set -e
   case $rc in
     0) ;;
-    3) bench_partial 'scenario D: the proxied DuckDB query set reported query errors' ;;
-    *) bench_warn "scenario D: the proxied query set failed, see $RUN_DIR/queries-proxy-routed.log"; bench_partial 'scenario D: the proxied DuckDB query set failed' ;;
+    3) bench_partial 'scenario D: the paired DuckDB query set reported query errors' ;;
+    *) bench_warn "scenario D: the paired query set failed, see $RUN_DIR/queries-paired-d.csv.log"; bench_partial 'scenario D: the paired DuckDB query set failed' ;;
   esac
+  write_query_comparison "$RUN_DIR/compare-proxy-vs-direct" proxy-routed/replica-direct "$RUN_DIR/queries-paired-d.csv"
   bench_proxy_digest_dump "$RUN_DIR/proxysql-digest-d.tsv"
   bad=$(bench_proxy_sql "SELECT COUNT(*) FROM stats_mysql_query_digest WHERE hostgroup <> 30 AND digest_text LIKE 'SELECT%'" 2>/dev/null || true)
   case $bad in
@@ -629,33 +646,35 @@ scenario_d() {
 scenario_e() {
   local rc
   bench_event prepare_done 'source-direct'
-  set +e
-  run_reports source-direct source "$BENCH_SOURCE_PORT" "$RUN_DIR/queries-source-direct.csv" "" "$REPEATS" 0
-  rc=$?
-  set -e
-  case $rc in
-    0) ;;
-    3) bench_partial 'scenario E: the direct InnoDB query set reported query errors' ;;
-    *) bench_die 'scenario E: the direct InnoDB query set failed' ;;
-  esac
   if [ "$E_VIA_PROXY" -eq 1 ]; then
     bench_require_stand proxysql
     proxy_snapshot_rules
     bench_proxy_rules_disable
     bench_log 'ProxySQL query rules disabled for the E proxy comparison'
     set +e
-    run_reports proxy-via-source proxysql "$BENCH_PROXY_PORT" "$RUN_DIR/queries-proxy-via-source.csv" "" "$REPEATS" 0
+    run_reports_paired source-direct source "$BENCH_SOURCE_PORT" proxy-via-source proxysql "$BENCH_PROXY_PORT" "$RUN_DIR/queries-paired-e.csv"
     rc=$?
     set -e
     case $rc in
       0) ;;
-      3) bench_partial 'scenario E: the proxied InnoDB query set reported query errors' ;;
-      *) bench_partial 'scenario E: the proxied InnoDB query set failed' ;;
+      3) bench_partial 'scenario E: the paired InnoDB query set reported query errors' ;;
+      *) bench_warn "scenario E: the paired query set failed, see $RUN_DIR/queries-paired-e.csv.log"; bench_partial 'scenario E: the paired InnoDB query set failed' ;;
     esac
+    write_query_comparison "$RUN_DIR/compare-proxy-vs-direct" proxy-via-source/source-direct "$RUN_DIR/queries-paired-e.csv"
     bench_proxy_digest_dump "$RUN_DIR/proxysql-digest-e.tsv"
     if ! proxy_restore_rules; then
       bench_partial 'scenario E: the ProxySQL query rules were not restored (see proxy_rules_restored in meta)'
     fi
+  else
+    set +e
+    run_reports source-direct source "$BENCH_SOURCE_PORT" "$RUN_DIR/queries-source-direct.csv" "" "$REPEATS" 0
+    rc=$?
+    set -e
+    case $rc in
+      0) ;;
+      3) bench_partial 'scenario E: the direct InnoDB query set reported query errors' ;;
+      *) bench_die 'scenario E: the direct InnoDB query set failed' ;;
+    esac
   fi
 }
 
@@ -821,6 +840,22 @@ for scenario in "${SCENARIOS[@]}"; do
     FINAL_RC=3
   fi
 done
+
+engine_csvs=()
+for scenario in d e; do
+  for candidate in ${SCENARIOS[@]+"${SCENARIOS[@]}"}; do
+    if [ "$candidate" = "$scenario" ]; then
+      for RUN_INDEX in $(seq 1 "$RUNS"); do
+        for csv in "$(label_dir_of "$scenario")/run-$RUN_INDEX"/queries-*.csv; do
+          if [ -f "$csv" ]; then engine_csvs+=("$csv"); fi
+        done
+      done
+    fi
+  done
+done
+if [ ${#engine_csvs[@]} -gt 1 ]; then
+  write_query_comparison "$BASE_DIR/compare-innodb-vs-duckdb" source-direct/replica-direct "${engine_csvs[@]}"
+fi
 
 if [ ${#SCENARIOS[@]} -gt 1 ]; then
   {
