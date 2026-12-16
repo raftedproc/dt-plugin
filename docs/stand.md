@@ -423,9 +423,10 @@ source; `mariadb` + `duckdb_engine` + `cdc_plugin` (`cdc_plugin_enable: false`)
 - entrypoint раскладывает TLS с правами `root:mysql` (сертификат и CA
   `0644`, ключ `0640`), поэтому `mariadbd` под пользователем `mysql` читает
   ключ и source отвечает `have_ssl=YES`. В Ansible-роли
-  `common/tasks/tls.yml` ключ сейчас кладётся как `0600 root:root` — для AWS
-  это отдельный открытый вопрос (`docs/reviews.md, раздел о pre-bench ревью`,
-  A2), а не свойство Docker-стенда;
+  `common/tasks/tls.yml` серверный ключ получает группу пользователя базы
+  (`0640 root:mysql`), если такая группа есть, и `0600 root:root` иначе;
+  первый прогон на AWS 16.12 показал, что без этого `mariadbd` не стартует
+  с TLS на повторном запуске;
 - пользователь `duckdb_cdc` создан с `REQUIRE SSL`
   (`local/config/source-init.sql.tmpl`, та же политика в
   `ansible/roles/mariadb/defaults/main.yml`, `tls_requires: ssl: true`);
