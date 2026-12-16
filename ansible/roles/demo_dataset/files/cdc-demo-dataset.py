@@ -23,14 +23,14 @@ def parse():
     parser.add_argument("--prefix", required=True)
     parser.add_argument("command", choices=["put", "get", "exists", "prune", "du"])
     parser.add_argument("key")
-    parser.add_argument("keep", nargs="?")
+    parser.add_argument("keep", nargs="*")
     args = parser.parse_args()
     if "/" in args.prefix or not args.prefix:
         parser.error("prefix must be one plain path segment")
     if not args.key.startswith(args.prefix + "/") or ".." in args.key.split("/"):
         parser.error("key %s is outside the prefix %s/" % (args.key, args.prefix))
     if args.command == "prune" and not args.keep:
-        parser.error("prune needs the stamp to keep")
+        parser.error("prune needs the stamps to keep")
     return args
 
 
@@ -51,8 +51,11 @@ def main():
     elif args.command == "exists":
         try:
             s3.head_object(Bucket=args.bucket, Key=args.key)
-        except s3.exceptions.ClientError:
-            sys.exit(1)
+        except s3.exceptions.ClientError as error:
+            if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                sys.exit(1)
+            sys.stderr.write("cannot check %s: %s\n" % (args.key, error))
+            sys.exit(2)
     else:
         base = args.key.rstrip("/") + "/"
         total = 0
@@ -63,14 +66,19 @@ def main():
                 stamp = rest.split("/", 1)[0]
                 if args.command == "du":
                     total += item["Size"]
-                elif "/" in rest and stamp != args.keep:
+                elif "/" in rest and stamp not in args.keep:
                     doomed.append(item["Key"])
         if args.command == "du":
             print(total)
             return
         for start in range(0, len(doomed), 1000):
             batch = [{"Key": key} for key in doomed[start:start + 1000]]
-            s3.delete_objects(Bucket=args.bucket, Delete={"Objects": batch, "Quiet": True})
+            result = s3.delete_objects(Bucket=args.bucket, Delete={"Objects": batch, "Quiet": True})
+            errors = result.get("Errors", [])
+            if errors:
+                for error in errors:
+                    sys.stderr.write("cannot delete %s: %s %s\n" % (error.get("Key"), error.get("Code"), error.get("Message")))
+                sys.exit(1)
         print(len(doomed))
 
 

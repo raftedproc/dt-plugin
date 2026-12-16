@@ -11,6 +11,12 @@
     demo_dataset_manifest: "{{ demo_dataset_manifest_raw.stdout | from_json }}"
   run_once: true
 
+- name: Name the stream identity this stand will use
+  ansible.builtin.set_fact:
+    demo_dataset_expected_identity: >-
+      {{ demo_dataset_source_host }}:{{ demo_dataset_source_port }}/{{ demo_dataset_cdc_database }}/{{
+      demo_dataset_manifest.cdc.bootstrap_file | default('') }}:{{ demo_dataset_manifest.cdc.bootstrap_position | default('') }}
+
 - name: Require a dataset that fits this stand
   ansible.builtin.assert:
     that:
@@ -25,16 +31,26 @@
       - demo_dataset_manifest.cdc.bootstrap_file | length > 0
       - demo_dataset_manifest.cdc.bootstrap_position | string | length > 0
       - demo_dataset_manifest.parts[demo_dataset_part].key is defined
+      - demo_dataset_manifest.cdc.applied_file | default('') | length > 0
+      - demo_dataset_manifest.cdc.identity | default('') == demo_dataset_expected_identity
     fail_msg: >-
       The saved dataset {{ demo_dataset_manifest.name | default('?') }} from
       {{ demo_dataset_manifest.created_at | default('?') }} was made with
       MariaDB {{ demo_dataset_manifest.mariadb_package_version | default('?') }},
       pair {{ demo_dataset_manifest.duckdb_pair_tag | default('?') }} on
       {{ demo_dataset_manifest.arch | default('?') }}; this stand runs
-      {{ mariadb_package_version }} with another pair or table set. Bring the
-      stand up with --fresh and save a new dataset.
+      {{ mariadb_package_version }} with another pair, table set or CDC stream
+      ({{ demo_dataset_expected_identity }} against {{ demo_dataset_manifest.cdc.identity | default('?') }}).
+      Bring the stand up with --fresh and save a new dataset.
     quiet: true
   when: demo_dataset_check_versions | bool
+
+- name: Confirm both parts are in S3 before any data is replaced
+  ansible.builtin.command:
+    argv: "{{ demo_dataset_helper_argv + ['exists', demo_dataset_manifest.parts[item].key] }}"
+  loop: [source, replica]
+  changed_when: false
+  run_once: true
 
 - name: Stop MariaDB before the data directory is replaced
   ansible.builtin.service:
@@ -107,6 +123,49 @@
     label: "{{ item.item }}"
   when: demo_dataset_part == 'replica'
 
+- name: List the binlogs of the restored source
+  ansible.mysql.mysql_query:
+    query: SHOW BINARY LOGS
+    login_user: root
+    login_unix_socket: "{{ demo_dataset_socket }}"
+    config_file: ""
+  register: demo_dataset_binlogs
+  changed_when: false
+  when: demo_dataset_part == 'source'
+
+- name: Read the restored CDC checkpoint
+  ansible.mysql.mysql_query:
+    query: >-
+      SELECT `identity`, `source_database`, `file`, `position`
+      FROM `_duckdb_cdc`.`checkpoints` WHERE `stream` = %s
+    positional_args:
+      - "{{ demo_dataset_manifest.cdc.stream }}"
+    login_user: root
+    login_unix_socket: "{{ demo_dataset_socket }}"
+    config_file: ""
+  register: demo_dataset_restored_checkpoint
+  changed_when: false
+  when: demo_dataset_part == 'replica'
+
+- name: Require the saved checkpoint and its binlog on the source
+  ansible.builtin.assert:
+    that:
+      - demo_dataset_restored_checkpoint.query_result[0] | length == 1
+      - demo_dataset_restored_checkpoint.query_result[0][0].identity == demo_dataset_manifest.cdc.identity
+      - demo_dataset_restored_checkpoint.query_result[0][0].file == demo_dataset_manifest.cdc.applied_file
+      - demo_dataset_restored_checkpoint.query_result[0][0].position | string == demo_dataset_manifest.cdc.applied_position | string
+      - >-
+        demo_dataset_manifest.cdc.applied_file in
+        (hostvars[groups['source'][0]].demo_dataset_binlogs.query_result[0] | map(attribute='Log_name') | list)
+    fail_msg: >-
+      The restored replica cannot resume CDC: checkpoint
+      {{ demo_dataset_restored_checkpoint.query_result[0] | default([]) }}, manifest
+      {{ demo_dataset_manifest.cdc }}, source binlogs
+      {{ hostvars[groups['source'][0]].demo_dataset_binlogs.query_result[0] | default([]) | map(attribute='Log_name') | list }}.
+      Bring the stand up with --fresh and save a new dataset.
+    quiet: true
+  when: demo_dataset_part == 'replica'
+
 - name: Resume CDC from the restored checkpoint
   ansible.builtin.include_role:
     name: cdc_plugin
@@ -118,3 +177,39 @@
     cdc_plugin_manage_switch: true
     cdc_plugin_enable: true
   when: demo_dataset_part == 'replica'
+
+- name: Wait for CDC to connect to the source
+  ansible.mysql.mysql_query:
+    query: "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"
+    login_user: root
+    login_unix_socket: "{{ demo_dataset_socket }}"
+    config_file: ""
+  register: demo_dataset_connected
+  changed_when: false
+  vars:
+    demo_dataset_now: "{{ demo_dataset_connected.query_result[0] | default([]) | items2dict(key_name='Variable_name', value_name='Value') }}"
+  until:
+    - demo_dataset_now.Duckdb_cdc_state | default('') == 'RUNNING'
+    - demo_dataset_now.Duckdb_cdc_source_connected | default('0') == '1'
+    - demo_dataset_now.Duckdb_cdc_error | default('') == ''
+  retries: 60
+  delay: 5
+  when: demo_dataset_part == 'replica'
+
+- name: Keep the initial snapshot from running over the restored data
+  ansible.builtin.file:
+    path: "{{ demo_dataset_snapshot_marker }}"
+    state: touch
+    owner: root
+    group: root
+    mode: "0644"
+  changed_when: true
+  when: demo_dataset_part == 'replica'
+
+- name: Record which dataset this stand was restored from
+  ansible.builtin.copy:
+    content: "{{ demo_dataset_manifest | to_nice_json }}\n"
+    dest: "{{ demo_dataset_restored_marker }}"
+    owner: root
+    group: root
+    mode: "0600"

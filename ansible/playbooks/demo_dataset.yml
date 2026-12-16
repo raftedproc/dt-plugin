@@ -3,7 +3,7 @@
 
 - name: Pause the live demo load
   hosts: client
-  tags: [load]
+  tags: [pause]
   roles:
     - role: demo_load
       vars:
@@ -11,6 +11,7 @@
 
 - name: Save the demo dataset
   hosts: source:replica
+  any_errors_fatal: true
   tags: [dataset]
   roles:
     - role: demo_dataset
@@ -19,7 +20,7 @@
 
 - name: Resume the live demo load
   hosts: client
-  tags: [load]
+  tags: [resume]
   roles:
     - role: demo_load
       vars:
