@@ -56,3 +56,8 @@ output "backstop_user_data" {
   description = "User data given to every node (the power-off backstop), null when no lifetime is set."
   value       = local.backstop_user_data
 }
+
+output "iam_instance_profiles" {
+  description = "IAM instance profile per node name; null where none is attached."
+  value       = local.node_instance_profile
+}

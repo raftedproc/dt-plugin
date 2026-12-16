@@ -161,3 +161,9 @@ variable "iam_instance_profile" {
   type        = string
   default     = null
 }
+
+variable "iam_instance_profile_roles" {
+  description = "Node roles that get iam_instance_profile; null (default) gives it to every node."
+  type        = list(string)
+  default     = null
+}

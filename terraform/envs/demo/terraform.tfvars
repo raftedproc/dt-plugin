@@ -3,8 +3,6 @@ region  = "us-east-1"
 az      = "us-east-1c"
 arch    = "arm64"
 
-iam_instance_profile = "htap-demo-data-node"
-
 tags = {
   purpose = "demo"
 }

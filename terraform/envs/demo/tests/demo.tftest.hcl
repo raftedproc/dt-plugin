@@ -49,12 +49,30 @@ run "demo_shape_has_three_nodes_and_its_own_cluster" {
   }
 }
 
-run "nodes_get_the_dataset_instance_profile" {
+run "only_the_database_nodes_get_the_dataset_instance_profile" {
+  command = apply
+
+  variables {
+    iam_instance_profile = "htap-demo-data-node"
+  }
+
+  assert {
+    condition     = module.cluster.iam_instance_profiles["src"] == "htap-demo-data-node" && module.cluster.iam_instance_profiles["rep"] == "htap-demo-data-node"
+    error_message = "the source and replica nodes must use the instance profile of envs/demo-data"
+  }
+
+  assert {
+    condition     = module.cluster.iam_instance_profiles["cli"] == null
+    error_message = "the client node runs Grafana and must not reach the dataset bucket"
+  }
+}
+
+run "no_instance_profile_unless_given" {
   command = apply
 
   assert {
-    condition     = alltrue([for node in module.cluster.nodes : node.instance_id != ""]) && var.iam_instance_profile == "htap-demo-data-node"
-    error_message = "the demo nodes must use the instance profile of envs/demo-data"
+    condition     = alltrue([for key, profile in module.cluster.iam_instance_profiles : profile == null])
+    error_message = "without iam_instance_profile no node may get one"
   }
 }
 

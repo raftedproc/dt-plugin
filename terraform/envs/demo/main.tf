@@ -100,7 +100,8 @@ module "cluster" {
   associate_public_ip = var.associate_public_ip
   tags                = var.tags
 
-  iam_instance_profile = var.iam_instance_profile
+  iam_instance_profile       = var.iam_instance_profile
+  iam_instance_profile_roles = ["source", "replica"]
 }
 
 locals {

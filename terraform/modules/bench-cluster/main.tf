@@ -71,6 +71,12 @@ resource "aws_vpc_security_group_egress_rule" "all" {
   ip_protocol       = "-1"
 }
 
+locals {
+  node_instance_profile = {
+    for key, node in var.nodes : key => (var.iam_instance_profile_roles == null || contains(coalesce(var.iam_instance_profile_roles, []), node.role) ? var.iam_instance_profile : null)
+  }
+}
+
 resource "aws_instance" "node" {
   for_each = var.nodes
 
@@ -80,7 +86,7 @@ resource "aws_instance" "node" {
   subnet_id                   = local.subnet_id
   vpc_security_group_ids      = [aws_security_group.cluster.id]
   associate_public_ip_address = var.associate_public_ip
-  iam_instance_profile        = var.iam_instance_profile
+  iam_instance_profile        = local.node_instance_profile[each.key]
 
   instance_initiated_shutdown_behavior = "terminate"
 
