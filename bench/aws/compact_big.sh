@@ -24,32 +24,32 @@ sql_replica() { run replica "sudo -n mariadb -NBe \"$1\""; }
 mkdir -p "$OUT"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/events.log"; }
 
+MARKER=${MARKER_TABLE:-cdc_compact_marker}
+
 replica_status() {
-  sql_replica "show global status where Variable_name in ('Duckdb_cdc_backlog_records','Duckdb_cdc_applied','Duckdb_cdc_received','Duckdb_cdc_received_file','Duckdb_cdc_received_position')"
+  sql_replica "show global status where Variable_name in ('Duckdb_cdc_backlog_records','Duckdb_cdc_applied','Duckdb_cdc_received','Duckdb_cdc_state')"
 }
 
-binlog_ord() { printf '%s' "${1##*.}" | sed 's/^0*//; s/^$/0/'; }
-
 wait_backlog_zero() {
-  local waited=0 want_file want_pos st b a r f p prev=""
-  read -r want_file want_pos < <(sql_source "show master status" | awk '{print $1, $2}')
-  [ -n "${want_file:-}" ] || { log "FAIL: the source reports no binlog position"; return 1; }
+  local waited=0 token st b a r s seen prev=""
+  token=$(date +%s%N)
+  sql_source "create table if not exists $DB.$MARKER (id int not null primary key, token bigint not null) engine=InnoDB; insert into $DB.$MARKER values (1, $token) on duplicate key update token=$token" \
+    || { log "FAIL: could not write the marker row to $DB.$MARKER on the source"; return 1; }
   while :; do
     st=$(replica_status)
     b=$(awk '$1=="Duckdb_cdc_backlog_records"{print $2}' <<<"$st")
     a=$(awk '$1=="Duckdb_cdc_applied"{print $2}' <<<"$st")
     r=$(awk '$1=="Duckdb_cdc_received"{print $2}' <<<"$st")
-    f=$(awk '$1=="Duckdb_cdc_received_file"{print $2}' <<<"$st")
-    p=$(awk '$1=="Duckdb_cdc_received_position"{print $2}' <<<"$st")
-    if [ "${b:-1}" = 0 ] && [ -n "$a" ] && [ "$a" = "$r" ] && [ -n "$f" ] \
-       && { [ "$(binlog_ord "$f")" -gt "$(binlog_ord "$want_file")" ] \
-            || { [ "$f" = "$want_file" ] && [ "${p:-0}" -ge "$want_pos" ]; }; }; then
+    s=$(awk '$1=="Duckdb_cdc_state"{print $2}' <<<"$st")
+    [ "$s" != ERROR ] || { log "FAIL: CDC state ERROR on the replica while waiting for the backlog"; return 1; }
+    seen=$(sql_replica "select token from $DB.$MARKER where id = 1" 2>/dev/null || true)
+    if [ "${b:-1}" = 0 ] && [ -n "$a" ] && [ "$a" = "$r" ] && [ "$seen" = "$token" ]; then
       [ "$prev" = "$a" ] && return 0
       prev=$a
     else
       prev=""
     fi
-    [ "$waited" -lt "$BACKLOG_TIMEOUT_S" ] || { log "not drained after ${waited}s: backlog=${b:-?} applied=${a:-?} received=${r:-?} at $f:$p, source at $want_file:$want_pos"; return 1; }
+    [ "$waited" -lt "$BACKLOG_TIMEOUT_S" ] || { log "not drained after ${waited}s: backlog=${b:-?} applied=${a:-?} received=${r:-?} state=${s:-?}, marker on the replica ${seen:-absent}, written $token"; return 1; }
     sleep 10
     waited=$((waited + 10))
   done
