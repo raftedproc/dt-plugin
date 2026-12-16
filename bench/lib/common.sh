@@ -1113,6 +1113,7 @@ bench_sysbench_failed() { # out rate
   if [ "$2" -gt 0 ] && grep -q 'event queue is full' "$1"; then
     bench_meta_set ceiling_hit 1
     bench_partial "rate $2 tx/s is above what the source delivers: sysbench stopped with 'The event queue is full' (ceiling), see $1"
+    if [ "${BENCH_CEILING_NONFATAL:-0}" = 1 ]; then return 0; fi
     exit 3
   fi
   bench_die "sysbench failed, see $1"

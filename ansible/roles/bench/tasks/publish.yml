@@ -21,9 +21,13 @@
     flat: true
 
 - name: Unpack the result archive
-  ansible.builtin.unarchive:
-    src: "{{ bench_controller_results }}/{{ bench_publish_label }}.tgz"
-    dest: "{{ bench_controller_results }}"
-    remote_src: false
+  ansible.builtin.command:
+    argv:
+      - tar
+      - -xzf
+      - "{{ bench_controller_results }}/{{ bench_publish_label }}.tgz"
+      - -C
+      - "{{ bench_controller_results }}"
   delegate_to: localhost
   become: false
+  changed_when: true

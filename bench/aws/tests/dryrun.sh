@@ -75,7 +75,9 @@ for ph in preflight up provision metrics; do "$CAMP" local "$ph" > /dev/null 2>&
 CAMPAIGN_STEPS_FILE=$ROOT/bench/aws/campaign/local-ceiling.steps "$CAMP" local run > "$CDIR/ceil.log" 2>&1
 expect "a rate above the source ceiling ends the step with a verdict, not a failure (rc 0)" "$?" 0
 grep -q 'ceiling' "$CDIR/state.tsv" && pass "the ceiling is recorded as the verdict of the step" || fail "no ceiling verdict: $(tail -3 "$CDIR/ceil.log")"
-"$CAMP" local stop > /dev/null
+"$CAMP" local stop > /dev/null 2>&1
+expect "stop refuses when no campaign is running" "$?" 1
+: > "$CDIR/stop"
 "$CAMP" local run > "$CDIR/stop.log" 2>&1
 expect "stop ends the run phase at the next step boundary (rc 50)" "$?" 50
 [ ! -e "$CDIR/stop" ] && pass "the stop request is consumed" || fail "stop file left behind"
@@ -111,6 +113,30 @@ expect "down succeeds when the stand is destroyed" "$?" 0
 CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local up > /dev/null 2>&1
 FAKE_LEFTOVERS=1 SWEEP_POLL_TRIES=1 SWEEP_POLL_S=1 timeout 120 env CAMPAIGN_NO_AWS=0 CDC_BENCH_AWS_ACCOUNT=000000000000 "$CAMP" local down > /dev/null 2>&1
 grep -q '^sweep' "$ROOT/local/artifacts/aws/$WS/fake-calls.log" && pass "down sweeps by exact tag when resources are left" || fail "down did not sweep leftover resources"
+
+role() {
+  ( cd "$ROOT/ansible" && ansible-playbook -i inventories/local/hosts.yml playbooks/bench.yml -e local_stand=orch -e cluster=orch -e "@$ROOT/local/secrets.yml" -e bench_tables=8 -e bench_table_size=20000 -e bench_threads=4 --skip-tags collect "$@" )
+}
+RBASE=$ROOT/local/artifacts/aws/$WS/bench
+RT=role$$
+role -e bench_action=live -e bench_run_label=$RT-live -e bench_rate=300 -e bench_seconds=15 > "$CDIR/role-live.log" 2>&1
+expect "the real bench role runs the live action end to end" "$?" 0
+[ -s "$RBASE/$RT-live/sysbench.txt" ] && pass "the live result was published to the controller bench directory" || fail "the live result is missing in $RBASE/$RT-live"
+python3 -I "$ROOT/bench/aws/validate_run.py" --label $RT-live --dir "$RBASE/$RT-live" --rate 300 --min-tps-pct 50 --require-metrics 0 --out "$CDIR/role-live.json" > /dev/null 2>&1
+grep -q '"verdict": "valid"' "$CDIR/role-live.json" && pass "the validator accepts the published live directory" || fail "the validator rejects the published live directory"
+role -e bench_action=paced -e bench_run_label=$RT-paced -e bench_paced_tps=300 -e bench_paced_fill_seconds=15 -e bench_paced_measure_seconds=20 > "$CDIR/role-paced.log" 2>&1
+expect "the real bench role runs the paced action end to end" "$?" 0
+[ -s "$RBASE/$RT-paced/summary.json" ] && pass "the paced result was published" || fail "the paced result is missing"
+role -e bench_action=run -e bench_run_label=$RT-run -e bench_rate=300 -e bench_seconds=15 > "$CDIR/role-run.log" 2>&1
+expect "the real bench role runs the run action end to end" "$?" 0
+role -e bench_action=drain -e bench_drain_label=$RT-drain -e bench_drain_tx=3000 -e bench_drain_runs=1 -e bench_drain_threads=4 > "$CDIR/role-drain.log" 2>&1
+if grep -q "Run the drain measurements" "$CDIR/role-drain.log" && ! grep -q "can't open file" "$CDIR/role-drain.log" && grep -q "No such file or directory: 'systemctl'" "$CDIR/role-drain.log"; then
+  pass "the drain action reaches drain_node.py on the replica (the container has no systemctl, so the measurement itself cannot run here)"
+else
+  fail "the drain action did not reach drain_node.py on the replica, see $CDIR/role-drain.log"
+fi
+docker exec orch-replica sh -c 'rm -rf /srv/cdc-bench/drain_snapshot' > /dev/null 2>&1
+docker exec orch-replica mariadb -e "SET GLOBAL duckdb_cdc_apply_hold=OFF; SET GLOBAL duckdb_cdc_enabled=ON" > /dev/null 2>&1
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: campaign dry run passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

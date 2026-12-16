@@ -30,7 +30,7 @@
 
     - name: Read the applied sequence before the fill
       ansible.mysql.mysql_query:
-        query: "SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_APPLIED'"
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_APPLIED'"
         login_user: root
         login_unix_socket: "{{ bench_socket }}"
         config_file: ""
@@ -43,7 +43,7 @@
     # running total with one fill's transaction count.
     - name: Read the received counter before the fill
       ansible.mysql.mysql_query:
-        query: "SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_RECEIVED'"
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_RECEIVED'"
         login_user: root
         login_unix_socket: "{{ bench_socket }}"
         config_file: ""
@@ -120,7 +120,7 @@
 
     - name: Read the applied sequence while apply was held
       ansible.mysql.mysql_query:
-        query: "SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_APPLIED'"
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_APPLIED'"
         login_user: root
         login_unix_socket: "{{ bench_socket }}"
         config_file: ""
