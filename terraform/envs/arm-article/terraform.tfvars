@@ -32,7 +32,7 @@ nodes = {
     instance_type     = "m7g.2xlarge"
     volume_size       = 200
     volume_iops       = 3000
-    volume_throughput = 125
+    volume_throughput = 500
   }
   cli = {
     role              = "client"
