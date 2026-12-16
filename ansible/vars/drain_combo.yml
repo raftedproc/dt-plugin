@@ -1,0 +1,44 @@
+---
+bench_drain_variants:
+  - {name: base_a, cnf: ""}
+  - name: all_a
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;
+      duckdb-cdc-exp-dedup-map=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-key-table-reuse=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - name: all_but_int_key
+    cnf: >-
+      duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-dedup-map=ON;
+      duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-key-table-reuse=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - name: all_but_sort_keys
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-dedup-map=ON;
+      duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-key-table-reuse=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - name: all_but_key_arena
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-dedup-map=ON;
+      duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-key-table-reuse=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - name: all_but_dedup_batch
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-map=ON;
+      duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-key-table-reuse=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - name: all_but_dedup_map
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;
+      duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-key-table-reuse=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - name: all_but_stage_clear_batch
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;
+      duckdb-cdc-exp-dedup-map=ON;duckdb-cdc-exp-key-table-reuse=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - name: all_but_key_table_reuse
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;
+      duckdb-cdc-exp-dedup-map=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - name: all_but_spool_read_buffer
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;
+      duckdb-cdc-exp-dedup-map=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-key-table-reuse=ON
+  - name: all_b
+    cnf: >-
+      duckdb-cdc-exp-int-key=ON;duckdb-cdc-exp-sort-keys=ON;duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;
+      duckdb-cdc-exp-dedup-map=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-key-table-reuse=ON;duckdb-cdc-exp-spool-read-buffer=ON
+  - {name: base_b, cnf: ""}
