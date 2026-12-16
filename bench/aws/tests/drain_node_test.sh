@@ -79,6 +79,7 @@ def stage(event):
         open(os.path.join(base, tid, "stat"), "w").write(f"{tid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 {user} {system} 0 0 20 0 1 0 1 0 0\n")
 if sql.startswith("SET GLOBAL duckdb_cdc_apply_hold=OFF"):
     wr("hold_off", 1)
+    open(os.path.join(d, "status.log"), "a").write("hold_off\n")
     stage("hold_off")
     sys.exit(0)
 if sql.startswith("SELECT id FROM information_schema.processlist"):
@@ -108,6 +109,13 @@ if sql.startswith("SHOW GLOBAL VARIABLES"):
         print("duckdb_cdc_spool_bytes\t" + os.environ["STUB_SPOOL"])
     sys.exit(0)
 if sql.startswith("SHOW GLOBAL STATUS"):
+    full = "LIKE 'Duckdb_cdc_%'" in sql
+    open(os.path.join(d, "status.log"), "a").write(("full" if full else sql) + "\n")
+    lines = []
+    real_print = print
+    def print(line):
+        if full or "'" + line.split("\t")[0] + "'" in sql:
+            lines.append(line)
     received = int(os.environ["STUB_RECEIVED"])
     applied = int(rd("applied", os.environ["STUB_APPLIED"]))
     if rd("enabled", "0") == "0":
@@ -124,6 +132,8 @@ if sql.startswith("SHOW GLOBAL STATUS"):
                 wr("applied", applied)
                 app = applied
     done = rd("checkpoint_done", "0") == "1"
+    if rd("hold_off", "0") == "1" and os.environ.get("STUB_DRAIN_ERROR"):
+        state = "ERROR"
     if done and os.environ.get("STUB_STATE_AFTER"):
         state = os.environ["STUB_STATE_AFTER"]
     print("Duckdb_cdc_state\t" + state)
@@ -134,6 +144,8 @@ if sql.startswith("SHOW GLOBAL STATUS"):
     print("Duckdb_cdc_received\t" + str(rec))
     print("Duckdb_cdc_applied\t" + str(app))
     print("Duckdb_cdc_key_arena_runs\t" + str(app // 100))
+    print("Duckdb_cdc_error\tstub error")
+    real_print("\n".join(lines))
     sys.exit(0)
 sys.exit(0)
 STUB
@@ -230,6 +242,15 @@ assert r['cpu_window_s'] >= r['secs_exact'] >= r['half_secs'] > 0 and r['cpu_s']
 assert r['samples'] == 3, r
 assert r['requested'] == {'duckdb_cdc_exp_key_arena': 'ON'} and r['settings']['duckdb_cdc_exp_key_arena'] == 'ON', r
 " "$out" && pass "a switch in effect is recorded with its run counter, the counter deltas and the CPU window" || fail "switch report: $out"
+python3 -I - "$out" "$tmp/state/status.log" <<'CHECK' && pass "the drain loop polls three variables by exact name, the full status is read only at the window edges" || fail "drain polling: $out $(cat "$tmp/state/status.log")"
+import json, sys
+r = json.loads(sys.argv[1])
+log = open(sys.argv[2]).read().splitlines()
+after = log[log.index("hold_off") + 1:]
+narrow = "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_state'; SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_received'; SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_applied'"
+assert r['samples'] >= 3 and after == [narrow] * r['samples'] + ["full", "full"], after
+assert log[log.index("hold_off") - 1] == "full", log
+CHECK
 
 new_datadir
 head -c 65536 /dev/zero > "$tmp/snap/mysql/__duckdb.db.wal"
@@ -342,6 +363,15 @@ assert 'error' not in r and r['checkpoint_contended'] is True, r
 c=r['checkpoint_contention']
 assert c['Duckdb_cdc_background_checkpoints'] == 1 and c['Duckdb_cdc_compactions'] == 0 and c['compaction_phase_after'] == 2, c
 " "$out" && pass "a background checkpoint finished and a compaction running during the checkpoint mark it as contended, with the deltas" || fail "checkpoint contention: $out"
+
+new_datadir
+out=$(STUB_DRAIN_ERROR=1 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+rc=$?
+if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert r['error'] == 'stub error', r" "$out"; then
+  pass "an ERROR state seen by the narrow poll fails the run with the error text from the full status"
+else
+  fail "ERROR during the drain (rc $rc): $out"
+fi
 
 new_datadir
 out=$(STUB_COMMIT_FAILURES=2 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)

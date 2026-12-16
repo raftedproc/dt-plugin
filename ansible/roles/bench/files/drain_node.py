@@ -73,13 +73,29 @@ def query(sql):
     return run(["mariadb", "-N", "-B", "-e", sql], check=False).stdout.strip()
 
 
-def status():
+def parse_status(text):
     result = {}
-    for line in query("SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'").splitlines():
+    for line in text.splitlines():
         if "\t" in line:
             key, value = line.split("\t", 1)
             result[key] = value
     return result
+
+
+def status():
+    return parse_status(query("SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"))
+
+
+PROGRESS_SQL = "; ".join(
+    f"SHOW GLOBAL STATUS LIKE '{name}'" for name in ("Duckdb_cdc_state", "Duckdb_cdc_received", "Duckdb_cdc_applied")
+)
+
+
+def progress():
+    state = parse_status(query(PROGRESS_SQL))
+    if state.get("Duckdb_cdc_state") == "ERROR":
+        raise RuntimeError(status().get("Duckdb_cdc_error", "CDC error"))
+    return state
 
 
 def variables():
@@ -582,11 +598,9 @@ def main():
 
         samples = [(0.0, applied_held)]
         while time.time() < deadline:
-            state = status()
+            polled_state = progress()
             polled = time.monotonic() - started
-            if state.get("Duckdb_cdc_state") == "ERROR":
-                raise RuntimeError(state.get("Duckdb_cdc_error", "CDC error"))
-            applied = int(state.get("Duckdb_cdc_applied", 0) or 0)
+            applied = int(polled_state.get("Duckdb_cdc_applied", 0) or 0)
             samples.append((polled, applied))
             if applied >= received:
                 cpu1 = cpu_seconds(pid)
@@ -600,6 +614,7 @@ def main():
             time.sleep(args.poll)
         else:
             raise RuntimeError(f"apply did not drain {received - applied0} records in {args.timeout}s")
+        state = status()
 
         wal = os.path.join(args.datadir, "__duckdb.db.wal")
         wal_before = file_bytes(wal)
