@@ -58,6 +58,8 @@
       - "{{ grafana_metrics_database }}"
       - --table
       - "{{ grafana_metrics_table }}"
+      - --report-table
+      - "{{ grafana_report_table }}"
       - --socket
       - "{{ grafana_metrics_socket }}"
       - --retention-hours

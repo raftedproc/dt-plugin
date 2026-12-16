@@ -113,7 +113,7 @@
     force_basic_auth: true
     body_format: json
     body:
-      homeDashboardUID: "{{ grafana_dashboard_uid }}"
+      homeDashboardUID: "{{ grafana_home_dashboard_uid }}"
     status_code: 200
   changed_when: false
   no_log: true

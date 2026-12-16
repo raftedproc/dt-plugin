@@ -33,13 +33,16 @@
     mode: "0600"
   notify: grafana restart
 
-- name: Render the CDC demo dashboard
+- name: Render the CDC demo dashboards
   ansible.builtin.template:
-    src: cdc-demo-dashboard.json.j2
-    dest: "{{ grafana_dashboards_dir }}/cdc-demo.json"
+    src: "{{ item.src }}"
+    dest: "{{ grafana_dashboards_dir }}/{{ item.dest }}"
     owner: "{{ grafana_container_uid }}"
     group: "{{ grafana_container_uid }}"
     mode: "0600"
+  loop:
+    - {src: cdc-demo-dashboard.json.j2, dest: cdc-demo.json}
+    - {src: cdc-demo-story-dashboard.json.j2, dest: cdc-demo-story.json}
   notify: grafana restart
 
 - name: Ensure the Grafana data volume exists

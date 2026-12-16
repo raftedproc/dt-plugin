@@ -48,9 +48,12 @@
       - >-
         grafana_search.json | default([])
         | selectattr('uid', 'equalto', grafana_dashboard_uid) | list | length == 1
+      - >-
+        grafana_search.json | default([])
+        | selectattr('uid', 'equalto', grafana_home_dashboard_uid) | list | length == 1
     fail_msg: >-
-      Grafana answered but dashboard '{{ grafana_dashboard_uid }}' is not
-      provisioned. Check {{ grafana_provisioning_dir }} and the container log:
+      Grafana answered but dashboards '{{ grafana_dashboard_uid }}' and
+      '{{ grafana_home_dashboard_uid }}' are not both provisioned. Check {{ grafana_provisioning_dir }} and the container log:
       docker logs {{ grafana_container_name }}.
     quiet: true
   when: not ansible_check_mode
@@ -58,5 +61,6 @@
 - name: Report the demo UI endpoint
   ansible.builtin.debug:
     msg: >-
-      Grafana is up: http://{{ demo_proxysql_host }}:{{ grafana_http_port }}/d/{{ grafana_dashboard_uid }}
+      Grafana is up: demo http://{{ demo_proxysql_host }}:{{ grafana_http_port }}/d/{{ grafana_home_dashboard_uid }},
+      engineer http://{{ demo_proxysql_host }}:{{ grafana_http_port }}/d/{{ grafana_dashboard_uid }}
       (login {{ grafana_admin_user }}). SSH tunnel: ssh -L {{ grafana_http_port }}:127.0.0.1:{{ grafana_http_port }} {{ ansible_user }}@{{ demo_proxysql_host }}
