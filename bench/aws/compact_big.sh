@@ -15,7 +15,7 @@ STAND=${STAND_CMD:-$here/stand.sh}
 SHAPE=${1:?usage: compact_big.sh SHAPE WORKSPACE}
 WS=${2:?usage: compact_big.sh SHAPE WORKSPACE}
 run() { "$STAND" "$SHAPE" "$WS" ssh "$@"; }
-sql_source() { run source "sudo -n mariadb -NBe \"$1\""; }
+sql_source() { run source "sudo -n mariadb -D $DB -NBe \"$1\""; }
 sql_replica() { run replica "sudo -n mariadb -NBe \"$1\""; }
 
 mkdir -p "$OUT"
