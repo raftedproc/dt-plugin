@@ -89,7 +89,7 @@ def stop_profiler(proc, data, profile_dir, name):
         "inclusive": ["--children", "-g", "none", "--sort", "sym"],
     }
     for suffix, extra in reports.items():
-        out = run(["perf", "report", "-i", data, "--stdio", "--percent-limit", "0.5", *extra], check=False)
+        out = run(["perf", "report", "-i", data, "--stdio", "--no-inline", "--percent-limit", "0.5", *extra], check=False)
         with open(os.path.join(profile_dir, f"{name}.{suffix}.txt"), "w", encoding="utf-8") as handle:
             handle.write(out.stdout if out.returncode == 0 else out.stderr)
     os.remove(data)
