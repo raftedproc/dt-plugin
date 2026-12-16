@@ -1,29 +1,83 @@
 ---
-- name: Ensure the demo configuration directory exists
+- name: Require the analytics host for the report account
+  ansible.builtin.assert:
+    that:
+      - demo_load_report_host | length > 0
+    fail_msg: "The report account lives on the analytics server: the inventory needs one host in the replica group."
+    quiet: true
+
+- name: Create the read-only report account on the analytics server
+  ansible.mysql.mysql_user:
+    name: "{{ demo_load_report_user }}"
+    host: "%"
+    password: "{{ demo_load_report_password }}"
+    priv: "{{ demo_load_database }}.*:SELECT"
+    state: present
+    update_password: always
+    sql_log_bin: false
+    login_user: root
+    login_unix_socket: "{{ demo_load_replica_socket }}"
+    config_file: ""
+  delegate_to: "{{ demo_load_report_host }}"
+  no_log: true
+  when: not ansible_check_mode
+
+- name: Ensure the demo query directories exist
   ansible.builtin.file:
-    path: "{{ demo_load_config_dir }}"
+    path: "{{ item }}"
     state: directory
     owner: root
     group: root
     mode: "0750"
+  loop:
+    - "{{ demo_load_config_dir }}"
+    - "{{ demo_load_queries_dir }}"
+    - "{{ demo_load_queries_dir }}/report"
+    - "{{ demo_load_queries_dir }}/app"
 
-- name: Render the application credentials for the query stream
+- name: Install the benchmark report queries
+  ansible.builtin.copy:
+    src: "{{ demo_load_queries_src }}/{{ item }}.sql"
+    dest: "{{ demo_load_queries_dir }}/report/{{ item }}.sql"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ demo_load_report_queries }}"
+
+- name: Install the benchmark index query that stays on the primary
+  ansible.builtin.copy:
+    src: "{{ demo_load_queries_src }}/{{ item }}.sql"
+    dest: "{{ demo_load_queries_dir }}/app/{{ item }}.sql"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ demo_load_app_queries }}"
+
+- name: Render the client credentials of the query streams
   ansible.builtin.template:
-    src: app-proxysql.cnf.j2
-    dest: "{{ demo_load_config_dir }}/app-proxysql.cnf"
+    src: "{{ item }}.j2"
+    dest: "{{ demo_load_config_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0600"
+  loop:
+    - app-proxysql.cnf
+    - report-proxysql.cnf
+  no_log: true
+
+- name: Render the sysbench connection settings
+  ansible.builtin.template:
+    src: oltp.sysbench.j2
+    dest: "{{ demo_load_config_dir }}/oltp.sysbench"
     owner: root
     group: root
     mode: "0600"
   no_log: true
 
-- name: Render the application password for the writer
-  ansible.builtin.template:
-    src: oltp.env.j2
-    dest: "{{ demo_load_config_dir }}/oltp.env"
-    owner: root
-    group: root
-    mode: "0600"
-  no_log: true
+- name: Remove the old password environment file
+  ansible.builtin.file:
+    path: "{{ demo_load_config_dir }}/oltp.env"
+    state: absent
 
 - name: Install the query stream
   ansible.builtin.copy:
@@ -43,12 +97,13 @@
   loop:
     - "{{ demo_load_oltp_service }}"
     - "{{ demo_load_query_service }}"
+    - "{{ demo_load_spike_service }}"
   notify: demo load reload
 
 - name: Apply the unit changes
   ansible.builtin.meta: flush_handlers
 
-- name: Read the analytical query count of the replica hostgroup
+- name: Read the report count of the replica hostgroup
   ansible.builtin.command:
     argv:
       - mariadb
@@ -56,7 +111,10 @@
       - -N
       - -B
       - -e
-      - "SELECT COALESCE(SUM(count_star), 0) FROM stats_mysql_query_digest WHERE hostgroup = {{ demo_load_replica_hostgroup | int }}"
+      - >-
+        SELECT COALESCE(SUM(count_star), 0) FROM stats_mysql_query_digest
+        WHERE hostgroup = {{ demo_load_replica_hostgroup | int }}
+        AND username = '{{ demo_load_report_user }}'
   register: demo_load_hg_before
   changed_when: false
   when: demo_load_verify | bool
@@ -71,7 +129,7 @@
     - "{{ demo_load_query_service }}"
   changed_when: true
 
-- name: Wait for analytical queries to reach the DuckDB replica
+- name: Wait for reports to reach the DuckDB replica
   ansible.builtin.command:
     argv:
       - mariadb
@@ -79,12 +137,44 @@
       - -N
       - -B
       - -e
-      - "SELECT COALESCE(SUM(count_star), 0) FROM stats_mysql_query_digest WHERE hostgroup = {{ demo_load_replica_hostgroup | int }}"
+      - >-
+        SELECT COALESCE(SUM(count_star), 0) FROM stats_mysql_query_digest
+        WHERE hostgroup = {{ demo_load_replica_hostgroup | int }}
+        AND username = '{{ demo_load_report_user }}'
   register: demo_load_hg_after
   changed_when: false
   until: demo_load_hg_after.stdout | trim | int > demo_load_hg_before.stdout | trim | int
   retries: "{{ (demo_load_verify_seconds | int) // 5 }}"
   delay: 5
+  when: demo_load_verify | bool
+
+- name: Wait for the index query to run on the primary
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - "--defaults-extra-file={{ demo_load_proxysql_admin_cnf }}"
+      - -N
+      - -B
+      - -e
+      - >-
+        SELECT hostgroup, SUM(count_star) FROM stats_mysql_query_digest
+        WHERE digest_text LIKE 'SELECT id,k FROM sbtest1 ORDER BY k%'
+        GROUP BY hostgroup ORDER BY hostgroup
+  register: demo_load_index_route
+  changed_when: false
+  until: demo_load_index_route.stdout_lines | select('match', '^' ~ (demo_load_source_hostgroup | int) ~ '\t') | list | length > 0
+  retries: "{{ (demo_load_verify_seconds | int) // 5 }}"
+  delay: 5
+  when: demo_load_verify | bool
+
+- name: Require the index query to stay off the DuckDB replica
+  ansible.builtin.assert:
+    that:
+      - demo_load_index_route.stdout_lines | select('match', '^' ~ (demo_load_replica_hostgroup | int) ~ '\t') | list | length == 0
+    fail_msg: >-
+      The index ORDER BY k query reached hostgroup {{ demo_load_replica_hostgroup }}:
+      {{ demo_load_index_route.stdout_lines }}. The demo report rule must not match it.
+    quiet: true
   when: demo_load_verify | bool
 
 - name: Require both load units to keep running

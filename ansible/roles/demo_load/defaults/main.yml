@@ -3,6 +3,7 @@ demo_load_action: start
 demo_load_workload: oltp_write_only
 demo_load_rate: 200
 demo_load_threads: 4
+demo_load_ignore_errors: "1213,1020,1062"
 demo_load_tables: "{{ demo_bench_tables | default(bench_tables | default(8)) | int }}"
 demo_load_table_size: "{{ demo_bench_table_size | default(bench_table_size | default(10000000)) | int }}"
 demo_load_database: "{{ bench_database | default('cdc_bench') }}"
@@ -10,12 +11,34 @@ demo_load_host: 127.0.0.1
 demo_load_port: "{{ proxysql_mysql_port | default(6033) }}"
 demo_load_user: "{{ app_user | default('app') }}"
 demo_load_password: "{{ bench_password | default('') }}"
-demo_load_query_pause: 2
+demo_load_report_user: "{{ demo_report_user | default('report') }}"
+demo_load_report_password: "{{ bench_password | default('') }}"
+demo_load_report_host: "{{ (groups['replica'] | default([]) | first) | default('', true) }}"
+demo_load_replica_socket: "{{ mariadb_socket | default('/run/mysqld/mysqld.sock') }}"
+demo_load_queries_src: "{{ role_path }}/../../../bench/queries"
+demo_load_report_queries:
+  - 01_group_by_bucket
+  - 02_range_filter
+  - 04_join_small
+  - 05_aggregate_columns
+  - 06_group_by_k1000
+  - 07_top_n_by_sum
+  - 08_scan_columns
+demo_load_app_queries:
+  - 03_order_by_k
+demo_load_query_streams: 2
+demo_load_query_pause_ms: 1000
 demo_load_config_dir: /etc/cdc-demo
+demo_load_queries_dir: "{{ demo_load_config_dir }}/queries"
 demo_load_query_script: /usr/local/sbin/cdc-demo-queries
 demo_load_oltp_service: cdc-demo-oltp
 demo_load_query_service: cdc-demo-queries
+demo_load_spike_service: cdc-demo-spike
+demo_load_spike_rate: 2000
+demo_load_spike_threads: 16
+demo_load_spike_seconds: 180
 demo_load_proxysql_admin_cnf: /root/.cdc-bench-proxysql.cnf
 demo_load_replica_hostgroup: "{{ proxysql_replica_hostgroup | default(30) }}"
+demo_load_source_hostgroup: "{{ proxysql_source_hostgroup | default(10) }}"
 demo_load_verify: true
 demo_load_verify_seconds: 120

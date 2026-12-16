@@ -5,8 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile={{ demo_load_config_dir }}/oltp.env
-ExecStart=/usr/bin/sysbench {{ demo_load_workload }} --db-driver=mysql --mysql-host={{ demo_load_host }} --mysql-port={{ demo_load_port }} --mysql-user={{ demo_load_user }} --mysql-password=${DEMO_LOAD_PASSWORD} --mysql-db={{ demo_load_database }} --mysql-ssl=off --tables={{ demo_load_tables }} --table-size={{ demo_load_table_size }} --threads={{ demo_load_threads }} --rate={{ demo_load_rate }} --time=0 --report-interval=10 --mysql-ignore-errors=all run
+ExecStart=/usr/bin/sysbench {{ demo_load_workload }} --config-file={{ demo_load_config_dir }}/oltp.sysbench --db-driver=mysql --mysql-ssl=off --mysql-ignore-errors={{ demo_load_ignore_errors }} --tables={{ demo_load_tables }} --table-size={{ demo_load_table_size }} --threads={{ demo_load_threads }} --rate={{ demo_load_rate }} --time=0 --report-interval=10 --percentile=95 run
 Restart=always
 RestartSec=5
 Nice=5
