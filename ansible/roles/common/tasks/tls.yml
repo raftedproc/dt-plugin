@@ -159,16 +159,27 @@
       when: common_tls_san.changed or not common_tls_server_cert.stat.exists
       changed_when: common_tls_san.changed or not common_tls_server_cert.stat.exists
 
-    - name: Restrict the private keys
+    - name: Restrict the CA private key
       ansible.builtin.file:
-        path: "{{ item }}"
+        path: "{{ common_tls_dir }}/ca-key.pem"
         state: file
         owner: root
         group: root
         mode: "0600"
-      loop:
-        - "{{ common_tls_dir }}/ca-key.pem"
-        - "{{ common_tls_dir }}/server-key.pem"
+
+    - name: Look up the account group of the database server
+      ansible.builtin.getent:
+        database: group
+        key: "{{ mariadb_server_user | default('mysql') }}"
+        fail_key: false
+
+    - name: Restrict the server private key
+      ansible.builtin.file:
+        path: "{{ common_tls_dir }}/server-key.pem"
+        state: file
+        owner: root
+        group: "{{ (getent_group[mariadb_server_user | default('mysql')] is not none) | ternary(mariadb_server_user | default('mysql'), 'root') }}"
+        mode: "{{ (getent_group[mariadb_server_user | default('mysql')] is not none) | ternary('0640', '0600') }}"
 
     - name: Publish the CA certificate to the replica plays
       ansible.builtin.slurp:
