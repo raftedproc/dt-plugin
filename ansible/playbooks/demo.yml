@@ -88,6 +88,7 @@
 
 - name: Restore the saved demo dataset on the OLTP and analytics servers
   hosts: source:replica
+  any_errors_fatal: true
   tags: [dataset, demo]
   roles:
     - role: demo_dataset
@@ -168,6 +169,20 @@
       vars:
         demo_load_action: start
       when:
+        - demo_live_load | bool
+        - (demo_mode | default('proxied')) == 'proxied'
+
+- name: Prove that CDC resumed on the restored replica
+  hosts: source:replica
+  tags: [dataset, demo]
+  roles:
+    - role: demo_dataset
+      vars:
+        demo_dataset_action: resumed
+      when:
+        - demo_deploy_stand | bool
+        - demo_manage_oltp | bool
+        - demo_dataset_restore | bool
         - demo_live_load | bool
         - (demo_mode | default('proxied')) == 'proxied'
 
