@@ -32,6 +32,7 @@
 #include <thread>
 #include <utility>
 
+#include <pthread.h>
 #include <sys/resource.h>
 
 namespace myduck
@@ -138,8 +139,6 @@ struct Statistics
   ulonglong crc32_hw_runs= 0;
   ulonglong decode_us= 0;
   ulonglong wait_committer_us= 0;
-  ulonglong apply_thread_cpu_us= 0;
-  ulonglong process_cpu_us= 0;
   ulonglong apply_calls= 0;
   ulonglong last_injection_us= 0;
   ulonglong last_injection_wait_us= 0;
@@ -350,11 +349,40 @@ static void Pause(unsigned milliseconds)
   wake.wait_for(guard, std::chrono::milliseconds(milliseconds));
 }
 
-static ulonglong ThreadCpuNow()
+static ulonglong ClockMicros(clockid_t clock)
 {
   timespec now{};
-  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) return 0;
+  if (clock_gettime(clock, &now) != 0) return 0;
   return ulonglong(now.tv_sec) * 1000000 + ulonglong(now.tv_nsec) / 1000;
+}
+
+static std::mutex apply_clock_lock;
+static clockid_t apply_clock{};
+static bool apply_clock_live= false;
+static ulonglong apply_cpu_final= 0;
+
+struct ApplyClock
+{
+  ApplyClock()
+  {
+    clockid_t clock;
+    if (pthread_getcpuclockid(pthread_self(), &clock) != 0) return;
+    std::lock_guard<std::mutex> guard(apply_clock_lock);
+    apply_clock= clock;
+    apply_clock_live= true;
+  }
+  ~ApplyClock()
+  {
+    std::lock_guard<std::mutex> guard(apply_clock_lock);
+    if (apply_clock_live) apply_cpu_final= ClockMicros(CLOCK_THREAD_CPUTIME_ID);
+    apply_clock_live= false;
+  }
+};
+
+static ulonglong ApplyThreadCpuNow()
+{
+  std::lock_guard<std::mutex> guard(apply_clock_lock);
+  return apply_clock_live ? ClockMicros(apply_clock) : apply_cpu_final;
 }
 
 static ulonglong ProcessCpuNow()
@@ -922,7 +950,7 @@ static void Run()
   // Timings() hands out the work done since the last call, and the committer can finish the last
   // flush of a batch after Apply() has returned, in Settle(). It has to live outside the loop:
   // the Settle before a vacuum and the exit path both publish from it, not only Apply().
-  auto publish_timings= [&](bool flushed) {
+  auto publish_timings= [&]() {
     auto stages= applier.Timings();
     // In the staged modes the checkpoint UPDATE and the COMMIT run on the committer thread,
     // which reports its own time; both parts belong to the same counters.
@@ -1022,11 +1050,6 @@ static void Run()
     statistics.injection_slices+= stages.injection_slices;
     statistics.decode_us+= stages.decode_us;
     statistics.wait_committer_us+= stages.wait_committer_us;
-    if (flushed)
-    {
-      statistics.apply_thread_cpu_us= ThreadCpuNow();
-      statistics.process_cpu_us= ProcessCpuNow();
-    }
     statistics.flush_us+= checkpoint;
     statistics.commit_us+= commit;
     statistics.native_batches= Applier::NativeBatches();
@@ -1057,7 +1080,7 @@ static void Run()
           statistics.apply_stage= "VACUUM";
         }
         applier.Settle();
-        publish_timings(true);
+        publish_timings();
         background_checkpointer->RunVacuum();
         {
           StatsLock guard;
@@ -1121,7 +1144,7 @@ static void Run()
         ++statistics.idle_calls;
         applier.Settle();
         reclaim();
-        publish_timings(true);
+        publish_timings();
         pending= false;
         Pause(20);
         {
@@ -1143,7 +1166,7 @@ static void Run()
       {
         applier.Poll();
         reclaim();
-        publish_timings(true);
+        publish_timings();
         {
           StatsLock guard;
           statistics.apply_stage= "BATCH_WAIT";
@@ -1194,7 +1217,7 @@ static void Run()
       auto finish_apply= [&](const char *stage) {
         auto us= std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - apply_started).count();
-        publish_timings(true);
+        publish_timings();
         StatsLock guard;
         // Apply() may throw after its flush reached the committer, and the failed flush is counted
         // there; publishing here is what makes the failure visible without waiting for the next
@@ -1259,7 +1282,7 @@ static void Run()
       checkpoint= applier.Current();
       publish_applied();
     }
-    publish_timings(false);
+    publish_timings();
     {
       StatsLock guard;
       publish_flushes();
@@ -1275,7 +1298,7 @@ static void Run()
     // A flush that failed inside Apply, Settle or Poll is already counted in the applier. The
     // figures have to reach the status variables before the thread reports the error, or the one
     // flush that failed would never be visible to a monitor.
-    try { publish_timings(false); } catch (...) {}
+    try { publish_timings(); } catch (...) {}
     {
       StatsLock guard;
       publish_flushes();
@@ -1300,6 +1323,7 @@ static void Loop()
     statistics.error= "CDC: thread initialization failed";
     return;
   }
+  ApplyClock apply_clock_scope;
   uint64_t attempted= 0;
   while (!terminating.load())
   {
@@ -1624,6 +1648,27 @@ static int ShowCounter(MYSQL_THD, st_mysql_show_var *var, void *buf,
   return 0;
 }
 
+static int ShowNumber(st_mysql_show_var *var, void *buf, ulonglong value)
+{
+  static_assert(sizeof(value) <= SHOW_VAR_FUNC_BUFF_SIZE, "CDC status buffer too small");
+  std::memcpy(buf, &value, sizeof(value));
+  var->type= SHOW_LONGLONG;
+  var->value= static_cast<char *>(buf);
+  return 0;
+}
+
+static int ShowApplyThreadCpu(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                              system_status_var *, enum_var_type)
+{
+  return ShowNumber(var, buf, ApplyThreadCpuNow());
+}
+
+static int ShowProcessCpu(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                          system_status_var *, enum_var_type)
+{
+  return ShowNumber(var, buf, ProcessCpuNow());
+}
+
 static int ShowExperiments(MYSQL_THD, st_mysql_show_var *var, void *buf,
                            system_status_var *, enum_var_type)
 {
@@ -1782,8 +1827,8 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_crc32_hw_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::crc32_hw_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_decode_us", reinterpret_cast<char *>(ShowCounter<&Statistics::decode_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_wait_committer_us", reinterpret_cast<char *>(ShowCounter<&Statistics::wait_committer_us>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_apply_thread_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_thread_cpu_us>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_process_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::process_cpu_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_thread_cpu_us", reinterpret_cast<char *>(ShowApplyThreadCpu), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_process_cpu_us", reinterpret_cast<char *>(ShowProcessCpu), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_reclaim_us", reinterpret_cast<char *>(ShowCounter<&Statistics::reclaim_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_reclaim_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::reclaim_calls>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_stats_lock_wait_us", reinterpret_cast<char *>(ShowStatsLockWait), SHOW_SIMPLE_FUNC},
