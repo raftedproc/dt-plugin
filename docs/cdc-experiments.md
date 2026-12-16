@@ -49,6 +49,7 @@ given at startup, so the copy stays at its default while `SHOW VARIABLES` report
 | RDBUF | every spool read allocates and frees its buffer | `3ab69ca` | `exp_spool_read_buffer` | off | yes | drain 200k/8t, hash equal, 1066 ranges read in 3.59 GB, 1057 without growing the buffer | drain 1M/10M, live | one buffer per spool; it grows to the largest range read |
 | CRC32HW | zlib's table CRC is most of the spool read on Graviton | - | `exp_crc32_hw` | off | yes | `crc32_test`: every length 0-5000 and 64 KiB-4 MiB at alignments 0-15 and 2000 random buffers equal zlib, run for aarch64 under qemu with the instructions present | drain 3M on Graviton | aarch64 Linux only; elsewhere the switch is accepted and the counter stays at zero |
 | COUNT1 | the row counters walk every payload a second time and rebuild each table map's shape | - | `exp_count_single_pass` | off | yes | `row_counts_test` and `filter_events_test` decode every fixture both ways with one cache kept across payloads and require equal effects and counts, including a table id rebound to another shape | drain 3M | one cache per applier, bounded at 4096 table ids; an entry is reused only when the table map bytes are identical |
+| KNOWN1 | every transaction asks the engine whether each of its tables is described | - | `exp_known_once` | off | yes | no unit test reaches the applier; the cache is cleared at the same point as the engine's table descriptions | drain 3M with native decode | requires `native_decode` to save anything beyond the copies |
 | WAKE | the reader polls for work instead of waiting on an event | - | - | - | existing | idle and batch waits already wake on the spool notify | live replication | no switch remains: the wake already happens in `Pause`, so the mechanism was left as measured behaviour |
 | DRESERVE | the decode output vectors grow while the payload is walked | - | - | - | existing / rejected | `EffectViews` already reserves the statement arrays from their exact counts | - | no switch: a payload does not say how many statements it holds before it is walked; reserving by size over-allocates row-event payloads |
 
@@ -199,6 +200,19 @@ as CountRows gives. `Duckdb_cdc_count_single_pass_runs` counts the batches decod
 
 Expected: `decode_us` falls by most of the CountRows share. `row_counts_test` prints both paths for
 a one-row transaction; on the x86 workstation 340 ns became 258 ns per transaction.
+
+### KNOWN1 native table check once per table
+For every table of every transaction the applier copied its name into a pair, looked it up in the
+set of validated tables and, with `native_decode`, asked the engine through `native_known`, which
+takes a shared lock and searches a map keyed by two strings: 3.8% of the drain profile. The engine
+forgets its table descriptions only when the applier calls `native_forget`, which happens at the end
+of a DDL, where the validated set is cleared too. With the switch on, the applier keeps one map from
+table to "already described", looked up with the table name the decoder produced and without a
+copy, and asks the engine only the first time a table appears after a start or a DDL. The map is
+cleared together with the validated set. `Duckdb_cdc_known_once_runs` counts the batches checked
+this way.
+
+Expected: the `NativeKnown` and `_Rb_tree` frames leave the profile of the apply thread.
 
 ### WAKE event wait (existing)
 The reader's waits already take the plugin's condition variable, which the spool append notifies:

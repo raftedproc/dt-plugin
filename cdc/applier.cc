@@ -21,6 +21,7 @@
 #include <ctime>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -142,6 +143,16 @@ void Cell(std::string &out, const std::string &value)
 
 static std::atomic<bool> native_decode{false};
 static std::atomic<bool> count_single_pass{false};
+static std::atomic<bool> known_once{false};
+
+struct TableKeyLess
+{
+  bool operator()(const TableKey &a, const TableKey &b) const
+  {
+    const int database = a.database.compare(b.database);
+    return database ? database < 0 : a.table < b.table;
+  }
+};
 static std::atomic<uint64_t> native_batches{0}, native_fallbacks{0};
 static std::atomic<uint64_t> position_compactions{0}, position_compaction_skips{0}, position_compaction_failures{0};
 constexpr uint64_t kPositionCompactWrites = 1024;
@@ -372,6 +383,7 @@ struct Applier::Impl : Link
   Checkpoint checkpoint;
   ApplyTimings timings;
   std::set<std::pair<std::string, std::string>> validated;
+  std::map<TableKey, bool, TableKeyLess> checked;
   NativeBatch native;
   RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
@@ -644,6 +656,7 @@ struct Applier::Impl : Link
     checkpoint = {record.sequence, record.source_file, record.source_position};
     staged = checkpoint;
     validated.clear();
+    checked.clear();
     native.Forget();
   }
   void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record)
@@ -1007,6 +1020,8 @@ struct Applier::Impl : Link
     size_t end = begin;
     RowShapeCache *single_pass = count_single_pass.load(std::memory_order_relaxed) ? &shapes : nullptr;
     if (single_pass) ++timings.count_single_pass_runs;
+    const bool once = known_once.load(std::memory_order_relaxed);
+    if (once) ++timings.known_once_runs;
     for (; end < records.size(); ++end)
     {
       const auto &record = records[end];
@@ -1041,13 +1056,33 @@ struct Applier::Impl : Link
       format = std::move(key);
       CheckBinlog(effect.format);
       for (const auto &statement : effect.statements) CheckBinlog(statement);
-      for (const auto &table : effect.tables)
+      if (once)
       {
-        auto key = std::make_pair(table.database, table.table);
-        if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
-        if (native_decode.load(std::memory_order_relaxed) && !native.Known(table.database, table.table))
-          DescribeNative(table.database, table.table);
+        const bool native_on = native_decode.load(std::memory_order_relaxed);
+        for (const auto &table : effect.tables)
+        {
+          auto found = checked.find(table);
+          if (found == checked.end())
+          {
+            auto key = std::make_pair(table.database, table.table);
+            if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
+            found = checked.emplace(table, false).first;
+          }
+          if (native_on && !found->second)
+          {
+            if (!native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
+            found->second = true;
+          }
+        }
       }
+      else
+        for (const auto &table : effect.tables)
+        {
+          auto key = std::make_pair(table.database, table.table);
+          if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
+          if (native_decode.load(std::memory_order_relaxed) && !native.Known(table.database, table.table))
+            DescribeNative(table.database, table.table);
+        }
       effects.push_back(std::move(effect));
       next = record.sequence;
     }
@@ -1095,6 +1130,7 @@ Applier::~Applier() = default;
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
 void Applier::SetCountSinglePass(bool enabled) { count_single_pass.store(enabled, std::memory_order_relaxed); }
+void Applier::SetKnownOnce(bool enabled) { known_once.store(enabled, std::memory_order_relaxed); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
 uint64_t Applier::NativeFallbacks() { return native_fallbacks.load(); }
 uint64_t Applier::PositionCompactions() { return position_compactions.load(); }

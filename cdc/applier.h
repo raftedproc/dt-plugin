@@ -59,6 +59,7 @@ struct ApplyTimings
   // staged modes and one per statement in the synchronous path, counted before they are sent.
   uint64_t staged_statement_bytes = 0;
   uint64_t count_single_pass_runs = 0;
+  uint64_t known_once_runs = 0;
 
   // Adds one completed phase to the deltas published since the previous Timings() call. The
   // slowest worker is a maximum, not a sum: it describes one flush, not the window.
@@ -106,6 +107,7 @@ public:
   void Recover();
   static void SetNativeDecode(bool enabled);
   static void SetCountSinglePass(bool enabled);
+  static void SetKnownOnce(bool enabled);
   static uint64_t NativeBatches();
   static uint64_t NativeFallbacks();
   static uint64_t PositionCompactions();
