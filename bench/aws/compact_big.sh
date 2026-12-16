@@ -46,6 +46,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
+PACKET=${PACKET:-67108864}
+
+wait_cdc_running() {
+  local waited=0 st
+  while :; do
+    st=$(sql_replica "show global status like 'Duckdb_cdc_state'" | awk '{print $2}')
+    [ "$st" = RUNNING ] && return 0
+    [ "$waited" -lt 120 ] || { log "CDC state $st after ${waited}s"; return 1; }
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
+current=$(sql_replica "select @@global.max_allowed_packet")
+if [ "$current" != "$PACKET" ]; then
+  log "max_allowed_packet on the replica $current -> $PACKET (the applier needs a whole BINLOG statement to fit); restarting the CDC applier"
+  sql_replica "set global max_allowed_packet=$PACKET"
+  sql_replica "set global duckdb_cdc_enabled=OFF"
+  sql_replica "set global duckdb_cdc_enabled=ON"
+  wait_cdc_running || { log "FAIL: CDC did not return to RUNNING"; exit 1; }
+fi
+
 [ "$(sql_source "select count(*) from seq_1_to_3")" = 3 ] || { log "FAIL: the sequence engine (seq_N_to_M) is not available on the source"; exit 1; }
 
 log "create $TABLE with $ROWS rows on the source"
