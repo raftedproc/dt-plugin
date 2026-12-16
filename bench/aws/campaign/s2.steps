@@ -28,3 +28,4 @@ proxy-dedicated|40|0|plain|rate=2000,minpct=97,client=100,steal=3,timeout=120|{s
 placement-client|15|0|none|-|{stand} placement client && {metrics} install && {metrics} check
 longrun-compaction|55|0|run|rate=5000,minpct=95,timeout=130|{stand} harness run_cdc_apply.sh --workload oltp_write_only --scenario live --rate 5000 --duration 1800 --warmup 60 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 3600 --set duckdb_cdc_vacuum_online=ON --set duckdb_cdc_vacuum_swap=ON --set duckdb_cdc_vacuum_every=4 --label {label}
 compact-bigtable|60|0|plain|metrics=1,timeout=150|OUT={out} STAND_CMD={stand_cmd} bench/aws/compact_big.sh {shape} {ws}
+compact-reclaim|40|0|plain|metrics=1,timeout=100|OUT={out} STAND_CMD={stand_cmd} ROWS=10000000 HOLD_S=60 SETTLE_S=60 RECLAIM=1 bench/aws/compact_big.sh {shape} {ws}

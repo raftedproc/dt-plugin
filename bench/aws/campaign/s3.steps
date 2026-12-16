@@ -42,3 +42,4 @@ sat-paced100000-t0-b|16|1|plain|metrics=1,files=summary.json,timeout=100|{stand}
 sat-paced60000-t0-a|16|1|plain|metrics=1,files=summary.json,timeout=100|{stand} bench paced -e bench_run_label={label} -e bench_paced_tps=60000 -e bench_paced_queries=4 -e bench_drain_threads=128 --skip-tags collect
 sat-paced60000-t7-a|16|1|plain|metrics=1,files=summary.json,timeout=100|{stand} bench paced -e bench_run_label={label} -e bench_paced_tps=60000 -e bench_paced_max_threads=7 -e bench_paced_queries=4 -e bench_drain_threads=128 --skip-tags collect
 sat-paced60000-t6-a|16|1|plain|metrics=1,files=summary.json,timeout=100|{stand} bench paced -e bench_run_label={label} -e bench_paced_tps=60000 -e bench_paced_max_threads=6 -e bench_paced_queries=4 -e bench_drain_threads=128 --skip-tags collect
+compact-reclaim|40|0|plain|metrics=1,timeout=100|OUT={out} STAND_CMD={stand_cmd} ROWS=10000000 HOLD_S=60 SETTLE_S=60 RECLAIM=1 bench/aws/compact_big.sh {shape} {ws}

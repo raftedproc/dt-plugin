@@ -114,6 +114,30 @@ sleep "$SETTLE_S"
 after=$(db_bytes)
 log "duckdb bytes after settle: $after"
 
+if [ "${RECLAIM:-0}" = 1 ]; then
+  log "duckdb size before checkpoint: $(sql_replica "select run_in_duckdb('SELECT * FROM pragma_database_size()')")"
+  log "duckdb_checkpoint(): $(sql_replica "select duckdb_checkpoint()")"
+  reclaimed=$(db_bytes)
+  log "duckdb bytes after checkpoint: $reclaimed"
+  log "duckdb size after checkpoint: $(sql_replica "select run_in_duckdb('SELECT * FROM pragma_database_size()')")"
+  extra=$((ROWS / 2))
+  run_script source <<EOF
+set -euo pipefail
+lo=$((ROWS + 1))
+end=$((ROWS + extra))
+while [ \$lo -le \$end ]; do
+  hi=\$((lo + $CHUNK - 1))
+  [ \$hi -le \$end ] || hi=\$end
+  sudo -n mariadb -D $DB -e "insert into $TABLE select seq, seq % 1000, repeat('x', 100), repeat('y', 50) from seq_\${lo}_to_\${hi}"
+  lo=\$((hi + 1))
+done
+EOF
+  wait_backlog_zero
+  reused=$(db_bytes)
+  log "duckdb bytes after re-inserting $extra rows: $reused"
+  log "duckdb size after re-insert: $(sql_replica "select run_in_duckdb('SELECT * FROM pragma_database_size()')")"
+fi
+
 run replica "sudo -n kill \$(cat /tmp/compact_big.pid)"
 run replica "cat /tmp/compact_big.csv" > "$OUT/samples.csv"
 src=$(sql_source "select count(*) from $DB.$TABLE")
