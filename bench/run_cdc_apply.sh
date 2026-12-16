@@ -774,7 +774,12 @@ if [ ${#SET_OVERRIDES[@]} -gt 0 ]; then
     [ "$name" != "$override" ] || bench_die "--set needs NAME=VALUE, got '$override'"
     old=$(bench_cdc_setting "$name" 2>/dev/null || true)
     [ -n "$old" ] || bench_die "--set: the replica does not expose '$name'"
-    bench_cdc_set "$name" "$value" || bench_die "--set: cannot set $name=$value"
+    if [ "${old^^}" = "${value^^}" ]; then
+      BENCH_SET_OVERRIDES+="${name}=${value}(already) "
+      bench_log "--set $name=$value: the replica already runs with it"
+      continue
+    fi
+    bench_cdc_set "$name" "$value" || bench_die "--set: the replica did not take $name=$value (read-only options go into the plugin cnf)"
     SET_OVERRIDE_NAMES+=("$name"); SET_OVERRIDE_OLD+=("$old")
     BENCH_SET_OVERRIDES+="${name}=${value}(was ${old}) "
     bench_log "--set $name=$value (was $old)"

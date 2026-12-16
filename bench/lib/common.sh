@@ -697,8 +697,17 @@ bench_cdc_set() { # duckdb_cdc_name value
   case $value in
     ''|*[!A-Za-z0-9_]*) bench_die "refusing to set $name to a suspicious value: $value" ;;
   esac
-  bench_replica_sql "SET GLOBAL $name=$value" >/dev/null
   BENCH_CDC_TOUCHED=1
+  if ! bench_replica_sql "SET GLOBAL $name=$value" >/dev/null; then
+    bench_warn "replica refused SET GLOBAL $name=$value"
+    return 1
+  fi
+  local now
+  now=$(bench_cdc_setting "$name" 2>/dev/null || true)
+  if [ "${now^^}" != "${value^^}" ]; then
+    bench_warn "replica reports $name=$now after SET GLOBAL $name=$value"
+    return 1
+  fi
   bench_log "replica: SET GLOBAL $name=$value"
 }
 
