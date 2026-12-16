@@ -789,6 +789,7 @@ preflight() {
   fi
 }
 
+export BENCH_CEILING_NONFATAL=1
 BENCH_LABEL=$LABEL
 bench_set_command "${BENCH_ORIGINAL_ARGS[@]+"${BENCH_ORIGINAL_ARGS[@]}"}"
 bench_lock_acquire "$BENCH_FORCE_LOCK"

@@ -167,6 +167,13 @@ run_timeout() {
   return 0
 }
 
+timed_stand() {
+  local secs=$1
+  shift
+  run_timeout "$secs" "$STAND_CMD" "$SHAPE" "$WS" "$@"
+  return "$RT_RC"
+}
+
 lock_take() {
   if ! mkdir "$LOCK" 2>/dev/null; then
     local owner
@@ -518,7 +525,7 @@ phase_run() {
     if [ -e "$CDIR/stop" ]; then
       rm -f "$CDIR/stop"
       log "stop requested: ending the run phase before step $id"
-      final_export
+      final_export || true
       return 50
     fi
     if [ -n "$ONLY" ] && [ "$id" != "$ONLY" ]; then continue; fi
@@ -526,7 +533,7 @@ phase_run() {
       done | skipped | invalid) ;;
       *)
         if ! budget_allows "$id" "$est" "$gatekind"; then
-          final_export
+          final_export || true
           return 51
         fi
         ;;
@@ -541,13 +548,13 @@ phase_run() {
     run_step "$id" "$est" "$retry" "$gatekind" "$valid" "$cmd" || sk=$?
     if [ "$sk" -ne 0 ]; then
       log "run phase stops at step $id (rc=$sk)"
-      final_export
+      final_export || true
       return "$sk"
     fi
     [ "$(state_status "step:$id")" != invalid ] || invalid=$((invalid + 1))
     if [ -n "$TO" ] && [ "$id" = "$TO" ]; then log "stopping after step $id (--to)"; break; fi
   done
-  final_export
+  final_export || true
   if [ "$invalid" -gt 0 ]; then
     log "run phase finished with $invalid invalid step(s): see steps"
     return 3
@@ -601,7 +608,11 @@ ensure_safety() {
 final_export() {
   [ "${CAMPAIGN_NO_METRICS:-0}" != 1 ] || return 0
   [ -f "$STATE_DIR/stand.env" ] || return 0
-  metrics export >> "$LOGS/final-export.log" 2>&1 || log "WARNING: the full metrics export failed (see $LOGS/final-export.log); run: $METRICS_CMD $SHAPE $WS export"
+  metrics export >> "$LOGS/final-export.log" 2>&1 && return 0
+  log "the full metrics export failed, trying once more"
+  metrics export >> "$LOGS/final-export.log" 2>&1 && return 0
+  log "WARNING: the full metrics export failed twice (see $LOGS/final-export.log); run: $METRICS_CMD $SHAPE $WS export"
+  return 1
 }
 
 total_budget_min() {
@@ -693,9 +704,19 @@ teardown_on_exit() {
       fi
       CURRENT=teardown
       REDO=1
-      final_export
+      if [ "$rc" -eq 0 ] && ! final_export; then
+        echo "the campaign finished but the final metrics export failed: the stand is kept for $FAIL_GRACE_MIN min so that the node data can be exported: $METRICS_CMD $SHAPE $WS export ; then $HERE/campaign.sh $STAND down" > "$CDIR/attention"
+        log "ATTENTION: $(cat "$CDIR/attention")"
+        stand grace "$FAIL_GRACE_MIN" >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime"
+        CURRENT=
+        write_status
+        lock_free
+        exit "$rc"
+      fi
+      if [ "$rc" -ne 0 ]; then final_export || true; fi
       if phase_simple down $((EST_down * 60 * 3)) do_down; then archive_state; else
         log "TEARDOWN FAILED: instances may still be running. Run: $STAND_CMD $SHAPE $WS down --yes ; then $STAND_CMD $SHAPE $WS leftovers"
+        stand grace 15 >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime after the failed teardown"
         [ "$rc" -ne 0 ] || rc=1
       fi
     fi
@@ -710,7 +731,7 @@ cmd_session() {
   local action=$1 name="cdcb-$STAND" runner="" inner
   shift
   if command -v tmux > /dev/null 2>&1; then runner=tmux; elif command -v screen > /dev/null 2>&1; then runner=screen; else die "neither tmux nor screen is installed"; fi
-  mkdir -p "$CDIR"
+  mkdir -p "$CDIR"; rm -f "$CDIR/stop"
   if [ "$action" = attach ]; then
     if [ "$runner" = tmux ]; then exec tmux attach -t "$name"; fi
     exec screen -r "$name"
@@ -729,7 +750,7 @@ cmd_status() {
   cat "$STATUS"
   if command -v aws >/dev/null 2>&1 && [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
     printf 'aws_now='
-    ( timeout 30 "$STAND_CMD" "$SHAPE" "$WS" count 2>&1 ) || echo "unavailable"
+    if timed_stand 30 count > "$CDIR/aws-now.txt" 2>&1; then cat "$CDIR/aws-now.txt"; else echo "unavailable"; fi
   fi
   if [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then echo "campaign_process=alive pid $(cat "$LOCK/pid")"; else echo "campaign_process=none"; fi
   echo "--- last events"
@@ -788,7 +809,7 @@ cmd_doctor() {
   echo "== aws"
   if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
     if stand credcheck 30 >/dev/null 2>&1; then say PASS "credentials valid for at least 30 min"; else say FAIL "credentials missing or about to expire: log in again (aws sso login)"; fi
-    n=$(timeout 40 "$STAND_CMD" "$SHAPE" "$WS" count 2>&1) && say PASS "aws sees $n" || say FAIL "cannot query aws: $n"
+    if timed_stand 40 count > "$CDIR/aws-now.txt" 2>&1; then say PASS "aws sees $(cat "$CDIR/aws-now.txt")"; else say FAIL "cannot query aws: $(cat "$CDIR/aws-now.txt")"; fi
     [ ! -f "$STATE_DIR/watchdog-alarm" ] || say FAIL "watchdog alarm: $(cat "$STATE_DIR/watchdog-alarm")"
     if [ -f "$STATE_DIR/watchdog.pid" ] && kill -0 "$(cat "$STATE_DIR/watchdog.pid")" 2>/dev/null; then say PASS "watchdog alive"; elif [ -f "$STATE_DIR/stand.env" ]; then say FAIL "stand is up but no watchdog is running: $STAND_CMD $SHAPE $WS watchdog $MAX_HOURS &"; fi
   fi
@@ -843,6 +864,7 @@ case $PHASE in
   steps) cmd_steps; exit 0 ;;
   stop)
     mkdir -p "$CDIR"
+    alive || die "no campaign is running for $STAND: nothing to stop"
     : > "$CDIR/stop"
     echo "stop requested: the campaign ends at the next step boundary (the running step finishes first) and the stand stays up for $FAIL_GRACE_MIN min"
     exit 0
@@ -876,7 +898,7 @@ case $PHASE in
   provision) phase_simple provision $((EST_provision * 60 * 2)) do_provision ;;
   metrics) phase_simple metrics $((EST_metrics * 60 * 3)) do_metrics ;;
   run) rm -f "$CDIR/attention"; phase_run ;;
-  down) REDO=1; final_export; phase_simple down $((EST_down * 60 * 3)) do_down; archive_state ;;
+  down) REDO=1; final_export || true; phase_simple down $((EST_down * 60 * 3)) do_down; archive_state ;;
   heal) heal ;;
   all)
     phase_simple preflight 900 do_preflight

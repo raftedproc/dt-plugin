@@ -487,9 +487,9 @@ PY
     tf_make apply
     make_inventory
     wait_nodes
-    "$SELF" "$SHAPE" "$WORKSPACE" provision --tags mariadb,engine
     state_set ARMED_UNTIL ""
     "$SELF" "$SHAPE" "$WORKSPACE" ensure "${CDC_BENCH_MAX_HOURS:-12}"
+    "$SELF" "$SHAPE" "$WORKSPACE" provision --tags mariadb,engine
     ;;
 
   status)
@@ -667,7 +667,12 @@ PY
           rm -f "$STATE_DIR/watchdog-alarm" "$STATE_DIR/watchdog.pid"
           exit 0
         fi
-        echo "watchdog destroy FAILED at $(date -u +%FT%TZ), retrying in 5 min" | tee -a "$STATE_DIR/watchdog.log" > "$STATE_DIR/watchdog-alarm"
+        failed=$(( ${failed:-0} + 1 ))
+        echo "watchdog destroy FAILED ($failed) at $(date -u +%FT%TZ), retrying in 5 min" | tee -a "$STATE_DIR/watchdog.log" > "$STATE_DIR/watchdog-alarm"
+        if [ "$failed" -ge 3 ]; then
+          echo "$(date -u +%FT%TZ) $failed failed destroys: removing the resources by exact tag" >> "$STATE_DIR/watchdog.log"
+          ${fresh[@]+"${fresh[@]}"} "$SELF" "$SHAPE" "$WORKSPACE" sweep --yes >> "$STATE_DIR/watchdog.log" 2>&1 || true
+        fi
         sleep 300
         continue
       fi

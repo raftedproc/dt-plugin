@@ -74,3 +74,30 @@
     fail_msg: "sysbench 1.0.20 is required, found: {{ bench_sysbench_version.stdout | default('nothing') }}"
     quiet: true
   when: not ansible_check_mode
+
+- name: Create the bench directory on the replica
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ cdc_bench_user }}"
+    group: "{{ cdc_bench_group }}"
+    mode: "0755"
+  loop:
+    - "{{ bench_root }}"
+    - "{{ bench_workdir }}"
+    - "{{ bench_results_root }}"
+  delegate_to: "{{ replica_host }}"
+  when: replica_host | length > 0
+
+- name: Install the replica-side helper scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ bench_workdir }}/{{ item }}"
+    owner: "{{ cdc_bench_user }}"
+    group: "{{ cdc_bench_group }}"
+    mode: "0755"
+  loop:
+    - drain_node.py
+    - sample_cdc.sh
+  delegate_to: "{{ replica_host }}"
+  when: replica_host | length > 0

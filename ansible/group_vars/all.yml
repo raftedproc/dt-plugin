@@ -162,7 +162,7 @@ bench_root: "{{ cdc_bench_root }}"
 bench_workdir: "{{ bench_root }}/bench"
 bench_results_root: "{{ bench_root }}/results"
 aws_artifacts_dir: "{{ repo_root }}/local/artifacts/aws/{{ cluster | default('stand') }}"
-bench_controller_results: "{{ aws_artifacts_dir }}/results"
+bench_controller_results: "{{ aws_artifacts_dir }}/bench"
 bench_tables: 8
 bench_table_size: 10000000
 bench_threads: 16
