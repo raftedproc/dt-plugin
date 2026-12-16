@@ -9,6 +9,7 @@
 | `stand.sh` | один стенд: up, provision, placement, bench, harness, resize, down |
 | `preflight.sh` | проверка Mac без вызовов AWS |
 | `node_probe.sh`, `node_counts.sh` | пробы узла для gate (ключ=значение) |
+| `node_drain_heal.sh` | heal на реплике: останавливает `drain_node.py` по SIGTERM и ждёт его, перезапускает MariaDB, убирает снимок, staging и резервную копию datadir |
 | `validate_run.py` | вердикт прогона: valid, invalid, ceiling |
 | `compact_big.sh`, `compact_probe.sh`, `compact_sampler_start.sh` | компакция большой таблицы |
 | `prices.tsv` | цены on-demand для оценки стоимости |

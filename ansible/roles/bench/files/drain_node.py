@@ -34,11 +34,39 @@ BACKUP_SUFFIX = ".cdc-drain-backup"
 SPACE_MARGIN = 1 << 30  # 1 GiB of headroom on top of the snapshot size
 
 
+class Terminated(Exception):
+    pass
+
+
+def terminate(signum, _frame):
+    raise Terminated(f"terminated by signal {signal.Signals(signum).name}")
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
 def run(argv, check=True, stdin=None, timeout=None):
-    proc = subprocess.run(argv, capture_output=True, text=True, input=stdin, timeout=timeout)
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE if stdin is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(stdin, timeout=timeout)
+    except BaseException:
+        kill_group(proc)
+        raise
     if check and proc.returncode != 0:
-        raise RuntimeError(f"{' '.join(argv)} failed: {proc.stderr.strip()}")
-    return proc
+        raise RuntimeError(f"{' '.join(argv)} failed: {err.strip()}")
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 def query(sql):
@@ -462,6 +490,7 @@ def main():
         result["variant"] = args.variant
     backup = ""
     profiler = None
+    signal.signal(signal.SIGTERM, terminate)
     try:
         staging = stage_datadir(args.snapshot, args.datadir)
         run(["systemctl", "stop", args.service])
@@ -477,8 +506,8 @@ def main():
         run(["sh", "-c", "cat " + args.datadir + "/__duckdb.db* " + args.datadir + "/duckdb_cdc/* > /dev/null 2>&1"], check=False)
         run(["systemctl", "start", args.service])
         wait_service(180)
-        drop_datadir_backup(backup)
-        backup = ""
+        previous, backup = backup, ""
+        drop_datadir_backup(previous)
         query("SET GLOBAL duckdb_cdc_enabled=ON")
 
         # R12: baseline for the delta waits. The counters are cumulative; with
@@ -634,6 +663,9 @@ def main():
             "counters": deltas,
         })
     except Exception as exc:  # noqa: BLE001 - the JSON error is the contract
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if not backup and not os.path.exists(args.datadir) and os.path.exists(args.datadir + BACKUP_SUFFIX):
+            backup = args.datadir + BACKUP_SUFFIX
         if profiler and profiler[0].poll() is None:
             profiler[0].kill()
             profiler[0].wait()
@@ -649,6 +681,7 @@ def main():
             except Exception as restore_exc:  # noqa: BLE001 - report both failures
                 result["restored_datadir"] = False
                 exc = RuntimeError(f"{exc}; restoring the previous datadir failed: {restore_exc}")
+        shutil.rmtree(args.datadir + STAGING_SUFFIX, ignore_errors=True)
         result["error"] = str(exc)
         print(json.dumps(result))
         return 1

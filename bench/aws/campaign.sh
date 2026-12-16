@@ -402,7 +402,7 @@ heal() {
     stand ssh "$role" "sudo -n pkill -x sysbench; true" || true
   done
   if [ -n "$(inventory_host replica)" ]; then
-    stand ssh replica "if [ -e /etc/mysql/mariadb.conf.d/z95-drain.cnf ]; then sudo -n pkill -f '[d]rain_node[.]py'; sudo -n pkill -x perf; sudo -n rm -f /etc/mysql/mariadb.conf.d/z95-drain.cnf; sudo -n systemctl restart mariadb; fi; true" || true
+    stand script replica "$HERE/node_drain_heal.sh" >> "$LOGS/heal.log" 2>&1 || true
     stand ssh replica "sudo -n mariadb -e \"SET GLOBAL duckdb_cdc_enabled=ON\"; sudo -n mariadb -e \"SET GLOBAL duckdb_cdc_apply_hold=OFF\"; sudo -n mariadb -e \"SET GLOBAL duckdb_cdc_reader_max_tps=0\"; true" || true
   fi
 }

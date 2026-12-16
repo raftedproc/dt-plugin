@@ -15,6 +15,11 @@ mkdir -p "$tmp/bin" "$tmp/cnf"
 cat > "$tmp/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$STUB_DIR/systemctl.log"
+if [ "$1" = start ] && [ -n "${STUB_SLOW_START:-}" ]; then
+  : > "$STUB_DIR/starting"
+  sleep 120 &
+  wait
+fi
 if [ "$1" = start ] && [ -f "$STUB_DIR/start-fails" ]; then
   echo "start failed" >&2
   exit 1
@@ -23,6 +28,19 @@ exit 0
 STUB
 
 printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/sync"
+
+REAL_CP=$(command -v cp)
+cat > "$tmp/bin/cp" <<STUB
+#!/usr/bin/env bash
+if [ -n "\${STUB_SLOW_CP:-}" ]; then
+  echo \$\$ > "\$STUB_DIR/cp.pid"
+  sleep 120 &
+  echo \$! > "\$STUB_DIR/cp-child.pid"
+  wait
+  exit 1
+fi
+exec "$REAL_CP" "\$@"
+STUB
 
 cat > "$tmp/bin/pidof" <<'STUB'
 #!/usr/bin/env bash
@@ -356,5 +374,59 @@ fi
 new_datadir
 out=$(DRAIN_CNF="duckdb-cdc-inject-workers=1" STUB_WORKERS=1 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
 python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'error' not in r and r['switches']=={}, r" "$out" && pass "a knob in effect passes and is not reported as a switch" || fail "knob in effect: $out"
+
+wait_file() {
+  local i
+  for i in $(seq 200); do
+    [ -e "$1" ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+drain_in_background() {
+  (
+    cd "$tmp" || exit 1
+    exec env PATH="$tmp/bin:$PATH" STUB_DIR="$tmp/state" STUB_PID=$$ "$@" python3 -I "$SCRIPT" --name t --target-records 3000 \
+      --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout 120 --poll 0.01 > "$tmp/term.json"
+  ) &
+  DRAIN_PID=$!
+}
+
+new_datadir
+drain_in_background STUB_SLOW_CP=1 STUB_RECEIVED=1000000 STUB_APPLIED=997000
+if wait_file "$tmp/state/cp-child.pid"; then
+  kill -TERM "$DRAIN_PID"
+  wait "$DRAIN_PID"
+  rc=$?
+  cp_alive=0
+  for f in cp.pid cp-child.pid; do kill -0 "$(cat "$tmp/state/$f")" 2> /dev/null && cp_alive=1; done
+  if [ "$rc" -ne 0 ] && [ "$cp_alive" -eq 0 ] && grep -q old "$tmp/mysql/marker" && [ ! -e "$tmp/mysql.cdc-drain-new" ] \
+     && python3 -I -c "import json,sys; r=json.load(open(sys.argv[1])); assert 'SIGTERM' in r['error'], r" "$tmp/term.json"; then
+    pass "SIGTERM during the snapshot copy kills the copy and its children, removes the staging dir and leaves the datadir alone"
+  else
+    fail "SIGTERM during the copy (rc $rc, cp alive $cp_alive): $(cat "$tmp/term.json")"
+  fi
+else
+  kill -KILL "$DRAIN_PID" 2> /dev/null
+  fail "the slow cp stub did not start"
+fi
+
+new_datadir
+drain_in_background STUB_SLOW_START=1 STUB_RECEIVED=1000000 STUB_APPLIED=997000
+if wait_file "$tmp/state/starting"; then
+  kill -TERM "$DRAIN_PID"
+  wait "$DRAIN_PID"
+  rc=$?
+  if [ "$rc" -ne 0 ] && grep -q old "$tmp/mysql/marker" && [ ! -e "$tmp/mysql.cdc-drain-backup" ] && [ "$(tail -n 1 "$tmp/state/systemctl.log")" = "stop mariadb" ] \
+     && python3 -I -c "import json,sys; r=json.load(open(sys.argv[1])); assert 'SIGTERM' in r['error'] and r['restored_datadir'] is True, r" "$tmp/term.json"; then
+    pass "SIGTERM after the datadir swap, while the server starts, stops it and puts the previous datadir back"
+  else
+    fail "SIGTERM after the swap (rc $rc): $(cat "$tmp/term.json")"
+  fi
+else
+  kill -KILL "$DRAIN_PID" 2> /dev/null
+  fail "the drain did not reach the server start"
+fi
 
 if [ "$FAILED" -eq 0 ]; then echo "== OK: drain_node checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi
