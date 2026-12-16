@@ -38,5 +38,6 @@ duckdb_engine_dml_in_batch: true
 duckdb_engine_allow_run_in_duckdb: true
 duckdb_engine_memory_limit: 17179869184
 duckdb_engine_checkpoint_threshold: 17179869184
+duckdb_engine_disabled_compression_methods: ""
 # Not every engine build exposes duckdb-disabled-compression-methods;
 # leave it unset unless a release explicitly documents the variable.
