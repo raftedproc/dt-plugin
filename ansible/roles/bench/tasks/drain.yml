@@ -279,6 +279,25 @@
       failed_when: false
       delegate_to: "{{ replica_host }}"
 
+    - name: List the profile reports on the replica
+      ansible.builtin.find:
+        paths: "{{ bench_results_root }}/{{ bench_drain_label }}/profile"
+        patterns: "*.txt"
+      register: bench_drain_profile_files
+      delegate_to: "{{ replica_host }}"
+      when: bench_drain_profile | bool
+
+    - name: Fetch the profile reports to the control host
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ bench_controller_results }}/{{ bench_drain_label }}/profile/"
+        flat: true
+      loop: "{{ bench_drain_profile_files.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      delegate_to: "{{ replica_host }}"
+      when: bench_drain_profile | bool
+
     - name: Write each drain result next to the results
       ansible.builtin.copy:
         dest: "{{ bench_results_root }}/{{ bench_drain_label }}/run_{{ bench_drain_run_id }}.json"

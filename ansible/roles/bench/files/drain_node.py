@@ -84,9 +84,9 @@ def stop_profiler(proc, data, profile_dir, name):
     proc.send_signal(signal.SIGINT)
     proc.wait(timeout=180)
     reports = {
-        "threads": ["--sort", "comm"],
-        "symbols": ["--sort", "sym"],
-        "callers": ["--sort", "sym", "--children"],
+        "threads": ["--no-children", "-g", "none", "--sort", "comm"],
+        "symbols": ["--no-children", "-g", "none", "--sort", "comm,dso,sym"],
+        "inclusive": ["--children", "-g", "none", "--sort", "sym"],
     }
     for suffix, extra in reports.items():
         out = run(["perf", "report", "-i", data, "--stdio", "--percent-limit", "0.5", *extra], check=False)
