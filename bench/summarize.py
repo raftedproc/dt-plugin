@@ -56,6 +56,9 @@ FLUSH_US = 'duckdb_cdc_flush_us'
 COMMIT_US = 'duckdb_cdc_commit_us'
 STAGE_US = (INJECTION_US, FLUSH_US, COMMIT_US)
 
+TIMESTAMP_RESOLUTION_S = 1.0
+COMMIT_TS_HALF_SECOND = TIMESTAMP_RESOLUTION_S / 2.0
+
 UNITS = {
     'applied_per_s': 'tx/s',
     'source_per_s': 'tx/s',
@@ -78,10 +81,10 @@ LABELS = {
     'apply_us_per_tx': 'время apply на транзакцию',
     'apply_cpu_us_per_tx': 'CPU apply-потока на транзакцию',
     'apply_stage_us_per_tx': 'время стадий apply (injection+flush+commit) на запись',
-    'apply_lag_s': 'лаг видимости',
+    'apply_lag_s': 'лаг видимости (счётчик в целых секундах, истинный лаг < значение + 1 с)',
     'backlog_records': 'бэклог CDC',
     'buffered_records': 'внутренний буфер CDC',
-    'commit_age_s': 'возраст применённого коммита',
+    'commit_age_s': 'возраст применённого коммита (метка коммита в целых секундах, разрешение 1 с, поправка +0.5 с)',
 }
 
 SCENARIO_TITLES = {
@@ -321,8 +324,11 @@ def commit_age_metrics(samples: list[dict[str, str]], start: float, end: float) 
             stamp = stamp / 1e6
         elif stamp > 1e12:
             stamp = stamp / 1e3
-        ages.append(epoch - stamp)
-    return describe(ages)
+        ages.append(epoch - (stamp + COMMIT_TS_HALF_SECOND))
+    result = describe(ages)
+    if result:
+        result['resolution_s'] = TIMESTAMP_RESOLUTION_S
+    return result
 
 
 def catchup_from_samples(samples: list[dict[str, str]], load_end: float, gate_end: float | None,
@@ -534,6 +540,10 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
             stats = gauge_metrics(samples, batch_records, start, end)
             if stats:
                 window_metrics['batch_size'] = stats
+        if lag is not None and 'apply_lag_s' in window_metrics:
+            window_metrics['apply_lag_s']['resolution_s'] = TIMESTAMP_RESOLUTION_S
+            window_metrics['apply_lag_s']['upper_bound_max_s'] = (
+                window_metrics['apply_lag_s']['max'] + TIMESTAMP_RESOLUTION_S)
         if commit_ts is not None:
             stats = commit_age_metrics(samples, start, end)
             if stats:
