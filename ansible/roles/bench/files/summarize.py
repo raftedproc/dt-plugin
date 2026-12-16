@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -51,7 +52,7 @@ def parse_queries(directory: Path) -> dict:
         "runs": len(latencies),
         "errors": errors,
         "mean_ms": round(sum(latencies) / len(latencies), 3),
-        "p95_ms": latencies[int(len(latencies) * 0.95) - 1],
+        "p95_ms": latencies[max(math.ceil(len(latencies) * 0.95), 1) - 1],
         "max_ms": latencies[-1],
     }
 
@@ -75,9 +76,18 @@ def parse_cdc(directory: Path) -> dict:
         points = [(second, values[name]) for second, values in sorted(by_second.items()) if name in values]
         if len(points) > 1:
             first, last = points[0], points[-1]
-            seconds = max(last[0] - first[0], 1)
-            series[name] = {"first": first[1], "last": last[1],
-                            "per_sec": round((last[1] - first[1]) / seconds, 1)}
+            changed = [i for i in range(1, len(points)) if points[i][1] != points[i - 1][1]]
+            entry = {"first": first[1], "last": last[1]}
+            if changed:
+                begin, end = points[changed[0] - 1], points[changed[-1]]
+                active = max(end[0] - begin[0], 1)
+                entry["per_sec"] = round((end[1] - begin[1]) / active, 1)
+                entry["active_s"] = active
+            else:
+                entry["per_sec"] = 0.0
+                entry["active_s"] = 0
+            entry["window_s"] = max(last[0] - first[0], 1)
+            series[name] = entry
     states = sorted({values["Duckdb_cdc_state"] for values in by_second.values()
                      if "Duckdb_cdc_state" in values})
     return {"counters": series, "states": states}
