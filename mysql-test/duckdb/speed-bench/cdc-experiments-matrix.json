@@ -8,12 +8,8 @@
   "count_single_pass",
   "known_once",
   "read_ahead",
-  "key_table_reuse",
-  "sort_keys",
   "key_arena",
-  "int_key",
   "dedup_batch",
-  "dedup_map",
   "chunk_rows",
   "stage_clear_batch"
  ],
@@ -38,12 +34,8 @@
     "duckdb-cdc-exp-count_single_pass": "ON",
     "duckdb-cdc-exp-known_once": "ON",
     "duckdb-cdc-exp-read_ahead": "ON",
-    "duckdb-cdc-exp-key_table_reuse": "ON",
-    "duckdb-cdc-exp-sort_keys": "ON",
     "duckdb-cdc-exp-key_arena": "ON",
-    "duckdb-cdc-exp-int_key": "ON",
     "duckdb-cdc-exp-dedup_batch": "ON",
-    "duckdb-cdc-exp-dedup_map": "ON",
     "duckdb-cdc-exp-chunk_rows": "8192",
     "duckdb-cdc-exp-stage_clear_batch": "ON"
    }
@@ -82,11 +74,6 @@
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
    "flags": "--duckdb-max-threads=1"
-  },
-  "ktreuse-1": {
-   "engine": "../duckdb-engine/build/ha_duckdb.so",
-   "cdc": "build/duckdb_cdc.so",
-   "flags": "--duckdb-cdc-exp-key_table_reuse=ON --duckdb-cdc-exp-key_table_reuse_limit=1"
   },
   "vec4096": {
    "engine": "/data/cdc-variants/vec4096/build/ha_duckdb.so",
@@ -276,17 +263,6 @@
   },
   {
    "kind": "compare",
-   "scenario": "drain-200k-8t",
-   "pairs": [
-    [
-     "all-on",
-     "ktreuse-1"
-    ]
-   ],
-   "repeats": 3
-  },
-  {
-   "kind": "compare",
    "scenario": "drain-text-200k",
    "pairs": [
     [
@@ -294,16 +270,8 @@
      "on:key_arena"
     ],
     [
-     "exp-off",
-     "on:sort_keys"
-    ],
-    [
      "all-on",
      "off:key_arena"
-    ],
-    [
-     "all-on",
-     "off:sort_keys"
     ]
    ],
    "repeats": 2

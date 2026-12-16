@@ -17,11 +17,7 @@ REPO = HERE.parents[2]
 # The counter whose movement proves that a mechanism's code ran. A switch that is on and a counter
 # that stays at zero measured the OFF path, not the mechanism.
 EVIDENCE = {
-    "key_table_reuse": "duckdb_cdc_key_table_reuse_runs",
-    "sort_keys": "duckdb_cdc_sort_keys_runs",
-    "dedup_map": "duckdb_cdc_dedup_map_runs",
     "key_arena": "duckdb_cdc_key_arena_runs",
-    "int_key": "duckdb_cdc_int_key_runs",
     "dedup_batch": "duckdb_cdc_dedup_batch_rows",
     "chunk_rows": "duckdb_cdc_chunk_rows_runs",
     "stage_clear_batch": "duckdb_cdc_stage_clear_batch_runs",
@@ -265,8 +261,8 @@ def copy_results(config, scenario, directory, rid):
         shutil.copy2(path, target / path.name)
 
 
-COUNTERS = ("merge_us", "selection_us", "keys_create_us", "keys_shape_us", "keys_drop_us",
-            "keys_fill_us", "keys_clear_us", "keys_release_us", "delete_us", "insert_us",
+COUNTERS = ("merge_us", "selection_us", "keys_create_us", "keys_drop_us",
+            "keys_fill_us", "delete_us", "insert_us",
             "flush_only_us", "commit_us", "materialize_us", "stage_rows", "flush_keys_total",
             "dedup_cross_hits", "stage_chunk_allocs", "rows_deleted", "rows_inserted")
 

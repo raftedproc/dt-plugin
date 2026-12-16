@@ -192,7 +192,6 @@ struct Statistics
   ulonglong last_merge_cpu_us= 0;
   ulonglong selection_us= 0;
   ulonglong keys_create_us= 0;
-  ulonglong keys_shape_us= 0;
   ulonglong keys_drop_us= 0;
   ulonglong keys_fill_us= 0;
   ulonglong materialize_us= 0;
@@ -203,17 +202,8 @@ struct Statistics
   ulonglong dedup_cross_hits= 0;
   ulonglong stage_chunk_allocs= 0;
   ulonglong stage_chunk_rows= 0;
-  ulonglong key_table_reuse_runs= 0;
-  ulonglong key_table_reuse_creates= 0;
-  ulonglong keys_clear_us= 0;
-  ulonglong keys_release_us= 0;
-  ulonglong key_table_releases= 0;
-  ulonglong sort_keys_runs= 0;
-  ulonglong sort_keys_us= 0;
-  ulonglong dedup_map_runs= 0;
   ulonglong key_arena_runs= 0;
   ulonglong key_arena_bytes= 0;
-  ulonglong int_key_runs= 0;
   ulonglong dedup_batch_runs= 0;
   ulonglong dedup_batch_rows= 0;
   ulonglong chunk_rows_runs= 0;
@@ -1027,7 +1017,6 @@ static void Run()
       statistics.last_merge_cpu_us= report.last_merge_cpu_us;
       statistics.selection_us= report.selection_us;
       statistics.keys_create_us= report.keys_create_us;
-      statistics.keys_shape_us= report.keys_shape_us;
       statistics.keys_drop_us= report.keys_drop_us;
       statistics.keys_fill_us= report.keys_fill_us;
       statistics.materialize_us= report.materialize_us;
@@ -1038,17 +1027,8 @@ static void Run()
       statistics.dedup_cross_hits= report.dedup_cross_hits;
       statistics.stage_chunk_allocs= report.stage_chunk_allocs;
       statistics.stage_chunk_rows= report.stage_chunk_rows;
-      statistics.key_table_reuse_runs= report.key_table_reuse_runs;
-      statistics.key_table_reuse_creates= report.key_table_reuse_creates;
-      statistics.keys_clear_us= report.keys_clear_us;
-      statistics.keys_release_us= report.keys_release_us;
-      statistics.key_table_releases= report.key_table_releases;
-      statistics.sort_keys_runs= report.sort_keys_runs;
-      statistics.sort_keys_us= report.sort_keys_us;
-      statistics.dedup_map_runs= report.dedup_map_runs;
       statistics.key_arena_runs= report.key_arena_runs;
       statistics.key_arena_bytes= report.key_arena_bytes;
-      statistics.int_key_runs= report.int_key_runs;
       statistics.dedup_batch_runs= report.dedup_batch_runs;
       statistics.dedup_batch_rows= report.dedup_batch_rows;
       statistics.chunk_rows_runs= report.chunk_rows_runs;
@@ -1943,7 +1923,6 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_merge_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_merge_cpu_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_selection_us", reinterpret_cast<char *>(ShowCounter<&Statistics::selection_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_keys_create_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_create_us>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_keys_shape_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_shape_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_keys_drop_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_drop_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_keys_fill_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_fill_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_materialize_us", reinterpret_cast<char *>(ShowCounter<&Statistics::materialize_us>), SHOW_SIMPLE_FUNC},
@@ -1954,17 +1933,8 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_dedup_cross_hits", reinterpret_cast<char *>(ShowCounter<&Statistics::dedup_cross_hits>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_stage_chunk_allocs", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_chunk_allocs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_stage_chunk_rows", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_chunk_rows>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_key_table_reuse_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::key_table_reuse_runs>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_key_table_reuse_creates", reinterpret_cast<char *>(ShowCounter<&Statistics::key_table_reuse_creates>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_keys_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_clear_us>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_keys_release_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_release_us>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_key_table_releases", reinterpret_cast<char *>(ShowCounter<&Statistics::key_table_releases>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_sort_keys_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::sort_keys_runs>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_sort_keys_us", reinterpret_cast<char *>(ShowCounter<&Statistics::sort_keys_us>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_dedup_map_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::dedup_map_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_key_arena_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::key_arena_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_key_arena_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::key_arena_bytes>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_int_key_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::int_key_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_dedup_batch_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::dedup_batch_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_dedup_batch_rows", reinterpret_cast<char *>(ShowCounter<&Statistics::dedup_batch_rows>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_chunk_rows_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::chunk_rows_runs>), SHOW_SIMPLE_FUNC},
