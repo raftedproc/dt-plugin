@@ -198,7 +198,10 @@ RUN_FIELDS = ("records", "secs", "durable_secs", "samples", "max_poll_gap_s", "l
 WINDOW_FIELDS = ("start_ts", "end_ts", "cpu_steal_pct", "cpu_busy_pct", "disk_util_pct")
 
 
-def check_run_json(path, name, threshold, reasons):
+CANARY_WAL_BYTES = 1 << 20
+
+
+def check_run_json(path, name, threshold, reasons, canary=False):
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
@@ -233,6 +236,14 @@ def check_run_json(path, name, threshold, reasons):
              for key, value in sorted(requested.items()) if not same_value(value, settings.get(key))]
     if wrong:
         reasons.append("%s ran with settings that differ from the request: %s" % (name, ", ".join(wrong)))
+    if canary:
+        idle = sorted(short for short, info in (data.get("switches") or {}).items()
+                      if isinstance(info, dict) and same_value("ON", info.get("requested")) and not info.get("runs"))
+        if idle:
+            reasons.append("%s: switches requested ON never ran (%s): their measurement would compare nothing" % (name, ", ".join(idle)))
+        wal = data.get("wal_bytes_after_checkpoint")
+        if wal is None or wal > CANARY_WAL_BYTES:
+            reasons.append("%s: %s WAL bytes remain after FORCE CHECKPOINT: the durable window misses part of the write" % (name, wal))
     longest = float(data["longest_no_progress_s"])
     stalls = [{"start": data["start_ts"], "seconds": longest}] if longest > threshold else []
     return {
@@ -260,6 +271,7 @@ def main():
     ap.add_argument("--require-runs", type=int, default=0)
     ap.add_argument("--require-files", default="")
     ap.add_argument("--dir-prefix", default="")
+    ap.add_argument("--canary", type=int, default=0)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -294,7 +306,7 @@ def main():
     checked = sorted({path for pattern in patterns for path in result_files(args.dir, pattern)})
     measured = []
     for path in checked:
-        info = check_run_json(path, os.path.relpath(path, os.path.dirname(args.dir)), args.pause_threshold, reasons)
+        info = check_run_json(path, os.path.relpath(path, os.path.dirname(args.dir)), args.pause_threshold, reasons, bool(args.canary))
         if info:
             measured.append(info)
     windowed = bool(measured)

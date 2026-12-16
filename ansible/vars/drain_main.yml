@@ -1,0 +1,40 @@
+---
+bench_drain_variants:
+  - {name: base, cnf: ""}
+  - name: all
+    cnf: >-
+      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;
+      duckdb-cdc-exp-crc32-hw=ON;duckdb-cdc-exp-count-single-pass=ON;duckdb-cdc-exp-known-once=ON;duckdb-cdc-exp-read-ahead=ON;
+  - name: all_but_key_arena
+    cnf: >-
+      duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;duckdb-cdc-exp-crc32-hw=ON;
+      duckdb-cdc-exp-count-single-pass=ON;duckdb-cdc-exp-known-once=ON;duckdb-cdc-exp-read-ahead=ON;
+  - name: all_but_dedup_batch
+    cnf: >-
+      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;duckdb-cdc-exp-crc32-hw=ON;
+      duckdb-cdc-exp-count-single-pass=ON;duckdb-cdc-exp-known-once=ON;duckdb-cdc-exp-read-ahead=ON;
+  - name: all_but_spool_read_buffer
+    cnf: >-
+      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-crc32-hw=ON;
+      duckdb-cdc-exp-count-single-pass=ON;duckdb-cdc-exp-known-once=ON;duckdb-cdc-exp-read-ahead=ON;
+  - name: all_but_crc32_hw
+    cnf: >-
+      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;
+      duckdb-cdc-exp-count-single-pass=ON;duckdb-cdc-exp-known-once=ON;duckdb-cdc-exp-read-ahead=ON;
+  - name: all_but_count_single_pass
+    cnf: >-
+      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;
+      duckdb-cdc-exp-crc32-hw=ON;duckdb-cdc-exp-known-once=ON;duckdb-cdc-exp-read-ahead=ON;
+  - name: all_but_known_once
+    cnf: >-
+      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;
+      duckdb-cdc-exp-crc32-hw=ON;duckdb-cdc-exp-count-single-pass=ON;duckdb-cdc-exp-read-ahead=ON;
+  - name: all_but_read_ahead
+    cnf: >-
+      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;
+      duckdb-cdc-exp-crc32-hw=ON;duckdb-cdc-exp-count-single-pass=ON;duckdb-cdc-exp-known-once=ON;
+  - {name: w1, cnf: "duckdb-cdc-inject-workers=1"}
+  - {name: w2, cnf: "duckdb-cdc-inject-workers=2"}
+  - {name: w8, cnf: "duckdb-cdc-inject-workers=8"}
+  - {name: sql_base, cnf: "duckdb-cdc-native-decode=OFF"}
+  - {name: sql_stage_clear_batch, cnf: "duckdb-cdc-native-decode=OFF;duckdb-cdc-exp-stage-clear-batch=ON"}

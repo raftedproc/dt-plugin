@@ -3,5 +3,6 @@ bench_drain_variants:
   - {name: knobs, cnf: "duckdb-cdc-inject-workers=2;duckdb-cdc-apply-pipeline=OFF;duckdb-cdc-apply-accumulate=OFF;duckdb-cdc-batch-bytes=8388608"}
   - name: toggles
     cnf: >-
-      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-stage-clear-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;
+      duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-spool-read-buffer=ON;
       duckdb-cdc-exp-crc32-hw=ON;duckdb-cdc-exp-count-single-pass=ON;duckdb-cdc-exp-known-once=ON;duckdb-cdc-exp-read-ahead=ON;
+  - {name: sql_stage, cnf: "duckdb-cdc-native-decode=OFF;duckdb-cdc-exp-stage-clear-batch=ON"}

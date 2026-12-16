@@ -454,18 +454,18 @@ run_one_attempt() {
   fi
   window=$((t1 - t0))
   metrics_csv=$STATE_DIR/metrics/reports/$label.csv
-  local rate=0 minpct=97 maxsteal=2 maxcli=85 reqm=1 reqruns=0 reqfiles='' dirprefix=''
+  local rate=0 minpct=97 maxsteal=2 maxcli=85 reqm=1 reqruns=0 reqfiles='' dirprefix='' canary=0
   for kv in $(echo "$valid" | tr ',' ' '); do
     case $kv in
       rate=*) rate=${kv#rate=} ;; minpct=*) minpct=${kv#minpct=} ;; steal=*) maxsteal=${kv#steal=} ;;
-      client=*) maxcli=${kv#client=} ;; metrics=*) reqm=${kv#metrics=} ;; files=*) reqfiles=${kv#files=} ;; siblings=1) dirprefix=$bdir- ;;
+      client=*) maxcli=${kv#client=} ;; metrics=*) reqm=${kv#metrics=} ;; files=*) reqfiles=${kv#files=} ;; siblings=1) dirprefix=$bdir- ;; canary=1) canary=1 ;;
     esac
   done
   if [ "${CAMPAIGN_NO_METRICS:-0}" = 1 ]; then reqm=0; fi
   if [ "$gatekind" = run ]; then reqruns=1; fi
   python3 -I "$HERE/validate_run.py" --label "$label" --dir "$bdir" --metrics-csv "$metrics_csv" --roles "$(role_map)" \
     --window-sec "$window" --rate "$rate" --min-tps-pct "$minpct" --max-steal "$maxsteal" --max-client-cpu "$maxcli" \
-    --require-metrics "$reqm" --require-runs "$reqruns" --require-files "$reqfiles" --dir-prefix "$dirprefix" --out "$VALID/$label.json" >> "$logf" 2>&1 || vrc=$?
+    --require-metrics "$reqm" --require-runs "$reqruns" --require-files "$reqfiles" --dir-prefix "$dirprefix" --canary "$canary" --out "$VALID/$label.json" >> "$logf" 2>&1 || vrc=$?
   verdict=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$VALID/$label.json" 2>/dev/null || echo invalid)
   if [ "$countsbad" -eq 1 ] || { [ "$rc" -eq 3 ] && [ "$vrc" -eq 0 ] && [ "$verdict" != ceiling ] && [ "$verdict" != not_flat ]; }; then vrc=10; fi
   if [ "${CAMPAIGN_FORCE_INVALID:-}" = "$id" ] && [ -z "${HOOK_INVALID_FIRED:-}" ]; then HOOK_INVALID_FIRED=1; vrc=10; fi

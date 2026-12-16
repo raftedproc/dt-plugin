@@ -112,6 +112,23 @@ drain_run "$d/run_1.json" '{"requested": {"duckdb_cdc_spool_bytes": "24g"}, "set
 validate "$d" --require-files 'run_*.json' --require-metrics 0
 if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_spool_bytes=25769803777 (requested 24g)' "$tmp/v.txt"; then pass "a size that differs from the request after normalisation invalidates the run"; else fail "size mismatch: $(cat "$tmp/v.txt")"; fi
 
+c=$(step canary)
+drain_run "$c/run_1.json" '{"switches": {"key_arena": {"requested": "ON", "in_effect": "1", "runs": 12}}, "wal_bytes_after_checkpoint": 0}'
+validate "$c" --require-files 'run_*.json' --require-metrics 0 --canary 1
+if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "a canary run whose switches ran and whose WAL is empty after the checkpoint is valid"; else fail "canary valid: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$c/run_1.json" '{"switches": {"crc32_hw": {"requested": "ON", "in_effect": "1", "runs": 0}}, "wal_bytes_after_checkpoint": 0}'
+validate "$c" --require-files 'run_*.json' --require-metrics 0 --canary 1
+if [ "$?" -eq 10 ] && grep -q 'switches requested ON never ran (crc32_hw)' "$tmp/v.txt"; then pass "a canary switch that never ran stops the campaign"; else fail "canary idle switch: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$c/run_1.json" '{"switches": {}, "wal_bytes_after_checkpoint": 5000000}'
+validate "$c" --require-files 'run_*.json' --require-metrics 0 --canary 1
+if [ "$?" -eq 10 ] && grep -q '5000000 WAL bytes remain after FORCE CHECKPOINT' "$tmp/v.txt"; then pass "WAL left after the canary checkpoint stops the campaign"; else fail "canary wal: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$c/run_1.json" '{"switches": {"crc32_hw": {"requested": "ON", "in_effect": "1", "runs": 0}}, "wal_bytes_after_checkpoint": 5000000}'
+validate "$c" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 0 ]; then pass "outside the canary the switch and WAL checks do not apply"; else fail "non-canary: $(cat "$tmp/v.txt")"; fi
+
 r=$(step role)
 echo '{"error": "sysbench did not start"}' > "$r/summary.json"
 validate "$r" --require-files summary.json --require-metrics 0
