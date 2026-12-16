@@ -63,6 +63,7 @@ tfvar_of() { sed -n "s/^$2 *= *\"\\(.*\\)\"/\\1/p" "$1" | head -1; }
 CLUSTER=$(tfvar_of "$ENVDIR/terraform.tfvars" cluster)
 REGION=$(tfvar_of "$ENVDIR/terraform.tfvars" region)
 ARCH=$(tfvar_of "$ENVDIR/terraform.tfvars" arch)
+PAIR_DIR=${CDC_BENCH_PAIR_DIR:-$ROOT/local/artifacts/pair/$ARCH}
 DATA_CLUSTER=$(tfvar_of "$DATA_DIR/terraform.tfvars" cluster)
 DATA_REGION=$(tfvar_of "$DATA_DIR/terraform.tfvars" region)
 for name in "$CLUSTER" "$DATA_CLUSTER"; do
@@ -126,7 +127,7 @@ dataset_exists() {
 
 group_var() { sed -n "s/^$1: *\"\{0,1\}\([^\"]*\)\"\{0,1\} *$/\\1/p" "$PLAYBOOK_DIR/group_vars/all.yml" | head -1; }
 
-pair_sha() { sed -n "s/^\([0-9a-f]\{64\}\)[ ]*[*]\{0,1\}$1[ ]*$/\\1/p" "$ROOT/local/artifacts/pair/$ARCH/SHA256SUMS" 2>/dev/null | head -1; }
+pair_sha() { sed -n "s/^\([0-9a-f]\{64\}\)[ ]*[*]\{0,1\}$1[ ]*$/\\1/p" "$PAIR_DIR/SHA256SUMS" 2>/dev/null | head -1; }
 
 dataset_mismatch() {
   local manifest

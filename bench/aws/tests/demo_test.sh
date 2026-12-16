@@ -120,6 +120,7 @@ sed '/grafana_viewer_password/d' "$tmp/secrets.yml" > "$tmp/secrets-short.yml"
 export PATH="$tmp/bin:$PATH" FAKE_LOG=$LOG FAKE_STATE=$tmp/state FAKE_DATA=$tmp/data
 export DEMO_STAND_CMD=$tmp/bin/fake-stand CDC_BENCH_STATE_ROOT=$tmp/state CDC_BENCH_INVENTORY_DIR=$tmp/inv
 export CDC_BENCH_SECRETS=$tmp/secrets.yml CDC_BENCH_LOGIN_SHELL=none DEMO_TFVARS_SOURCE=$tmp/none
+export CDC_BENCH_PAIR_DIR=$tmp/pair
 unset CDC_BENCH_LOGIN_DONE DEMO_HOURS DEMO_MAX_HOURS CDC_BENCH_MAX_HOURS
 SF=$tmp/state/htap-demo/stand.env
 reset() { : > "$LOG"; rm -f "$SF" "$tmp/state/htap-demo/demo.env"; }
@@ -208,6 +209,12 @@ if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && grep -q 'can
 reset
 out=$(FAKE_DATASET=1 FAKE_MANIFEST_MARIADB=13.3.0+maria "$DEMO" up --yes 2>&1)
 if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && grep -q 'mariadb_package_version' <<< "$out"; then pass "a saved dataset from another MariaDB version is refused before any machine starts"; else fail "manifest mismatch: $out"; fi
+reset
+mkdir -p "$tmp/pair" && printf '%064d  ha_duckdb.so\n' 7 > "$tmp/pair/SHA256SUMS"
+out=$(FAKE_DATASET=1 "$DEMO" up --yes 2>&1)
+rc=$?
+rm -rf "$tmp/pair"
+if [ "$rc" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && grep -q 'engine_sha256' <<< "$out"; then pass "a saved dataset built with another engine binary is refused before any machine starts"; else fail "engine sha mismatch: $out"; fi
 
 reset
 "$DEMO" up --hours 08 --yes > /dev/null 2>&1
