@@ -12,6 +12,7 @@
 #include "spool.h"
 #include "events.h"
 #include "applier.h"
+#include "crc32.h"
 #include "metrics.h"
 #include "table_filter.h"
 #include "server_build.h"
@@ -80,6 +81,7 @@ static ulonglong reader_max_tps= 0;
 static my_bool apply_accumulate= false;
 static ulonglong accumulate_bytes= 512ULL * 1024 * 1024;
 static my_bool exp_spool_read_buffer= false;
+static my_bool exp_crc32_hw= false;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
 struct Statistics
@@ -133,6 +135,7 @@ struct Statistics
   ulonglong spool_read_buffer_bytes= 0;
   ulonglong spool_read_buffer_reads= 0;
   ulonglong spool_read_buffer_capacity= 0;
+  ulonglong crc32_hw_runs= 0;
   ulonglong decode_us= 0;
   ulonglong wait_committer_us= 0;
   ulonglong apply_thread_cpu_us= 0;
@@ -1158,6 +1161,7 @@ static void Run()
       }
       auto read_started= std::chrono::steady_clock::now();
       const bool read_buffer= exp_spool_read_buffer_now.load(std::memory_order_relaxed);
+      const bool crc32_hw= Crc32HardwareActive();
       spool.ReuseReadBuffer(read_buffer);
       auto records= spool.ReadAfter(applier.Staged().sequence, batch_bytes);
       {
@@ -1165,6 +1169,7 @@ static void Run()
             std::chrono::steady_clock::now() - read_started).count();
         StatsLock guard;
         statistics.spool_read_us+= static_cast<ulonglong>(read_us);
+        if (crc32_hw && !records.empty()) ++statistics.crc32_hw_runs;
       }
       size_t bytes= 0;
       for (const auto &record : records)
@@ -1379,11 +1384,12 @@ static void UpdateReaderMaxTps(MYSQL_THD, st_mysql_sys_var *, void *ptr, const v
   wake.notify_all();
 }
 
-static void UpdateExperiment(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+template <std::atomic<bool> *mirror>
+static void UpdateSwitch(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
 {
   const my_bool value= *static_cast<const my_bool *>(save);
   *static_cast<my_bool *>(ptr)= value;
-  exp_spool_read_buffer_now.store(value != false, std::memory_order_relaxed);
+  mirror->store(value != false, std::memory_order_relaxed);
   wake.notify_all();
 }
 
@@ -1453,6 +1459,7 @@ int Init(void *)
   native_decode_now.store(native_decode, std::memory_order_relaxed);
   reader_max_tps_now.store(reader_max_tps, std::memory_order_relaxed);
   exp_spool_read_buffer_now.store(exp_spool_read_buffer != false, std::memory_order_relaxed);
+  SetCrc32Hardware(exp_crc32_hw != false);
   terminating.store(false);
   requested.store(enabled);
   generation.store(1);
@@ -1620,8 +1627,10 @@ static int ShowCounter(MYSQL_THD, st_mysql_show_var *var, void *buf,
 static int ShowExperiments(MYSQL_THD, st_mysql_show_var *var, void *buf,
                            system_status_var *, enum_var_type)
 {
-  std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
-                "spool_read_buffer=%s", exp_spool_read_buffer_now.load(std::memory_order_relaxed) ? "on" : "off");
+  auto flag= [](bool value) { return value ? "on" : "off"; };
+  std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE, "spool_read_buffer=%s crc32_hw=%s",
+                flag(exp_spool_read_buffer_now.load(std::memory_order_relaxed)),
+                flag(crc32_hardware_requested.load(std::memory_order_relaxed)));
   var->type= SHOW_CHAR;
   var->value= static_cast<char *>(buf);
   return 0;
@@ -1684,7 +1693,11 @@ static MYSQL_SYSVAR_ULONGLONG(accumulate_bytes, accumulate_bytes, PLUGIN_VAR_REA
     "CDC staged statement bytes at which staging waits for the running flush; staged statements live in memory, so the maximum is 2 GiB", nullptr, nullptr,
     512ULL * 1024 * 1024, 1024, 2ULL * 1024 * 1024 * 1024, 0);
 static MYSQL_SYSVAR_BOOL(exp_spool_read_buffer, exp_spool_read_buffer, PLUGIN_VAR_OPCMDARG,
-    "CDC experiment: reuse one read buffer for the spool ranges of consecutive batches", nullptr, UpdateExperiment, false);
+    "CDC experiment: reuse one read buffer for the spool ranges of consecutive batches", nullptr,
+    UpdateSwitch<&exp_spool_read_buffer_now>, false);
+static MYSQL_SYSVAR_BOOL(exp_crc32_hw, exp_crc32_hw, PLUGIN_VAR_OPCMDARG,
+    "CDC experiment: compute the spool and binlog CRC32 with the ARMv8 CRC32 instructions when the CPU has them; the polynomial is zlib's, so the files do not change", nullptr,
+    UpdateSwitch<&crc32_hardware_requested>, false);
 static MYSQL_SYSVAR_ULONGLONG(reader_max_tps, reader_max_tps, PLUGIN_VAR_OPCMDARG,
     "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, UpdateReaderMaxTps, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
@@ -1727,7 +1740,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
     MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(checkpoint_max_interval_ms), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(vacuum_online), MYSQL_SYSVAR(vacuum_copy_rows_per_sec), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes),
-    MYSQL_SYSVAR(exp_spool_read_buffer), nullptr};
+    MYSQL_SYSVAR(exp_spool_read_buffer), MYSQL_SYSVAR(exp_crc32_hw), nullptr};
 
 st_mysql_show_var status[]= {
     {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
@@ -1766,6 +1779,7 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_spool_read_buffer_reads", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_reads>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_read_buffer_capacity", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_capacity>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_read_buffer_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_bytes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_crc32_hw_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::crc32_hw_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_decode_us", reinterpret_cast<char *>(ShowCounter<&Statistics::decode_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_wait_committer_us", reinterpret_cast<char *>(ShowCounter<&Statistics::wait_committer_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_thread_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_thread_cpu_us>), SHOW_SIMPLE_FUNC},

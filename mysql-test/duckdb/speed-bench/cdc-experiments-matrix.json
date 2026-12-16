@@ -4,6 +4,7 @@
  "baseline_variant": "baseline",
  "experiments": [
   "spool_read_buffer",
+  "crc32_hw",
   "key_table_reuse",
   "sort_keys",
   "key_arena",
@@ -30,6 +31,7 @@
    "cdc": "build/duckdb_cdc.so",
    "settings": {
     "duckdb-cdc-exp-spool_read_buffer": "ON",
+    "duckdb-cdc-exp-crc32_hw": "ON",
     "duckdb-cdc-exp-key_table_reuse": "ON",
     "duckdb-cdc-exp-sort_keys": "ON",
     "duckdb-cdc-exp-key_arena": "ON",

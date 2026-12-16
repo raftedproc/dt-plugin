@@ -1,10 +1,17 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
 #include <zlib.h>
+
+#if defined(__aarch64__) && defined(__linux__)
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
 
 namespace myduck::cdc
 {
@@ -47,7 +54,7 @@ inline uint32_t Crc32Small(std::string_view data)
   return ~crc;
 }
 
-inline uint32_t Crc32(std::string_view data)
+inline uint32_t Crc32Zlib(std::string_view data)
 {
   if (data.size() < SMALL_CRC_BYTES) return Crc32Small(data);
   uLong crc = ::crc32(0L, Z_NULL, 0);
@@ -61,6 +68,80 @@ inline uint32_t Crc32(std::string_view data)
     n -= chunk;
   }
   return static_cast<uint32_t>(crc);
+}
+
+inline std::atomic<bool> crc32_hardware_requested{false};
+
+#if defined(__aarch64__) && defined(__linux__)
+__attribute__((target("+crc"))) inline uint32_t Crc32Hardware(std::string_view data)
+{
+  uint32_t crc = ~0U;
+  const auto *p = reinterpret_cast<const unsigned char *>(data.data());
+  size_t n = data.size();
+  while (n >= 32)
+  {
+    uint64_t words[4];
+    std::memcpy(words, p, sizeof(words));
+    crc = __crc32d(crc, words[0]);
+    crc = __crc32d(crc, words[1]);
+    crc = __crc32d(crc, words[2]);
+    crc = __crc32d(crc, words[3]);
+    p += 32;
+    n -= 32;
+  }
+  while (n >= 8)
+  {
+    uint64_t word;
+    std::memcpy(&word, p, 8);
+    crc = __crc32d(crc, word);
+    p += 8;
+    n -= 8;
+  }
+  if (n >= 4)
+  {
+    uint32_t word;
+    std::memcpy(&word, p, 4);
+    crc = __crc32w(crc, word);
+    p += 4;
+    n -= 4;
+  }
+  while (n--) crc = __crc32b(crc, *p++);
+  return ~crc;
+}
+
+inline bool Crc32HardwareAvailable()
+{
+  static const bool available = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+  return available;
+}
+#else
+inline uint32_t Crc32Hardware(std::string_view data)
+{
+  return Crc32Zlib(data);
+}
+
+inline bool Crc32HardwareAvailable()
+{
+  return false;
+}
+#endif
+
+inline void SetCrc32Hardware(bool enabled)
+{
+  crc32_hardware_requested.store(enabled, std::memory_order_relaxed);
+}
+
+inline bool Crc32HardwareActive()
+{
+  return crc32_hardware_requested.load(std::memory_order_relaxed) && Crc32HardwareAvailable();
+}
+
+inline uint32_t Crc32(std::string_view data)
+{
+#if defined(__aarch64__) && defined(__linux__)
+  if (Crc32HardwareActive()) return Crc32Hardware(data);
+#endif
+  return Crc32Zlib(data);
 }
 
 }

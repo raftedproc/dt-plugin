@@ -22,7 +22,7 @@ runs the baseline with all of them off.
 | Where | Prefix | Read by | Notes |
 |-------|--------|---------|-------|
 | engine plugin | `duckdb_cdc_exp_` | merge path | numeric switches take a value, not a set of booleans |
-| cdc plugin | `duckdb_cdc_exp_` | spool and decode | one switch today; a switch exists only while its mechanism does |
+| cdc plugin | `duckdb_cdc_exp_` | spool and decode | a switch exists only while its mechanism does; each has a `Duckdb_cdc_<name>_runs` counter |
 | build | `DUCKDB_CDC_TEST_HOOKS` | both plugins | test hooks only, never a product build |
 
 The effective values are readable from a running server. The engine publishes
@@ -47,6 +47,7 @@ given at startup, so the copy stays at its default while `SHOW VARIABLES` report
 | CHUNK | the chunk starts at 128 rows and doubles to the vector size | `be452db` | `exp_chunk_rows` (rows) | 0 | yes | drain 200k/8t, hash equal, allocations 6840 -> 4272 | 1M/10M | capacity, not layout; grows by doubling after the start |
 | CLEARB | one DROP per stage table per flush is avoidable | `d360534` | `exp_stage_clear_batch` | off | refuted on the drain path | drain 200k/8t, hash equal, zero clear calls in 96 flushes | a fallback path that materialises stage tables | the native path never stages, so the drop this batches is never reached there; see below |
 | RDBUF | every spool read allocates and frees its buffer | `3ab69ca` | `exp_spool_read_buffer` | off | yes | drain 200k/8t, hash equal, 1066 ranges read in 3.59 GB, 1057 without growing the buffer | drain 1M/10M, live | one buffer per spool; it grows to the largest range read |
+| CRC32HW | zlib's table CRC is most of the spool read on Graviton | - | `exp_crc32_hw` | off | yes | `crc32_test`: every length 0-5000 and 64 KiB-4 MiB at alignments 0-15 and 2000 random buffers equal zlib, run for aarch64 under qemu with the instructions present | drain 3M on Graviton | aarch64 Linux only; elsewhere the switch is accepted and the counter stays at zero |
 | WAKE | the reader polls for work instead of waiting on an event | - | - | - | existing | idle and batch waits already wake on the spool notify | live replication | no switch remains: the wake already happens in `Pause`, so the mechanism was left as measured behaviour |
 | DRESERVE | the decode output vectors grow while the payload is walked | - | - | - | existing / rejected | `EffectViews` already reserves the statement arrays from their exact counts | - | no switch: a payload does not say how many statements it holds before it is walked; reserving by size over-allocates row-event payloads |
 
@@ -171,6 +172,19 @@ points into the buffer after the call. `Duckdb_cdc_spool_read_buffer_reuses` cou
 Expected: the allocator's share of the read path falls, which `spool_read_us` may not show at all
 because the read itself dominates it; the counters are what say the path ran. Refuted if the capacity it keeps costs more time than the allocations it removes at the row counts
 of the AWS scenarios; the capacity gauge and `spool_read_us` are the two sides.
+
+### CRC32HW hardware CRC32
+On the AWS drain the spool read was 3.9 s of a 3M-record drain and `crc32_z` was 57% of it: the
+zlib on the replica computes the checksum with tables. ARMv8 has CRC32 instructions for the same
+polynomial, so the switch computes the spool header and body checksums, and the binlog event
+checksums the decoder verifies, with `__crc32d` when `getauxval(AT_HWCAP)` reports `HWCAP_CRC32`.
+The result is bit-identical to zlib, so the spool files and their checksums do not change and the
+switch can be flipped while the replica runs. `Duckdb_cdc_crc32_hw_runs` counts the spool reads
+whose records were verified that way; it stays at zero when the switch is off or the CPU lacks the
+instructions, which is the case on every x86 host.
+
+Expected: `spool_read_us` falls by most of the checksum share. Refuted if `spool_read_us` does not
+move with the counter rising.
 
 ### WAKE event wait (existing)
 The reader's waits already take the plugin's condition variable, which the spool append notifies:
