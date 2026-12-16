@@ -429,8 +429,8 @@ run_one_attempt() {
   real=${real//\{out\}/$bdir}
   if [ "${CAMPAIGN_FAIL_AT:-}" = "$id" ] && [ -z "${HOOK_FAIL_FIRED:-}" ]; then HOOK_FAIL_FIRED=1; real=false; fi
   log "step $id attempt $attempt: $real"
-  if [ -n "$tmo" ]; then run_timeout $((tmo * 60)) bash -c "$real" >> "$logf" 2>&1
-  else run_timeout "$(step_timeout_s "$est")" bash -c "$real" >> "$logf" 2>&1; fi
+  if [ -n "$tmo" ]; then run_timeout $((tmo * 60)) bash -c "$real" < /dev/null >> "$logf" 2>&1
+  else run_timeout "$(step_timeout_s "$est")" bash -c "$real" < /dev/null >> "$logf" 2>&1; fi
   rc=$RT_RC
   t1=$(epoch)
   if [ "$gatekind" != none ] && [ "${CAMPAIGN_NO_METRICS:-0}" != 1 ]; then
