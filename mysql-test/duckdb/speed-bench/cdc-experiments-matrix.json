@@ -5,6 +5,7 @@
  "experiments": [
   "spool_read_buffer",
   "crc32_hw",
+  "count_single_pass",
   "key_table_reuse",
   "sort_keys",
   "key_arena",
@@ -32,6 +33,7 @@
    "settings": {
     "duckdb-cdc-exp-spool_read_buffer": "ON",
     "duckdb-cdc-exp-crc32_hw": "ON",
+    "duckdb-cdc-exp-count_single_pass": "ON",
     "duckdb-cdc-exp-key_table_reuse": "ON",
     "duckdb-cdc-exp-sort_keys": "ON",
     "duckdb-cdc-exp-key_arena": "ON",

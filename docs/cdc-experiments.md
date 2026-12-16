@@ -48,6 +48,7 @@ given at startup, so the copy stays at its default while `SHOW VARIABLES` report
 | CLEARB | one DROP per stage table per flush is avoidable | `d360534` | `exp_stage_clear_batch` | off | refuted on the drain path | drain 200k/8t, hash equal, zero clear calls in 96 flushes | a fallback path that materialises stage tables | the native path never stages, so the drop this batches is never reached there; see below |
 | RDBUF | every spool read allocates and frees its buffer | `3ab69ca` | `exp_spool_read_buffer` | off | yes | drain 200k/8t, hash equal, 1066 ranges read in 3.59 GB, 1057 without growing the buffer | drain 1M/10M, live | one buffer per spool; it grows to the largest range read |
 | CRC32HW | zlib's table CRC is most of the spool read on Graviton | - | `exp_crc32_hw` | off | yes | `crc32_test`: every length 0-5000 and 64 KiB-4 MiB at alignments 0-15 and 2000 random buffers equal zlib, run for aarch64 under qemu with the instructions present | drain 3M on Graviton | aarch64 Linux only; elsewhere the switch is accepted and the counter stays at zero |
+| COUNT1 | the row counters walk every payload a second time and rebuild each table map's shape | - | `exp_count_single_pass` | off | yes | `row_counts_test` and `filter_events_test` decode every fixture both ways with one cache kept across payloads and require equal effects and counts, including a table id rebound to another shape | drain 3M | one cache per applier, bounded at 4096 table ids; an entry is reused only when the table map bytes are identical |
 | WAKE | the reader polls for work instead of waiting on an event | - | - | - | existing | idle and batch waits already wake on the spool notify | live replication | no switch remains: the wake already happens in `Pause`, so the mechanism was left as measured behaviour |
 | DRESERVE | the decode output vectors grow while the payload is walked | - | - | - | existing / rejected | `EffectViews` already reserves the statement arrays from their exact counts | - | no switch: a payload does not say how many statements it holds before it is walked; reserving by size over-allocates row-event payloads |
 
@@ -185,6 +186,19 @@ instructions, which is the case on every x86 host.
 
 Expected: `spool_read_us` falls by most of the checksum share. Refuted if `spool_read_us` does not
 move with the counter rising.
+
+### COUNT1 row counts in the decode pass
+CountRows, added with the tracing counters, walks each payload once more after the decoder and
+builds the row shape of every table map again: two strings and two vectors per map per
+transaction. On the AWS drain it was 45% of `decode_us`, and most of that was building shapes, not
+stepping over rows. With the switch on, the decoder feeds every event to the counter as it walks
+the payload, and the counter keeps the shape of each table map by table id. A cached shape is used
+only when the table map bytes are identical, so a table id the source rebinds after DDL gets a new
+shape; within a payload the first map of an id still wins, as in CountRows. The counts are the same
+as CountRows gives. `Duckdb_cdc_count_single_pass_runs` counts the batches decoded this way.
+
+Expected: `decode_us` falls by most of the CountRows share. `row_counts_test` prints both paths for
+a one-row transaction; on the x86 workstation 340 ns became 258 ns per transaction.
 
 ### WAKE event wait (existing)
 The reader's waits already take the plugin's condition variable, which the spool append notifies:

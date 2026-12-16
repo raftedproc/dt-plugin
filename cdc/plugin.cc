@@ -49,6 +49,7 @@ static std::atomic<my_bool> apply_hold_now{false};
 static std::atomic<my_bool> native_decode_now{false};
 static std::atomic<ulonglong> reader_max_tps_now{0};
 static std::atomic<bool> exp_spool_read_buffer_now{false};
+static std::atomic<bool> exp_count_single_pass_now{false};
 static char *source_host= nullptr;
 static char *source_user= nullptr;
 static char *source_password= nullptr;
@@ -83,6 +84,7 @@ static my_bool apply_accumulate= false;
 static ulonglong accumulate_bytes= 512ULL * 1024 * 1024;
 static my_bool exp_spool_read_buffer= false;
 static my_bool exp_crc32_hw= false;
+static my_bool exp_count_single_pass= false;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
 struct Statistics
@@ -137,6 +139,7 @@ struct Statistics
   ulonglong spool_read_buffer_reads= 0;
   ulonglong spool_read_buffer_capacity= 0;
   ulonglong crc32_hw_runs= 0;
+  ulonglong count_single_pass_runs= 0;
   ulonglong decode_us= 0;
   ulonglong wait_committer_us= 0;
   ulonglong apply_calls= 0;
@@ -1049,6 +1052,7 @@ static void Run()
     statistics.injection_workers_us+= stages.injection_busy_us;
     statistics.injection_slices+= stages.injection_slices;
     statistics.decode_us+= stages.decode_us;
+    statistics.count_single_pass_runs+= stages.count_single_pass_runs;
     statistics.wait_committer_us+= stages.wait_committer_us;
     statistics.flush_us+= checkpoint;
     statistics.commit_us+= commit;
@@ -1232,6 +1236,7 @@ static void Run()
       try
       {
         Applier::SetNativeDecode(native_decode_now.load(std::memory_order_relaxed) != 0);
+        Applier::SetCountSinglePass(exp_count_single_pass_now.load(std::memory_order_relaxed));
         count= applier.Apply(records);
       }
       catch (...)
@@ -1484,6 +1489,7 @@ int Init(void *)
   reader_max_tps_now.store(reader_max_tps, std::memory_order_relaxed);
   exp_spool_read_buffer_now.store(exp_spool_read_buffer != false, std::memory_order_relaxed);
   SetCrc32Hardware(exp_crc32_hw != false);
+  exp_count_single_pass_now.store(exp_count_single_pass != false, std::memory_order_relaxed);
   terminating.store(false);
   requested.store(enabled);
   generation.store(1);
@@ -1673,9 +1679,11 @@ static int ShowExperiments(MYSQL_THD, st_mysql_show_var *var, void *buf,
                            system_status_var *, enum_var_type)
 {
   auto flag= [](bool value) { return value ? "on" : "off"; };
-  std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE, "spool_read_buffer=%s crc32_hw=%s",
+  std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
+                "spool_read_buffer=%s crc32_hw=%s count_single_pass=%s",
                 flag(exp_spool_read_buffer_now.load(std::memory_order_relaxed)),
-                flag(crc32_hardware_requested.load(std::memory_order_relaxed)));
+                flag(crc32_hardware_requested.load(std::memory_order_relaxed)),
+                flag(exp_count_single_pass_now.load(std::memory_order_relaxed)));
   var->type= SHOW_CHAR;
   var->value= static_cast<char *>(buf);
   return 0;
@@ -1743,6 +1751,9 @@ static MYSQL_SYSVAR_BOOL(exp_spool_read_buffer, exp_spool_read_buffer, PLUGIN_VA
 static MYSQL_SYSVAR_BOOL(exp_crc32_hw, exp_crc32_hw, PLUGIN_VAR_OPCMDARG,
     "CDC experiment: compute the spool and binlog CRC32 with the ARMv8 CRC32 instructions when the CPU has them; the polynomial is zlib's, so the files do not change", nullptr,
     UpdateSwitch<&crc32_hardware_requested>, false);
+static MYSQL_SYSVAR_BOOL(exp_count_single_pass, exp_count_single_pass, PLUGIN_VAR_OPCMDARG,
+    "CDC experiment: count the row images while the payload is decoded, with the row shape of each table map cached by table id and map bytes, instead of a second pass", nullptr,
+    UpdateSwitch<&exp_count_single_pass_now>, false);
 static MYSQL_SYSVAR_ULONGLONG(reader_max_tps, reader_max_tps, PLUGIN_VAR_OPCMDARG,
     "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, UpdateReaderMaxTps, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
@@ -1785,7 +1796,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
     MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(checkpoint_max_interval_ms), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(vacuum_online), MYSQL_SYSVAR(vacuum_copy_rows_per_sec), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes),
-    MYSQL_SYSVAR(exp_spool_read_buffer), MYSQL_SYSVAR(exp_crc32_hw), nullptr};
+    MYSQL_SYSVAR(exp_spool_read_buffer), MYSQL_SYSVAR(exp_crc32_hw), MYSQL_SYSVAR(exp_count_single_pass), nullptr};
 
 st_mysql_show_var status[]= {
     {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
@@ -1825,6 +1836,7 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_spool_read_buffer_capacity", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_capacity>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_read_buffer_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_bytes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_crc32_hw_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::crc32_hw_runs>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_count_single_pass_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::count_single_pass_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_decode_us", reinterpret_cast<char *>(ShowCounter<&Statistics::decode_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_wait_committer_us", reinterpret_cast<char *>(ShowCounter<&Statistics::wait_committer_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_thread_cpu_us", reinterpret_cast<char *>(ShowApplyThreadCpu), SHOW_SIMPLE_FUNC},

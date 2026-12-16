@@ -141,6 +141,7 @@ void Cell(std::string &out, const std::string &value)
 }
 
 static std::atomic<bool> native_decode{false};
+static std::atomic<bool> count_single_pass{false};
 static std::atomic<uint64_t> native_batches{0}, native_fallbacks{0};
 static std::atomic<uint64_t> position_compactions{0}, position_compaction_skips{0}, position_compaction_failures{0};
 constexpr uint64_t kPositionCompactWrites = 1024;
@@ -372,6 +373,7 @@ struct Applier::Impl : Link
   ApplyTimings timings;
   std::set<std::pair<std::string, std::string>> validated;
   NativeBatch native;
+  RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
   bool recovered = false;
   bool failed = false;
@@ -1003,6 +1005,8 @@ struct Applier::Impl : Link
     std::vector<Effects> effects;
     std::string format;
     size_t end = begin;
+    RowShapeCache *single_pass = count_single_pass.load(std::memory_order_relaxed) ? &shapes : nullptr;
+    if (single_pass) ++timings.count_single_pass_runs;
     for (; end < records.size(); ++end)
     {
       const auto &record = records[end];
@@ -1013,7 +1017,7 @@ struct Applier::Impl : Link
       Effects effect;
       {
         Duration duration{timings.decode_us};
-        effect = DecodeEffects(record.payload, database, selection.get());
+        effect = DecodeEffects(record.payload, database, selection.get(), single_pass);
       }
       timings.row_events+= effect.rows.images;
       timings.row_changes+= effect.rows.changes;
@@ -1090,6 +1094,7 @@ Applier::Applier(const std::string &database, const std::string &stream,
 Applier::~Applier() = default;
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
+void Applier::SetCountSinglePass(bool enabled) { count_single_pass.store(enabled, std::memory_order_relaxed); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
 uint64_t Applier::NativeFallbacks() { return native_fallbacks.load(); }
 uint64_t Applier::PositionCompactions() { return position_compactions.load(); }

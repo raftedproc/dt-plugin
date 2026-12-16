@@ -27,6 +27,7 @@ EVIDENCE = {
     "stage_clear_batch": "duckdb_cdc_stage_clear_batch_runs",
     "spool_read_buffer": "duckdb_cdc_spool_read_buffer_reuses",
     "crc32_hw": "duckdb_cdc_crc32_hw_runs",
+    "count_single_pass": "duckdb_cdc_count_single_pass_runs",
 }
 
 

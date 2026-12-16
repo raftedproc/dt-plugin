@@ -3,6 +3,7 @@
 #include "table_filter.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -46,8 +47,22 @@ struct Effects
   bool transaction_end= false;
 };
 
+class RowShapeCache
+{
+public:
+  RowShapeCache();
+  ~RowShapeCache();
+  RowShapeCache(const RowShapeCache &)= delete;
+  RowShapeCache &operator=(const RowShapeCache &)= delete;
+  struct Impl;
+  Impl &State() { return *impl_; }
+
+private:
+  std::unique_ptr<Impl> impl_;
+};
+
 Effects DecodeEffects(const std::string &payload, const std::string &legacy_database,
-                      const TableSelection *selection= nullptr);
+                      const TableSelection *selection= nullptr, RowShapeCache *shapes= nullptr);
 
 // The same counts DecodeEffects fills into Effects::rows, on their own: a payload is walked once
 // over its table maps and row events, and a row image is stepped over with the column types of its
