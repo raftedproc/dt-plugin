@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROWS=${ROWS:-20000000}
-CHUNK=${CHUNK:-1000000}
+CHUNK=${CHUNK:-150000}
 DB=${BENCH_DATABASE:-cdc_bench}
 TABLE=${BIG_TABLE:-big_compact}
 HOLD_S=${HOLD_S:-600}
