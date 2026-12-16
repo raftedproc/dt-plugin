@@ -78,12 +78,34 @@ def has_files(directory, pattern):
     return False
 
 
+HEADERLESS_SAMPLES = ["epoch", "duckdb_cdc_applied", "duckdb_cdc_backlog_records"]
+
+
+def read_samples(path):
+    with open(path, encoding="utf-8") as handle:
+        lines = [line for line in handle.read().splitlines() if line.strip()]
+    if not lines:
+        return []
+    if not any(ch.isalpha() for ch in lines[0]):
+        lines.insert(0, ",".join(HEADERLESS_SAMPLES))
+    return [{(k or "").lower(): v for k, v in row.items()} for row in csv.DictReader(lines)]
+
+
+def sampler_dirs(directory):
+    found = []
+    if not directory or not os.path.isdir(directory):
+        return found
+    for root, _dirs, files in os.walk(directory):
+        if "samples.csv" in files and "meta.json" not in files:
+            found.append(root)
+    return sorted(found)
+
+
 def pauses(run_dir, threshold):
     path = os.path.join(run_dir, "samples.csv")
     if not os.path.exists(path):
         return None
-    with open(path, encoding="utf-8") as handle:
-        rows = [{k.lower(): v for k, v in row.items()} for row in csv.DictReader(handle)]
+    rows = read_samples(path)
     released = release_epoch(run_dir)
     if released is not None and rows and "epoch" in rows[0]:
         rows = [row for row in rows if float(row["epoch"]) >= released]
@@ -113,6 +135,73 @@ def pauses(run_dir, threshold):
     result["stall_count"] = len(result["stalls"])
     result["stall_max_s"] = max([s["seconds"] for s in result["stalls"]], default=0.0)
     return result
+
+
+def same_value(wanted, actual):
+    flags = {"ON": "ON", "TRUE": "ON", "1": "ON", "OFF": "OFF", "FALSE": "OFF", "0": "OFF"}
+    wanted = str(wanted if wanted is not None else "").strip().upper()
+    actual = str(actual if actual is not None else "").strip().upper()
+    if wanted in flags and actual in flags:
+        return flags[wanted] == flags[actual]
+    return wanted == actual
+
+
+def result_files(directory, pattern):
+    found = []
+    if not directory or not os.path.isdir(directory):
+        return found
+    for root, _dirs, files in os.walk(directory):
+        found.extend(os.path.join(root, name) for name in files if fnmatch.fnmatch(name, pattern))
+    return sorted(found)
+
+
+RUN_FIELDS = ("records", "secs", "durable_secs", "samples", "max_poll_gap_s", "longest_no_progress_s",
+              "start_ts", "end_ts", "durable_end_ts", "windows")
+WINDOW_FIELDS = ("start_ts", "end_ts", "cpu_steal_pct", "cpu_busy_pct", "disk_util_pct")
+
+
+def check_run_json(path, name, threshold, reasons):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        reasons.append("%s is not readable JSON (%s): the step left no result" % (name, exc))
+        return None
+    if not isinstance(data, dict):
+        reasons.append("%s is not a JSON object: the step left no result" % name)
+        return None
+    if "error" in data:
+        reasons.append("%s reports an error: %s" % (name, data["error"]))
+        return None
+    if not os.path.basename(path).startswith("run_"):
+        return None
+    missing = [field for field in RUN_FIELDS if field not in data]
+    windows = data.get("windows") if isinstance(data.get("windows"), dict) else {}
+    for window in ("applied", "durable"):
+        if not isinstance(windows.get(window), dict) or any(field not in windows[window] for field in WINDOW_FIELDS):
+            missing.append("windows.%s" % window)
+    if missing:
+        reasons.append("%s lacks %s: the measurement cannot be checked" % (name, ", ".join(missing)))
+        return None
+    if not data["samples"]:
+        reasons.append("%s has no progress samples: pause analysis is missing" % name)
+    if data["max_poll_gap_s"] > 5:
+        reasons.append("poll gap %.1f s in %s: pause analysis is unreliable" % (data["max_poll_gap_s"], name))
+    requested = data.get("requested") or {}
+    settings = data.get("settings") or {}
+    if requested and not isinstance(settings, dict):
+        settings = {}
+    wrong = ["%s=%s (requested %s)" % (key, settings.get(key), value)
+             for key, value in sorted(requested.items()) if not same_value(value, settings.get(key))]
+    if wrong:
+        reasons.append("%s ran with settings that differ from the request: %s" % (name, ", ".join(wrong)))
+    longest = float(data["longest_no_progress_s"])
+    stalls = [{"start": data["start_ts"], "seconds": longest}] if longest > threshold else []
+    return {
+        "pauses": {"run": name, "samples": data["samples"], "max_sample_gap_s": data["max_poll_gap_s"],
+                   "stalls": stalls, "stall_count": len(stalls), "stall_max_s": longest if stalls else 0.0},
+        "windows": {window: windows[window] for window in ("applied", "durable")},
+    }
 
 
 def main():
@@ -161,6 +250,16 @@ def main():
         reasons.append("%d harness run(s) found in %s, %d expected: the step left no result" % (len(runs), args.dir, args.require_runs))
     if args.require_files and not has_files(args.dir, args.require_files):
         reasons.append("no result file matching %s in %s: the step left no result" % (args.require_files, args.dir))
+    patterns = ["run_*.json"]
+    if args.require_files.endswith(".json") and args.require_files not in patterns:
+        patterns.append(args.require_files)
+    checked = sorted({path for pattern in patterns for path in result_files(args.dir, pattern)})
+    measured = []
+    for path in checked:
+        info = check_run_json(path, os.path.relpath(path, os.path.dirname(args.dir)), args.pause_threshold, reasons)
+        if info:
+            measured.append(info)
+    windowed = bool(measured)
     tps_values = [t for t in (sysbench_tps(r) for r in runs) if t is not None]
     if not runs:
         tps_values = role_tps(args.dir)
@@ -182,15 +281,19 @@ def main():
                 out[roles.get(node, node)] = stats
             return out
 
+        step_only = " over the whole step, not gated: the runs are gated on their own measurement windows"
         for role, stats in per_role("cpu_steal_pct").items():
             if stats["p95"] > args.max_steal:
-                reasons.append("steal on %s: p95 %.2f%% > %.1f%%" % (role, stats["p95"], args.max_steal))
+                text = "steal on %s: p95 %.2f%% > %.1f%%" % (role, stats["p95"], args.max_steal)
+                (notes if windowed else reasons).append(text + (step_only if windowed else ""))
         client = per_role("cpu_busy_pct").get("client")
         if client and client["p95"] > args.max_client_cpu:
-            reasons.append("load generator saturated: client cpu p95 %.0f%% > %.0f%%" % (client["p95"], args.max_client_cpu))
+            text = "load generator saturated: client cpu p95 %.0f%% > %.0f%%" % (client["p95"], args.max_client_cpu)
+            (notes if windowed else reasons).append(text + (step_only if windowed else ""))
         for role, stats in per_role("disk_util_pct").items():
             if role in ("source", "replica") and stats["p50"] > args.io_util:
-                notes.append("%s disk util p50 %.0f%%: io bound, do not attribute the limit to the engine" % (role, stats["p50"]))
+                text = "%s disk util p50 %.0f%%: io bound, do not attribute the limit to the engine" % (role, stats["p50"])
+                notes.append(text + (step_only if windowed else ""))
         if args.window_sec:
             for node, stats in metrics.get("cpu_busy_pct", {}).items():
                 if stats["samples"] < args.min_coverage * args.window_sec:
@@ -199,17 +302,33 @@ def main():
             for role, stats in per_role(metric).items():
                 notes.append("%s %s max %.2f" % (role, metric, stats["max"]))
 
-    pause_info = []
-    for run_dir in runs:
+    for info in measured:
+        run = info["pauses"]["run"]
+        for window, stats in info["windows"].items():
+            if stats["cpu_steal_pct"] > args.max_steal:
+                reasons.append("steal on the replica in the %s window of %s: mean %.2f%% > %.1f%%" % (window, run, stats["cpu_steal_pct"], args.max_steal))
+            if stats["disk_util_pct"] > args.io_util:
+                notes.append("replica disk util in the %s window of %s: mean %.0f%%: io bound, do not attribute the limit to the engine" % (window, run, stats["disk_util_pct"]))
+
+    pause_info = [info["pauses"] for info in measured]
+    missing = []
+    for run_dir in runs + [d for d in sampler_dirs(args.dir) if d not in runs]:
+        name = os.path.relpath(run_dir, os.path.dirname(args.dir))
         info = pauses(run_dir, args.pause_threshold)
-        if info and info.get("max_sample_gap_s", 0) > 5:
-            reasons.append("sampler gap %.1f s in %s: pause analysis is unreliable" % (info["max_sample_gap_s"], os.path.relpath(run_dir, os.path.dirname(args.dir))))
-        if info:
-            pause_info.append({"run": os.path.relpath(run_dir, os.path.dirname(args.dir)), **info})
+        if info is None:
+            missing.append("no readable samples.csv in %s: pauses cannot be checked" % name)
+            continue
+        if info.get("max_sample_gap_s", 0) > 5:
+            reasons.append("sampler gap %.1f s in %s: pause analysis is unreliable" % (info["max_sample_gap_s"], name))
+        pause_info.append({"run": name, **info})
     if ceiling:
         verdict = "ceiling"
     if not_flat and not ceiling:
         verdict = "not_flat"
+    if verdict == "valid":
+        reasons.extend(missing)
+    else:
+        notes.extend(missing)
     if reasons:
         verdict = "invalid"
     result = {"label": args.label, "verdict": verdict, "reasons": reasons, "notes": notes,

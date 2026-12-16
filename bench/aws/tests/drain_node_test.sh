@@ -162,6 +162,7 @@ assert s['in_effect']=='ON' and s['runs']>0, r
 assert r['counters']['Duckdb_cdc_applied']==3000 and r['secs_exact']>0, r
 assert r['cpu_window_s'] >= r['secs_exact'] >= r['half_secs'] > 0 and r['cpu_s'] >= 0, r
 assert r['samples'] == 3, r
+assert r['requested'] == {'duckdb_cdc_exp_int_key': 'ON'} and r['settings']['duckdb_cdc_exp_int_key'] == 'ON', r
 " "$out" && pass "a switch in effect is recorded with its run counter, the counter deltas and the CPU window" || fail "switch report: $out"
 
 new_datadir
@@ -173,13 +174,32 @@ r=json.loads(sys.argv[1])
 assert 'error' not in r, r
 assert r['durable_secs'] - r['secs_exact'] >= 0.4 and r['checkpoint_secs'] >= 0.4, r
 assert r['durable_secs'] >= r['cpu_window_s'] + r['checkpoint_secs'] - 0.002, r
-assert r['durable_records_per_s'] < r['records_per_s'] and abs(r['durable_records_per_s'] - 3000 / r['durable_secs']) <= 2, r
+assert r['durable_records_per_s'] < r['records_per_s'] and abs(r['durable_records_per_s'] * r['durable_secs'] / 3000 - 1) < 0.01, r
 assert r['durable_cpu_s'] >= r['cpu_s'] >= 0 and r['durable_cpu_us_per_record'] >= r['cpu_us_per_record'], r
 assert r['durable_write_bytes'] >= r['write_bytes'] >= 0, r
 assert r['checkpoint'] == 'size_before=4096 size_after=8192', r
 assert r['wal_bytes_before_checkpoint'] == 65536 and r['wal_bytes_after_checkpoint'] == 0, r
 assert isinstance(r['checkpoint_counters'], dict), r
 " "$out" && pass "the durable window runs a synchronous checkpoint after the applied end and reports time, CPU, writes and the WAL before and after" || fail "durable window: $out"
+python3 -I -c "
+import json,sys
+r=json.loads(sys.argv[1])
+assert abs(r['end_ts'] - r['start_ts'] - r['secs_exact']) < 0.002, r
+assert abs(r['durable_end_ts'] - r['start_ts'] - r['durable_secs']) < 0.002, r
+a, d = r['windows']['applied'], r['windows']['durable']
+assert a['start_ts'] <= r['start_ts'] + 0.01 and d['end_ts'] >= r['durable_end_ts'] - 0.01, r
+assert abs(a['end_ts'] - (r['start_ts'] + r['cpu_window_s'])) < 0.05 and d['seconds'] >= a['seconds'] + 0.4, r
+for w in (a, d):
+    assert 0 <= w['cpu_steal_pct'] <= w['cpu_busy_pct'] + w['cpu_steal_pct'] <= 200 and 0 <= w['disk_util_pct'] <= 100, w
+assert 0 < r['max_poll_gap_s'] < 5 and r['requested'] == {}, r
+" "$out" && pass "the run carries wall-clock start and end times, the poll gap and replica steal, busy and disk util for both windows" || fail "measurement windows: $out"
+mkdir -p "$tmp/v/step"
+printf '%s\n' "$out" > "$tmp/v/step/run_1.json"
+if python3 -I "$ROOT/bench/aws/validate_run.py" --label t --dir "$tmp/v/step" --require-files 'run_*.json' --require-metrics 0 --max-steal 100 --io-util 100 --out "$tmp/v/v.json" > /dev/null && grep -q '"verdict": "valid"' "$tmp/v/v.json"; then
+  pass "validate_run accepts the run JSON that drain_node writes"
+else
+  fail "validate_run rejects the drain_node output: $(cat "$tmp/v/v.json")"
+fi
 [ "$(cat "$tmp/state/checkpoint_applied")" = 1000000 ] && pass "the checkpoint starts only after every record is applied" || fail "the checkpoint ran before the drain finished: $(cat "$tmp/state/checkpoint_applied")"
 
 new_datadir

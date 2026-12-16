@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+VALIDATE=${VALIDATE_SCRIPT:-$ROOT/bench/aws/validate_run.py}
+FAILED=0
+pass() { printf 'PASS  %s\n' "$*"; }
+fail() { printf 'FAIL  %s\n' "$*"; FAILED=$((FAILED + 1)); }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+drain_run() {
+  python3 -I - "$@" <<'PY'
+import json, sys
+path, overrides = sys.argv[1], json.loads(sys.argv[2] if len(sys.argv) > 2 else "{}")
+window = {"start_ts": 1000.0, "end_ts": 1017.0, "seconds": 17.0, "cpu_busy_pct": 40.0, "cpu_steal_pct": 0.1, "disk_util_pct": 20.0, "disk": "nvme1n1"}
+run = {
+    "name": "d_r1", "records": 3000000, "start_ts": 1000.0, "end_ts": 1017.0, "durable_end_ts": 1025.0,
+    "secs": 17.0, "durable_secs": 25.0, "samples": 340, "max_poll_gap_s": 0.08, "longest_no_progress_s": 0.3,
+    "windows": {"applied": dict(window), "durable": dict(window, end_ts=1025.0, seconds=25.0)},
+    "requested": {"duckdb_cdc_exp_int_key": "ON", "duckdb_cdc_inject_workers": "4"},
+    "settings": {"duckdb_cdc_exp_int_key": "1", "duckdb_cdc_inject_workers": "4"},
+}
+for key, value in overrides.items():
+    if value is None:
+        run.pop(key, None)
+    elif key.startswith("windows."):
+        name, field = key.split(".")[1:]
+        run["windows"][name][field] = value
+    else:
+        run[key] = value
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(run, handle)
+PY
+}
+
+validate() {
+  local dir=$1
+  shift
+  python3 -I "$VALIDATE" --label t --dir "$dir" --out "$tmp/v.json" "$@" > "$tmp/v.txt"
+}
+
+verdict() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$tmp/v.json"; }
+
+step() { rm -rf "$tmp/$1"; mkdir -p "$tmp/$1"; echo "$tmp/$1"; }
+
+printf 'metric,unit,node,samples,p50,p95,p99,max\ncpu_steal_pct,%%,rep,600,0.5,5,6,7\ncpu_busy_pct,%%,cli,600,10,99,99,99\ncpu_busy_pct,%%,rep,600,30,60,70,80\ndisk_util_pct,%%,rep,600,95,99,99,99\n' > "$tmp/m.csv"
+
+d=$(step drain)
+drain_run "$d/run_1.json"
+validate "$d" --require-files 'run_*.json' --metrics-csv "$tmp/m.csv" --roles rep=replica,cli=client --window-sec 600
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(verdict)" = valid ] && grep -q 'not gated' "$tmp/v.txt" && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["pauses"][0]["samples"] == 340 and d["pauses"][0]["stall_count"] == 0, d' "$tmp/v.json"; then
+  pass "a drain step is gated on its own windows: whole-step client CPU and steal from the fill become notes"
+else
+  fail "drain step with clean windows (rc $rc): $(cat "$tmp/v.txt")"
+fi
+
+drain_run "$d/run_1.json" '{"windows.applied.cpu_steal_pct": 3.5}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'steal on the replica in the applied window' "$tmp/v.txt"; then pass "steal inside the applied window invalidates the run"; else fail "steal in the window: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$d/run_1.json" '{"windows.durable.disk_util_pct": 97.0}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 0 ] && grep -q 'disk util in the durable window' "$tmp/v.txt"; then pass "a saturated disk in the durable window is reported as io bound"; else fail "disk util in the window: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$d/run_1.json"
+echo '{"name": "d_r2", "error": "apply did not drain 3000000 records in 3600s"}' > "$d/run_2.json"
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'run_2.json reports an error' "$tmp/v.txt"; then pass "a run JSON with an error invalidates the step although the file exists"; else fail "error in run JSON: $(cat "$tmp/v.txt")"; fi
+
+printf '{"name": "d_r2", "records": ' > "$d/run_2.json"
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'not readable JSON' "$tmp/v.txt"; then pass "a truncated run JSON invalidates the step"; else fail "truncated run JSON: $(cat "$tmp/v.txt")"; fi
+
+echo '[1, 2]' > "$d/run_2.json"
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'not a JSON object' "$tmp/v.txt"; then pass "a run JSON that is not an object invalidates the step"; else fail "non-object run JSON: $(cat "$tmp/v.txt")"; fi
+rm -f "$d/run_2.json"
+
+drain_run "$d/run_1.json" '{"windows": null, "start_ts": null}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'lacks start_ts, windows' "$tmp/v.txt"; then pass "a run JSON without measurement windows is missing evidence, not a pass"; else fail "run JSON without windows: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$d/run_1.json" '{"max_poll_gap_s": 7.5}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'poll gap 7.5 s' "$tmp/v.txt"; then pass "a poll gap above 5 s makes the pause analysis of a drain unreliable"; else fail "poll gap: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$d/run_1.json" '{"samples": 0}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'no progress samples' "$tmp/v.txt"; then pass "a drain without progress samples is invalid"; else fail "zero samples: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$d/run_1.json" '{"longest_no_progress_s": 3.4}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 0 ] && python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1]))["pauses"][0]; assert p["stall_count"] == 1 and p["stall_max_s"] == 3.4, p' "$tmp/v.json"; then pass "a drain stall above the threshold is recorded in the pause analysis"; else fail "drain stall: $(cat "$tmp/v.json")"; fi
+
+drain_run "$d/run_1.json" '{"settings": {"duckdb_cdc_exp_int_key": "OFF", "duckdb_cdc_inject_workers": "4"}}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_exp_int_key=OFF (requested ON)' "$tmp/v.txt"; then pass "a recorded setting that differs from the request invalidates the run"; else fail "settings mismatch: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$d/run_1.json" '{"settings": {"duckdb_cdc_exp_int_key": "ON"}}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_inject_workers=None (requested 4)' "$tmp/v.txt"; then pass "a requested setting missing from the recorded settings invalidates the run"; else fail "setting not recorded: $(cat "$tmp/v.txt")"; fi
+
+r=$(step role)
+echo '{"error": "sysbench did not start"}' > "$r/summary.json"
+validate "$r" --require-files summary.json --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'summary.json reports an error' "$tmp/v.txt"; then pass "a files= result JSON with an error is invalid, not just present"; else fail "summary error: $(cat "$tmp/v.txt")"; fi
+echo '{"sysbench": {"tps": 300}}' > "$r/summary.json"
+validate "$r" --require-files summary.json --require-metrics 0 --rate 300 --min-tps-pct 50
+if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "a role step with a clean summary stays valid"; else fail "clean role step: $(cat "$tmp/v.txt")"; fi
+
+c=$(step compact)
+printf '1000,10,5\n1001,10,5\n1002,10,5\n1003,10,5\n1004,20,0\n1005,,\n' > "$c/samples.csv"
+validate "$c" --require-metrics 0
+if [ "$?" -eq 0 ] && python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1]))["pauses"]; assert len(p) == 1 and p[0]["stall_count"] == 1 and p[0]["samples"] == 6, p' "$tmp/v.json"; then
+  pass "the headerless compact sampler file is read and its stall is found"
+else
+  fail "compact samples: $(cat "$tmp/v.json")"
+fi
+: > "$c/samples.csv"
+validate "$c" --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'no readable samples.csv' "$tmp/v.txt"; then pass "an empty compact sampler file is missing evidence"; else fail "empty compact samples: $(cat "$tmp/v.txt")"; fi
+
+h=$(step harness)
+mkdir -p "$h/run-1"
+echo '{"status": "ok"}' > "$h/run-1/meta.json"
+validate "$h" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 10 ] && grep -q 'no readable samples.csv in harness/run-1' "$tmp/v.txt"; then pass "a harness run without sampler data cannot be valid"; else fail "harness run without samples: $(cat "$tmp/v.txt")"; fi
+printf 'epoch,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000,10,5\n1001,20,5\n' > "$h/run-1/samples.csv"
+validate "$h" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "the same harness run with sampler data is valid"; else fail "harness run with samples: $(cat "$tmp/v.txt")"; fi
+rm "$h/run-1/samples.csv"
+echo '{"status": "partial", "ceiling_hit": "1"}' > "$h/run-1/meta.json"
+validate "$h" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 0 ] && [ "$(verdict)" = ceiling ] && grep -q 'no readable samples.csv' "$tmp/v.txt"; then pass "a ceiling verdict keeps the missing sampler data as a note"; else fail "ceiling without samples: $(cat "$tmp/v.txt")"; fi
+
+if [ "$FAILED" -eq 0 ]; then echo "== OK: validate_run checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

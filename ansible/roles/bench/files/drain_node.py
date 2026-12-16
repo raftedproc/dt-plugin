@@ -156,6 +156,44 @@ def written_bytes(pid):
     raise RuntimeError(f"no write_bytes in /proc/{pid}/io")
 
 
+IGNORED_DISKS = ("loop", "ram", "zram", "sr", "fd")
+
+
+def host_sample():
+    with open("/proc/stat", encoding="utf-8") as handle:
+        values = [int(value) for value in handle.readline().split()[1:9]]
+    disks = {}
+    with open("/proc/diskstats", encoding="utf-8") as handle:
+        for line in handle:
+            fields = line.split()
+            if len(fields) > 12 and not fields[2].startswith(IGNORED_DISKS):
+                disks[fields[2]] = int(fields[12])
+    return {"time": time.monotonic(), "cpu": values, "disks": disks}
+
+
+def window_stats(first, last, start_ts, started):
+    seconds = max(last["time"] - first["time"], 0.001)
+    ticks = [b - a for a, b in zip(first["cpu"], last["cpu"])]
+    total = max(sum(ticks), 1)
+    idle = ticks[3] + ticks[4]
+    steal = ticks[7] if len(ticks) > 7 else 0
+    busy = {name: (value - first["disks"].get(name, value)) / (seconds * 1000) * 100 for name, value in last["disks"].items()}
+    disk = max(busy, key=busy.get) if busy else None
+    return {
+        "start_ts": round(start_ts + first["time"] - started, 3),
+        "end_ts": round(start_ts + last["time"] - started, 3),
+        "seconds": round(seconds, 3),
+        "cpu_busy_pct": round(100 * (total - idle) / total, 2),
+        "cpu_steal_pct": round(100 * steal / total, 2),
+        "disk_util_pct": round(min(busy[disk], 100.0), 1) if disk else 0.0,
+        "disk": disk,
+    }
+
+
+def max_gap(samples):
+    return max((tb - ta for (ta, _), (tb, _) in zip(samples, samples[1:])), default=0.0)
+
+
 def cpu_seconds(pid):
     with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
         fields = handle.read().rsplit(")", 1)[1].split()
@@ -382,6 +420,8 @@ def main():
         profiler = start_profiler(args.profile_dir, args.name, pid) if args.profile_dir else None
         cpu0 = cpu_seconds(pid)
         io0 = written_bytes(pid)
+        host0 = host_sample()
+        start_ts = time.time()
         started = time.monotonic()
         query("SET GLOBAL duckdb_cdc_apply_hold=OFF")
 
@@ -396,6 +436,7 @@ def main():
             if applied >= received:
                 cpu1 = cpu_seconds(pid)
                 io1 = written_bytes(pid)
+                host1 = host_sample()
                 break
             time.sleep(args.poll)
         else:
@@ -408,6 +449,7 @@ def main():
         checkpointed = time.monotonic()
         cpu2 = cpu_seconds(pid)
         io2 = written_bytes(pid)
+        host2 = host_sample()
         durable = checkpointed - started
         checkpoint_secs = checkpointed - checkpoint_started
         wal_after = file_bytes(wal)
@@ -420,6 +462,9 @@ def main():
         half, first_half, second_half = half_rates(samples, applied0, count, elapsed)
         result.update({
             "records": count,
+            "start_ts": round(start_ts, 3),
+            "end_ts": round(start_ts + elapsed, 3),
+            "durable_end_ts": round(start_ts + durable, 3),
             "secs": round(elapsed, 2),
             "records_per_s": round(count / elapsed),
             "first_half_records_per_s": first_half,
@@ -448,6 +493,12 @@ def main():
             "secs_exact": round(elapsed, 3),
             "poll_s": args.poll,
             "samples": len(samples) - 1,
+            "max_poll_gap_s": round(max_gap(samples), 3),
+            "windows": {
+                "applied": window_stats(host0, host1, start_ts, started),
+                "durable": window_stats(host0, host2, start_ts, started),
+            },
+            "requested": requested,
             "switches": switch_report(requested, settings, deltas),
             "experiments": state.get("Duckdb_cdc_experiments"),
             "stage_experiments": state.get("Duckdb_cdc_stage_experiments"),
