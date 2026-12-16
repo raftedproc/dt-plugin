@@ -288,7 +288,7 @@ def thread_ticks(pid, proc_root):
     return threads
 
 
-def thread_report(first, last, alive, window_s, ticks_per_s, top=12):
+def thread_report(first, last, alive, window_s, ticks_per_s, process_cpu_s, top=12):
     groups = {}
     appeared = 0
     for tid, (comm, ticks) in last.items():
@@ -320,6 +320,8 @@ def thread_report(first, last, alive, window_s, ticks_per_s, top=12):
         "total_cpu_s": round(total / ticks_per_s, 3),
         "total_share": round(total / ticks_per_s / window, 3),
         "other_cpu_s": round(other / ticks_per_s, 3),
+        "process_cpu_s": round(process_cpu_s, 3),
+        "unattributed_cpu_s": round(process_cpu_s - total / ticks_per_s, 3),
         "appeared": appeared,
         "vanished": vanished,
         "top": rows,
@@ -633,8 +635,8 @@ def main():
             "durable_write_bytes": io2 - io0,
             "checkpoint_secs": round(checkpoint_secs, 3),
             "checkpoint": checkpoint_report,
-            "threads": thread_report(threads0, threads1, alive1, threads1_at - started, ticks_per_s),
-            "threads_durable": thread_report(threads0, threads2, alive2, threads2_at - started, ticks_per_s),
+            "threads": thread_report(threads0, threads1, alive1, threads1_at - started, ticks_per_s, cpu1 - cpu0),
+            "threads_durable": thread_report(threads0, threads2, alive2, threads2_at - started, ticks_per_s, cpu2 - cpu0),
             "wal_bytes_before_checkpoint": wal_before,
             "wal_bytes_after_checkpoint": wal_after,
             "checkpoint_counters": counter_deltas(state, written),

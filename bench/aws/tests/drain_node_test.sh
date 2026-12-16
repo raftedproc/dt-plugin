@@ -302,6 +302,9 @@ assert gd['mariadbd']['cpu_s'] == round(13 / clk, 3), gd
 assert gd['ck) pt']['cpu_s'] == round(25 / clk, 3), gd
 assert d['window_s'] >= a['window_s'] + 0.2 and d['appeared'] == 2 and d['vanished'] == 2, d
 assert abs(a['total_cpu_s'] - sum(row['cpu_s'] for row in a['top']) - a['other_cpu_s']) < 0.002, a
+assert a['process_cpu_s'] == r['cpu_s'] and d['process_cpu_s'] == r['durable_cpu_s'], (a, d, r)
+for w in (a, d):
+    assert abs(w['unattributed_cpu_s'] - (w['process_cpu_s'] - w['total_cpu_s'])) < 0.002, w
 CHECK
 
 new_datadir
