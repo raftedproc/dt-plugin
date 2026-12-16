@@ -54,6 +54,53 @@ def status():
     return result
 
 
+def variables():
+    result = {}
+    for line in query("SHOW GLOBAL VARIABLES LIKE 'duckdb%'").splitlines():
+        if "\t" in line:
+            key, value = line.split("\t", 1)
+            result[key] = value
+    return result
+
+
+def counter_deltas(before, after):
+    deltas = {}
+    for key, value in after.items():
+        try:
+            deltas[key] = int(value) - int(before.get(key, 0) or 0)
+        except ValueError:
+            continue
+    return deltas
+
+
+def requested_switches(extra_cnf):
+    switches = {}
+    for line in extra_cnf.split(";"):
+        name, _, value = line.strip().partition("=")
+        if name.startswith("duckdb-cdc-exp-"):
+            switches[name.replace("-", "_")] = value.strip().upper()
+    return switches
+
+
+def switch_report(requested, settings, deltas):
+    report = {}
+    for name, wanted in requested.items():
+        short = name[len("duckdb_cdc_exp_"):]
+        report[short] = {
+            "requested": wanted,
+            "in_effect": settings.get(name),
+            "runs": deltas.get(f"Duckdb_cdc_{short}_runs"),
+        }
+    return report
+
+
+def end_time(samples, target):
+    for (ta, aa), (tb, ab) in zip(samples, samples[1:]):
+        if ab >= target > aa:
+            return ta + (tb - ta) * (target - aa) / (ab - aa)
+    return samples[-1][0]
+
+
 def cpu_seconds(pid):
     with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
         fields = handle.read().rsplit(")", 1)[1].split()
@@ -207,6 +254,7 @@ def main():
     parser.add_argument("--extra-cnf", default="")
     parser.add_argument("--timeout", type=int, default=3600)
     parser.add_argument("--profile-dir", default="")
+    parser.add_argument("--poll", type=float, default=0.05)
     args = parser.parse_args()
 
     result = {"name": args.name}
@@ -269,6 +317,12 @@ def main():
 
         pid = run(["pidof", "mariadbd"]).stdout.split()[0]
         received = int(state.get("Duckdb_cdc_received", 0) or 0)
+        settings = variables()
+        requested = requested_switches(args.extra_cnf)
+        mismatched = [name for name, wanted in requested.items() if (settings.get(name) or "").upper() != wanted]
+        if mismatched:
+            raise RuntimeError("switches not in effect: " + ", ".join(f"{name}={settings.get(name)}" for name in mismatched))
+        held = state
         cpu0 = cpu_seconds(pid)
         profiler = start_profiler(args.profile_dir, args.name, pid) if args.profile_dir else None
         started = time.monotonic()
@@ -283,16 +337,17 @@ def main():
             samples.append((round(time.monotonic() - started, 2), applied))
             if applied >= received:
                 break
-            time.sleep(0.5)
+            time.sleep(args.poll)
         else:
             raise RuntimeError(f"apply did not drain {received - applied0} records in {args.timeout}s")
 
         finished = time.monotonic()
         cpu1 = cpu_seconds(pid)
+        deltas = counter_deltas(held, state)
         if profiler:
             stop_profiler(profiler[0], profiler[1], args.profile_dir, args.name)
         count = received - applied0
-        elapsed = max(finished - started, 0.001)
+        elapsed = max(end_time(samples, received), 0.001)
         half = next((point for point in samples if point[1] - applied0 >= count / 2), None)
         longest = current = 0.0
         for (ta, aa), (tb, ab) in zip(samples, samples[1:]):
@@ -303,10 +358,10 @@ def main():
                 current = 0.0
         result.update({
             "records": count,
-            "secs": round(elapsed, 1),
+            "secs": round(elapsed, 2),
             "records_per_s": round(count / elapsed),
             "first_half_records_per_s": round(count / 2 / max(half[0], 0.001)) if half else None,
-            "second_half_records_per_s": round(count / 2 / max(finished - started - half[0], 0.001)) if half else None,
+            "second_half_records_per_s": round(count / 2 / max(elapsed - half[0], 0.001)) if half else None,
             "cpu_us_per_record": round((cpu1 - cpu0) / count * 1e6, 1) if count else None,
             "longest_no_progress_s": round(longest, 1),
             "compactions": state.get("Duckdb_cdc_compactions"),
@@ -314,6 +369,14 @@ def main():
             "max_compaction_swap_s": round(int(state.get("Duckdb_cdc_max_compaction_swap_us", 0) or 0) / 1e6, 1),
             "max_vacuum_checkpoint_s": round(int(state.get("Duckdb_cdc_max_vacuum_checkpoint_us", 0) or 0) / 1e6, 1),
             "state": state.get("Duckdb_cdc_state"),
+            "secs_exact": round(elapsed, 3),
+            "poll_s": args.poll,
+            "samples": len(samples),
+            "switches": switch_report(requested, settings, deltas),
+            "experiments": state.get("Duckdb_cdc_experiments"),
+            "stage_experiments": state.get("Duckdb_cdc_stage_experiments"),
+            "settings": settings,
+            "counters": deltas,
         })
     except Exception as exc:  # noqa: BLE001 - the JSON error is the contract
         if backup:

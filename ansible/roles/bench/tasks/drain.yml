@@ -42,7 +42,6 @@
         login_unix_socket: "{{ bench_socket }}"
         config_file: ""
       delegate_to: "{{ replica_host }}"
-      when: bench_drain_extra_cnf | length > 0
 
     - name: Wait for the CDC reader after the restart
       ansible.mysql.mysql_query:
@@ -56,7 +55,6 @@
       retries: 180
       delay: 5
       changed_when: false
-      when: bench_drain_extra_cnf | length > 0
 
     - name: Ensure the replica is caught up before the session
       ansible.mysql.mysql_query:

@@ -46,6 +46,9 @@ if sql.startswith("SET GLOBAL duckdb_cdc_enabled=ON"):
 if sql.startswith("SET GLOBAL duckdb_cdc_apply_hold=OFF"):
     wr("hold_off", 1)
     sys.exit(0)
+if sql.startswith("SHOW GLOBAL VARIABLES"):
+    print("duckdb_cdc_exp_int_key\t" + os.environ.get("STUB_INT_KEY", "OFF"))
+    sys.exit(0)
 if sql.startswith("SHOW GLOBAL STATUS"):
     received = int(os.environ["STUB_RECEIVED"])
     applied = int(rd("applied", os.environ["STUB_APPLIED"]))
@@ -65,6 +68,7 @@ if sql.startswith("SHOW GLOBAL STATUS"):
     print("Duckdb_cdc_state\t" + state)
     print("Duckdb_cdc_received\t" + str(rec))
     print("Duckdb_cdc_applied\t" + str(app))
+    print("Duckdb_cdc_int_key_runs\t" + str(app // 100))
     sys.exit(0)
 sys.exit(0)
 STUB
@@ -81,7 +85,7 @@ new_datadir() {
 
 run_drain() {
   PATH="$tmp/bin:$PATH" STUB_DIR="$tmp/state" STUB_PID=$$ "$@" python3 -I "$SCRIPT" --name t --target-records 3000 \
-    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}"
+    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}" --extra-cnf "${DRAIN_CNF:-}" --poll 0.01
 }
 
 new_datadir
@@ -116,6 +120,25 @@ if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]);
   pass "a spool smaller than the expected backlog is an error, not a result"
 else
   fail "a short spool was accepted (rc $rc): $out"
+fi
+
+new_datadir
+out=$(DRAIN_CNF="duckdb-cdc-exp-int-key=ON" STUB_INT_KEY=ON STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+python3 -I -c "
+import json,sys
+r=json.loads(sys.argv[1])
+s=r['switches']['int_key']
+assert s['in_effect']=='ON' and s['runs']>0, r
+assert r['counters']['Duckdb_cdc_applied']==3000 and r['secs_exact']>0, r
+" "$out" && pass "a switch in effect is recorded with its run counter and the counter deltas" || fail "switch report: $out"
+
+new_datadir
+out=$(DRAIN_CNF="duckdb-cdc-exp-int-key=ON" STUB_INT_KEY=OFF STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+rc=$?
+if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'not in effect' in r['error'], r" "$out"; then
+  pass "a requested switch that the server reports OFF fails the run"
+else
+  fail "a switch not in effect was accepted (rc $rc): $out"
 fi
 
 if [ "$FAILED" -eq 0 ]; then echo "== OK: drain_node checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi
