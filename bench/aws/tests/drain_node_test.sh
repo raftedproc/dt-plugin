@@ -89,6 +89,23 @@ run_drain() {
     --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}" --extra-cnf "${DRAIN_CNF:-}" --poll 0.01
 }
 
+python3 -I - "$SCRIPT" <<'CHECK' && pass "end and half times are interpolated from the hold point, also when the first poll crosses the target" || fail "interpolation of the end and half times"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("drain_node", sys.argv[1])
+d = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(d)
+first_poll = [(0.0, 0), (0.05, 1000)]
+assert abs(d.end_time(first_poll, 1000) - 0.05) < 1e-9
+half, first, second = d.half_rates(first_poll, 0, 1000, 0.05)
+assert abs(half - 0.025) < 1e-9 and first == second == 20000, (half, first, second)
+steps = [(0.0, 0), (0.05, 600), (0.10, 600), (0.15, 1200)]
+assert abs(d.end_time(steps, 1000) - (0.10 + 0.05 * 400 / 600)) < 1e-9
+half, first, second = d.half_rates(steps, 0, 1000, d.end_time(steps, 1000))
+assert abs(half - 0.05 * 500 / 600) < 1e-9, half
+assert abs(d.longest_no_progress(steps) - 0.05) < 1e-9
+assert d.end_time([(0.0, 1000)], 1000) == 0.0
+CHECK
+
 new_datadir
 out=$(STUB_RECEIVED=1000000 STUB_APPLIED=997000 STUB_RECOVERING_CALLS=3 run_drain env)
 rc=$?
@@ -131,7 +148,9 @@ r=json.loads(sys.argv[1])
 s=r['switches']['int_key']
 assert s['in_effect']=='ON' and s['runs']>0, r
 assert r['counters']['Duckdb_cdc_applied']==3000 and r['secs_exact']>0, r
-" "$out" && pass "a switch in effect is recorded with its run counter and the counter deltas" || fail "switch report: $out"
+assert r['cpu_window_s'] >= r['secs_exact'] >= r['half_secs'] > 0 and r['cpu_s'] >= 0, r
+assert r['samples'] == 3, r
+" "$out" && pass "a switch in effect is recorded with its run counter, the counter deltas and the CPU window" || fail "switch report: $out"
 
 new_datadir
 out=$(DRAIN_CNF="duckdb-cdc-exp-int-key=ON" STUB_INT_KEY=OFF STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)

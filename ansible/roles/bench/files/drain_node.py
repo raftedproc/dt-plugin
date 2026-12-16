@@ -105,10 +105,32 @@ def switch_report(requested, settings, deltas):
 
 
 def end_time(samples, target):
+    if samples and samples[0][1] >= target:
+        return samples[0][0]
     for (ta, aa), (tb, ab) in zip(samples, samples[1:]):
         if ab >= target > aa:
             return ta + (tb - ta) * (target - aa) / (ab - aa)
     return samples[-1][0]
+
+
+def longest_no_progress(samples):
+    longest = current = 0.0
+    for (ta, aa), (tb, ab) in zip(samples, samples[1:]):
+        if ab == aa:
+            current += tb - ta
+            longest = max(longest, current)
+        else:
+            current = 0.0
+    return longest
+
+
+def half_rates(samples, applied0, count, elapsed):
+    if not count:
+        return None, None, None
+    half = end_time(samples, applied0 + count / 2)
+    first = count / 2 / max(half, 0.001)
+    second = count / 2 / max(elapsed - half, 0.001)
+    return half, round(first), round(second)
 
 
 def cpu_seconds(pid):
@@ -333,47 +355,44 @@ def main():
         if mismatched:
             raise RuntimeError("settings not in effect: " + ", ".join(f"{name}={settings.get(name)}" for name in mismatched))
         held = state
-        cpu0 = cpu_seconds(pid)
+        applied_held = int(held.get("Duckdb_cdc_applied", 0) or 0)
         profiler = start_profiler(args.profile_dir, args.name, pid) if args.profile_dir else None
+        cpu0 = cpu_seconds(pid)
         started = time.monotonic()
         query("SET GLOBAL duckdb_cdc_apply_hold=OFF")
 
-        samples = []
+        samples = [(0.0, applied_held)]
         while time.time() < deadline:
             state = status()
+            polled = time.monotonic() - started
             if state.get("Duckdb_cdc_state") == "ERROR":
                 raise RuntimeError(state.get("Duckdb_cdc_error", "CDC error"))
             applied = int(state.get("Duckdb_cdc_applied", 0) or 0)
-            samples.append((round(time.monotonic() - started, 2), applied))
+            samples.append((polled, applied))
             if applied >= received:
+                cpu1 = cpu_seconds(pid)
                 break
             time.sleep(args.poll)
         else:
             raise RuntimeError(f"apply did not drain {received - applied0} records in {args.timeout}s")
 
-        finished = time.monotonic()
-        cpu1 = cpu_seconds(pid)
         deltas = counter_deltas(held, state)
         if profiler:
             stop_profiler(profiler[0], profiler[1], args.profile_dir, args.name)
         count = received - applied0
         elapsed = max(end_time(samples, received), 0.001)
-        half = next((point for point in samples if point[1] - applied0 >= count / 2), None)
-        longest = current = 0.0
-        for (ta, aa), (tb, ab) in zip(samples, samples[1:]):
-            if ab == aa:
-                current += tb - ta
-                longest = max(longest, current)
-            else:
-                current = 0.0
+        half, first_half, second_half = half_rates(samples, applied0, count, elapsed)
         result.update({
             "records": count,
             "secs": round(elapsed, 2),
             "records_per_s": round(count / elapsed),
-            "first_half_records_per_s": round(count / 2 / max(half[0], 0.001)) if half else None,
-            "second_half_records_per_s": round(count / 2 / max(elapsed - half[0], 0.001)) if half else None,
+            "first_half_records_per_s": first_half,
+            "second_half_records_per_s": second_half,
+            "half_secs": round(half, 3) if half is not None else None,
+            "cpu_window_s": round(polled, 3),
+            "cpu_s": round(cpu1 - cpu0, 3),
             "cpu_us_per_record": round((cpu1 - cpu0) / count * 1e6, 1) if count else None,
-            "longest_no_progress_s": round(longest, 1),
+            "longest_no_progress_s": round(longest_no_progress(samples), 1),
             "compactions": state.get("Duckdb_cdc_compactions"),
             "background_checkpoints": state.get("Duckdb_cdc_background_checkpoints"),
             "max_compaction_swap_s": round(int(state.get("Duckdb_cdc_max_compaction_swap_us", 0) or 0) / 1e6, 1),
@@ -381,7 +400,7 @@ def main():
             "state": state.get("Duckdb_cdc_state"),
             "secs_exact": round(elapsed, 3),
             "poll_s": args.poll,
-            "samples": len(samples),
+            "samples": len(samples) - 1,
             "switches": switch_report(requested, settings, deltas),
             "experiments": state.get("Duckdb_cdc_experiments"),
             "stage_experiments": state.get("Duckdb_cdc_stage_experiments"),
