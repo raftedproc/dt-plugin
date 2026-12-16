@@ -31,8 +31,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 
 STAGES = [
-    'apply_us', 'delete_us', 'merge_us', 'selection_us', 'sort_keys_us',
-    'keys_create_us', 'keys_clear_us', 'keys_release_us', 'commit_us',
+    'apply_us', 'delete_us', 'merge_us', 'selection_us',
+    'keys_create_us', 'keys_release_us', 'commit_us',
     'injection_us', 'spool_read_us', 'decode_us', 'flush_us',
 ]
 

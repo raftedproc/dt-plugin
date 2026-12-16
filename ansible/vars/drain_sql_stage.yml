@@ -1,0 +1,4 @@
+---
+bench_drain_variants:
+  - {name: sql_base, cnf: "duckdb-cdc-native-decode=OFF"}
+  - {name: sql_stage_clear_batch, cnf: "duckdb-cdc-native-decode=OFF;duckdb-cdc-exp-stage-clear-batch=ON"}

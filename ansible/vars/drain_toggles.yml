@@ -1,12 +1,27 @@
 ---
 bench_drain_variants:
-  - {name: base_a, cnf: ""}
-  - {name: int_key, cnf: "duckdb-cdc-exp-int-key=ON"}
-  - {name: sort_keys, cnf: "duckdb-cdc-exp-sort-keys=ON"}
-  - {name: key_arena, cnf: "duckdb-cdc-exp-key-arena=ON"}
-  - {name: dedup_batch, cnf: "duckdb-cdc-exp-dedup-batch=ON"}
-  - {name: dedup_map, cnf: "duckdb-cdc-exp-dedup-map=ON"}
-  - {name: stage_clear_batch, cnf: "duckdb-cdc-exp-stage-clear-batch=ON"}
-  - {name: key_table_reuse, cnf: "duckdb-cdc-exp-key-table-reuse=ON"}
-  - {name: spool_read_buffer, cnf: "duckdb-cdc-exp-spool-read-buffer=ON"}
-  - {name: base_b, cnf: ""}
+  - {name: base, cnf: ""}
+  - name: key_arena
+    cnf: >-
+      duckdb-cdc-exp-key-arena=ON;
+  - name: dedup_batch
+    cnf: >-
+      duckdb-cdc-exp-dedup-batch=ON;
+  - name: stage_clear_batch
+    cnf: >-
+      duckdb-cdc-exp-stage-clear-batch=ON;
+  - name: spool_read_buffer
+    cnf: >-
+      duckdb-cdc-exp-spool-read-buffer=ON;
+  - name: crc32_hw
+    cnf: >-
+      duckdb-cdc-exp-crc32-hw=ON;
+  - name: count_single_pass
+    cnf: >-
+      duckdb-cdc-exp-count-single-pass=ON;
+  - name: known_once
+    cnf: >-
+      duckdb-cdc-exp-known-once=ON;
+  - name: read_ahead
+    cnf: >-
+      duckdb-cdc-exp-read-ahead=ON;

@@ -75,7 +75,7 @@ if sql.startswith("SELECT duckdb_checkpoint(1)"):
     print("size_before=4096 size_after=8192")
     sys.exit(0)
 if sql.startswith("SHOW GLOBAL VARIABLES"):
-    print("duckdb_cdc_exp_int_key\t" + os.environ.get("STUB_INT_KEY", "OFF"))
+    print("duckdb_cdc_exp_key_arena\t" + os.environ.get("STUB_KEY_ARENA", "OFF"))
     print("duckdb_cdc_inject_workers\t" + os.environ.get("STUB_WORKERS", "4"))
     sys.exit(0)
 if sql.startswith("SHOW GLOBAL STATUS"):
@@ -97,7 +97,7 @@ if sql.startswith("SHOW GLOBAL STATUS"):
     print("Duckdb_cdc_state\t" + state)
     print("Duckdb_cdc_received\t" + str(rec))
     print("Duckdb_cdc_applied\t" + str(app))
-    print("Duckdb_cdc_int_key_runs\t" + str(app // 100))
+    print("Duckdb_cdc_key_arena_runs\t" + str(app // 100))
     sys.exit(0)
 sys.exit(0)
 STUB
@@ -169,16 +169,16 @@ else
 fi
 
 new_datadir
-out=$(DRAIN_CNF="duckdb-cdc-exp-int-key=ON" STUB_INT_KEY=ON STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+out=$(DRAIN_CNF="duckdb-cdc-exp-key-arena=ON" STUB_KEY_ARENA=ON STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
 python3 -I -c "
 import json,sys
 r=json.loads(sys.argv[1])
-s=r['switches']['int_key']
+s=r['switches']['key_arena']
 assert s['in_effect']=='ON' and s['runs']>0, r
 assert r['counters']['Duckdb_cdc_applied']==3000 and r['secs_exact']>0, r
 assert r['cpu_window_s'] >= r['secs_exact'] >= r['half_secs'] > 0 and r['cpu_s'] >= 0, r
 assert r['samples'] == 3, r
-assert r['requested'] == {'duckdb_cdc_exp_int_key': 'ON'} and r['settings']['duckdb_cdc_exp_int_key'] == 'ON', r
+assert r['requested'] == {'duckdb_cdc_exp_key_arena': 'ON'} and r['settings']['duckdb_cdc_exp_key_arena'] == 'ON', r
 " "$out" && pass "a switch in effect is recorded with its run counter, the counter deltas and the CPU window" || fail "switch report: $out"
 
 new_datadir
@@ -279,7 +279,7 @@ else
 fi
 
 new_datadir
-out=$(DRAIN_CNF="duckdb-cdc-exp-int-key=ON" STUB_INT_KEY=OFF STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+out=$(DRAIN_CNF="duckdb-cdc-exp-key-arena=ON" STUB_KEY_ARENA=OFF STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
 rc=$?
 if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'not in effect' in r['error'], r" "$out"; then
   pass "a requested switch that the server reports OFF fails the run"

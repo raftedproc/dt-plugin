@@ -21,14 +21,14 @@ proxy-dedicated|70|0|plain|rate=20000,minpct=97,client=100,steal=3,timeout=160|{
 placement-client|15|0|none|-|{stand} placement client && {metrics} install && {metrics} check
 longrun-compaction|55|0|run|rate=30000,minpct=95,timeout=130|{stand} harness run_cdc_apply.sh --workload oltp_write_only --scenario live --rate 30000 --duration 1800 --warmup 60 --threads 128 --tables 8 --table-size 10000000 --catchup-timeout 3600 --set duckdb_cdc_vacuum_online=ON --set duckdb_cdc_vacuum_swap=ON --set duckdb_cdc_vacuum_every=4 --label {label}
 compact-bigtable|60|0|plain|metrics=1,timeout=150|OUT={out} STAND_CMD={stand_cmd} bench/aws/compact_big.sh {shape} {ws}
-toggle-int_key|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_int_key PREFIX={label} {stand} harness toggle_series.sh
-toggle-sort_keys|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_sort_keys PREFIX={label} {stand} harness toggle_series.sh
-toggle-dedup_map|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_dedup_map PREFIX={label} {stand} harness toggle_series.sh
 toggle-key_arena|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_key_arena PREFIX={label} {stand} harness toggle_series.sh
 toggle-dedup_batch|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_dedup_batch PREFIX={label} {stand} harness toggle_series.sh
 toggle-stage_clear_batch|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_stage_clear_batch PREFIX={label} {stand} harness toggle_series.sh
 toggle-spool_read_buffer|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_spool_read_buffer PREFIX={label} {stand} harness toggle_series.sh
-toggle-key_table_reuse|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_key_table_reuse PREFIX={label} {stand} harness toggle_series.sh
+toggle-crc32_hw|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_crc32_hw PREFIX={label} {stand} harness toggle_series.sh
+toggle-count_single_pass|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_count_single_pass PREFIX={label} {stand} harness toggle_series.sh
+toggle-known_once|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_known_once PREFIX={label} {stand} harness toggle_series.sh
+toggle-read_ahead|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_read_ahead PREFIX={label} {stand} harness toggle_series.sh
 resize-saturation|30|0|none|-|{stand} resize src=m7i.24xlarge cli=m7i.8xlarge
 sat-warmup|6|0|plain|metrics=0|{stand} bench live -e bench_run_label={label} -e bench_rate=20000 -e bench_seconds=180 -e bench_queries=4 -e bench_drain_threads=128 -e bench_threads=128 --skip-tags collect
 sat-live40k-a|14|1|plain|rate=40000,minpct=95,metrics=1,files=summary.json,timeout=60|{stand} bench live -e bench_run_label={label} -e bench_rate=40000 -e bench_seconds=300 -e bench_queries=4 -e bench_threads=128 --skip-tags collect

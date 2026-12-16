@@ -13,7 +13,7 @@ import csv, glob, json, os, statistics, sys
 
 STAGES = [
     'apply_us', 'decode_us', 'injection_us', 'merge_us', 'delete_us',
-    'selection_us', 'sort_keys_us', 'insert_us', 'keys_clear_us',
+    'selection_us', 'insert_us',
     'keys_create_us', 'keys_drop_us', 'keys_fill_us', 'keys_release_us',
     'commit_us', 'flush_us', 'materialize_us', 'spool_read_us', 'reclaim_us',
 ]

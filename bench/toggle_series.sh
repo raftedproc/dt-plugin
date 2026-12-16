@@ -16,14 +16,14 @@ ONLY=${ONLY:-}
 ARTIFACTS=${ARTIFACTS:-${BENCH_ARTIFACTS_ROOT:-local/artifacts/bench}}
 
 NAMES=(
-  duckdb_cdc_exp_int_key
-  duckdb_cdc_exp_sort_keys
-  duckdb_cdc_exp_dedup_map
   duckdb_cdc_exp_key_arena
   duckdb_cdc_exp_dedup_batch
   duckdb_cdc_exp_stage_clear_batch
   duckdb_cdc_exp_spool_read_buffer
-  duckdb_cdc_exp_key_table_reuse
+  duckdb_cdc_exp_crc32_hw
+  duckdb_cdc_exp_count_single_pass
+  duckdb_cdc_exp_known_once
+  duckdb_cdc_exp_read_ahead
 )
 
 metric_of() {

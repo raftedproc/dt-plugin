@@ -5,6 +5,6 @@ bench_drain_variants:
   - {name: w2, cnf: "duckdb-cdc-inject-workers=2"}
   - {name: w8, cnf: "duckdb-cdc-inject-workers=8"}
   - {name: nopipe, cnf: "duckdb-cdc-apply-pipeline=OFF"}
-  - {name: plain, cnf: "duckdb-cdc-inject-workers=1;duckdb-cdc-apply-pipeline=OFF;duckdb-cdc-apply-accumulate=OFF"}
+  - {name: w1_nopipe_noacc, cnf: "duckdb-cdc-inject-workers=1;duckdb-cdc-apply-pipeline=OFF;duckdb-cdc-apply-accumulate=OFF"}
   - {name: b8m, cnf: "duckdb-cdc-batch-bytes=8388608"}
   - {name: b128m, cnf: "duckdb-cdc-batch-bytes=134217728"}

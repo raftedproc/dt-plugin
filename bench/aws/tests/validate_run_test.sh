@@ -20,8 +20,8 @@ run = {
     "name": "d_r1", "records": 3000000, "start_ts": 1000.0, "end_ts": 1017.0, "durable_end_ts": 1025.0,
     "secs": 17.0, "durable_secs": 25.0, "samples": 340, "max_poll_gap_s": 0.08, "longest_no_progress_s": 0.3,
     "windows": {"applied": dict(window), "durable": dict(window, end_ts=1025.0, seconds=25.0)},
-    "requested": {"duckdb_cdc_exp_int_key": "ON", "duckdb_cdc_inject_workers": "4"},
-    "settings": {"duckdb_cdc_exp_int_key": "1", "duckdb_cdc_inject_workers": "4"},
+    "requested": {"duckdb_cdc_exp_key_arena": "ON", "duckdb_cdc_inject_workers": "4"},
+    "settings": {"duckdb_cdc_exp_key_arena": "1", "duckdb_cdc_inject_workers": "4"},
 }
 for key, value in overrides.items():
     if value is None:
@@ -96,11 +96,11 @@ drain_run "$d/run_1.json" '{"longest_no_progress_s": 3.4}'
 validate "$d" --require-files 'run_*.json' --require-metrics 0
 if [ "$?" -eq 0 ] && python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1]))["pauses"][0]; assert p["stall_count"] == 1 and p["stall_max_s"] == 3.4, p' "$tmp/v.json"; then pass "a drain stall above the threshold is recorded in the pause analysis"; else fail "drain stall: $(cat "$tmp/v.json")"; fi
 
-drain_run "$d/run_1.json" '{"settings": {"duckdb_cdc_exp_int_key": "OFF", "duckdb_cdc_inject_workers": "4"}}'
+drain_run "$d/run_1.json" '{"settings": {"duckdb_cdc_exp_key_arena": "OFF", "duckdb_cdc_inject_workers": "4"}}'
 validate "$d" --require-files 'run_*.json' --require-metrics 0
-if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_exp_int_key=OFF (requested ON)' "$tmp/v.txt"; then pass "a recorded setting that differs from the request invalidates the run"; else fail "settings mismatch: $(cat "$tmp/v.txt")"; fi
+if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_exp_key_arena=OFF (requested ON)' "$tmp/v.txt"; then pass "a recorded setting that differs from the request invalidates the run"; else fail "settings mismatch: $(cat "$tmp/v.txt")"; fi
 
-drain_run "$d/run_1.json" '{"settings": {"duckdb_cdc_exp_int_key": "ON"}}'
+drain_run "$d/run_1.json" '{"settings": {"duckdb_cdc_exp_key_arena": "ON"}}'
 validate "$d" --require-files 'run_*.json' --require-metrics 0
 if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_inject_workers=None (requested 4)' "$tmp/v.txt"; then pass "a requested setting missing from the recorded settings invalidates the run"; else fail "setting not recorded: $(cat "$tmp/v.txt")"; fi
 

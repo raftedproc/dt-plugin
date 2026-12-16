@@ -96,7 +96,7 @@ Timeouts and safety:
   --enable-cdc            SET GLOBAL duckdb_cdc_enabled=ON when it is off;
                           the previous value is restored on exit
   --set NAME=VALUE      set a plugin variable for the whole run (repeatable),
-                       e.g. --set duckdb_cdc_exp_sort_keys=ON; the previous
+                       e.g. --set duckdb_cdc_exp_dedup_batch=ON; the previous
                        value is restored on exit and recorded in meta.json
   --keep-hold             leave the CDC hold/pacing as the last run set them
   --keep-remote           keep the helpers copied into the client container
