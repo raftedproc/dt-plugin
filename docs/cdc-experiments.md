@@ -50,6 +50,7 @@ given at startup, so the copy stays at its default while `SHOW VARIABLES` report
 | CRC32HW | zlib's table CRC is most of the spool read on Graviton | - | `exp_crc32_hw` | off | yes | `crc32_test`: every length 0-5000 and 64 KiB-4 MiB at alignments 0-15 and 2000 random buffers equal zlib, run for aarch64 under qemu with the instructions present | drain 3M on Graviton | aarch64 Linux only; elsewhere the switch is accepted and the counter stays at zero |
 | COUNT1 | the row counters walk every payload a second time and rebuild each table map's shape | - | `exp_count_single_pass` | off | yes | `row_counts_test` and `filter_events_test` decode every fixture both ways with one cache kept across payloads and require equal effects and counts, including a table id rebound to another shape | drain 3M | one cache per applier, bounded at 4096 table ids; an entry is reused only when the table map bytes are identical |
 | KNOWN1 | every transaction asks the engine whether each of its tables is described | - | `exp_known_once` | off | yes | no unit test reaches the applier; the cache is cleared at the same point as the engine's table descriptions | drain 3M with native decode | requires `native_decode` to save anything beyond the copies |
+| RAHEAD | the apply thread waits for its own spool read before every batch | - | `exp_read_ahead` | off | yes | local two-server smoke: 5011-record backlog with DDL, a 5.7 MB transaction and all switches on, tables equal to the source, 61 batches served ahead and 11 discarded | drain 3M | one batch ahead; used only when the read was full and starts at the staged sequence |
 | WAKE | the reader polls for work instead of waiting on an event | - | - | - | existing | idle and batch waits already wake on the spool notify | live replication | no switch remains: the wake already happens in `Pause`, so the mechanism was left as measured behaviour |
 | DRESERVE | the decode output vectors grow while the payload is walked | - | - | - | existing / rejected | `EffectViews` already reserves the statement arrays from their exact counts | - | no switch: a payload does not say how many statements it holds before it is walked; reserving by size over-allocates row-event payloads |
 
@@ -217,6 +218,26 @@ cleared together with the validated set. `Duckdb_cdc_known_once_runs` counts the
 this way.
 
 Expected: the `NativeKnown` and `_Rb_tree` frames leave the profile of the apply thread.
+
+### RAHEAD spool read-ahead
+The spool read (pread, the record checksums and the copy of each record out of the range) ran on
+the apply thread before every batch. With the switch on, as soon as a batch is read the plugin
+starts reading the next one on a second thread, from the last sequence of that batch with the same
+byte budget, while the current batch is decoded and applied. The next pass takes the result only
+when it starts exactly at the staged sequence and was cut by the byte budget; such a read returns
+the same records a synchronous read would, because later appends cannot change a prefix that is
+already full. Anything else (a partial read at the end of a backlog, a batch the applier stopped
+early at a DDL or a format change, a failed read, the switch turned off) is discarded and the batch
+is read on the apply thread as before. Only one read is ever in flight and the apply thread waits
+for it before any other spool read, so the shared read buffer and its counters are never touched by
+two threads at once. `Duckdb_cdc_read_ahead_runs` counts the batches taken from the read-ahead,
+`Duckdb_cdc_read_ahead_discards` the reads thrown away and `Duckdb_cdc_read_ahead_us` the time the
+second thread spent reading. `spool_read_us` stays the time the apply thread spent getting its
+batch, which now includes waiting for the read-ahead.
+
+Expected: `spool_read_us` falls towards zero on a drain while `read_ahead_us` carries the read.
+Refuted if the drain rate does not move, which would mean the second thread competes with the
+engine's threads for the same cores.
 
 ### WAKE event wait (existing)
 The reader's waits already take the plugin's condition variable, which the spool append notifies:

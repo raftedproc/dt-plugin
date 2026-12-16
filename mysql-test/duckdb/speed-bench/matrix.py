@@ -29,6 +29,7 @@ EVIDENCE = {
     "crc32_hw": "duckdb_cdc_crc32_hw_runs",
     "count_single_pass": "duckdb_cdc_count_single_pass_runs",
     "known_once": "duckdb_cdc_known_once_runs",
+    "read_ahead": "duckdb_cdc_read_ahead_runs",
 }
 
 

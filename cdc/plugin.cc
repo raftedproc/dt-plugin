@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -51,6 +52,7 @@ static std::atomic<ulonglong> reader_max_tps_now{0};
 static std::atomic<bool> exp_spool_read_buffer_now{false};
 static std::atomic<bool> exp_count_single_pass_now{false};
 static std::atomic<bool> exp_known_once_now{false};
+static std::atomic<bool> exp_read_ahead_now{false};
 static char *source_host= nullptr;
 static char *source_user= nullptr;
 static char *source_password= nullptr;
@@ -87,6 +89,7 @@ static my_bool exp_spool_read_buffer= false;
 static my_bool exp_crc32_hw= false;
 static my_bool exp_count_single_pass= false;
 static my_bool exp_known_once= false;
+static my_bool exp_read_ahead= false;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
 struct Statistics
@@ -145,6 +148,9 @@ struct Statistics
   ulonglong crc32_hw_runs= 0;
   ulonglong count_single_pass_runs= 0;
   ulonglong known_once_runs= 0;
+  ulonglong read_ahead_runs= 0;
+  ulonglong read_ahead_discards= 0;
+  ulonglong read_ahead_us= 0;
   ulonglong decode_us= 0;
   ulonglong wait_committer_us= 0;
   ulonglong apply_calls= 0;
@@ -1072,6 +1078,14 @@ static void Run()
   try
   {
     auto pending_since= std::chrono::steady_clock::now();
+    struct Prefetched
+    {
+      std::vector<SpoolRecord> records;
+      bool full= false;
+      uint64_t us= 0;
+    };
+    std::future<Prefetched> ahead;
+    uint64_t ahead_after= 0;
     bool recovery_ready= !filtered;
     bool pending= false;
     while (Active())
@@ -1195,14 +1209,43 @@ static void Run()
       auto read_started= std::chrono::steady_clock::now();
       const bool read_buffer= exp_spool_read_buffer_now.load(std::memory_order_relaxed);
       const bool crc32_hw= Crc32HardwareActive();
-      spool.ReuseReadBuffer(read_buffer);
-      auto records= spool.ReadAfter(applier.Staged().sequence, batch_bytes);
+      const bool read_ahead= exp_read_ahead_now.load(std::memory_order_relaxed);
+      const uint64_t staged_sequence= applier.Staged().sequence;
+      std::vector<SpoolRecord> records;
+      bool prefetched= false, discarded= false;
+      uint64_t prefetch_us= 0;
+      if (ahead.valid())
+      {
+        discarded= true;
+        try
+        {
+          auto fetched= ahead.get();
+          prefetch_us= fetched.us;
+          if (read_ahead && fetched.full && ahead_after == staged_sequence && !fetched.records.empty())
+          {
+            records= std::move(fetched.records);
+            prefetched= true;
+            discarded= false;
+          }
+        }
+        catch (const std::exception &)
+        {
+        }
+      }
+      if (!prefetched)
+      {
+        spool.ReuseReadBuffer(read_buffer);
+        records= spool.ReadAfter(staged_sequence, batch_bytes);
+      }
       {
         auto read_us= std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - read_started).count();
         StatsLock guard;
         statistics.spool_read_us+= static_cast<ulonglong>(read_us);
         if (crc32_hw && !records.empty()) ++statistics.crc32_hw_runs;
+        statistics.read_ahead_us+= prefetch_us;
+        if (prefetched) ++statistics.read_ahead_runs;
+        if (discarded) ++statistics.read_ahead_discards;
       }
       size_t bytes= 0;
       for (const auto &record : records)
@@ -1218,6 +1261,19 @@ static void Run()
         statistics.spool_read_buffer_capacity= spool.ReadBufferCapacity();
         statistics.spool_read_buffer_runs= spool.ReadBufferRuns();
         statistics.spool_read_buffer_shrinks= spool.ReadBufferShrinks();
+      }
+      if (read_ahead && !records.empty())
+      {
+        ahead_after= records.back().sequence;
+        spool.ReuseReadBuffer(read_buffer);
+        ahead= std::async(std::launch::async, [&spool, after= ahead_after, budget= uint64_t(batch_bytes)] {
+          Prefetched result;
+          const auto started= std::chrono::steady_clock::now();
+          result.records= spool.ReadAfter(after, budget, &result.full);
+          result.us= static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - started).count());
+          return result;
+        });
       }
       {
         StatsLock guard;
@@ -1500,6 +1556,7 @@ int Init(void *)
   SetCrc32Hardware(exp_crc32_hw != false);
   exp_count_single_pass_now.store(exp_count_single_pass != false, std::memory_order_relaxed);
   exp_known_once_now.store(exp_known_once != false, std::memory_order_relaxed);
+  exp_read_ahead_now.store(exp_read_ahead != false, std::memory_order_relaxed);
   terminating.store(false);
   requested.store(enabled);
   generation.store(1);
@@ -1690,11 +1747,12 @@ static int ShowExperiments(MYSQL_THD, st_mysql_show_var *var, void *buf,
 {
   auto flag= [](bool value) { return value ? "on" : "off"; };
   std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
-                "spool_read_buffer=%s crc32_hw=%s count_single_pass=%s known_once=%s",
+                "spool_read_buffer=%s crc32_hw=%s count_single_pass=%s known_once=%s read_ahead=%s",
                 flag(exp_spool_read_buffer_now.load(std::memory_order_relaxed)),
                 flag(crc32_hardware_requested.load(std::memory_order_relaxed)),
                 flag(exp_count_single_pass_now.load(std::memory_order_relaxed)),
-                flag(exp_known_once_now.load(std::memory_order_relaxed)));
+                flag(exp_known_once_now.load(std::memory_order_relaxed)),
+                flag(exp_read_ahead_now.load(std::memory_order_relaxed)));
   var->type= SHOW_CHAR;
   var->value= static_cast<char *>(buf);
   return 0;
@@ -1768,6 +1826,9 @@ static MYSQL_SYSVAR_BOOL(exp_count_single_pass, exp_count_single_pass, PLUGIN_VA
 static MYSQL_SYSVAR_BOOL(exp_known_once, exp_known_once, PLUGIN_VAR_OPCMDARG,
     "CDC experiment: check each table against the native decoder once until the next DDL instead of once per transaction, without copying its name", nullptr,
     UpdateSwitch<&exp_known_once_now>, false);
+static MYSQL_SYSVAR_BOOL(exp_read_ahead, exp_read_ahead, PLUGIN_VAR_OPCMDARG,
+    "CDC experiment: read, checksum and split the next full batch from the spool on a second thread while the current batch is decoded and applied", nullptr,
+    UpdateSwitch<&exp_read_ahead_now>, false);
 static MYSQL_SYSVAR_ULONGLONG(reader_max_tps, reader_max_tps, PLUGIN_VAR_OPCMDARG,
     "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, UpdateReaderMaxTps, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
@@ -1810,7 +1871,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
     MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(checkpoint_max_interval_ms), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(vacuum_online), MYSQL_SYSVAR(vacuum_copy_rows_per_sec), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes),
-    MYSQL_SYSVAR(exp_spool_read_buffer), MYSQL_SYSVAR(exp_crc32_hw), MYSQL_SYSVAR(exp_count_single_pass), MYSQL_SYSVAR(exp_known_once), nullptr};
+    MYSQL_SYSVAR(exp_spool_read_buffer), MYSQL_SYSVAR(exp_crc32_hw), MYSQL_SYSVAR(exp_count_single_pass), MYSQL_SYSVAR(exp_known_once), MYSQL_SYSVAR(exp_read_ahead), nullptr};
 
 st_mysql_show_var status[]= {
     {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
@@ -1854,6 +1915,9 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_crc32_hw_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::crc32_hw_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_count_single_pass_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::count_single_pass_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_known_once_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::known_once_runs>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_read_ahead_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::read_ahead_runs>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_read_ahead_discards", reinterpret_cast<char *>(ShowCounter<&Statistics::read_ahead_discards>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_read_ahead_us", reinterpret_cast<char *>(ShowCounter<&Statistics::read_ahead_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_decode_us", reinterpret_cast<char *>(ShowCounter<&Statistics::decode_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_wait_committer_us", reinterpret_cast<char *>(ShowCounter<&Statistics::wait_committer_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_thread_cpu_us", reinterpret_cast<char *>(ShowApplyThreadCpu), SHOW_SIMPLE_FUNC},
