@@ -120,6 +120,21 @@ if [ "$?" -eq 0 ] && python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1
 else
   fail "compact samples: $(cat "$tmp/v.json")"
 fi
+python3 -I - "$c/samples.csv" <<'PY'
+import sys
+start, rows, applied = 1765000000000, [], 10
+for i in range(60):
+    if i < 10 or i >= 26:
+        applied += 50
+    rows.append("%d,%d,%d" % (start + i * 200, applied, 0 if i == 59 else 500))
+open(sys.argv[1], "w").write("\n".join(rows) + "\n")
+PY
+validate "$c" --require-metrics 0
+if [ "$?" -eq 0 ] && python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1]))["pauses"][0]; assert p["max_sample_gap_s"] < 0.3 and p["stall_count"] == 1 and abs(p["stall_max_s"] - 3.2) < 0.01, p' "$tmp/v.json"; then
+  pass "a millisecond sampler epoch is read in seconds: a 200 ms period is no gap and a 3.2 s stall is found"
+else
+  fail "millisecond compact samples: $(cat "$tmp/v.txt") $(cat "$tmp/v.json")"
+fi
 : > "$c/samples.csv"
 validate "$c" --require-metrics 0
 if [ "$?" -eq 10 ] && grep -q 'no readable samples.csv' "$tmp/v.txt"; then pass "an empty compact sampler file is missing evidence"; else fail "empty compact samples: $(cat "$tmp/v.txt")"; fi

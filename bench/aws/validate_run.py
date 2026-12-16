@@ -53,7 +53,7 @@ def release_epoch(run_dir):
             except ValueError:
                 continue
             if event.get("event") == "release":
-                found = float(event["epoch"])
+                found = epoch_seconds(event["epoch"])
     return found
 
 
@@ -88,7 +88,19 @@ def read_samples(path):
         return []
     if not any(ch.isalpha() for ch in lines[0]):
         lines.insert(0, ",".join(HEADERLESS_SAMPLES))
-    return [{(k or "").lower(): v for k, v in row.items()} for row in csv.DictReader(lines)]
+    rows = [{(k or "").lower(): v for k, v in row.items()} for row in csv.DictReader(lines)]
+    for row in rows:
+        if row.get("epoch"):
+            row["epoch"] = epoch_seconds(row["epoch"])
+    return rows
+
+
+MILLISECOND_EPOCH = 1e11
+
+
+def epoch_seconds(value):
+    epoch = float(value)
+    return epoch / 1000.0 if epoch > MILLISECOND_EPOCH else epoch
 
 
 def sampler_dirs(directory):
