@@ -126,14 +126,21 @@ if [ "$?" -eq 10 ] && grep -q 'no readable samples.csv' "$tmp/v.txt"; then pass 
 
 h=$(step harness)
 mkdir -p "$h/run-1"
-echo '{"status": "ok"}' > "$h/run-1/meta.json"
+echo '{"status": "ok", "bench_harness": "bench/run_cdc_apply.sh", "scenario": "live"}' > "$h/run-1/meta.json"
 validate "$h" --require-metrics 0 --require-runs 1
-if [ "$?" -eq 10 ] && grep -q 'no readable samples.csv in harness/run-1' "$tmp/v.txt"; then pass "a harness run without sampler data cannot be valid"; else fail "harness run without samples: $(cat "$tmp/v.txt")"; fi
+if [ "$?" -eq 10 ] && grep -q 'no readable samples.csv in harness/run-1' "$tmp/v.txt"; then pass "a run_cdc_apply run without sampler data cannot be valid"; else fail "harness run without samples: $(cat "$tmp/v.txt")"; fi
+echo '{"status": "ok", "scenario": "drain"}' > "$h/run-1/meta.json"
+validate "$h" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 10 ]; then pass "an older CDC run without the harness name but with a sampled scenario needs sampler data too"; else fail "old drain run without samples: $(cat "$tmp/v.txt")"; fi
+echo '{"status": "ok", "bench_harness": "bench/run_proxysql.sh", "scenario": "b"}' > "$h/run-1/meta.json"
+validate "$h" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "a ProxySQL run, which starts no sampler, is not asked for sampler data"; else fail "proxysql run: $(cat "$tmp/v.txt")"; fi
+echo '{"status": "ok", "bench_harness": "bench/run_cdc_apply.sh", "scenario": "live"}' > "$h/run-1/meta.json"
 printf 'epoch,Duckdb_cdc_applied,Duckdb_cdc_backlog_records\n1000,10,5\n1001,20,5\n' > "$h/run-1/samples.csv"
 validate "$h" --require-metrics 0 --require-runs 1
 if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "the same harness run with sampler data is valid"; else fail "harness run with samples: $(cat "$tmp/v.txt")"; fi
 rm "$h/run-1/samples.csv"
-echo '{"status": "partial", "ceiling_hit": "1"}' > "$h/run-1/meta.json"
+echo '{"status": "partial", "ceiling_hit": "1", "bench_harness": "bench/run_cdc_apply.sh"}' > "$h/run-1/meta.json"
 validate "$h" --require-metrics 0 --require-runs 1
 if [ "$?" -eq 0 ] && [ "$(verdict)" = ceiling ] && grep -q 'no readable samples.csv' "$tmp/v.txt"; then pass "a ceiling verdict keeps the missing sampler data as a note"; else fail "ceiling without samples: $(cat "$tmp/v.txt")"; fi
 

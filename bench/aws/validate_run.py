@@ -101,6 +101,23 @@ def sampler_dirs(directory):
     return sorted(found)
 
 
+SAMPLED_SCENARIOS = ("live", "drain", "steady", "paced")
+
+
+def expects_samples(run_dir):
+    if os.path.exists(os.path.join(run_dir, "samples.csv")):
+        return True
+    try:
+        with open(os.path.join(run_dir, "meta.json"), encoding="utf-8") as handle:
+            meta = json.load(handle)
+    except (OSError, ValueError):
+        return True
+    harness = str(meta.get("bench_harness") or "")
+    if harness:
+        return harness.endswith("run_cdc_apply.sh")
+    return meta.get("scenario") in SAMPLED_SCENARIOS
+
+
 def pauses(run_dir, threshold):
     path = os.path.join(run_dir, "samples.csv")
     if not os.path.exists(path):
@@ -315,6 +332,8 @@ def main():
     for run_dir in runs + [d for d in sampler_dirs(args.dir) if d not in runs]:
         name = os.path.relpath(run_dir, os.path.dirname(args.dir))
         info = pauses(run_dir, args.pause_threshold)
+        if info is None and not expects_samples(run_dir):
+            continue
         if info is None:
             missing.append("no readable samples.csv in %s: pauses cannot be checked" % name)
             continue
