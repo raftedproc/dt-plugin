@@ -133,12 +133,57 @@ def half_rates(samples, applied0, count, elapsed):
     return half, round(first), round(second)
 
 
+def kill_checkpoint_queries():
+    ids = query("SELECT id FROM information_schema.processlist WHERE info LIKE 'SELECT duckdb_checkpoint(%'").split()
+    for conn in ids:
+        query(f"KILL QUERY {int(conn)}")
+    return ids
+
+
 def checkpoint(timeout):
-    proc = run(["mariadb", "-N", "-B", "-e", "SELECT duckdb_checkpoint(1)"], check=False, timeout=timeout)
+    try:
+        proc = run(["mariadb", "-N", "-B", "-e", "SELECT duckdb_checkpoint(1)"], check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        killed = kill_checkpoint_queries()
+        raise RuntimeError(
+            f"duckdb_checkpoint(1) did not finish in {timeout}s; KILL QUERY sent to "
+            + (f"connection {', '.join(killed)}" if killed else "no connection, none was found in the processlist")
+        ) from None
     out = proc.stdout.strip()
     if proc.returncode != 0 or not out.startswith("size_before="):
         raise RuntimeError("duckdb_checkpoint(1) failed: " + (proc.stderr.strip() or out or f"rc {proc.returncode}"))
     return out
+
+
+CONTENTION_COUNTERS = (
+    "Duckdb_cdc_compactions",
+    "Duckdb_cdc_compaction_failures",
+    "Duckdb_cdc_compaction_rounds",
+    "Duckdb_cdc_position_compactions",
+    "Duckdb_cdc_background_checkpoints",
+    "Duckdb_cdc_background_checkpoint_failures",
+    "Duckdb_cdc_vacuum_checkpoints",
+    "Duckdb_cdc_vacuum_checkpoint_failures",
+)
+
+
+def checkpoint_contention(before, after):
+    deltas = {name: delta for name, delta in counter_deltas(before, after).items() if name in CONTENTION_COUNTERS}
+    report = dict(deltas)
+    report["compaction_phase_before"] = int(before.get("Duckdb_cdc_compaction_phase", 0) or 0)
+    report["compaction_phase_after"] = int(after.get("Duckdb_cdc_compaction_phase", 0) or 0)
+    contended = any(deltas.values()) or bool(report["compaction_phase_before"] or report["compaction_phase_after"])
+    return contended, report
+
+
+def require_healthy(held, after):
+    if not after:
+        raise RuntimeError("no CDC status after the checkpoint")
+    if after.get("Duckdb_cdc_state") == "ERROR":
+        raise RuntimeError("CDC state ERROR after the checkpoint: " + after.get("Duckdb_cdc_error", ""))
+    failures = int(after.get("Duckdb_cdc_commit_failures", 0) or 0) - int(held.get("Duckdb_cdc_commit_failures", 0) or 0)
+    if failures:
+        raise RuntimeError(f"{failures} CDC commit failure(s) between the hold release and the end of the checkpoint")
 
 
 def file_bytes(path):
@@ -399,6 +444,7 @@ def main():
     parser.add_argument("--service", default="mariadb")
     parser.add_argument("--extra-cnf", default="")
     parser.add_argument("--timeout", type=int, default=3600)
+    parser.add_argument("--checkpoint-timeout", type=int, default=1800)
     parser.add_argument("--profile-dir", default="")
     parser.add_argument("--poll", type=float, default=0.05)
     parser.add_argument("--proc-root", default="/proc")
@@ -516,7 +562,7 @@ def main():
         wal = os.path.join(args.datadir, "__duckdb.db.wal")
         wal_before = file_bytes(wal)
         checkpoint_started = time.monotonic()
-        checkpoint_report = checkpoint(max(deadline - time.time(), 1))
+        checkpoint_report = checkpoint(args.checkpoint_timeout)
         checkpointed = time.monotonic()
         cpu2 = cpu_seconds(pid)
         io2 = written_bytes(pid)
@@ -529,6 +575,8 @@ def main():
         checkpoint_secs = checkpointed - checkpoint_started
         wal_after = file_bytes(wal)
         written = status()
+        require_healthy(held, written)
+        contended, contention = checkpoint_contention(state, written)
         deltas = counter_deltas(held, state)
         if profiler:
             stop_profiler(profiler[0], profiler[1], args.profile_dir, args.name)
@@ -561,6 +609,9 @@ def main():
             "wal_bytes_before_checkpoint": wal_before,
             "wal_bytes_after_checkpoint": wal_after,
             "checkpoint_counters": counter_deltas(state, written),
+            "checkpoint_timeout_s": args.checkpoint_timeout,
+            "checkpoint_contended": contended,
+            "checkpoint_contention": contention,
             "longest_no_progress_s": round(longest_no_progress(samples), 1),
             "compactions": state.get("Duckdb_cdc_compactions"),
             "background_checkpoints": state.get("Duckdb_cdc_background_checkpoints"),

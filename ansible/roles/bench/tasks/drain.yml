@@ -282,6 +282,8 @@
           - "{{ [bench_drain_extra_cnf, item.variant.cnf | default('')] | select | join(';') }}"
           - --timeout
           - "{{ bench_drain_timeout }}"
+          - --checkpoint-timeout
+          - "{{ bench_drain_checkpoint_timeout }}"
           - --profile-dir
           - "{{ (bench_results_root ~ '/' ~ bench_drain_label ~ '/profile') if bench_drain_profile | bool else '' }}"
       loop: "{{ bench_drain_plan }}"
@@ -289,7 +291,7 @@
         label: "run {{ bench_drain_run_id }}"
       vars:
         bench_drain_run_id: "{{ ((item.variant.name ~ '_') if item.variant.name else '') ~ item.round }}"
-      async: "{{ bench_drain_timeout | int + 600 }}"
+      async: "{{ bench_drain_timeout | int + bench_drain_checkpoint_timeout | int + 600 }}"
       poll: 5
       register: bench_drain_results
       changed_when: true

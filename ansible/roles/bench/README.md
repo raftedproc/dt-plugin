@@ -56,6 +56,9 @@
 Остальные параметры: `bench_drain_tx` (по умолчанию 3 000 000),
 `bench_drain_runs` (3), `bench_drain_threads` (128), `bench_drain_seed` (777),
 `bench_drain_snapshot_dir`, `bench_drain_timeout` (3600 с),
+`bench_drain_checkpoint_timeout` (1800 с, свой срок для `duckdb_checkpoint(1)`
+после применения; по истечении скрипт шлёт `KILL QUERY` и прогон считается
+ошибкой),
 `bench_drain_extra_cnf` (дописывается в конфиг реплики на время серии).
 
 Сценарий (см. `docs/bench.md`, §1.3): реплика догоняется до пустого

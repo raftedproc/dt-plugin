@@ -22,6 +22,8 @@ fi
 exit 0
 STUB
 
+printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/sync"
+
 cat > "$tmp/bin/pidof" <<'STUB'
 #!/usr/bin/env bash
 echo "$STUB_PID"
@@ -61,9 +63,16 @@ if sql.startswith("SET GLOBAL duckdb_cdc_apply_hold=OFF"):
     wr("hold_off", 1)
     stage("hold_off")
     sys.exit(0)
+if sql.startswith("SELECT id FROM information_schema.processlist"):
+    print("42")
+    sys.exit(0)
+if sql.startswith("KILL QUERY"):
+    open(os.path.join(d, "killed.log"), "a").write(sql + "\n")
+    sys.exit(0)
 if sql.startswith("SELECT duckdb_checkpoint(1)"):
     stage("checkpoint")
     wr("checkpoint_applied", rd("applied", "none"))
+    wr("checkpoint_done", 1)
     if os.environ.get("STUB_CHECKPOINT_FAILS"):
         print("ERROR 1105 (HY000): Cannot CHECKPOINT: there are other write transactions active", file=sys.stderr)
         sys.exit(1)
@@ -94,7 +103,14 @@ if sql.startswith("SHOW GLOBAL STATUS"):
                 applied = min(received, applied + 1000)
                 wr("applied", applied)
                 app = applied
+    done = rd("checkpoint_done", "0") == "1"
+    if done and os.environ.get("STUB_STATE_AFTER"):
+        state = os.environ["STUB_STATE_AFTER"]
     print("Duckdb_cdc_state\t" + state)
+    print("Duckdb_cdc_commit_failures\t" + (os.environ.get("STUB_COMMIT_FAILURES", "0") if done else "0"))
+    print("Duckdb_cdc_background_checkpoints\t" + str(5 + (int(os.environ.get("STUB_CHECKPOINT_BG", "0")) if done else 0)))
+    print("Duckdb_cdc_compactions\t2")
+    print("Duckdb_cdc_compaction_phase\t" + (os.environ.get("STUB_PHASE_AFTER", "0") if done else "0"))
     print("Duckdb_cdc_received\t" + str(rec))
     print("Duckdb_cdc_applied\t" + str(app))
     print("Duckdb_cdc_key_arena_runs\t" + str(app // 100))
@@ -114,7 +130,7 @@ new_datadir() {
 
 run_drain() {
   PATH="$tmp/bin:$PATH" STUB_DIR="$tmp/state" STUB_PID=$$ "$@" python3 -I "$SCRIPT" --name t --target-records 3000 \
-    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}" --extra-cnf "${DRAIN_CNF:-}" --poll 0.01 ${DRAIN_PROC:+--proc-root "$DRAIN_PROC"} ${DRAIN_ROUND:+--round "$DRAIN_ROUND" --position 2 --variant knob}
+    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}" --checkpoint-timeout "${DRAIN_CHECKPOINT_TIMEOUT:-60}" --extra-cnf "${DRAIN_CNF:-}" --poll 0.01 ${DRAIN_PROC:+--proc-root "$DRAIN_PROC"} ${DRAIN_ROUND:+--round "$DRAIN_ROUND" --position 2 --variant knob}
 }
 
 python3 -I - "$SCRIPT" <<'CHECK' && pass "end and half times are interpolated from the hold point, also when the first poll crosses the target" || fail "interpolation of the end and half times"
@@ -196,6 +212,8 @@ assert r['durable_write_bytes'] >= r['write_bytes'] >= 0, r
 assert r['checkpoint'] == 'size_before=4096 size_after=8192', r
 assert r['wal_bytes_before_checkpoint'] == 65536 and r['wal_bytes_after_checkpoint'] == 0, r
 assert isinstance(r['checkpoint_counters'], dict), r
+assert r['checkpoint_contended'] is False and r['checkpoint_contention']['Duckdb_cdc_background_checkpoints'] == 0, r
+assert r['checkpoint_contention']['compaction_phase_before'] == 0 and r['checkpoint_contention']['compaction_phase_after'] == 0, r
 " "$out" && pass "the durable window runs a synchronous checkpoint after the applied end and reports time, CPU, writes and the WAL before and after" || fail "durable window: $out"
 python3 -I -c "
 import json,sys
@@ -276,6 +294,45 @@ if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]);
   [ "$(tail -n 1 "$tmp/state/systemctl.log")" = "start mariadb" ] && pass "a failed checkpoint leaves the server running, no stop follows the failure" || fail "systemctl after the failed checkpoint: $(tail -n 1 "$tmp/state/systemctl.log")"
 else
   fail "a failed checkpoint was accepted (rc $rc): $out"
+fi
+
+new_datadir
+out=$(STUB_CHECKPOINT_BG=1 STUB_PHASE_AFTER=2 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+python3 -I -c "
+import json,sys
+r=json.loads(sys.argv[1])
+assert 'error' not in r and r['checkpoint_contended'] is True, r
+c=r['checkpoint_contention']
+assert c['Duckdb_cdc_background_checkpoints'] == 1 and c['Duckdb_cdc_compactions'] == 0 and c['compaction_phase_after'] == 2, c
+" "$out" && pass "a background checkpoint finished and a compaction running during the checkpoint mark it as contended, with the deltas" || fail "checkpoint contention: $out"
+
+new_datadir
+out=$(STUB_COMMIT_FAILURES=2 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+rc=$?
+if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert '2 CDC commit failure' in r['error'] and 'durable_secs' not in r, r" "$out"; then
+  pass "commit failures during the drain fail the run"
+else
+  fail "commit failures were accepted (rc $rc): $out"
+fi
+
+new_datadir
+out=$(STUB_STATE_AFTER=ERROR STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+rc=$?
+if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'ERROR after the checkpoint' in r['error'], r" "$out"; then
+  pass "a CDC ERROR state after the checkpoint fails the run"
+else
+  fail "an ERROR state after the checkpoint was accepted (rc $rc): $out"
+fi
+
+new_datadir
+start=$(date +%s)
+out=$(DRAIN_CHECKPOINT_TIMEOUT=1 STUB_CHECKPOINT_S=30 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+rc=$?
+took=$(( $(date +%s) - start ))
+if [ "$rc" -ne 0 ] && [ "$took" -lt 28 ] && grep -qx 'KILL QUERY 42' "$tmp/state/killed.log" && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'did not finish in 1s' in r['error'] and 'connection 42' in r['error'], r" "$out"; then
+  pass "the checkpoint has its own timeout and the hanging checkpoint query is killed on the server"
+else
+  fail "checkpoint timeout (rc $rc, ${took}s): $out"
 fi
 
 new_datadir
