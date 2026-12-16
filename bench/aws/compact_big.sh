@@ -9,6 +9,8 @@ HOLD_S=${HOLD_S:-600}
 SETTLE_S=${SETTLE_S:-300}
 BACKLOG_TIMEOUT_S=${BACKLOG_TIMEOUT_S:-3600}
 OUT=${OUT:-/tmp/compact_big}
+PAYLOAD_SQL="floor(rand() * 2147483647), concat(to_base64(random_bytes(45)), to_base64(random_bytes(45))), to_base64(random_bytes(45))"
+PAYLOAD_BYTES_PER_ROW=135
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STAND=${STAND_CMD:-$here/stand.sh}
@@ -22,12 +24,32 @@ sql_replica() { run replica "sudo -n mariadb -NBe \"$1\""; }
 mkdir -p "$OUT"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/events.log"; }
 
+replica_status() {
+  sql_replica "show global status where Variable_name in ('Duckdb_cdc_backlog_records','Duckdb_cdc_applied','Duckdb_cdc_received','Duckdb_cdc_received_file','Duckdb_cdc_received_position')"
+}
+
+binlog_ord() { printf '%s' "${1##*.}" | sed 's/^0*//; s/^$/0/'; }
+
 wait_backlog_zero() {
-  local waited=0 b
+  local waited=0 want_file want_pos st b a r f p prev=""
+  read -r want_file want_pos < <(sql_source "show master status" | awk '{print $1, $2}')
+  [ -n "${want_file:-}" ] || { log "FAIL: the source reports no binlog position"; return 1; }
   while :; do
-    b=$(sql_replica "show global status like 'Duckdb_cdc_backlog_records'" | awk '{print $2}')
-    [ "${b:-1}" = 0 ] && return 0
-    [ "$waited" -lt "$BACKLOG_TIMEOUT_S" ] || { log "backlog $b after ${waited}s"; return 1; }
+    st=$(replica_status)
+    b=$(awk '$1=="Duckdb_cdc_backlog_records"{print $2}' <<<"$st")
+    a=$(awk '$1=="Duckdb_cdc_applied"{print $2}' <<<"$st")
+    r=$(awk '$1=="Duckdb_cdc_received"{print $2}' <<<"$st")
+    f=$(awk '$1=="Duckdb_cdc_received_file"{print $2}' <<<"$st")
+    p=$(awk '$1=="Duckdb_cdc_received_position"{print $2}' <<<"$st")
+    if [ "${b:-1}" = 0 ] && [ -n "$a" ] && [ "$a" = "$r" ] && [ -n "$f" ] \
+       && { [ "$(binlog_ord "$f")" -gt "$(binlog_ord "$want_file")" ] \
+            || { [ "$f" = "$want_file" ] && [ "${p:-0}" -ge "$want_pos" ]; }; }; then
+      [ "$prev" = "$a" ] && return 0
+      prev=$a
+    else
+      prev=""
+    fi
+    [ "$waited" -lt "$BACKLOG_TIMEOUT_S" ] || { log "not drained after ${waited}s: backlog=${b:-?} applied=${a:-?} received=${r:-?} at $f:$p, source at $want_file:$want_pos"; return 1; }
     sleep 10
     waited=$((waited + 10))
   done
@@ -35,7 +57,20 @@ wait_backlog_zero() {
 
 db_bytes() { "$STAND" "$SHAPE" "$WS" script replica "$here/compact_probe.sh" | tr '\n' ' '; }
 
-sampler_start() { "$STAND" "$SHAPE" "$WS" script replica "$here/compact_sampler_start.sh"; }
+sampler_start() {
+  run_script replica <<'EOF'
+cat > /tmp/compact_sampler.sh <<'INNER'
+#!/usr/bin/env bash
+while :; do
+  row=$(mariadb -NBe "show global status like 'Duckdb_cdc_%'" | awk -F'\t' '$1=="Duckdb_cdc_applied"{a=$2} $1=="Duckdb_cdc_backlog_records"{b=$2} END{print a "," b}')
+  echo "$(date +%s%3N),$row"
+  sleep 0.2
+done
+INNER
+rm -f /tmp/compact_big.csv
+sudo -n bash -c 'nohup bash /tmp/compact_sampler.sh > /tmp/compact_big.csv 2>/dev/null & echo $! > /tmp/compact_big.pid'
+EOF
+}
 
 cleanup() {
   local rc=$?
@@ -74,13 +109,15 @@ fi
 log "create $TABLE with $ROWS rows on the source"
 sql_source "drop table if exists $DB.$TABLE"
 sql_source "create table $DB.$TABLE (id bigint not null primary key, k int not null, c char(120) not null, pad char(60) not null) engine=InnoDB"
+[ "$(sql_source "select length(random_bytes(8))")" = 8 ] || { log "FAIL: random_bytes() is not available on the source"; exit 1; }
+log "payload: $PAYLOAD_BYTES_PER_ROW random bytes per row (base64 text in char(120)+char(60), k random), incompressible"
 run_script source <<EOF
 set -euo pipefail
 lo=1
 while [ \$lo -le $ROWS ]; do
   hi=\$((lo + $CHUNK - 1))
   [ \$hi -le $ROWS ] || hi=$ROWS
-  sudo -n mariadb -D $DB -e "insert into $TABLE select seq, seq % 1000, repeat('x', 100), repeat('y', 50) from seq_\${lo}_to_\${hi}"
+  sudo -n mariadb -D $DB -e "insert into $TABLE select seq, $PAYLOAD_SQL from seq_\${lo}_to_\${hi}"
   lo=\$((hi + 1))
 done
 EOF
@@ -128,7 +165,7 @@ end=$((ROWS + extra))
 while [ \$lo -le \$end ]; do
   hi=\$((lo + $CHUNK - 1))
   [ \$hi -le \$end ] || hi=\$end
-  sudo -n mariadb -D $DB -e "insert into $TABLE select seq, seq % 1000, repeat('x', 100), repeat('y', 50) from seq_\${lo}_to_\${hi}"
+  sudo -n mariadb -D $DB -e "insert into $TABLE select seq, $PAYLOAD_SQL from seq_\${lo}_to_\${hi}"
   lo=\$((hi + 1))
 done
 EOF
@@ -150,21 +187,27 @@ prev = None
 streak = 0
 worst = 0
 count = 0
+period = []
 for line in open(sys.argv[1]):
     parts = line.strip().split(",")
     if len(parts) != 3 or not parts[1]:
         continue
     ts, applied, backlog = int(parts[0]), float(parts[1]), float(parts[2] or 0)
+    if ts < 100000000000:
+        ts *= 1000
     if prev is not None:
+        period.append(ts - prev[0])
         if applied <= prev[1] and backlog > 0:
             streak += ts - prev[0]
             worst = max(worst, streak)
         else:
-            if streak > 2:
+            if streak > 2000:
                 count += 1
             streak = 0
     prev = (ts, applied)
-print("stalls_over_2s=%d longest_stall_s=%d" % (count + (1 if streak > 2 else 0), worst))
+period.sort()
+median_period = period[len(period) // 2] if period else 0
+print("stalls_over_2s=%d longest_stall_ms=%d sample_period_ms=%d" % (count + (1 if streak > 2000 else 0), worst, median_period))
 PY
 cat "$OUT/pauses.txt"
 log "done: before=$before mid=$mid after=$after"
