@@ -46,6 +46,18 @@ if sql.startswith("SET GLOBAL duckdb_cdc_enabled=ON"):
 if sql.startswith("SET GLOBAL duckdb_cdc_apply_hold=OFF"):
     wr("hold_off", 1)
     sys.exit(0)
+if sql.startswith("SELECT duckdb_checkpoint(1)"):
+    wr("checkpoint_applied", rd("applied", "none"))
+    if os.environ.get("STUB_CHECKPOINT_FAILS"):
+        print("ERROR 1105 (HY000): Cannot CHECKPOINT: there are other write transactions active", file=sys.stderr)
+        sys.exit(1)
+    import time
+    time.sleep(float(os.environ.get("STUB_CHECKPOINT_S", "0")))
+    wal = os.environ.get("STUB_WAL")
+    if wal and os.path.exists(wal):
+        open(wal, "w").close()
+    print("size_before=4096 size_after=8192")
+    sys.exit(0)
 if sql.startswith("SHOW GLOBAL VARIABLES"):
     print("duckdb_cdc_exp_int_key\t" + os.environ.get("STUB_INT_KEY", "OFF"))
     print("duckdb_cdc_inject_workers\t" + os.environ.get("STUB_WORKERS", "4"))
@@ -151,6 +163,33 @@ assert r['counters']['Duckdb_cdc_applied']==3000 and r['secs_exact']>0, r
 assert r['cpu_window_s'] >= r['secs_exact'] >= r['half_secs'] > 0 and r['cpu_s'] >= 0, r
 assert r['samples'] == 3, r
 " "$out" && pass "a switch in effect is recorded with its run counter, the counter deltas and the CPU window" || fail "switch report: $out"
+
+new_datadir
+head -c 65536 /dev/zero > "$tmp/snap/mysql/__duckdb.db.wal"
+out=$(STUB_CHECKPOINT_S=0.4 STUB_WAL="$tmp/mysql/__duckdb.db.wal" STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+python3 -I -c "
+import json,sys
+r=json.loads(sys.argv[1])
+assert 'error' not in r, r
+assert r['durable_secs'] - r['secs_exact'] >= 0.4 and r['checkpoint_secs'] >= 0.4, r
+assert r['durable_secs'] >= r['cpu_window_s'] + r['checkpoint_secs'] - 0.002, r
+assert r['durable_records_per_s'] < r['records_per_s'] and abs(r['durable_records_per_s'] - 3000 / r['durable_secs']) <= 2, r
+assert r['durable_cpu_s'] >= r['cpu_s'] >= 0 and r['durable_cpu_us_per_record'] >= r['cpu_us_per_record'], r
+assert r['durable_write_bytes'] >= r['write_bytes'] >= 0, r
+assert r['checkpoint'] == 'size_before=4096 size_after=8192', r
+assert r['wal_bytes_before_checkpoint'] == 65536 and r['wal_bytes_after_checkpoint'] == 0, r
+assert isinstance(r['checkpoint_counters'], dict), r
+" "$out" && pass "the durable window runs a synchronous checkpoint after the applied end and reports time, CPU, writes and the WAL before and after" || fail "durable window: $out"
+[ "$(cat "$tmp/state/checkpoint_applied")" = 1000000 ] && pass "the checkpoint starts only after every record is applied" || fail "the checkpoint ran before the drain finished: $(cat "$tmp/state/checkpoint_applied")"
+
+new_datadir
+out=$(STUB_CHECKPOINT_FAILS=1 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+rc=$?
+if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'Cannot CHECKPOINT' in r['error'] and 'durable_secs' not in r, r" "$out"; then
+  pass "a failed checkpoint fails the run instead of reporting a durable time without the write"
+else
+  fail "a failed checkpoint was accepted (rc $rc): $out"
+fi
 
 new_datadir
 out=$(DRAIN_CNF="duckdb-cdc-exp-int-key=ON" STUB_INT_KEY=OFF STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)

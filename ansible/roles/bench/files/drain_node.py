@@ -34,8 +34,8 @@ BACKUP_SUFFIX = ".cdc-drain-backup"
 SPACE_MARGIN = 1 << 30  # 1 GiB of headroom on top of the snapshot size
 
 
-def run(argv, check=True, stdin=None):
-    proc = subprocess.run(argv, capture_output=True, text=True, input=stdin)
+def run(argv, check=True, stdin=None, timeout=None):
+    proc = subprocess.run(argv, capture_output=True, text=True, input=stdin, timeout=timeout)
     if check and proc.returncode != 0:
         raise RuntimeError(f"{' '.join(argv)} failed: {proc.stderr.strip()}")
     return proc
@@ -131,6 +131,29 @@ def half_rates(samples, applied0, count, elapsed):
     first = count / 2 / max(half, 0.001)
     second = count / 2 / max(elapsed - half, 0.001)
     return half, round(first), round(second)
+
+
+def checkpoint(timeout):
+    proc = run(["mariadb", "-N", "-B", "-e", "SELECT duckdb_checkpoint(1)"], check=False, timeout=timeout)
+    out = proc.stdout.strip()
+    if proc.returncode != 0 or not out.startswith("size_before="):
+        raise RuntimeError("duckdb_checkpoint(1) failed: " + (proc.stderr.strip() or out or f"rc {proc.returncode}"))
+    return out
+
+
+def file_bytes(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def written_bytes(pid):
+    with open(f"/proc/{pid}/io", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("write_bytes:"):
+                return int(line.split()[1])
+    raise RuntimeError(f"no write_bytes in /proc/{pid}/io")
 
 
 def cpu_seconds(pid):
@@ -358,6 +381,7 @@ def main():
         applied_held = int(held.get("Duckdb_cdc_applied", 0) or 0)
         profiler = start_profiler(args.profile_dir, args.name, pid) if args.profile_dir else None
         cpu0 = cpu_seconds(pid)
+        io0 = written_bytes(pid)
         started = time.monotonic()
         query("SET GLOBAL duckdb_cdc_apply_hold=OFF")
 
@@ -371,11 +395,23 @@ def main():
             samples.append((polled, applied))
             if applied >= received:
                 cpu1 = cpu_seconds(pid)
+                io1 = written_bytes(pid)
                 break
             time.sleep(args.poll)
         else:
             raise RuntimeError(f"apply did not drain {received - applied0} records in {args.timeout}s")
 
+        wal = os.path.join(args.datadir, "__duckdb.db.wal")
+        wal_before = file_bytes(wal)
+        checkpoint_started = time.monotonic()
+        checkpoint_report = checkpoint(max(deadline - time.time(), 1))
+        checkpointed = time.monotonic()
+        cpu2 = cpu_seconds(pid)
+        io2 = written_bytes(pid)
+        durable = checkpointed - started
+        checkpoint_secs = checkpointed - checkpoint_started
+        wal_after = file_bytes(wal)
+        written = status()
         deltas = counter_deltas(held, state)
         if profiler:
             stop_profiler(profiler[0], profiler[1], args.profile_dir, args.name)
@@ -392,6 +428,17 @@ def main():
             "cpu_window_s": round(polled, 3),
             "cpu_s": round(cpu1 - cpu0, 3),
             "cpu_us_per_record": round((cpu1 - cpu0) / count * 1e6, 1) if count else None,
+            "write_bytes": io1 - io0,
+            "durable_secs": round(durable, 3),
+            "durable_records_per_s": round(count / max(durable, 0.001)),
+            "durable_cpu_s": round(cpu2 - cpu0, 3),
+            "durable_cpu_us_per_record": round((cpu2 - cpu0) / count * 1e6, 1) if count else None,
+            "durable_write_bytes": io2 - io0,
+            "checkpoint_secs": round(checkpoint_secs, 3),
+            "checkpoint": checkpoint_report,
+            "wal_bytes_before_checkpoint": wal_before,
+            "wal_bytes_after_checkpoint": wal_after,
+            "checkpoint_counters": counter_deltas(state, written),
             "longest_no_progress_s": round(longest_no_progress(samples), 1),
             "compactions": state.get("Duckdb_cdc_compactions"),
             "background_checkpoints": state.get("Duckdb_cdc_background_checkpoints"),
