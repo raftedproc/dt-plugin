@@ -116,7 +116,7 @@ def stage_datadir(snapshot, datadir):
             f"not enough free space for the snapshot: need {needed + SPACE_MARGIN} bytes, "
             f"{free} available on {os.path.dirname(datadir) or '/'}"
         )
-    shutil.copytree(source, staging, symlinks=True)
+    run(["cp", "-a", "--reflink=auto", source, staging])
     return staging
 
 
@@ -196,20 +196,27 @@ def main():
         # R12: baseline for the delta waits. The counters are cumulative; with
         # the old "received >= target" comparison a replica that had been
         # running for a while satisfied it immediately.
-        baseline = status()
-        received0 = int(baseline.get("Duckdb_cdc_received", 0) or 0)
+        ready = time.time() + 900
+        while True:
+            baseline = status()
+            if baseline.get("Duckdb_cdc_state") == "ERROR":
+                raise RuntimeError(baseline.get("Duckdb_cdc_error", "CDC error"))
+            if baseline.get("Duckdb_cdc_state") in ("CONNECTING", "RUNNING", "BACKPRESSURE"):
+                break
+            if time.time() > ready:
+                raise RuntimeError(f"CDC did not start: state {baseline.get('Duckdb_cdc_state')}")
+            time.sleep(1)
         applied0 = int(baseline.get("Duckdb_cdc_applied", 0) or 0)
-
         deadline = time.time() + args.timeout
         last_received = -1
         stable = 0
-        state = {}
+        state = baseline
         while time.time() < deadline:
             state = status()
             if state.get("Duckdb_cdc_state") == "ERROR":
                 raise RuntimeError(state.get("Duckdb_cdc_error", "CDC error"))
             received = int(state.get("Duckdb_cdc_received", 0) or 0)
-            if received - received0 >= args.target_records and received == last_received:
+            if received - applied0 >= args.target_records and received == last_received:
                 stable += 1
                 if stable >= 10:
                     break
@@ -219,8 +226,8 @@ def main():
             time.sleep(1)
         else:
             raise RuntimeError(
-                f"reader did not reach {args.target_records} records "
-                f"(delta since start: {last_received - received0}) in {args.timeout}s"
+                f"the restored spool holds {last_received - applied0} unapplied records, "
+                f"expected at least {args.target_records}"
             )
 
         pid = run(["pidof", "mariadbd"]).stdout.split()[0]
@@ -258,7 +265,7 @@ def main():
             "records": count,
             "secs": round(elapsed, 1),
             "records_per_s": round(count / elapsed),
-            "first_half_records_per_s": round(count / 2 / half[0]) if half else None,
+            "first_half_records_per_s": round(count / 2 / max(half[0], 0.001)) if half else None,
             "second_half_records_per_s": round(count / 2 / max(finished - started - half[0], 0.001)) if half else None,
             "cpu_us_per_record": round((cpu1 - cpu0) / count * 1e6, 1) if count else None,
             "longest_no_progress_s": round(longest, 1),

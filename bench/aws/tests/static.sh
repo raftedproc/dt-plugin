@@ -247,5 +247,7 @@ echo '{"status": "ok"}' > "$tmp/p-1/meta.json"
 python3 -I "$AWS_DIR/validate_run.py" --label p --dir "$tmp/p-1" --require-metrics 0 --out "$tmp/p.json" > /dev/null
 if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["pauses"] and d["pauses"][0]["stall_count"] == 1 else 1)' "$tmp/p.json"; then pass "validate_run finds stalls in the capitalised sampler columns"; else fail "validate_run misses the stall: $(cat "$tmp/p.json")"; fi
 
+DRAIN_TIMEOUT=15 bash "$AWS_DIR/tests/drain_node_test.sh" > "$tmp/drain-node.log" 2>&1 && pass "drain_node.py unit checks" || { fail "drain_node.py unit checks"; cat "$tmp/drain-node.log"; }
+
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: aws orchestration static checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+SCRIPT=${DRAIN_SCRIPT:-$ROOT/ansible/roles/bench/files/drain_node.py}
+FAILED=0
+pass() { printf 'PASS  %s\n' "$*"; }
+fail() { printf 'FAIL  %s\n' "$*"; FAILED=$((FAILED + 1)); }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/cnf"
+
+cat > "$tmp/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$STUB_DIR/systemctl.log"
+if [ "$1" = start ] && [ -f "$STUB_DIR/start-fails" ]; then
+  echo "start failed" >&2
+  exit 1
+fi
+exit 0
+STUB
+
+cat > "$tmp/bin/pidof" <<'STUB'
+#!/usr/bin/env bash
+echo "$STUB_PID"
+STUB
+
+cat > "$tmp/bin/mariadb" <<'STUB'
+#!/usr/bin/env python3
+import os, sys
+d = os.environ["STUB_DIR"]
+sql = sys.argv[-1]
+def rd(name, default):
+    p = os.path.join(d, name)
+    return open(p).read().strip() if os.path.exists(p) else default
+def wr(name, value):
+    open(os.path.join(d, name), "w").write(str(value))
+if sql.startswith("SELECT 1"):
+    sys.exit(0)
+if sql.startswith("SET GLOBAL duckdb_cdc_enabled=ON"):
+    wr("enabled", 1)
+    wr("calls", 0)
+    sys.exit(0)
+if sql.startswith("SET GLOBAL duckdb_cdc_apply_hold=OFF"):
+    wr("hold_off", 1)
+    sys.exit(0)
+if sql.startswith("SHOW GLOBAL STATUS"):
+    received = int(os.environ["STUB_RECEIVED"])
+    applied = int(rd("applied", os.environ["STUB_APPLIED"]))
+    if rd("enabled", "0") == "0":
+        state, rec, app = "STOPPED", 0, 0
+    else:
+        calls = int(rd("calls", 0))
+        wr("calls", calls + 1)
+        if calls < int(os.environ.get("STUB_RECOVERING_CALLS", "0")):
+            state, rec, app = "RECOVERING", 0, 0
+        else:
+            state, rec, app = "RUNNING", received, applied
+            if rd("hold_off", "0") == "1":
+                applied = min(received, applied + 1000)
+                wr("applied", applied)
+                app = applied
+    print("Duckdb_cdc_state\t" + state)
+    print("Duckdb_cdc_received\t" + str(rec))
+    print("Duckdb_cdc_applied\t" + str(app))
+    sys.exit(0)
+sys.exit(0)
+STUB
+chmod +x "$tmp/bin/"*
+
+new_datadir() {
+  rm -rf "$tmp/mysql" "$tmp/snap" "$tmp/mysql".cdc-drain-* "$tmp/state"
+  mkdir -p "$tmp/mysql" "$tmp/snap/mysql" "$tmp/state"
+  echo old > "$tmp/mysql/marker"
+  echo snap > "$tmp/snap/mysql/marker"
+  chmod 600 "$tmp/snap/mysql/marker"
+  ln -s marker "$tmp/snap/mysql/link"
+}
+
+run_drain() {
+  PATH="$tmp/bin:$PATH" STUB_DIR="$tmp/state" STUB_PID=$$ "$@" python3 -I "$SCRIPT" --name t --target-records 3000 \
+    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}"
+}
+
+new_datadir
+out=$(STUB_RECEIVED=1000000 STUB_APPLIED=997000 STUB_RECOVERING_CALLS=3 run_drain env)
+rc=$?
+if [ "$rc" -eq 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert r['records']==3000, r; assert 'error' not in r" "$out"; then
+  pass "the baseline is taken after the reader left RECOVERING: the drain counts exactly the backlog"
+else
+  fail "wrong record count with a baseline read during RECOVERING (rc $rc): $out"
+fi
+[ "$(stat -c %a "$tmp/mysql/marker")" = 600 ] && [ -L "$tmp/mysql/link" ] && pass "the installed datadir keeps modes and symlinks (cp -a)" || fail "the datadir copy lost modes or symlinks"
+grep -q snap "$tmp/mysql/marker" && pass "the snapshot replaced the datadir" || fail "the datadir was not replaced"
+
+new_datadir
+out=$(STUB_RECEIVED=1000000 STUB_APPLIED=997000 STUB_RECOVERING_CALLS=0 run_drain env)
+python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert r['records']==3000 and r['first_half_records_per_s']>0, r" "$out" && pass "the baseline right after the first status read gives the same count" || fail "wrong count without a RECOVERING phase: $out"
+
+new_datadir
+: > "$tmp/state/start-fails"
+out=$(STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q old "$tmp/mysql/marker" && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert r['error'] and r['restored_datadir'] is True" "$out"; then
+  pass "a failed start puts the previous datadir back and reports the error"
+else
+  fail "a failed start did not restore the datadir (rc $rc): $out"
+fi
+
+new_datadir
+out=$(DRAIN_TIMEOUT=15 STUB_RECEIVED=1000000 STUB_APPLIED=999000 run_drain env)
+rc=$?
+if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'unapplied' in r['error'], r" "$out"; then
+  pass "a spool smaller than the expected backlog is an error, not a result"
+else
+  fail "a short spool was accepted (rc $rc): $out"
+fi
+
+if [ "$FAILED" -eq 0 ]; then echo "== OK: drain_node checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi
