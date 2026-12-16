@@ -81,10 +81,14 @@
     grafana_client_sample_argv: >-
       {{ [grafana_python, grafana_metrics_script, '--scope', 'client',
           '--database', grafana_metrics_database, '--table', grafana_metrics_table,
+          '--report-table', grafana_report_table,
           '--oltp-defaults', grafana_metrics_config_dir ~ '/oltp.cnf',
           '--writer-defaults', grafana_metrics_config_dir ~ '/writer.cnf',
           '--retention-hours', grafana_metrics_retention_hours | int]
-         + (['--proxy-defaults', grafana_metrics_config_dir ~ '/proxysql-admin.cnf']
+         + (['--proxy-defaults', grafana_metrics_config_dir ~ '/proxysql-admin.cnf',
+             '--oltp-unit', grafana_oltp_load_unit,
+             '--source-hostgroup', grafana_source_hostgroup | int,
+             '--report-hostgroup', grafana_report_hostgroup | int]
             if grafana_proxy_enabled | bool else []) }}
   ansible.builtin.command:
     argv: "{{ grafana_client_sample_argv }}"

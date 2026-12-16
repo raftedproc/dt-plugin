@@ -1,0 +1,9 @@
+[Unit]
+Description=CDC demo: {{ demo_load_spike_seconds }} s write spike at {{ demo_load_spike_rate }} tx/s through ProxySQL
+After=network-online.target proxysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/sysbench {{ demo_load_workload }} --config-file={{ demo_load_config_dir }}/oltp.sysbench --db-driver=mysql --mysql-ssl=off --mysql-ignore-errors={{ demo_load_ignore_errors }} --tables={{ demo_load_tables }} --table-size={{ demo_load_table_size }} --threads={{ demo_load_spike_threads }} --rate={{ demo_load_spike_rate }} --time={{ demo_load_spike_seconds }} --report-interval=10 --percentile=95 run
+Nice=5

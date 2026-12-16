@@ -27,6 +27,48 @@ demo_analytics_port: 3306
 # --- metrics store --------------------------------------------------------
 grafana_metrics_database: cdc_demo
 grafana_metrics_table: metrics
+grafana_report_table: report_times
+grafana_metrics_columns:
+  - {name: cdc_state, type: "varchar(16) DEFAULT NULL"}
+  - {name: cdc_error, type: "varchar(255) DEFAULT NULL"}
+  - {name: source_connected, type: "tinyint(1) DEFAULT NULL"}
+  - {name: applied, type: "bigint DEFAULT NULL"}
+  - {name: received, type: "bigint DEFAULT NULL"}
+  - {name: pending_records, type: "bigint DEFAULT NULL"}
+  - {name: pending_bytes, type: "bigint DEFAULT NULL"}
+  - {name: buffered_records, type: "bigint DEFAULT NULL"}
+  - {name: lag_seconds, type: "double DEFAULT NULL"}
+  - {name: pending_age_seconds, type: "double DEFAULT NULL"}
+  - {name: applied_rate, type: "double DEFAULT NULL"}
+  - {name: received_rate, type: "double DEFAULT NULL"}
+  - {name: src_transactions, type: "bigint DEFAULT NULL"}
+  - {name: src_transactions_rate, type: "double DEFAULT NULL"}
+  - {name: row_changes, type: "bigint DEFAULT NULL"}
+  - {name: row_changes_rate, type: "double DEFAULT NULL"}
+  - {name: rows_inserted, type: "bigint DEFAULT NULL"}
+  - {name: rows_inserted_rate, type: "double DEFAULT NULL"}
+  - {name: rows_deleted, type: "bigint DEFAULT NULL"}
+  - {name: rows_deleted_rate, type: "double DEFAULT NULL"}
+  - {name: duckdb_memory_usage, type: "bigint DEFAULT NULL"}
+  - {name: duckdb_memory_limit, type: "bigint DEFAULT NULL"}
+  - {name: duckdb_database_bytes, type: "bigint DEFAULT NULL"}
+  - {name: mariadb_rss_bytes, type: "bigint DEFAULT NULL"}
+  - {name: duckdb_version, type: "varchar(64) DEFAULT NULL"}
+  - {name: oltp_commits, type: "bigint DEFAULT NULL"}
+  - {name: oltp_rollbacks, type: "bigint DEFAULT NULL"}
+  - {name: oltp_tps, type: "double DEFAULT NULL"}
+  - {name: oltp_p95_ms, type: "double DEFAULT NULL"}
+  - {name: proxy_questions, type: "bigint DEFAULT NULL"}
+  - {name: proxy_connections, type: "bigint DEFAULT NULL"}
+  - {name: proxy_hg10_queries, type: "bigint DEFAULT NULL"}
+  - {name: proxy_hg30_queries, type: "bigint DEFAULT NULL"}
+  - {name: proxy_hg10_time_us, type: "bigint DEFAULT NULL"}
+  - {name: proxy_hg30_time_us, type: "bigint DEFAULT NULL"}
+  - {name: proxy_questions_rate, type: "double DEFAULT NULL"}
+  - {name: proxy_hg10_rate, type: "double DEFAULT NULL"}
+  - {name: proxy_hg30_rate, type: "double DEFAULT NULL"}
+  - {name: proxy_hg10_avg_ms, type: "double DEFAULT NULL"}
+  - {name: proxy_hg30_avg_ms, type: "double DEFAULT NULL"}
 grafana_metrics_interval: 5
 grafana_metrics_retention_hours: 168
 grafana_metrics_socket: "{{ mariadb_socket | default('/run/mysqld/mysqld.sock') }}"
@@ -34,6 +76,11 @@ grafana_metrics_config_dir: /etc/cdc-demo
 grafana_metrics_script: /usr/local/sbin/cdc-demo-metrics
 grafana_metrics_service: cdc-demo-metrics
 grafana_python: /usr/bin/python3
+grafana_oltp_load_unit: cdc-demo-oltp
+grafana_report_user: report
+grafana_app_user: "{{ app_user | default('app') }}"
+grafana_report_hostgroup: "{{ proxysql_replica_hostgroup | default(30) }}"
+grafana_source_hostgroup: "{{ proxysql_source_hostgroup | default(10) }}"
 
 # Demo-only accounts. The password comes from playbooks/_demo_secrets.yml
 # (vars_prompt) or from -e @ansible/secrets.yml; the role asserts it below.
@@ -64,9 +111,34 @@ grafana_datasource_uid: cdc-analytics
 grafana_datasource_name: CDC demo analytics
 grafana_dashboard_uid: cdc-demo
 grafana_dashboard_title: CDC demo stand (MariaDB, DuckDB engine, ProxySQL)
+grafana_home_dashboard_uid: cdc-demo-story
+grafana_home_dashboard_title: "CDC demo: reports on a DuckDB replica of MariaDB"
+grafana_demo_subtitle: >-
+  MariaDB primary (InnoDB) -> CDC -> MariaDB replica with DuckDB engine.
+  ProxySQL routes reports to the replica.
+grafana_demo_load_rate: "{{ demo_load_rate | default(200) }}"
+grafana_replica_cost_usd_hour: ""
+grafana_replica_cost_note: Set grafana_replica_cost_usd_hour to show the price of the analytics server.
+grafana_reference_note: >-
+  measured 16.12 on AWS m7g.2xlarge (primary and replica), 8 tables x 10M rows,
+  2 parallel report streams without write load, median through ProxySQL
+grafana_headline_report: Q1
+grafana_report_reference:
+  - {query_id: Q1, label: "Q1 GROUP BY 100 buckets", innodb_ms: 3505, route: report}
+  - {query_id: Q2, label: "Q2 primary key range, 249k rows", innodb_ms: 55.5, route: report}
+  - {query_id: Q4, label: "Q4 join with a 16-row derived table (synthetic)", innodb_ms: 5411, route: report}
+  - {query_id: Q5, label: "Q5 filtered aggregate with text columns", innodb_ms: 1970, route: report}
+  - {query_id: Q6, label: "Q6 GROUP BY 1000 groups, top 10", innodb_ms: 5168, route: report}
+  - {query_id: Q7, label: "Q7 top 5 groups by SUM", innodb_ms: 3494, route: report}
+  - {query_id: Q8, label: "Q8 full scan with column aggregates", innodb_ms: 3821, route: report}
+  - {query_id: Q3, label: "Q3 index lookup ORDER BY k LIMIT 20", innodb_ms: 0.4, duckdb_ms: 15.3, route: app}
 grafana_health_retries: 30
 grafana_health_delay: 3
 
 # --- verification ---------------------------------------------------------
 grafana_verify: true
 grafana_metrics_fresh_seconds: 120
+
+grafana_viewer_user: ""
+grafana_viewer_password: ""
+grafana_home_dashboard: true

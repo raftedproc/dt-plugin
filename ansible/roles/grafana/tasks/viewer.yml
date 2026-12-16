@@ -1,0 +1,120 @@
+---
+- name: Require a usable viewer password
+  ansible.builtin.assert:
+    that:
+      - grafana_viewer_password | length >= 10
+      - grafana_viewer_password != grafana_admin_password
+      - grafana_viewer_user != grafana_admin_user
+    fail_msg: >-
+      grafana_viewer_user is set, so grafana_viewer_password must be at least
+      10 characters and differ from the admin login (ansible/secrets.yml).
+    quiet: true
+
+- name: Wait for the Grafana API
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/health"
+    status_code: 200
+  register: grafana_viewer_health
+  until: grafana_viewer_health.status | default(0) | int == 200
+  retries: "{{ grafana_health_retries | int }}"
+  delay: "{{ grafana_health_delay | int }}"
+  changed_when: false
+
+- name: Look up the viewer account
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/users/lookup?loginOrEmail={{ grafana_viewer_user | urlencode }}"
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    status_code: [200, 404]
+  register: grafana_viewer_lookup
+  changed_when: false
+  no_log: true
+
+- name: Create the viewer account
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/admin/users"
+    method: POST
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      name: "{{ grafana_viewer_user }}"
+      login: "{{ grafana_viewer_user }}"
+      email: "{{ grafana_viewer_user }}@localhost"
+      password: "{{ grafana_viewer_password }}"
+      OrgId: 1
+    status_code: 200
+  register: grafana_viewer_created
+  changed_when: true
+  no_log: true
+  when: grafana_viewer_lookup.status == 404
+
+- name: Remember the viewer id
+  ansible.builtin.set_fact:
+    grafana_viewer_id: "{{ grafana_viewer_created.json.id if grafana_viewer_lookup.status == 404 else grafana_viewer_lookup.json.id }}"
+
+- name: Set the viewer password
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/admin/users/{{ grafana_viewer_id }}/password"
+    method: PUT
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      password: "{{ grafana_viewer_password }}"
+    status_code: 200
+  changed_when: false
+  no_log: true
+  when: grafana_viewer_lookup.status == 200
+
+- name: Keep the viewer read-only
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/orgs/1/users/{{ grafana_viewer_id }}"
+    method: PATCH
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      role: Viewer
+    status_code: 200
+  changed_when: false
+  no_log: true
+
+- name: Read the viewer role back
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/orgs/1/users"
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    return_content: true
+  register: grafana_org_users
+  changed_when: false
+  no_log: true
+
+- name: Require the Viewer role
+  ansible.builtin.assert:
+    that:
+      - >-
+        grafana_org_users.json | selectattr('login', 'equalto', grafana_viewer_user)
+        | map(attribute='role') | list == ['Viewer']
+    fail_msg: "The Grafana account {{ grafana_viewer_user }} is not a Viewer."
+    quiet: true
+
+- name: Open the CDC dashboard on login
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/org/preferences"
+    method: PUT
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      homeDashboardUID: "{{ grafana_home_dashboard_uid }}"
+    status_code: 200
+  changed_when: false
+  no_log: true
+  when: grafana_home_dashboard | bool

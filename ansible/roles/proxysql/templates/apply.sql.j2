@@ -26,7 +26,8 @@ SAVE MYSQL SERVERS TO DISK;
 
 DELETE FROM mysql_users;
 INSERT INTO mysql_users (username, password, default_hostgroup, transaction_persistent) VALUES
-  ('{{ proxysql_app_user }}', '{{ proxysql_app_password }}', {{ proxysql_source_hostgroup }}, 1);
+  ('{{ proxysql_app_user }}', '{{ proxysql_app_password }}', {{ proxysql_source_hostgroup }}, 1){% for user in proxysql_extra_users %},
+  ('{{ user.username }}', '{{ user.password }}', {{ user.default_hostgroup }}, 1){% endfor %};
 LOAD MYSQL USERS TO RUNTIME;
 SAVE MYSQL USERS TO DISK;
 

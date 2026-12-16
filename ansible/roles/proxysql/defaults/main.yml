@@ -37,6 +37,7 @@ proxysql_monitor_user: "{{ monitor_user | default('monitor') }}"
 proxysql_monitor_password: "{{ monitor_password | default('') }}"
 proxysql_app_user: "{{ app_user | default('app') }}"
 proxysql_app_password: "{{ bench_password | default('') }}"
+proxysql_extra_users: []
 
 proxysql_enable_report_rules: true
 # ProxySQL matches digest_text, where spaces after commas are removed.
@@ -45,5 +46,6 @@ proxysql_report_pattern: '^SELECT\s+(k\s*%\s*100\s+AS\s+bucket|k\s*%\s*1000\s+AS
 proxysql_force_apply: false
 proxysql_verify_report_rule: true
 proxysql_verify_query: "SELECT id,k FROM sbtest3 ORDER BY k"
+proxysql_verify_digest_like: "SELECT id,k FROM sbtest3 ORDER BY k%"
 proxysql_verify_database: "{{ bench_database | default('cdc_bench') }}"
 proxysql_verify_wait_seconds: 2

@@ -9,16 +9,26 @@
 на домашнем стенде: плейбук работает только с тем инвентарём, который ему
 дали.
 
+Наш собственный демо-стенд на AWS (sysbench, ProxySQL, Grafana, данные из
+S3, таймер самоудаления) поднимается одной командой `bench/aws/demo.sh up`;
+как им пользоваться — [stand.md](stand.md) §1.10.
+
 ## 1. Что показывает демо
 
 | Что | Где смотреть |
 |---|---|
-| Скорость применения CDC (записей/с) | дашборд, панель `CDC applied` |
+| Отчёты InnoDB против реплики DuckDB, свежесть данных, OLTP p95 | демо-дашборд `cdc-demo-story` |
+| Скорость применения CDC (транзакций/с) | инженерный дашборд `cdc-demo`, панель `CDC applied` |
 | Лаг применения и возраст очереди | панели `CDC apply lag` и `CDC backlog` |
 | Память DuckDB и размер `duckdb.db` | панели `DuckDB memory` и `DuckDB database size` |
-| TPS OLTP-хоста (commit + rollback) | панель `OLTP TPS` |
-| Запросы и соединения ProxySQL, маршрутизация по hostgroup | панели `ProxySQL` |
+| TPS OLTP-хоста (только commit) | панель `OLTP commits/s` |
+| Запросы и соединения ProxySQL, маршрутизация по hostgroup | панели `ProxySQL` и `Hostgroup` |
 | Снапшот стенда с манифестом и checksums | `/opt/snapshot/<label>/manifest.json` |
+
+Ускорения отчётов на демо-дашборде (InnoDB против DuckDB) измерены 16.12 на
+AWS m7g.2xlarge с таблицами по 10M строк. С фикстурой по 1M строк (значение
+по умолчанию на ваших хостах) эти числа несопоставимы. TPS везде считается
+только по commit (`Com_commit`), rollback не входит.
 
 Данные для демо — фикстура sysbench `cdc_bench` (восемь таблиц `sbtest1..8`).
 Схемы Magento не читаются и не меняются.
@@ -191,7 +201,7 @@ all:
 8. Создаёт `cdc_demo.metrics` на аналитике и ставит оба сборщика метрик
    (systemd-таймер раз в 5 секунд).
 9. Ставит Grafana в Docker на клиент, провижинит datasource на аналитику и
-   дашборд `cdc-demo`.
+   два дашборда: инженерный `cdc-demo` и демо `cdc-demo-story`.
 10. Снимает демо-снапшот в `/opt/snapshot/<label>` и проверяет свежесть
     метрик.
 

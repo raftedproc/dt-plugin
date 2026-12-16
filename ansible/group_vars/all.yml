@@ -201,6 +201,8 @@ demo_prepare_data: true
 demo_grafana_enabled: true
 demo_snapshot_enabled: true
 demo_metrics_fresh_seconds: 120
+demo_dataset_restore: false
+demo_live_load: false
 # --- site orchestration ---------------------------------------------------
 site_prepare_data: true
 site_run_bench: false

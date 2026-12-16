@@ -1,0 +1,1143 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": false,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "type": "text",
+      "title": "",
+      "options": {
+        "mode": "markdown",
+        "content": "### {{ (grafana_demo_subtitle | to_json)[1:-1] }}"
+      },
+      "id": 1,
+      "gridPos": {
+        "h": 3,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Report time on DuckDB replica, ms",
+      "description": "Q1: GROUP BY over a 10M-row table (bench/queries/01_group_by_bucket.sql). DuckDB replica: live average backend time from ProxySQL over the last 5 minutes. Same report on the InnoDB primary: {{ (grafana_report_reference | selectattr('query_id', 'equalto', grafana_headline_report) | first).innodb_ms }} ms, {{ (grafana_reference_note | to_json)[1:-1] }}.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT ROUND(SUM(interval_time_us) / NULLIF(SUM(interval_calls), 0) / 1000) AS \"DuckDB replica, live\", {{ (grafana_report_reference | selectattr('query_id', 'equalto', grafana_headline_report) | first).innodb_ms }} AS \"InnoDB primary, measured 16.12\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_report_table }}` WHERE query_id = '{{ grafana_headline_report }}' AND hostgroup = {{ grafana_report_hostgroup | int }} AND interval_calls > 0 AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "No reports in the last 5 min",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "value_and_name"
+      },
+      "id": 2,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 3
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Data freshness, s",
+      "description": "Worst apply lag on the replica over the last 5 minutes: age of the oldest source transaction that is not applied yet (Duckdb_cdc_apply_lag_seconds). 0 means everything committed on the primary is already in the replica. Resolution is 1 s (binlog timestamps are whole seconds). Shows unknown when the newest sample is older than 30 s or has no lag (CDC not connected).",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT CASE WHEN (SELECT lag_seconds IS NULL FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE captured_by = 'analytics' AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 30 SECOND ORDER BY sample_ts DESC LIMIT 1) <=> 0 THEN MAX(lag_seconds) END AS \"max over 5 min\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE captured_by = 'analytics' AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "unknown",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 5
+              },
+              {
+                "color": "red",
+                "value": 30
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "auto"
+      },
+      "id": 3,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 3
+      }
+    },
+    {
+      "type": "stat",
+      "title": "OLTP write latency p95, ms",
+      "description": "95th percentile latency of the write transactions of the load generator (sysbench oltp_write_only through ProxySQL, 10 s windows), latest window.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT oltp_p95_ms AS \"p95\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE captured_by = 'client' AND oltp_p95_ms IS NOT NULL AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 60 SECOND ORDER BY sample_ts DESC LIMIT 1",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "No live load",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "auto"
+      },
+      "id": 4,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 3
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Analytics replica cost, $/h",
+      "description": "{{ (grafana_replica_cost_note | to_json)[1:-1] }}",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT {{ grafana_replica_cost_usd_hour if (grafana_replica_cost_usd_hour | string | length) > 0 else 'NULL' }} AS \"USD per hour\"",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "noValue": "not set",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 4
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "auto"
+      },
+      "id": 5,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 3
+      }
+    },
+    {
+      "type": "row",
+      "title": "Reports: InnoDB vs DuckDB replica",
+      "collapsed": false,
+      "panels": [],
+      "id": 6,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      }
+    },
+    {
+      "type": "table",
+      "title": "Benchmark reports: InnoDB primary vs DuckDB replica",
+      "description": "The same report queries as the benchmark (bench/queries, Q1, Q2, Q4-Q8) run in 2 streams through ProxySQL as the report user. InnoDB primary: {{ (grafana_reference_note | to_json)[1:-1] }}. DuckDB replica: live average backend time from ProxySQL over the last 5 minutes. Q4 joins a 16-row derived table and is a synthetic case. Speedups hold for 10M-row tables.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT r.label AS \"Report\", r.innodb_ms AS \"InnoDB primary, ms (measured 16.12)\", ROUND(d.ms, 1) AS \"DuckDB replica, ms (live)\", ROUND(r.innodb_ms / d.ms, 1) AS \"Speedup, x\" FROM (SELECT query_id, position, label, route, innodb_ms, duckdb_ms FROM ({% for r in grafana_report_reference %}SELECT '{{ r.query_id }}' AS query_id, {{ loop.index }} AS position, '{{ r.label }}' AS label, '{{ r.route }}' AS route, {{ r.innodb_ms | float }} AS innodb_ms, {{ r.duckdb_ms | default('NULL') }} AS duckdb_ms{{ '' if loop.last else ' UNION ALL ' }}{% endfor %}) AS reference_rows) AS r LEFT JOIN (SELECT query_id, SUM(interval_time_us) / NULLIF(SUM(interval_calls), 0) / 1000 AS ms FROM `{{ grafana_metrics_database }}`.`{{ grafana_report_table }}` WHERE hostgroup = {{ grafana_report_hostgroup | int }} AND interval_calls > 0 AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE GROUP BY query_id) AS d ON d.query_id = r.query_id WHERE r.route = 'report' ORDER BY r.position",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Speedup, x"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "x"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "InnoDB primary, ms (measured 16.12)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "DuckDB replica, ms (live)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ]
+        }
+      },
+      "id": 7,
+      "gridPos": {
+        "h": 9,
+        "w": 16,
+        "x": 0,
+        "y": 9
+      }
+    },
+    {
+      "type": "table",
+      "title": "Index lookup stays on InnoDB",
+      "description": "Q3 (ORDER BY k LIMIT 20) uses the k index and is faster on InnoDB, so the report rule does not route it: it runs as the application user and stays on the primary. Measured 16.12 directly on each server: InnoDB 0.4 ms, DuckDB 15 ms. Live: average backend time from ProxySQL over the last 5 minutes.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT r.label AS \"Query\", CASE WHEN d.replica_calls > 0 THEN 'DuckDB replica' WHEN d.primary_calls > 0 THEN 'InnoDB primary' ELSE 'no calls yet' END AS \"Runs on\", ROUND(d.primary_ms, 2) AS \"InnoDB primary, ms (live)\", r.duckdb_ms AS \"DuckDB replica, ms (measured 16.12)\" FROM (SELECT query_id, position, label, route, innodb_ms, duckdb_ms FROM ({% for r in grafana_report_reference %}SELECT '{{ r.query_id }}' AS query_id, {{ loop.index }} AS position, '{{ r.label }}' AS label, '{{ r.route }}' AS route, {{ r.innodb_ms | float }} AS innodb_ms, {{ r.duckdb_ms | default('NULL') }} AS duckdb_ms{{ '' if loop.last else ' UNION ALL ' }}{% endfor %}) AS reference_rows) AS r LEFT JOIN (SELECT query_id, SUM(CASE WHEN hostgroup = {{ grafana_report_hostgroup | int }} THEN interval_calls ELSE 0 END) AS replica_calls, SUM(CASE WHEN hostgroup = {{ grafana_source_hostgroup | int }} THEN interval_calls ELSE 0 END) AS primary_calls, SUM(CASE WHEN hostgroup = {{ grafana_source_hostgroup | int }} THEN interval_time_us END) / NULLIF(SUM(CASE WHEN hostgroup = {{ grafana_source_hostgroup | int }} THEN interval_calls END), 0) / 1000 AS primary_ms FROM `{{ grafana_metrics_database }}`.`{{ grafana_report_table }}` WHERE interval_calls > 0 AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE GROUP BY query_id) AS d ON d.query_id = r.query_id WHERE r.route = 'app' ORDER BY r.position",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "InnoDB primary, ms (live)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "DuckDB replica, ms (measured 16.12)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ]
+        }
+      },
+      "id": 8,
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 16,
+        "y": 9
+      }
+    },
+    {
+      "type": "row",
+      "title": "OLTP is unaffected",
+      "collapsed": false,
+      "panels": [],
+      "id": 9,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 18
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "OLTP write latency p95 while reports run",
+      "description": "Left axis: p95 latency of the load generator's write transactions through ProxySQL (10 s windows). Right axis: reports completed on the DuckDB replica per minute.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, oltp_p95_ms AS \"OLTP write p95, ms\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'client' AND oltp_p95_ms IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, proxy_hg30_rate * 60 AS \"reports completed/min\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'client' AND proxy_hg30_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "insertNulls": 20000,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "reports completed/min"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 10,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 19
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Source commits/s",
+      "description": "Committed transactions per second on the InnoDB primary (Com_commit, commits only). The load generator is rate-limited to {{ grafana_demo_load_rate }} tx/s.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, oltp_tps AS \"source commits/s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'client' AND oltp_tps IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "insertNulls": 20000,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 11,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 19
+      }
+    },
+    {
+      "type": "row",
+      "title": "Replica keeps up",
+      "collapsed": false,
+      "panels": [],
+      "id": 12,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Source commits/s vs replica applied tx/s",
+      "description": "Both on one axis: transactions committed on the primary and transactions applied on the DuckDB replica. One CDC record is one source transaction (3,000,000 sysbench transactions gave 3,000,007 records).",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, oltp_tps AS \"source commits/s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'client' AND oltp_tps IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, applied_rate AS \"replica applied tx/s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'analytics' AND applied_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "insertNulls": 20000,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 13,
+      "gridPos": {
+        "h": 8,
+        "w": 9,
+        "x": 0,
+        "y": 28
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Data freshness, s",
+      "description": "Apply lag: age of the oldest source transaction not yet applied on the replica. Resolution 1 s.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, lag_seconds AS \"freshness, s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'analytics' AND lag_seconds IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "insertNulls": 20000,
+            "axisSoftMin": 0,
+            "axisSoftMax": 10
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 14,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 9,
+        "y": 28
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Replicated row changes/s",
+      "description": "Row changes (insert, update, delete) the CDC module decoded from the binlog and applied to the replica.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, row_changes_rate AS \"row changes/s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'analytics' AND row_changes_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "insertNulls": 20000,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 15,
+      "gridPos": {
+        "h": 8,
+        "w": 5,
+        "x": 15,
+        "y": 28
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Backlog now, transactions",
+      "description": "Source transactions received but not applied yet, from a sample at most 30 s old.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT pending_records AS \"backlog\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE captured_by = 'analytics' AND pending_records IS NOT NULL AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 30 SECOND ORDER BY sample_ts DESC LIMIT 1",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No fresh sample",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1000
+              },
+              {
+                "color": "red",
+                "value": 100000
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "auto"
+      },
+      "id": 16,
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 20,
+        "y": 28
+      }
+    },
+    {
+      "type": "row",
+      "title": "Routing",
+      "collapsed": false,
+      "panels": [],
+      "id": 17,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 36
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Reports to DuckDB replica, queries/min",
+      "description": "Queries ProxySQL sent to the DuckDB replica (hostgroup 30): the report user and report-shaped queries.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, proxy_hg30_rate * 60 AS \"reports/min\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'client' AND proxy_hg30_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "insertNulls": 20000,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 18,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 37
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "OLTP to InnoDB primary, queries/s",
+      "description": "Statements ProxySQL sent to the InnoDB primary (hostgroup 10): the writes of the load generator and the index lookup.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, proxy_hg10_rate AS \"queries/s\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'client' AND proxy_hg10_rate IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "insertNulls": 20000,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 19,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 37
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Average report time on DuckDB replica, ms",
+      "description": "Average backend time of all queries on the DuckDB replica between two samples, from ProxySQL (sum_time / count_star). An average, not a percentile.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "{{ grafana_datasource_uid }}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "mysql",
+            "uid": "{{ grafana_datasource_uid }}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT sample_ts AS time, proxy_hg30_avg_ms AS \"average, ms\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` WHERE $__timeFilter(sample_ts) AND captured_by = 'client' AND proxy_hg30_avg_ms IS NOT NULL ORDER BY sample_ts",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "insertNulls": 20000,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 20,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 37
+      }
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": [
+    "cdc",
+    "duckdb",
+    "demo"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "{{ grafana_home_dashboard_title }}",
+  "uid": "{{ grafana_home_dashboard_uid }}",
+  "version": 1
+}
