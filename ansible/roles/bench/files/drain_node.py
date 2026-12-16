@@ -73,18 +73,28 @@ def counter_deltas(before, after):
     return deltas
 
 
-def requested_switches(extra_cnf):
-    switches = {}
+def requested_settings(extra_cnf):
+    settings = {}
     for line in extra_cnf.split(";"):
         name, _, value = line.strip().partition("=")
-        if name.startswith("duckdb-cdc-exp-"):
-            switches[name.replace("-", "_")] = value.strip().upper()
-    return switches
+        if name.startswith("duckdb-"):
+            settings[name.replace("-", "_")] = value.strip().upper()
+    return settings
+
+
+def same_value(wanted, actual):
+    flags = {"ON": "ON", "TRUE": "ON", "1": "ON", "OFF": "OFF", "FALSE": "OFF", "0": "OFF"}
+    actual = (actual or "").strip().upper()
+    if wanted in flags and actual in flags:
+        return flags[wanted] == flags[actual]
+    return wanted == actual
 
 
 def switch_report(requested, settings, deltas):
     report = {}
     for name, wanted in requested.items():
+        if not name.startswith("duckdb_cdc_exp_"):
+            continue
         short = name[len("duckdb_cdc_exp_"):]
         report[short] = {
             "requested": wanted,
@@ -318,10 +328,10 @@ def main():
         pid = run(["pidof", "mariadbd"]).stdout.split()[0]
         received = int(state.get("Duckdb_cdc_received", 0) or 0)
         settings = variables()
-        requested = requested_switches(args.extra_cnf)
-        mismatched = [name for name, wanted in requested.items() if (settings.get(name) or "").upper() != wanted]
+        requested = requested_settings(args.extra_cnf)
+        mismatched = [name for name, wanted in requested.items() if not same_value(wanted, settings.get(name))]
         if mismatched:
-            raise RuntimeError("switches not in effect: " + ", ".join(f"{name}={settings.get(name)}" for name in mismatched))
+            raise RuntimeError("settings not in effect: " + ", ".join(f"{name}={settings.get(name)}" for name in mismatched))
         held = state
         cpu0 = cpu_seconds(pid)
         profiler = start_profiler(args.profile_dir, args.name, pid) if args.profile_dir else None

@@ -48,6 +48,7 @@ if sql.startswith("SET GLOBAL duckdb_cdc_apply_hold=OFF"):
     sys.exit(0)
 if sql.startswith("SHOW GLOBAL VARIABLES"):
     print("duckdb_cdc_exp_int_key\t" + os.environ.get("STUB_INT_KEY", "OFF"))
+    print("duckdb_cdc_inject_workers\t" + os.environ.get("STUB_WORKERS", "4"))
     sys.exit(0)
 if sql.startswith("SHOW GLOBAL STATUS"):
     received = int(os.environ["STUB_RECEIVED"])
@@ -140,5 +141,18 @@ if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]);
 else
   fail "a switch not in effect was accepted (rc $rc): $out"
 fi
+
+new_datadir
+out=$(DRAIN_CNF="duckdb-cdc-inject-workers=1" STUB_WORKERS=4 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+rc=$?
+if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'duckdb_cdc_inject_workers=4' in r['error'], r" "$out"; then
+  pass "a non-switch knob that the server ignored fails the run"
+else
+  fail "an ignored knob was accepted (rc $rc): $out"
+fi
+
+new_datadir
+out=$(DRAIN_CNF="duckdb-cdc-inject-workers=1" STUB_WORKERS=1 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'error' not in r and r['switches']=={}, r" "$out" && pass "a knob in effect passes and is not reported as a switch" || fail "knob in effect: $out"
 
 if [ "$FAILED" -eq 0 ]; then echo "== OK: drain_node checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi
