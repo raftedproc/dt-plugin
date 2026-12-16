@@ -111,7 +111,9 @@ ROLLUP_KEYS = [
     ('cdc.measure.batch_size', 'mean', 'записей в батче'),
     ('cdc.drain.applied_per_s', 'mean', 'разбор бэклога, tx/s'),
     ('cdc.drain.apply_lag_s', 'p95', 'лаг при разборе, p95'),
-    ('cdc.timing.catchup_s', 'value', 'догон после нагрузки, с'),
+    ('cdc.timing.catchup_s', 'value', 'догон после нагрузки по samples.csv (оценка, разрешение = период сэмплера), с'),
+    ('cdc.timing.catchup_upper_s', 'value', 'догон после нагрузки, верхняя граница, с'),
+    ('cdc.timing.gate_wait_s', 'value', 'ожидание гейта опроса (не время догона), с'),
     ('cdc.timing.drain_s', 'value', 'время разбора бэклога, с'),
     ('sysbench.measure.tps', 'value', 'sysbench TPS'),
     ('sysbench.measure.latency_p95_ms', 'value', 'sysbench latency p95, ms'),
@@ -323,6 +325,59 @@ def commit_age_metrics(samples: list[dict[str, str]], start: float, end: float) 
     return describe(ages)
 
 
+def catchup_from_samples(samples: list[dict[str, str]], load_end: float, gate_end: float | None,
+                         applied: str | None, backlog: str | None,
+                         buffered: str | None) -> dict[str, float]:
+    if applied is None or backlog is None or buffered is None:
+        return {}
+    points: list[tuple[float, float, float, float]] = []
+    for row in samples:
+        epoch = as_float(row.get('epoch'))
+        values = (as_float(row.get(applied)), as_float(row.get(backlog)), as_float(row.get(buffered)))
+        if epoch is None or any(value is None for value in values):
+            continue
+        points.append((epoch, values[0], values[1], values[2]))
+    points.sort()
+    if gate_end is not None:
+        points = [point for point in points if point[0] <= gate_end + 1.5]
+    if len(points) < 2:
+        return {}
+    steps = [points[i][0] - points[i - 1][0] for i in range(1, len(points)) if points[i][0] > points[i - 1][0]]
+    if not steps:
+        return {}
+    resolution = statistics.median(steps)
+
+    def quiet(index: int) -> bool:
+        return points[index][2] == 0 and points[index][3] == 0
+
+    settled = len(points)
+    for index in range(len(points) - 1, -1, -1):
+        if quiet(index) and points[index][1] == points[-1][1]:
+            settled = index
+        else:
+            break
+    if settled == len(points):
+        return {}
+    candidate = None
+    for index in range(settled, len(points)):
+        if points[index][0] >= load_end:
+            candidate = index
+            break
+    if candidate is None:
+        return {}
+    upper = points[candidate][0] - load_end
+    if candidate == 0:
+        lower = 0.0
+    else:
+        previous = points[candidate - 1]
+        if candidate - 1 >= settled:
+            return {'catchup_s': 0.0, 'catchup_lower_s': 0.0, 'catchup_upper_s': 0.0,
+                    'catchup_resolution_s': resolution}
+        lower = max(previous[0] - load_end, 0.0)
+    return {'catchup_s': (lower + upper) / 2.0, 'catchup_lower_s': lower,
+            'catchup_upper_s': upper, 'catchup_resolution_s': resolution}
+
+
 def build_windows(events: list[dict], samples: list[dict[str, str]]) -> dict[str, tuple[float, float]]:
     windows: dict[str, tuple[float, float]] = {}
     last_epoch = as_float(samples[-1].get('epoch')) if samples else None
@@ -512,7 +567,16 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
         if value is not None:
             timings[name] = value
     if 'load_end' in timings and 'caught_up' in timings:
-        timings['catchup_s'] = timings['caught_up'] - timings['load_end']
+        timings['gate_wait_s'] = timings['caught_up'] - timings['load_end']
+    if 'load_end' in timings:
+        measured = catchup_from_samples(samples, timings['load_end'], timings.get('caught_up'),
+                                        applied, backlog, buffered)
+        if measured:
+            timings.update(measured)
+        elif 'caught_up' in timings:
+            warnings.append('catchup_s cannot be computed from samples.csv (no settled sample with'
+                            + ' backlog=0, buffered=0 and a constant applied counter); only the'
+                            + ' polling gate gate_wait_s is available')
     if 'release' in timings and 'cleared' in timings:
         timings['drain_s'] = timings['cleared'] - timings['release']
         timings['cleared'] = 1.0
@@ -868,7 +932,7 @@ def render_run_markdown(summary: dict) -> str:
                 lines.append('Состояние CDC: ' + ', '.join(states))
                 lines.append('')
     timings = cdc.get('timings', {})
-    timing_keys = [key for key in ('catchup_s', 'drain_s', 'fill_s', 'backlog_at_release', 'cleared') if key in timings]
+    timing_keys = [key for key in ('catchup_s', 'catchup_lower_s', 'catchup_upper_s', 'catchup_resolution_s', 'gate_wait_s', 'drain_s', 'fill_s', 'backlog_at_release', 'cleared') if key in timings]
     if timing_keys:
         lines.append('## Тайминги')
         lines.append('')
