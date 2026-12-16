@@ -46,7 +46,7 @@ given at startup, so the copy stays at its default while `SHOW VARIABLES` report
 | DEDUPB | most images of a batch repeat a key the batch already holds | `7fc6896` | `exp_dedup_batch` | off | yes | drain 200k/8t, hash equal, stage rows 7.53M -> 2.58M, folded 4.95M | high repeat rate, live | one map per stage table; rows folded in place |
 | CHUNK | the chunk starts at 128 rows and doubles to the vector size | `be452db` | `exp_chunk_rows` (rows) | 0 | yes | drain 200k/8t, hash equal, allocations 6840 -> 4272 | 1M/10M | capacity, not layout; grows by doubling after the start |
 | CLEARB | one DROP per stage table per flush is avoidable | `d360534` | `exp_stage_clear_batch` | off | refuted on the drain path | drain 200k/8t, hash equal, zero clear calls in 96 flushes | a fallback path that materialises stage tables | the native path never stages, so the drop this batches is never reached there; see below |
-| RDBUF | every spool read allocates and frees its buffer | `3ab69ca` | `exp_spool_read_buffer` | off | yes | drain 200k/8t, hash equal, 1066 ranges read in 3.59 GB, 1057 without growing the buffer | drain 1M/10M, live | one buffer per spool; it grows to the largest range read |
+| RDBUF | every spool read allocates and frees its buffer | `3ab69ca` | `exp_spool_read_buffer` | off | yes | drain 200k/8t, hash equal, 1066 ranges read in 3.59 GB, 1057 without growing the buffer | drain 1M/10M, live | one buffer per spool; it grows to the largest range read and is released after a range above 4 MiB |
 | CRC32HW | zlib's table CRC is most of the spool read on Graviton | - | `exp_crc32_hw` | off | yes | `crc32_test`: every length 0-5000 and 64 KiB-4 MiB at alignments 0-15 and 2000 random buffers equal zlib, run for aarch64 under qemu with the instructions present | drain 3M on Graviton | aarch64 Linux only; elsewhere the switch is accepted and the counter stays at zero |
 | COUNT1 | the row counters walk every payload a second time and rebuild each table map's shape | - | `exp_count_single_pass` | off | yes | `row_counts_test` and `filter_events_test` decode every fixture both ways with one cache kept across payloads and require equal effects and counts, including a table id rebound to another shape | drain 3M | one cache per applier, bounded at 4096 table ids; an entry is reused only when the table map bytes are identical |
 | KNOWN1 | every transaction asks the engine whether each of its tables is described | - | `exp_known_once` | off | yes | no unit test reaches the applier; the cache is cleared at the same point as the engine's table descriptions | drain 3M with native decode | requires `native_decode` to save anything beyond the copies |
@@ -169,7 +169,11 @@ is larger than any read before. A batch reads several ranges of at most 4 MiB, s
 ranges rather than batches. The records are copied out before the next read starts, so nothing
 points into the buffer after the call. `Duckdb_cdc_spool_read_buffer_reuses` counts the ranges that took the buffer without growing it,
 `Duckdb_cdc_spool_read_buffer_bytes` the bytes through it, and
-`Duckdb_cdc_spool_read_buffer_capacity` its current size, which is the memory the switch keeps.
+`Duckdb_cdc_spool_read_buffer_capacity` the largest size it reached. A record larger than 4 MiB
+is read as one range of its own size; after such a read the buffer is released, so one large
+transaction does not pin its size for the rest of the run. `Duckdb_cdc_spool_read_buffer_shrinks`
+counts those releases and `Duckdb_cdc_spool_read_buffer_runs` the spool reads made with the switch
+on, which is the counter the drain harness looks for.
 
 Expected: the allocator's share of the read path falls, which `spool_read_us` may not show at all
 because the read itself dominates it; the counters are what say the path ran. Refuted if the capacity it keeps costs more time than the allocations it removes at the row counts

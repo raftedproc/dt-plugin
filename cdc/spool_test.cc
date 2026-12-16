@@ -454,6 +454,37 @@ void LargeRecord()
   Check(records.size() == 3 && records[1].payload == payload && records[2].payload == "tail");
 }
 
+void ReadBuffer()
+{
+  Temp temp;
+  const std::string large((5ULL << 20) + 13, 'q');
+  const std::string small(1000, 's');
+  Spool spool(temp.path, "source", 1, LIMIT);
+  for (int i = 0; i < 50; ++i) spool.Append("bin.001", 10 + i, small);
+  spool.ReuseReadBuffer(true);
+  auto records = spool.ReadAfter(0, LIMIT);
+  Check(records.size() == 50 && records.back().payload == small);
+  Check(spool.ReadBufferRuns() == 1 && spool.ReadBufferShrinks() == 0);
+  Check(spool.ReadBufferHeld() >= 50 * small.size());
+  spool.Append("bin.001", 100, large);
+  spool.Append("bin.001", 110, "tail");
+  records = spool.ReadAfter(50, LIMIT);
+  Check(records.size() == 2 && records[0].payload == large && records[1].payload == "tail");
+  Check(spool.ReadBufferRuns() == 2 && spool.ReadBufferShrinks() == 1);
+  Check(spool.ReadBufferHeld() < (4ULL << 20));
+  Check(spool.ReadBufferCapacity() > large.size());
+  records = spool.ReadAfter(0, LIMIT);
+  Check(records.size() == 52 && records[50].payload == large && records[51].payload == "tail" &&
+        records[49].payload == small);
+  Check(spool.ReadBufferRuns() == 3 && spool.ReadBufferShrinks() == 2);
+  records = spool.ReadAfter(0, 20 * 1100);
+  Check(!records.empty() && records.size() < 50 && records.front().payload == small);
+  Check(spool.ReadBufferShrinks() == 2 && spool.ReadBufferHeld() > 0);
+  spool.ReuseReadBuffer(false);
+  records = spool.ReadAfter(0, LIMIT);
+  Check(records.size() == 52 && spool.ReadBufferRuns() == 4);
+}
+
 void ConcurrentDiscard()
 {
   Temp temp;
@@ -527,7 +558,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
+    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ReadBuffer(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }

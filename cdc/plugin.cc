@@ -140,6 +140,8 @@ struct Statistics
   ulonglong spool_read_buffer_bytes= 0;
   ulonglong spool_read_buffer_reads= 0;
   ulonglong spool_read_buffer_capacity= 0;
+  ulonglong spool_read_buffer_runs= 0;
+  ulonglong spool_read_buffer_shrinks= 0;
   ulonglong crc32_hw_runs= 0;
   ulonglong count_single_pass_runs= 0;
   ulonglong known_once_runs= 0;
@@ -1214,6 +1216,8 @@ static void Run()
         statistics.spool_read_buffer_reuses= reused;
         statistics.spool_read_buffer_bytes= spanned;
         statistics.spool_read_buffer_capacity= spool.ReadBufferCapacity();
+        statistics.spool_read_buffer_runs= spool.ReadBufferRuns();
+        statistics.spool_read_buffer_shrinks= spool.ReadBufferShrinks();
       }
       {
         StatsLock guard;
@@ -1845,6 +1849,8 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_spool_read_buffer_reads", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_reads>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_read_buffer_capacity", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_capacity>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_read_buffer_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_bytes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_spool_read_buffer_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_runs>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_spool_read_buffer_shrinks", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_buffer_shrinks>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_crc32_hw_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::crc32_hw_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_count_single_pass_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::count_single_pass_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_known_once_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::known_once_runs>), SHOW_SIMPLE_FUNC},

@@ -163,7 +163,7 @@ struct Spool::Impl
   bool failed = false;
   bool reuse_read_buffer = false;
   std::string read_buffer;
-  uint64_t buffer_reads = 0, buffer_reused = 0, buffer_bytes = 0;
+  uint64_t buffer_reads = 0, buffer_reused = 0, buffer_bytes = 0, buffer_runs = 0, buffer_shrinks = 0;
   size_t buffer_capacity = 0;
 
   // deque node overhead plus the entry itself plus the segment name, which is a std::string and
@@ -474,6 +474,15 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
       result.push_back(std::move(record));
     }
   }
+  if (s.reuse_read_buffer)
+  {
+    ++s.buffer_runs;
+    if (s.read_buffer.size() > READ_RANGE)
+    {
+      std::string().swap(s.read_buffer);
+      ++s.buffer_shrinks;
+    }
+  }
   return result;
 }
 
@@ -499,6 +508,21 @@ void Spool::ReadBufferStats(uint64_t &reads, uint64_t &reused, uint64_t &bytes)
 size_t Spool::ReadBufferCapacity()
 {
   return impl_->buffer_capacity;
+}
+
+uint64_t Spool::ReadBufferRuns() const
+{
+  return impl_->buffer_runs;
+}
+
+uint64_t Spool::ReadBufferShrinks() const
+{
+  return impl_->buffer_shrinks;
+}
+
+size_t Spool::ReadBufferHeld() const
+{
+  return impl_->read_buffer.capacity();
 }
 
 uint64_t Spool::Records() const
