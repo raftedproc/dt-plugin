@@ -3,6 +3,8 @@ set -u
 
 die() { printf 'ssh_docker: %s\n' "$*" >&2; exit 2; }
 
+. "$(dirname "${BASH_SOURCE[0]}")/ssh_wait.sh"
+
 target_for() {
   local name var
   name=$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')
@@ -83,6 +85,7 @@ case $cmd in
     done
     remote="${remote}sh -c $(printf '%q' "$inner") sh"
     for a in "$@"; do remote="$remote $(printf '%q' "$a")"; done
+    ssh_reachable "${SSH[@]}" "$host" || exit 255
     if [ ${#values[@]} -eq 0 ] && [ "$stdin" -eq 0 ]; then
       exec "${SSH[@]}" -n "$host" "$remote"
     fi
@@ -109,6 +112,7 @@ case $cmd in
       */.) src=${src%/.} ;;
     esac
     [ -d "$src" ] || die "source is not a directory: $src"
+    ssh_reachable "${SSH[@]}" "$host" || exit 255
     COPYFILE_DISABLE=1 tar -C "$src" -cf - . |
       "${SSH[@]}" "$host" "mkdir -p $(printf '%q' "$path") && tar -C $(printf '%q' "$path") -xf -"
     ;;
@@ -127,6 +131,7 @@ case $cmd in
       '{{.State.Running}}')
         svc=$(service_of "$name")
         if [ -n "$svc" ]; then probe="systemctl is-active --quiet $svc"; else probe=true; fi
+        ssh_reachable "${SSH[@]}" "$host" || { echo "ssh_docker: ssh to $name failed" >&2; echo false; exit 1; }
         out=$("${SSH[@]}" -n "$host" "$probe" 2>&1) && rc=0 || rc=$?
         if [ "$rc" -eq 0 ]; then echo true; else
           if [ "$rc" -eq 255 ]; then printf 'ssh_docker: ssh to %s failed: %s\n' "$name" "$out" >&2; fi

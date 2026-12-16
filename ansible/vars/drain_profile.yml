@@ -1,0 +1,6 @@
+---
+bench_drain_profile: true
+bench_drain_variants:
+  - {name: base, cnf: ""}
+  - {name: w1, cnf: "duckdb-cdc-inject-workers=1"}
+  - {name: plain, cnf: "duckdb-cdc-inject-workers=1;duckdb-cdc-apply-pipeline=OFF;duckdb-cdc-apply-accumulate=OFF"}

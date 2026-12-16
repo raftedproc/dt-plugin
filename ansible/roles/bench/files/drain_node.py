@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -57,6 +58,41 @@ def cpu_seconds(pid):
     with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
         fields = handle.read().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def start_profiler(profile_dir, name, pid):
+    os.makedirs(profile_dir, exist_ok=True)
+    data = os.path.join(profile_dir, name + ".perf.data")
+    proc = subprocess.Popen(
+        ["perf", "record", "-F", "499", "-g", "-p", pid, "-o", data],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.time() + 15
+    while not os.path.exists(data):
+        if proc.poll() is not None:
+            raise RuntimeError("perf record exited early: " + proc.stderr.read().strip())
+        if time.time() > deadline:
+            proc.kill()
+            raise RuntimeError("perf record did not start")
+        time.sleep(0.1)
+    return proc, data
+
+
+def stop_profiler(proc, data, profile_dir, name):
+    proc.send_signal(signal.SIGINT)
+    proc.wait(timeout=180)
+    reports = {
+        "threads": ["--sort", "comm"],
+        "symbols": ["--sort", "sym"],
+        "callers": ["--sort", "sym", "--children"],
+    }
+    for suffix, extra in reports.items():
+        out = run(["perf", "report", "-i", data, "--stdio", "--percent-limit", "0.5", *extra], check=False)
+        with open(os.path.join(profile_dir, f"{name}.{suffix}.txt"), "w", encoding="utf-8") as handle:
+            handle.write(out.stdout if out.returncode == 0 else out.stderr)
+    os.remove(data)
 
 
 def wait_service(timeout):
@@ -170,6 +206,7 @@ def main():
     parser.add_argument("--service", default="mariadb")
     parser.add_argument("--extra-cnf", default="")
     parser.add_argument("--timeout", type=int, default=3600)
+    parser.add_argument("--profile-dir", default="")
     args = parser.parse_args()
 
     result = {"name": args.name}
@@ -180,7 +217,7 @@ def main():
         backup = install_datadir(args.datadir, staging)
 
         cnf_lines = ["[mariadbd]", "duckdb-cdc-apply-hold=ON"]
-        cnf_lines.extend(line for line in args.extra_cnf.split(";") if line)
+        cnf_lines.extend(line.strip() for line in args.extra_cnf.split(";") if line.strip())
         os.makedirs(args.config_dir, exist_ok=True)
         with open(os.path.join(args.config_dir, "z95-drain.cnf"), "w", encoding="utf-8") as handle:
             handle.write("\n".join(cnf_lines) + "\n")
@@ -233,6 +270,7 @@ def main():
         pid = run(["pidof", "mariadbd"]).stdout.split()[0]
         received = int(state.get("Duckdb_cdc_received", 0) or 0)
         cpu0 = cpu_seconds(pid)
+        profiler = start_profiler(args.profile_dir, args.name, pid) if args.profile_dir else None
         started = time.monotonic()
         query("SET GLOBAL duckdb_cdc_apply_hold=OFF")
 
@@ -251,6 +289,8 @@ def main():
 
         finished = time.monotonic()
         cpu1 = cpu_seconds(pid)
+        if profiler:
+            stop_profiler(profiler[0], profiler[1], args.profile_dir, args.name)
         count = received - applied0
         elapsed = max(finished - started, 0.001)
         half = next((point for point in samples if point[1] - applied0 >= count / 2), None)

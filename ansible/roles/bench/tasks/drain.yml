@@ -265,6 +265,8 @@
           - "{{ [bench_drain_extra_cnf, item.1.cnf | default('')] | select | join(';') }}"
           - --timeout
           - "{{ bench_drain_timeout }}"
+          - --profile-dir
+          - "{{ (bench_results_root ~ '/' ~ bench_drain_label ~ '/profile') if bench_drain_profile | bool else '' }}"
       loop: "{{ range(1, bench_drain_runs | int + 1) | product(bench_drain_variants or [{'name': '', 'cnf': ''}]) | list }}"
       loop_control:
         label: "run {{ bench_drain_run_id }}"

@@ -47,6 +47,7 @@ USAGE
 
 [ $# -ge 3 ] || { usage >&2; exit 2; }
 . "$HERE/login_env.sh"
+. "$HERE/../lib/ssh_wait.sh"
 relogin "$SELF" "$@"
 SHAPE=$1
 WORKSPACE=$2
@@ -268,6 +269,7 @@ node_ssh() {
   [ -n "$host" ] || die "no $role node in the inventory"
   local opts=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ServerAliveInterval=30)
   if [ -n "${BENCH_SSH_KEY:-}" ]; then opts+=(-i "$BENCH_SSH_KEY"); fi
+  ssh_reachable ssh "${opts[@]}" "$host" || return 255
   ssh "${opts[@]}" -n "$host" "$@"
 }
 
@@ -631,6 +633,7 @@ PY
     [ -n "$host" ] || die "no $role node in the inventory"
     opts=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ServerAliveInterval=30)
     if [ -n "${BENCH_SSH_KEY:-}" ]; then opts+=(-i "$BENCH_SSH_KEY"); fi
+    ssh_reachable ssh "${opts[@]}" "$host" || exit 255
     ssh "${opts[@]}" "$host" 'bash -s' < "$file"
     ;;
 
