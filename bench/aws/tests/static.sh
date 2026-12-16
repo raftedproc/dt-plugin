@@ -256,6 +256,14 @@ else
   fail "demo stand checks (demo.sh)"
   cat "$tmp/demo.log"
 fi
+if ! python3 -c 'import yaml, jinja2' 2> /dev/null; then
+  fail "demo dashboard checks need PyYAML and Jinja2 for python3"
+elif bash "$AWS_DIR/tests/demo_dashboard_test.sh" > "$tmp/dashboard.log" 2>&1; then
+  pass "demo dashboard checks (grafana collector, dashboards, live load)"
+else
+  fail "demo dashboard checks (grafana collector, dashboards, live load)"
+  cat "$tmp/dashboard.log"
+fi
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: aws orchestration static checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

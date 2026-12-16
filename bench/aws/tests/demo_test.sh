@@ -127,7 +127,7 @@ reset() { : > "$LOG"; rm -f "$SF" "$tmp/state/htap-demo/demo.env"; }
 reset
 out=$("$DEMO" up --yes 2>&1)
 rc=$?
-if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "data-init" && ! grep -q '^stand ' "$LOG"; then pass "up refuses to start machines before the dataset store exists"; else fail "up without data-init (rc=$rc): $out"; fi
+if [ "$rc" -ne 0 ] && grep -q "data-init" <<< "$out" && ! grep -q '^stand ' "$LOG"; then pass "up refuses to start machines before the dataset store exists"; else fail "up without data-init (rc=$rc): $out"; fi
 
 reset
 "$DEMO" data-init --yes > "$tmp/o.txt" 2>&1 || fail "data-init: $(tail -3 "$tmp/o.txt")"
@@ -135,7 +135,7 @@ if grep -q '^terraform demo-data ws=htap-demo-data apply' "$LOG" && ! grep -q '^
 
 reset
 out=$(CDC_BENCH_SECRETS=$tmp/secrets-short.yml "$DEMO" up --yes 2>&1)
-if [ "$?" -ne 0 ] && printf '%s\n' "$out" | grep -q grafana_viewer_password && ! grep -q '^stand ' "$LOG"; then pass "up refuses to start without the read-only Grafana password"; else fail "missing viewer secret: $out"; fi
+if [ "$?" -ne 0 ] && grep -q grafana_viewer_password <<< "$out" && ! grep -q '^stand ' "$LOG"; then pass "up refuses to start without the read-only Grafana password"; else fail "missing viewer secret: $out"; fi
 
 reset
 FAKE_DATASET=1 "$DEMO" up --yes > "$tmp/o.txt" 2>&1
@@ -152,7 +152,7 @@ grep -q 'ssh -N -L 3000:127.0.0.1:3000 ubuntu@198.51.100.20' "$tmp/o.txt" && pas
 grep -q "user 'demo'" "$tmp/o.txt" && pass "up names the read-only login" || fail "no viewer login in the output"
 
 out=$(FAKE_DATASET=1 "$DEMO" up --yes 2>&1)
-if [ "$?" -ne 0 ] && printf '%s\n' "$out" | grep -q 'already recorded'; then pass "a second up does not start a second stand"; else fail "second up: $out"; fi
+if [ "$?" -ne 0 ] && grep -q 'already recorded' <<< "$out"; then pass "a second up does not start a second stand"; else fail "second up: $out"; fi
 
 reset
 "$DEMO" up --yes > "$tmp/o.txt" 2>&1
@@ -197,28 +197,28 @@ if [ "$rc" -ne 0 ] && grep -q '^stand demo htap-demo grace 90' "$LOG" && ! grep 
 
 reset
 out=$(FAKE_COUNT="instances=3 volumes=3" "$DEMO" up --yes 2>&1)
-if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && printf '%s\n' "$out" | grep -q 'does not know'; then pass "up refuses when AWS already has demo machines this checkout does not know"; else fail "foreign demo machines: $out"; fi
+if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && grep -q 'does not know' <<< "$out"; then pass "up refuses when AWS already has demo machines this checkout does not know"; else fail "foreign demo machines: $out"; fi
 reset
 out=$(FAKE_COUNT_RC=1 "$DEMO" up --yes 2>&1)
 if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG"; then pass "up refuses when AWS cannot be asked about existing machines"; else fail "count failure: $out"; fi
 
 reset
 out=$(FAKE_DATASET=1 FAKE_HEAD_ERROR=403 "$DEMO" up --yes 2>&1)
-if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && printf '%s\n' "$out" | grep -q 'cannot check'; then pass "an S3 error other than 404 stops up instead of loading the data from scratch"; else fail "head-object 403: $out"; fi
+if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && grep -q 'cannot check' <<< "$out"; then pass "an S3 error other than 404 stops up instead of loading the data from scratch"; else fail "head-object 403: $out"; fi
 reset
 out=$(FAKE_DATASET=1 FAKE_MANIFEST_MARIADB=13.3.0+maria "$DEMO" up --yes 2>&1)
-if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && printf '%s\n' "$out" | grep -q 'mariadb_package_version'; then pass "a saved dataset from another MariaDB version is refused before any machine starts"; else fail "manifest mismatch: $out"; fi
+if [ "$?" -ne 0 ] && ! grep -q '^stand demo htap-demo up' "$LOG" && grep -q 'mariadb_package_version' <<< "$out"; then pass "a saved dataset from another MariaDB version is refused before any machine starts"; else fail "manifest mismatch: $out"; fi
 
 reset
 "$DEMO" up --hours 08 --yes > /dev/null 2>&1
 case $(grep '^stand demo htap-demo up' "$LOG") in *"max=8 "*) pass "--hours 08 is read as 8 hours" ;; *) fail "--hours 08: $(cat "$LOG")" ;; esac
 reset
 out=$("$DEMO" up --hours 2>&1)
-if [ "$?" -ne 0 ] && printf '%s\n' "$out" | grep -q -- '--hours needs'; then pass "--hours without a value is refused with a message"; else fail "--hours without value: $out"; fi
+if [ "$?" -ne 0 ] && grep -q -- '--hours needs' <<< "$out"; then pass "--hours without a value is refused with a message"; else fail "--hours without value: $out"; fi
 reset
 sed '/^cdc_password/d' "$tmp/secrets.yml" > "$tmp/secrets-nocdc.yml"
 out=$(CDC_BENCH_SECRETS=$tmp/secrets-nocdc.yml "$DEMO" up --yes 2>&1)
-if [ "$?" -ne 0 ] && printf '%s\n' "$out" | grep -q cdc_password && ! grep -q '^stand ' "$LOG"; then pass "up refuses to start without the database passwords"; else fail "missing cdc_password: $out"; fi
+if [ "$?" -ne 0 ] && grep -q cdc_password <<< "$out" && ! grep -q '^stand ' "$LOG"; then pass "up refuses to start without the database passwords"; else fail "missing cdc_password: $out"; fi
 
 reset
 FAKE_DATASET=1 "$DEMO" up --yes > /dev/null 2>&1
@@ -260,7 +260,7 @@ grep -q 'ensure 21 ' "$LOG" && pass "a deliberate DEMO_MAX_HOURS allows a longer
 set_age 59 60
 : > "$LOG"
 out=$("$DEMO" save --yes 2>&1)
-if [ "$?" -ne 0 ] && ! grep -q '^playbook ' "$LOG" && printf '%s\n' "$out" | grep -q 'extend'; then pass "save is refused with less than an hour of lifetime left"; else fail "save near the deadline: $out"; fi
+if [ "$?" -ne 0 ] && ! grep -q '^playbook ' "$LOG" && grep -q 'extend' <<< "$out"; then pass "save is refused with less than an hour of lifetime left"; else fail "save near the deadline: $out"; fi
 set_age 59 600
 : > "$LOG"
 out=$(FAKE_PLAYBOOK_RC=2 "$DEMO" save --yes 2>&1)
@@ -305,7 +305,7 @@ types=$("$AWS_DIR/stand.sh" demo htap-demo types 2>&1)
 if [ "$(printf '%s\n' "$types" | grep -c '^\(src\|rep\|cli\) ')" -eq 3 ] && [ "$(printf '%s\n' "$types" | grep -c .)" -eq 3 ]; then pass "stand.sh plans exactly the three demo nodes"; else fail "stand.sh demo types: $types"; fi
 if "$AWS_DIR/stand.sh" demo htap-cdc4 status > /dev/null 2>&1; then fail "stand.sh accepted a benchmark workspace for the demo shape"; else pass "the demo shape cannot run in a benchmark workspace"; fi
 pf=$("$AWS_DIR/preflight.sh" --shape demo 2>&1)
-if printf '%s\n' "$pf" | grep -q '== engine and CDC pair (arm64)'; then pass "preflight knows the demo shape (arm64 pair)"; else fail "preflight --shape demo"; fi
+if grep -q '== engine and CDC pair (arm64)' <<< "$pf"; then pass "preflight knows the demo shape (arm64 pair)"; else fail "preflight --shape demo"; fi
 
 python3 - "$ROOT" <<'PY' && pass "the dataset and load plays of demo.yml are off unless asked for" || fail "demo.yml defaults"
 import sys, yaml
@@ -383,15 +383,17 @@ pruned=$(FAKE_DELETED=$tmp/deleted PYTHONPATH=$tmp/py2 python3 "$helper" --bucke
 if [ "$pruned" = 1 ] && [ "$(cat "$tmp/deleted")" = datasets/sb8/s1/source.tar.zst ]; then pass "prune keeps the new dataset and the previous one as a spare"; else fail "prune deleted: $(cat "$tmp/deleted")"; fi
 if FAKE_DELETED=$tmp/deleted FAKE_DELETE_ERROR=1 PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets prune datasets/sb8 s3 > /dev/null 2>&1; then fail "prune hid a failed delete"; else pass "prune reports objects S3 refused to delete"; fi
 
-q=$ROOT/ansible/roles/demo_load/files/cdc-demo-queries.sh
-pattern=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["proxysql_report_pattern"])' "$ROOT/ansible/roles/proxysql/defaults/main.yml")
-miss=$(grep -o 'sql="[^"]*"' "$q" | sed 's/^sql="//; s/"$//; s/\$t/3/' | python3 -c '
-import re, sys
-p = re.compile(sys.argv[1])
-bad = [l.strip() for l in sys.stdin if l.strip() and not p.search(l.strip())]
-print("; ".join(bad))
-' "$pattern")
-if [ -z "$miss" ]; then pass "every demo analytics query matches the ProxySQL report rule (goes to the DuckDB replica)"; else fail "queries that ProxySQL would send to the source: $miss"; fi
+python3 - "$ROOT" <<'PYEOF' && pass "demo reports reach the DuckDB replica through the report user, the index query stays on the primary, binlogs stay below the disk" || fail "demo routing and binlog settings"
+import re, sys, yaml
+root = sys.argv[1]
+d = yaml.safe_load(open(root + "/ansible/vars/demo_aws.yml"))
+assert any(u["username"] == d["demo_report_user"] and int(u["default_hostgroup"]) == 30 for u in d["proxysql_extra_users"])
+assert re.search(d["proxysql_report_pattern"], "SELECT id,k FROM sbtest1 ORDER BY k LIMIT 20") is None
+assert d["mariadb_source_binlog_space_limit"] == "100G"
+g = yaml.safe_load(open(root + "/ansible/roles/grafana/defaults/main.yml"))
+assert g["grafana_home_dashboard_uid"] != g["grafana_dashboard_uid"]
+assert "grafana_home_dashboard_uid" in open(root + "/ansible/roles/grafana/tasks/viewer.yml").read()
+PYEOF
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: demo stand checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi
