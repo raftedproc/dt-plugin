@@ -12,7 +12,8 @@
     state: started
     restart: true
   delegate_to: localhost
-  become: false
+  vars:
+    ansible_become: false
   when:
     - not proxysql_manage_service | bool
     - proxysql_container_name | length > 0

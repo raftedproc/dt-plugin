@@ -12,7 +12,8 @@
     state: directory
     mode: "0755"
   delegate_to: localhost
-  become: false
+  vars:
+    ansible_become: false
 
 - name: Fetch the result archive
   ansible.builtin.fetch:
@@ -29,5 +30,6 @@
       - -C
       - "{{ bench_controller_results }}"
   delegate_to: localhost
-  become: false
+  vars:
+    ansible_become: false
   changed_when: true

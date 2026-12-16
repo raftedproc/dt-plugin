@@ -222,7 +222,8 @@
         state: directory
         mode: "0755"
       delegate_to: localhost
-      become: false
+      vars:
+        ansible_become: false
 
     - name: Fetch the CDC samples from the replica
       ansible.builtin.fetch:
@@ -243,7 +244,8 @@
       ansible.builtin.command:
         argv: ["{{ ansible_playbook_python }}", "{{ role_path }}/files/summarize.py", "{{ bench_controller_results }}/{{ bench_run_label }}"]
       delegate_to: localhost
-      become: false
+      vars:
+        ansible_become: false
       register: bench_paced_summary
       changed_when: false
 

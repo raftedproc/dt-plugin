@@ -66,7 +66,8 @@
         get_checksum: true
         checksum_algorithm: sha256
       delegate_to: localhost
-      become: false
+      vars:
+        ansible_become: false
       register: duckdb_engine_so_local
       when: not ansible_check_mode
 
@@ -103,7 +104,8 @@
           - "{{ duckdb_engine_so_tag }}"
           - "{{ duckdb_engine_so_src }}"
       delegate_to: localhost
-      become: false
+      vars:
+        ansible_become: false
       register: duckdb_engine_so_tag_check
       changed_when: false
       failed_when: duckdb_engine_so_tag_check.rc not in [0, 1]
