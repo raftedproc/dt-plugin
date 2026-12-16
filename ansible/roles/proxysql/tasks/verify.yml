@@ -130,7 +130,7 @@
       - -e
       - >-
         SELECT hostgroup, digest_text FROM stats_mysql_query_digest
-        WHERE digest_text LIKE 'SELECT id,k FROM sbtest3 ORDER BY k%'
+        WHERE digest_text LIKE '{{ proxysql_verify_digest_like }}'
         ORDER BY count_star DESC LIMIT 1
   register: proxysql_report_digest
   changed_when: false

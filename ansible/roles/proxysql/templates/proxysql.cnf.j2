@@ -31,6 +31,9 @@ mysql_servers =
 mysql_users =
 (
   { username="{{ proxysql_app_user }}" password="{{ proxysql_app_password }}" default_hostgroup={{ proxysql_source_hostgroup }} transaction_persistent=1 }
+{% for user in proxysql_extra_users %}
+  ,{ username="{{ user.username }}" password="{{ user.password }}" default_hostgroup={{ user.default_hostgroup }} transaction_persistent=1 }
+{% endfor %}
 )
 
 mysql_query_rules =
