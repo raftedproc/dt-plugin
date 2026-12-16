@@ -1,0 +1,7 @@
+[client]
+skip-ssl
+host={{ demo_load_host }}
+port={{ demo_load_port }}
+user={{ demo_load_user }}
+password="{{ demo_load_password | replace('"', '\\"') }}"
+database={{ demo_load_database }}

@@ -1,0 +1,26 @@
+---
+- name: Require a known load action
+  ansible.builtin.assert:
+    that:
+      - demo_load_action in ['start', 'stop']
+      - demo_load_action == 'stop' or demo_load_password | length >= 12
+    fail_msg: "demo_load_action must be start or stop; start needs bench_password from the secrets."
+    quiet: true
+
+- name: Stop the demo load
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop:
+    - "{{ demo_load_oltp_service }}"
+    - "{{ demo_load_query_service }}"
+  register: demo_load_stopped
+  failed_when:
+    - demo_load_stopped.failed | default(false)
+    - "'Could not find the requested service' not in demo_load_stopped.msg | default('')"
+  when: demo_load_action == 'stop'
+
+- name: Start the demo load
+  ansible.builtin.import_tasks: start.yml
+  when: demo_load_action == 'start'

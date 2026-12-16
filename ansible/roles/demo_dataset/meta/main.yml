@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: cdc-bench-infra
+  role_name: demo_dataset
+  description: Saves the data directories of the demo source and replica to S3 at a drained CDC point and restores them on a new demo stand.
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions: [noble]
+dependencies: []

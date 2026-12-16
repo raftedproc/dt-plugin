@@ -1,0 +1,120 @@
+---
+- name: Read the manifest of the saved dataset
+  ansible.builtin.command:
+    argv: "{{ demo_dataset_helper_argv + ['get', demo_dataset_base ~ '/current.json'] }}"
+  register: demo_dataset_manifest_raw
+  changed_when: false
+  run_once: true
+
+- name: Publish the manifest to both hosts
+  ansible.builtin.set_fact:
+    demo_dataset_manifest: "{{ demo_dataset_manifest_raw.stdout | from_json }}"
+  run_once: true
+
+- name: Require a dataset that fits this stand
+  ansible.builtin.assert:
+    that:
+      - demo_dataset_manifest.schema | int == 1
+      - demo_dataset_manifest.name == demo_dataset_name
+      - demo_dataset_manifest.database == demo_dataset_database
+      - demo_dataset_manifest.tables == demo_dataset_tables
+      - demo_dataset_manifest.mariadb_package_version == mariadb_package_version
+      - demo_dataset_manifest.arch == duckdb_pair_arch
+      - demo_dataset_manifest.engine_sha256 == duckdb_pair_engine_sha256
+      - demo_dataset_manifest.cdc_sha256 == duckdb_pair_cdc_sha256
+      - demo_dataset_manifest.cdc.bootstrap_file | length > 0
+      - demo_dataset_manifest.cdc.bootstrap_position | string | length > 0
+      - demo_dataset_manifest.parts[demo_dataset_part].key is defined
+    fail_msg: >-
+      The saved dataset {{ demo_dataset_manifest.name | default('?') }} from
+      {{ demo_dataset_manifest.created_at | default('?') }} was made with
+      MariaDB {{ demo_dataset_manifest.mariadb_package_version | default('?') }},
+      pair {{ demo_dataset_manifest.duckdb_pair_tag | default('?') }} on
+      {{ demo_dataset_manifest.arch | default('?') }}; this stand runs
+      {{ mariadb_package_version }} with another pair or table set. Bring the
+      stand up with --fresh and save a new dataset.
+    quiet: true
+  when: demo_dataset_check_versions | bool
+
+- name: Stop MariaDB before the data directory is replaced
+  ansible.builtin.service:
+    name: "{{ demo_dataset_service }}"
+    state: stopped
+
+- name: Empty the data directory
+  ansible.builtin.command:
+    argv: [find, "{{ demo_dataset_datadir }}", -mindepth, "1", -delete]
+  changed_when: true
+
+- name: Unpack the saved data directory
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      {{ demo_dataset_helper_argv | map('quote') | join(' ') }}
+      get {{ demo_dataset_manifest.parts[demo_dataset_part].key | quote }}
+      | zstd -d -q -T0
+      | tar -C {{ demo_dataset_datadir | quote }} --touch --numeric-owner -xf -
+    executable: /bin/bash
+  async: "{{ demo_dataset_transfer_timeout | int }}"
+  poll: 10
+  changed_when: true
+
+- name: Hand the data directory to the server account
+  ansible.builtin.command:
+    argv: [chown, -R, "{{ demo_dataset_server_user }}:{{ demo_dataset_server_user }}", "{{ demo_dataset_datadir }}"]
+  changed_when: true
+
+- name: Start MariaDB on the restored data
+  ansible.builtin.service:
+    name: "{{ demo_dataset_service }}"
+    state: started
+
+- name: Wait for MariaDB on the restored data
+  ansible.builtin.wait_for:
+    path: "{{ demo_dataset_socket }}"
+    timeout: 600
+
+- name: Apply the current account passwords to the restored server
+  ansible.builtin.include_role:
+    name: mariadb
+    tasks_from: users.yml
+  vars:
+    mariadb_mode: "{{ demo_dataset_part }}"
+
+- name: Count the rows of the restored DuckDB tables
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - -N
+      - -B
+      - -e
+      - "SELECT COUNT(*) FROM `{{ demo_dataset_database }}`.`{{ item }}`"
+  loop: "{{ demo_dataset_tables }}"
+  register: demo_dataset_restored_rows
+  changed_when: false
+  when: demo_dataset_part == 'replica'
+
+- name: Require the row counts of the manifest
+  ansible.builtin.assert:
+    that:
+      - item.stdout | trim | int == demo_dataset_manifest.rows[item.item] | int
+    fail_msg: >-
+      {{ item.item }} has {{ item.stdout | trim }} rows after the restore, the
+      manifest says {{ demo_dataset_manifest.rows[item.item] }}.
+    quiet: true
+  loop: "{{ demo_dataset_restored_rows.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: demo_dataset_part == 'replica'
+
+- name: Resume CDC from the restored checkpoint
+  ansible.builtin.include_role:
+    name: cdc_plugin
+  vars:
+    cdc_plugin_source_file: "{{ demo_dataset_manifest.cdc.bootstrap_file }}"
+    cdc_plugin_source_position: "{{ demo_dataset_manifest.cdc.bootstrap_position | string }}"
+    cdc_plugin_capture_position: false
+    cdc_plugin_bootstrap_snapshot: false
+    cdc_plugin_manage_switch: true
+    cdc_plugin_enable: true
+  when: demo_dataset_part == 'replica'

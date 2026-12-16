@@ -80,6 +80,7 @@ resource "aws_instance" "node" {
   subnet_id                   = local.subnet_id
   vpc_security_group_ids      = [aws_security_group.cluster.id]
   associate_public_ip_address = var.associate_public_ip
+  iam_instance_profile        = var.iam_instance_profile
 
   instance_initiated_shutdown_behavior = "terminate"
 

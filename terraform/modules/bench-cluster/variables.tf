@@ -155,3 +155,9 @@ variable "max_lifetime_minutes" {
   type        = number
   default     = 0
 }
+
+variable "iam_instance_profile" {
+  description = "IAM instance profile attached to every node; null (default) attaches none. The demo shape uses it to reach its dataset bucket."
+  type        = string
+  default     = null
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=CDC demo: analytical queries through ProxySQL to the DuckDB replica
+After=network-online.target proxysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={{ demo_load_query_script }} {{ demo_load_config_dir }}/app-proxysql.cnf {{ demo_load_tables }} {{ demo_load_query_pause }}
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

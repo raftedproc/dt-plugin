@@ -70,3 +70,7 @@ grafana_health_delay: 3
 # --- verification ---------------------------------------------------------
 grafana_verify: true
 grafana_metrics_fresh_seconds: 120
+
+grafana_viewer_user: ""
+grafana_viewer_password: ""
+grafana_home_dashboard: true

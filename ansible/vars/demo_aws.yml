@@ -1,0 +1,16 @@
+---
+demo_mode: proxied
+demo_bench_tables: 8
+demo_bench_table_size: 10000000
+demo_bench_threads: 16
+bench_tables: 8
+bench_table_size: 10000000
+demo_snapshot_enabled: false
+demo_live_load: true
+demo_load_rate: 200
+demo_load_threads: 4
+demo_load_query_pause: 2
+mariadb_source_profile: article_arm
+mariadb_source_binlog_expire_seconds: 0
+grafana_viewer_user: demo
+grafana_anonymous_enabled: false

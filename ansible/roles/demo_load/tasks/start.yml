@@ -1,0 +1,94 @@
+---
+- name: Ensure the demo configuration directory exists
+  ansible.builtin.file:
+    path: "{{ demo_load_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Render the application credentials for the query stream
+  ansible.builtin.template:
+    src: app-proxysql.cnf.j2
+    dest: "{{ demo_load_config_dir }}/app-proxysql.cnf"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Render the application password for the writer
+  ansible.builtin.template:
+    src: oltp.env.j2
+    dest: "{{ demo_load_config_dir }}/oltp.env"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Install the query stream
+  ansible.builtin.copy:
+    src: cdc-demo-queries.sh
+    dest: "{{ demo_load_query_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the demo load units
+  ansible.builtin.template:
+    src: "{{ item }}.service.j2"
+    dest: "/etc/systemd/system/{{ item }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - "{{ demo_load_oltp_service }}"
+    - "{{ demo_load_query_service }}"
+  notify: demo load reload
+
+- name: Apply the unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Read the analytical query count of the replica hostgroup
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - "--defaults-extra-file={{ demo_load_proxysql_admin_cnf }}"
+      - -N
+      - -B
+      - -e
+      - "SELECT COALESCE(SUM(count_star), 0) FROM stats_mysql_query_digest WHERE hostgroup = {{ demo_load_replica_hostgroup | int }}"
+  register: demo_load_hg_before
+  changed_when: false
+  when: demo_load_verify | bool
+
+- name: Start the demo load
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: restarted
+    enabled: true
+  loop:
+    - "{{ demo_load_oltp_service }}"
+    - "{{ demo_load_query_service }}"
+  changed_when: true
+
+- name: Wait for analytical queries to reach the DuckDB replica
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - "--defaults-extra-file={{ demo_load_proxysql_admin_cnf }}"
+      - -N
+      - -B
+      - -e
+      - "SELECT COALESCE(SUM(count_star), 0) FROM stats_mysql_query_digest WHERE hostgroup = {{ demo_load_replica_hostgroup | int }}"
+  register: demo_load_hg_after
+  changed_when: false
+  until: demo_load_hg_after.stdout | trim | int > demo_load_hg_before.stdout | trim | int
+  retries: "{{ (demo_load_verify_seconds | int) // 5 }}"
+  delay: 5
+  when: demo_load_verify | bool
+
+- name: Require both load units to keep running
+  ansible.builtin.command:
+    argv: [systemctl, is-active, "{{ demo_load_oltp_service }}", "{{ demo_load_query_service }}"]
+  changed_when: false
+  when: demo_load_verify | bool

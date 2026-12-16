@@ -1,0 +1,27 @@
+---
+demo_dataset_action: restore
+demo_dataset_bucket: ""
+demo_dataset_region: "{{ region | default('us-east-1') }}"
+demo_dataset_prefix: datasets
+demo_dataset_tables_count: "{{ demo_bench_tables | default(bench_tables | default(8)) | int }}"
+demo_dataset_table_size: "{{ demo_bench_table_size | default(bench_table_size | default(10000000)) | int }}"
+demo_dataset_name: "sb{{ demo_dataset_tables_count }}x{{ demo_dataset_table_size }}"
+demo_dataset_database: "{{ bench_database | default('cdc_bench') }}"
+demo_dataset_tables: >-
+  {{ range(1, (demo_dataset_tables_count | int) + 1) | map('string')
+     | map('regex_replace', '^', 'sbtest') | list }}
+demo_dataset_datadir: "{{ mariadb_datadir | default('/var/lib/mysql') }}"
+demo_dataset_socket: "{{ mariadb_socket | default('/run/mysqld/mysqld.sock') }}"
+demo_dataset_service: "{{ mariadb_service_name | default('mariadb') }}"
+demo_dataset_server_user: "{{ mariadb_server_user | default('mysql') }}"
+demo_dataset_cdc_config: >-
+  {{ cdc_plugin_config_dir | default('/etc/mysql/mariadb.conf.d') }}/{{ cdc_plugin_config_file | default('z90-duckdb-cdc.cnf') }}
+demo_dataset_helper: /usr/local/sbin/cdc-demo-dataset
+demo_dataset_packages:
+  - zstd
+  - python3-boto3
+demo_dataset_zstd_level: 3
+demo_dataset_transfer_timeout: 5400
+demo_dataset_drain_timeout: 1800
+demo_dataset_check_versions: true
+demo_dataset_keep_cdc_stopped: false

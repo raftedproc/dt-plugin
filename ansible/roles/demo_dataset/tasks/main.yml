@@ -1,0 +1,47 @@
+---
+- name: Require a known dataset action and a bucket
+  ansible.builtin.assert:
+    that:
+      - demo_dataset_action in ['save', 'restore']
+      - demo_dataset_bucket | length > 0
+      - inventory_hostname in (groups['source'] | default([])) + (groups['replica'] | default([]))
+      - groups['source'] | default([]) | length == 1
+      - groups['replica'] | default([]) | length == 1
+    fail_msg: >-
+      demo_dataset needs demo_dataset_action=save|restore, demo_dataset_bucket
+      (output bucket of terraform/envs/demo-data) and runs on exactly one
+      source and one replica host.
+    quiet: true
+
+- name: Name the part of the dataset this host holds
+  ansible.builtin.set_fact:
+    demo_dataset_part: "{{ 'source' if inventory_hostname in groups['source'] else 'replica' }}"
+    demo_dataset_helper_argv:
+      - "{{ demo_dataset_helper }}"
+      - --bucket
+      - "{{ demo_dataset_bucket }}"
+      - --region
+      - "{{ demo_dataset_region }}"
+      - --prefix
+      - "{{ demo_dataset_prefix }}"
+    demo_dataset_base: "{{ demo_dataset_prefix }}/{{ demo_dataset_name }}"
+
+- name: Install the archive tools
+  ansible.builtin.apt:
+    name: "{{ demo_dataset_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    lock_timeout: 600
+
+- name: Install the dataset transfer helper
+  ansible.builtin.copy:
+    src: cdc-demo-dataset.py
+    dest: "{{ demo_dataset_helper }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Run the dataset action
+  ansible.builtin.include_tasks: "{{ demo_dataset_action }}.yml"
+  when: not ansible_check_mode

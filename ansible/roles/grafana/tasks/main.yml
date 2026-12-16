@@ -42,3 +42,11 @@
     - grafana_ui_enabled | bool
     - grafana_verify | bool
   tags: [grafana, grafana_verify]
+
+- name: Create the read-only viewer login
+  ansible.builtin.import_tasks: viewer.yml
+  when:
+    - grafana_ui_enabled | bool
+    - grafana_viewer_user | length > 0
+    - not ansible_check_mode
+  tags: [grafana, grafana_viewer]

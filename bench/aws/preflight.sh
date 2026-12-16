@@ -12,7 +12,7 @@ WARNS=0
 
 usage() {
   cat <<'USAGE'
-Usage: bench/aws/preflight.sh [--shape arm-article|fast-x86|one-node|build] [--placement source|dedicated|client]
+Usage: bench/aws/preflight.sh [--shape arm-article|fast-x86|one-node|build|demo] [--placement source|dedicated|client]
 
 Checks the control machine and the repository before terraform apply.
 It makes no AWS API calls and does not read any credential file.
@@ -52,7 +52,7 @@ sha256_of() {
 }
 
 case $SHAPE in
-  arm-article) ARCH=arm64 ;;
+  arm-article | demo) ARCH=arm64 ;;
   fast-x86 | build | one-node) ARCH=amd64 ;;
   '') ;;
   *) usage >&2; exit 2 ;;

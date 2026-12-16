@@ -1,0 +1,21 @@
+---
+demo_load_action: start
+demo_load_workload: oltp_write_only
+demo_load_rate: 200
+demo_load_threads: 4
+demo_load_tables: "{{ demo_bench_tables | default(bench_tables | default(8)) | int }}"
+demo_load_table_size: "{{ demo_bench_table_size | default(bench_table_size | default(10000000)) | int }}"
+demo_load_database: "{{ bench_database | default('cdc_bench') }}"
+demo_load_host: 127.0.0.1
+demo_load_port: "{{ proxysql_mysql_port | default(6033) }}"
+demo_load_user: "{{ app_user | default('app') }}"
+demo_load_password: "{{ bench_password | default('') }}"
+demo_load_query_pause: 2
+demo_load_config_dir: /etc/cdc-demo
+demo_load_query_script: /usr/local/sbin/cdc-demo-queries
+demo_load_oltp_service: cdc-demo-oltp
+demo_load_query_service: cdc-demo-queries
+demo_load_proxysql_admin_cnf: /root/.cdc-bench-proxysql.cnf
+demo_load_replica_hostgroup: "{{ proxysql_replica_hostgroup | default(30) }}"
+demo_load_verify: true
+demo_load_verify_seconds: 120

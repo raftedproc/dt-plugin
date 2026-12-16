@@ -86,6 +86,18 @@
         cdc_plugin_manage_switch: false
       when: demo_deploy_stand | bool
 
+- name: Restore the saved demo dataset on the OLTP and analytics servers
+  hosts: source:replica
+  tags: [dataset, demo]
+  roles:
+    - role: demo_dataset
+      vars:
+        demo_dataset_action: restore
+      when:
+        - demo_deploy_stand | bool
+        - demo_manage_oltp | bool
+        - demo_dataset_restore | bool
+
 - name: Demo fixture on the client (sysbench prepare)
   hosts: client
   tags: [bench, demo]
@@ -100,6 +112,7 @@
         - demo_deploy_stand | bool
         - demo_manage_oltp | bool
         - demo_prepare_data | bool
+        - not demo_dataset_restore | bool
 
 - name: Initial CDC snapshot and stream on the analytics server
   hosts: replica
@@ -114,6 +127,7 @@
         - demo_deploy_stand | bool
         - demo_manage_oltp | bool
         - demo_prepare_data | bool
+        - not demo_dataset_restore | bool
 
 - name: ProxySQL routing on the client
   hosts: client
@@ -145,6 +159,17 @@
         grafana_ui_enabled: true
         grafana_sampler_scope: client
       when: demo_grafana_enabled | bool
+
+- name: Live demo load through ProxySQL
+  hosts: client
+  tags: [load, demo]
+  roles:
+    - role: demo_load
+      vars:
+        demo_load_action: start
+      when:
+        - demo_live_load | bool
+        - (demo_mode | default('proxied')) == 'proxied'
 
 - name: Demo snapshot
   hosts: replica
