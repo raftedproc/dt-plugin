@@ -127,7 +127,11 @@ case $cmd in
       '{{.State.Running}}')
         svc=$(service_of "$name")
         if [ -n "$svc" ]; then probe="systemctl is-active --quiet $svc"; else probe=true; fi
-        if "${SSH[@]}" -n "$host" "$probe" >/dev/null 2>&1; then echo true; else echo false; exit 1; fi
+        out=$("${SSH[@]}" -n "$host" "$probe" 2>&1) && rc=0 || rc=$?
+        if [ "$rc" -eq 0 ]; then echo true; else
+          if [ "$rc" -eq 255 ]; then printf 'ssh_docker: ssh to %s failed: %s\n' "$name" "$out" >&2; fi
+          echo false; exit 1
+        fi
         ;;
       '{{.Config.Image}}') printf 'ssh:%s\n' "$host" ;;
       '{{.Image}}') "${SSH[@]}" -n "$host" 'cat /etc/os-release | sed -n "s/^PRETTY_NAME=//p"; uname -m' 2>/dev/null | tr -d '"\n' ; echo ;;
