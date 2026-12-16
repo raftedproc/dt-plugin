@@ -104,6 +104,14 @@ drain_run "$d/run_1.json" '{"settings": {"duckdb_cdc_exp_key_arena": "ON"}}'
 validate "$d" --require-files 'run_*.json' --require-metrics 0
 if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_inject_workers=None (requested 4)' "$tmp/v.txt"; then pass "a requested setting missing from the recorded settings invalidates the run"; else fail "setting not recorded: $(cat "$tmp/v.txt")"; fi
 
+drain_run "$d/run_1.json" '{"requested": {"duckdb_cdc_spool_bytes": "24G", "duckdb_cdc_exp_key_arena": "TRUE"}, "settings": {"duckdb_cdc_spool_bytes": "25769803776", "duckdb_cdc_exp_key_arena": "ON"}}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "a size suffix and a boolean spelling in the request match the server's plain values"; else fail "normalised settings: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$d/run_1.json" '{"requested": {"duckdb_cdc_spool_bytes": "24g"}, "settings": {"duckdb_cdc_spool_bytes": "25769803777"}}'
+validate "$d" --require-files 'run_*.json' --require-metrics 0
+if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_spool_bytes=25769803777 (requested 24g)' "$tmp/v.txt"; then pass "a size that differs from the request after normalisation invalidates the run"; else fail "size mismatch: $(cat "$tmp/v.txt")"; fi
+
 r=$(step role)
 echo '{"error": "sysbench did not start"}' > "$r/summary.json"
 validate "$r" --require-files summary.json --require-metrics 0

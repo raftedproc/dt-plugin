@@ -104,6 +104,8 @@ if sql.startswith("SELECT duckdb_checkpoint(1)"):
 if sql.startswith("SHOW GLOBAL VARIABLES"):
     print("duckdb_cdc_exp_key_arena\t" + os.environ.get("STUB_KEY_ARENA", "OFF"))
     print("duckdb_cdc_inject_workers\t" + os.environ.get("STUB_WORKERS", "4"))
+    if os.environ.get("STUB_SPOOL"):
+        print("duckdb_cdc_spool_bytes\t" + os.environ["STUB_SPOOL"])
     sys.exit(0)
 if sql.startswith("SHOW GLOBAL STATUS"):
     received = int(os.environ["STUB_RECEIVED"])
@@ -166,6 +168,20 @@ half, first, second = d.half_rates(steps, 0, 1000, d.end_time(steps, 1000))
 assert abs(half - 0.05 * 500 / 600) < 1e-9, half
 assert abs(d.longest_no_progress(steps) - 0.05) < 1e-9
 assert d.end_time([(0.0, 1000)], 1000) == 0.0
+CHECK
+
+python3 -I - "$SCRIPT" <<'CHECK' && pass "settings compare sizes with K, M, G, T suffixes in base 1024 and booleans in any spelling, names with dashes or underscores" || fail "setting normalisation"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("drain_node", sys.argv[1])
+d = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(d)
+assert d.same_value("24G", "25769803776") and d.same_value("24g", "25769803776")
+assert d.same_value("512k", "524288") and d.same_value("64M", "67108864") and d.same_value("1T", "1099511627776")
+assert not d.same_value("24G", "25769803777") and not d.same_value("1G", "1G1")
+assert d.same_value("true", "ON") and d.same_value("1", "on") and d.same_value("OFF", "0") and d.same_value("false", "OFF")
+assert not d.same_value("ON", "OFF") and not d.same_value("1", "4") and not d.same_value("ON", None)
+r = d.requested_settings("duckdb_cdc_spool_bytes=24G; duckdb-cdc-exp-key-arena=true;innodb_buffer_pool_size=1G;duckdb-max-threads = 8")
+assert r == {"duckdb_cdc_spool_bytes": "24G", "duckdb_cdc_exp_key_arena": "TRUE", "duckdb_max_threads": "8"}, r
 CHECK
 
 new_datadir
@@ -372,6 +388,16 @@ if [ "$rc" -ne 0 ] && python3 -I -c "import json,sys; r=json.loads(sys.argv[1]);
   pass "a non-switch knob that the server ignored fails the run"
 else
   fail "an ignored knob was accepted (rc $rc): $out"
+fi
+
+new_datadir
+out=$(DRAIN_CNF="duckdb_cdc_spool_bytes=24G;duckdb-cdc-exp-key-arena=true" STUB_SPOOL=25769803776 STUB_KEY_ARENA=ON STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'error' not in r and r['requested'] == {'duckdb_cdc_spool_bytes': '24G', 'duckdb_cdc_exp_key_arena': 'TRUE'} and r['switches']['key_arena']['in_effect'] == 'ON', r" "$out" && pass "a size with a suffix and a boolean spelled true, given with underscores, are in effect" || fail "normalised settings: $out"
+rm -rf "$tmp/v2" && mkdir -p "$tmp/v2/step" && printf '%s\n' "$out" > "$tmp/v2/step/run_1.json"
+if python3 -I "$ROOT/bench/aws/validate_run.py" --label t --dir "$tmp/v2/step" --require-files 'run_*.json' --require-metrics 0 --max-steal 100 --io-util 100 --out "$tmp/v2/v.json" > /dev/null && grep -q '"verdict": "valid"' "$tmp/v2/v.json"; then
+  pass "validate_run agrees with drain_node on the normalised settings"
+else
+  fail "validate_run rejects normalised settings: $(cat "$tmp/v2/v.json")"
 fi
 
 new_datadir

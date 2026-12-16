@@ -166,12 +166,21 @@ def pauses(run_dir, threshold):
     return result
 
 
+FLAGS = {"ON": "ON", "TRUE": "ON", "1": "ON", "OFF": "OFF", "FALSE": "OFF", "0": "OFF"}
+SIZE_UNITS = {"K": 1, "M": 2, "G": 3, "T": 4}
+
+
+def normal_value(value):
+    text = str(value if value is not None else "").strip().upper()
+    if len(text) > 1 and text[-1] in SIZE_UNITS and text[:-1].isdigit():
+        return str(int(text[:-1]) * 1024 ** SIZE_UNITS[text[-1]])
+    return text
+
+
 def same_value(wanted, actual):
-    flags = {"ON": "ON", "TRUE": "ON", "1": "ON", "OFF": "OFF", "FALSE": "OFF", "0": "OFF"}
-    wanted = str(wanted if wanted is not None else "").strip().upper()
-    actual = str(actual if actual is not None else "").strip().upper()
-    if wanted in flags and actual in flags:
-        return flags[wanted] == flags[actual]
+    wanted, actual = normal_value(wanted), normal_value(actual)
+    if wanted in FLAGS and actual in FLAGS:
+        return FLAGS[wanted] == FLAGS[actual]
     return wanted == actual
 
 

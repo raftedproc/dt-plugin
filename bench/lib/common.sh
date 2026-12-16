@@ -688,6 +688,14 @@ bench_cdc_value() { # Duckdb_cdc_name
   bench_cdc_status | awk -F '\t' -v n="$name" 'tolower($1) == tolower(n) { print $2; exit }'
 }
 
+bench_flag_value() {
+  case ${1^^} in
+    1 | TRUE | ON) echo ON ;;
+    0 | FALSE | OFF) echo OFF ;;
+    *) printf '%s\n' "${1^^}" ;;
+  esac
+}
+
 bench_cdc_set() { # duckdb_cdc_name value
   local name=$1 value=$2
   case $name in
@@ -704,7 +712,7 @@ bench_cdc_set() { # duckdb_cdc_name value
   fi
   local now
   now=$(bench_cdc_setting "$name" 2>/dev/null || true)
-  if [ "${now^^}" != "${value^^}" ]; then
+  if [ "$(bench_flag_value "$now")" != "$(bench_flag_value "$value")" ]; then
     bench_warn "replica reports $name=$now after SET GLOBAL $name=$value"
     return 1
   fi

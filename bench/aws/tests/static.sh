@@ -221,6 +221,18 @@ printf 'FATAL: The event queue is full and only 0 workers are idle\n' > "$tmp/sb
 ) > /dev/null 2>&1
 rc=$?
 if [ "$rc" -eq 3 ] && grep -q 'ceiling_hit=1' "$tmp/sb/meta.env"; then pass "sysbench 'event queue is full' becomes a partial run with ceiling_hit"; else fail "event queue handling (rc=$rc): $(cat "$tmp/sb/meta.env" 2>&1)"; fi
+(
+  . "$ROOT/bench/lib/common.sh"
+  bench_replica_sql() { case $1 in SET*) return 0 ;; SHOW*) printf 'x\t%s\n' "$FAKE_NOW" ;; esac; }
+  FAKE_NOW=1 bench_cdc_set duckdb_cdc_apply_hold ON \
+    && FAKE_NOW=TRUE bench_cdc_set duckdb_cdc_apply_hold on \
+    && FAKE_NOW=OFF bench_cdc_set duckdb_cdc_apply_hold 0 \
+    && FAKE_NOW=0 bench_cdc_set duckdb_cdc_reader_max_tps 0 \
+    && FAKE_NOW=500 bench_cdc_set duckdb_cdc_reader_max_tps 500 \
+    && ! FAKE_NOW=0 bench_cdc_set duckdb_cdc_apply_hold ON \
+    && ! FAKE_NOW=1 bench_cdc_set duckdb_cdc_reader_max_tps 500
+) > /dev/null 2>&1
+if [ "$?" -eq 0 ]; then pass "bench_cdc_set reads 1/TRUE/ON and 0/FALSE/OFF back as the same value and still catches a different one"; else fail "bench_cdc_set read-back comparison"; fi
 printf 'FATAL: some other failure\n' > "$tmp/sb/out2.txt"
 (
   . "$ROOT/bench/lib/common.sh"
