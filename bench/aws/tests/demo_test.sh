@@ -92,13 +92,13 @@ X
 chmod +x "$tmp/bin"/*
 
 cat > "$tmp/secrets.yml" <<'X'
-bench_password: "bench-password-123"
-cdc_password: "cdc-password-1234"
-monitor_password: "monitor-password-1"
-proxy_admin_password: "proxy-admin-pw"
-demo_password: "demo-password-123"
-grafana_admin_password: "grafana-admin-pw"
-grafana_viewer_password: "grafana-viewer-pw"
+bench_password: "dummy-bench-password-123"
+cdc_password: "dummy-cdc-password-1234"
+monitor_password: "dummy-monitor-password-1"
+proxy_admin_password: "dummy-proxy-admin-pw"
+demo_password: "dummy-demo-password-123"
+grafana_admin_password: "dummy-grafana-admin-pw"
+grafana_viewer_password: "dummy-grafana-viewer-pw"
 X
 sed '/grafana_viewer_password/d' "$tmp/secrets.yml" > "$tmp/secrets-short.yml"
 : > "$tmp/inv/htap-demo.yml"

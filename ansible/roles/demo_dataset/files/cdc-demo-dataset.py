@@ -2,9 +2,6 @@
 import argparse
 import sys
 
-import boto3
-from boto3.s3.transfer import TransferConfig
-
 CHUNK = 64 * 1024 * 1024
 
 
@@ -39,6 +36,9 @@ def parse():
 
 def main():
     args = parse()
+    import boto3
+    from boto3.s3.transfer import TransferConfig
+
     s3 = boto3.client("s3", region_name=args.region)
     config = TransferConfig(multipart_threshold=CHUNK, multipart_chunksize=CHUNK, max_concurrency=8)
     if args.command == "put":
