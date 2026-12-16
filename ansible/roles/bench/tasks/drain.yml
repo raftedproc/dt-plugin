@@ -254,7 +254,7 @@
           - python3
           - "{{ bench_workdir }}/drain_node.py"
           - --name
-          - "{{ bench_drain_label }}_r{{ item }}"
+          - "{{ bench_drain_label }}_r{{ bench_drain_run_id }}"
           # R12: the number of records this fill produced; drain_node.py waits
           # for the delta, not for the cumulative counter.
           - --target-records
@@ -262,10 +262,14 @@
           - --snapshot
           - "{{ bench_drain_snapshot_dir }}"
           - --extra-cnf
-          - "{{ bench_drain_extra_cnf }}"
+          - "{{ [bench_drain_extra_cnf, item.1.cnf | default('')] | select | join(';') }}"
           - --timeout
           - "{{ bench_drain_timeout }}"
-      loop: "{{ range(1, bench_drain_runs | int + 1) | list }}"
+      loop: "{{ range(1, bench_drain_runs | int + 1) | product(bench_drain_variants or [{'name': '', 'cnf': ''}]) | list }}"
+      loop_control:
+        label: "run {{ bench_drain_run_id }}"
+      vars:
+        bench_drain_run_id: "{{ ((item.1.name ~ '_') if item.1.name else '') ~ item.0 }}"
       async: "{{ bench_drain_timeout | int + 600 }}"
       poll: 5
       register: bench_drain_results
@@ -275,17 +279,18 @@
 
     - name: Write each drain result next to the results
       ansible.builtin.copy:
-        dest: "{{ bench_results_root }}/{{ bench_drain_label }}/run_{{ item.item }}.json"
+        dest: "{{ bench_results_root }}/{{ bench_drain_label }}/run_{{ bench_drain_run_id }}.json"
         content: "{{ bench_drain_run_json }}\n"
         mode: "0644"
       loop: "{{ bench_drain_results.results }}"
       loop_control:
-        label: "run {{ item.item }}"
+        label: "run {{ bench_drain_run_id }}"
       vars:
+        bench_drain_run_id: "{{ ((item.item.1.name ~ '_') if item.item.1.name else '') ~ item.item.0 }}"
         bench_drain_run_json: >-
           {{ item.stdout
              if (item.stdout | default('') | trim) is match('^\{.*\}$')
-             else ({'name': bench_drain_label ~ '_r' ~ item.item,
+             else ({'name': bench_drain_label ~ '_r' ~ bench_drain_run_id,
                     'error': 'drain_node.py left no JSON, rc ' ~ (item.rc | default('unknown') | string)
                              ~ ', stdout: ' ~ (item.stdout | default('') | string)
                              ~ ', stderr: ' ~ (item.stderr | default('') | string)
@@ -303,15 +308,16 @@
           - bench_drain_run.records | int >= (bench_drain_expected_records | int * 0.9)
           - bench_drain_run.records | int <= (bench_drain_expected_records | int * 1.5)
         fail_msg: >-
-          drain run {{ item.item }} is not a valid measurement, see
-          {{ bench_drain_published }}/run_{{ item.item }}.json (expected about {{ bench_drain_expected_records }} records)
+          drain run {{ bench_drain_run_id }} is not a valid measurement, see
+          {{ bench_drain_published }}/run_{{ bench_drain_run_id }}.json (expected about {{ bench_drain_expected_records }} records)
         quiet: true
       loop: "{{ bench_drain_results.results }}"
       loop_control:
-        label: "run {{ item.item }}"
+        label: "run {{ bench_drain_run_id }}"
       vars:
+        bench_drain_run_id: "{{ ((item.item.1.name ~ '_') if item.item.1.name else '') ~ item.item.0 }}"
         bench_drain_published: "{{ bench_controller_results }}/{{ bench_drain_label }}"
-        bench_drain_run: "{{ lookup('ansible.builtin.file', bench_drain_published ~ '/run_' ~ item.item ~ '.json') | from_json }}"
+        bench_drain_run: "{{ lookup('ansible.builtin.file', bench_drain_published ~ '/run_' ~ bench_drain_run_id ~ '.json') | from_json }}"
       delegate_to: localhost
       become: false
 

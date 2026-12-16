@@ -51,6 +51,7 @@ bench_drain_label: drain
 bench_drain_threads: 128
 bench_drain_seed: 777
 bench_drain_extra_cnf: ""
+bench_drain_variants: []
 bench_drain_snapshot_dir: "{{ bench_root }}/drain_snapshot"
 bench_drain_timeout: 3600
 # R12: DuckDB's CDC counters are cumulative, so the harness works with deltas.

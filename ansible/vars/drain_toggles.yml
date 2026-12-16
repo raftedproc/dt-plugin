@@ -1,0 +1,12 @@
+---
+bench_drain_variants:
+  - {name: base_a, cnf: ""}
+  - {name: int_key, cnf: "duckdb-cdc-exp-int-key=ON"}
+  - {name: sort_keys, cnf: "duckdb-cdc-exp-sort-keys=ON"}
+  - {name: key_arena, cnf: "duckdb-cdc-exp-key-arena=ON"}
+  - {name: dedup_batch, cnf: "duckdb-cdc-exp-dedup-batch=ON"}
+  - {name: dedup_map, cnf: "duckdb-cdc-exp-dedup-map=ON"}
+  - {name: stage_clear_batch, cnf: "duckdb-cdc-exp-stage-clear-batch=ON"}
+  - {name: key_table_reuse, cnf: "duckdb-cdc-exp-key-table-reuse=ON"}
+  - {name: spool_read_buffer, cnf: "duckdb-cdc-exp-spool-read-buffer=ON"}
+  - {name: base_b, cnf: ""}
