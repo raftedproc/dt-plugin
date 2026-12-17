@@ -1,0 +1,26 @@
+k,mechanism,all_ready_median_ms
+1,Btrfs (механизм),762
+2,Btrfs (механизм),875
+4,Btrfs (механизм),1039
+8,Btrfs (механизм),1577
+16,Btrfs (механизм),2168
+1,XFS (механизм),677
+2,XFS (механизм),502
+4,XFS (механизм),900
+8,XFS (механизм),1106
+16,XFS (механизм),1911
+1,LVM thin (механизм),900
+2,LVM thin (механизм),1386
+4,LVM thin (механизм),1611
+8,LVM thin (механизм),2741
+16,LVM thin (механизм),4820
+1,branchctl online (очередь),945
+2,branchctl online (очередь),2142
+4,branchctl online (очередь),3812
+8,branchctl online (очередь),7614
+16,branchctl online (очередь),15260
+1,branchctl offline (очередь),1476
+2,branchctl offline (очередь),2788
+4,branchctl offline (очередь),6334
+8,branchctl offline (очередь),13141
+16,branchctl offline (очередь),25655

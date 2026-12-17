@@ -1,0 +1,6 @@
+data_size_gb,rows,series,cpu_ms,gpu_ms,speedup_x,note
+1.2,8000000,all_8_queries_pinned_whole_table,201.1,96.9,2.07,sum of medians of one pass; 8 queries; run 1
+3.8,50000000,2_queries_pinned_whole_table,171.5,48.9,3.51,2 queries only
+7.5,100000000,5_queries_pinned_whole_table,5665.4,385.7,14.7,sum of 5 queries; run 1 (hot 367-386 ms in 3 runs; 15.4x on median hot run)
+18.9,250000000,q01_group_by_pinned_2_columns,279.7,48.1,5.8,columns id and k only; single query
+18.9,250000000,q03_order_by_pinned_2_columns,378.2,44.4,8.5,columns id and k only; single query

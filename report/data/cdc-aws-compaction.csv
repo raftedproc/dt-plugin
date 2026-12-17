@@ -1,0 +1,4 @@
+step,rows,reader_hold_s,duckdb_bytes_before,duckdb_bytes_after_delete,duckdb_bytes_after_settle,change_pct_after_delete,step_status
+compact-bigtable-a5,20000000 (half deleted),600,11570153341,11650669619,11650669619,0.70,measured (no validity JSON; a1-a4 failed)
+compact-reclaim-a1,10000000 (half deleted then 5M re-inserted),60,11667796374,11708054513,11708054513,0.35,valid
+compact-reclaim-a1-after-reinsert,10000000 (5M re-inserted),60,11667796374,11708110741,11708110741,0.35,valid (re-insert added 56228 bytes)

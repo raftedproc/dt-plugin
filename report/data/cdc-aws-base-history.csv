@@ -1,0 +1,6 @@
+campaign,label,fsst,runs,applied_rec_per_s_median,applied_min,applied_max
+S2 2026-12-16,drain3m-a1,on,3,162943,158397,162956
+s2k 2026-12-16,drain-toggles-a1 (base_a/base_b),on,2,173152,173147,173156
+s2k 2026-12-16,drain-knobs-a1 (base),on,2,168000,167993,168008
+s2k 2026-12-16,drain-combo-a2 (base_a/base_b),on,2,170165,169972,170358
+s2r 2026-12-17,drain-main-a1 (base),off,3,162988,161262,165639

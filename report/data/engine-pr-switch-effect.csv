@@ -1,0 +1,9 @@
+variant,applied_records_per_s_median,range_low,range_high,gain_of_all_over_variant_pct,cpu_ns_per_record_median
+base,162988,161262,165639,64.6,17088
+all,268208,265770,270076,,11150
+all_but_count_single_pass,230800,220181,237152,16.2,12647
+all_but_read_ahead,230982,230932,231310,16.1,12301
+all_but_known_once,232386,232312,234026,15.4,12798
+all_but_dedup_batch,259772,249871,265462,3.2,11183
+all_but_key_arena,263689,259234,265918,1.7,11189
+all_but_crc32_hw,266453,261040,271658,0.7,11794

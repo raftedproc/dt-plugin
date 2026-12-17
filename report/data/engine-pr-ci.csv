@@ -1,0 +1,10 @@
+job,mariadb_version,package,conclusion
+api-contract,,,SUCCESS
+build / versions,,,SUCCESS
+build / deb/tgz,11.4,deb,FAILURE
+build / deb/tgz,12.3,deb,SUCCESS
+build / deb/tgz,13.2,deb,SUCCESS
+build / rpm (el10),11.4,rpm,FAILURE
+build / rpm (el10),12.3,rpm,SUCCESS
+build / rpm (el10),13.2,rpm,SUCCESS
+build / Publish GitHub Release,,,SKIPPED

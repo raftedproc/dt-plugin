@@ -1,0 +1,10 @@
+variant,applied_records_per_s_median,applied_min,applied_max,loss_when_off_pct_vs_all,gain_of_switch_pct,process_cpu_us_per_record_median,durable_cpu_us_per_record_median,runs
+base,162988,161262,165639,,,17.1,18.9,3
+all,268208,265770,270076,0.0,,11.1,12.9,3
+all_but_count_single_pass,230800,220181,237152,-13.9,16.2,12.6,14.4,3
+all_but_read_ahead,230982,230932,231310,-13.9,16.1,12.3,14.1,3
+all_but_known_once,232386,232312,234026,-13.4,15.4,12.8,14.6,3
+all_but_dedup_batch,259772,249871,265462,-3.1,3.2,11.2,13.0,3
+all_but_key_arena,263689,259234,265918,-1.7,1.7,11.2,11.7,3
+all_but_crc32_hw,266453,261040,271658,-0.7,0.7,11.8,13.5,3
+all_but_spool_read_buffer,268249,267429,272153,0.0,0.0,11.1,12.9,3

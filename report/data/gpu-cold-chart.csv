@@ -1,0 +1,8 @@
+label,gpu_over_cpu_x
+"1,2 ГБ, 8 запросов",4.8
+"7,5 ГБ, aggregate all",1.33
+"7,5 ГБ, group by 1000",1.28
+"7,5 ГБ, range filter",2.25
+"18,9 ГБ, aggregate all",1.44
+"18,9 ГБ, group by 1000",1.25
+"18,9 ГБ, range filter",2.08

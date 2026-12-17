@@ -1,0 +1,13 @@
+data_gib,fs,median_ms,min_ms,max_ms,runs,note
+1.02,Btrfs snapshot,24,18,26,3,"quiet-серия; первый снапшот после заливки (1-7 с) исключен"
+3.63,Btrfs snapshot,23,19,30,3,"медиана по сериям 10/20/100 ГиБ образа"
+12.0,Btrfs snapshot,24,19,25,3,
+23.7,Btrfs snapshot,30,29,32,3,
+47.0,Btrfs snapshot,36,33,43,3,
+1.02,XFS reflink,28,28,29,3,"образ 20 ГиБ; на образе 6 ГиБ 46 мс"
+3.63,XFS reflink,28,28,29,3,
+12.0,XFS reflink,30,29,30,3,
+23.7,XFS reflink,31,29,40,3,
+47.0,XFS reflink,45,43,71,3,
+1.02,LVM thin,255,253,272,3,"lvcreate + активация"
+3.63,LVM thin,265,,,3,"медиана 3 прогонов, min-max не приведены в документе"

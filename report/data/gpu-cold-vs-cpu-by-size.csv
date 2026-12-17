@@ -1,0 +1,8 @@
+data_size_gb,query,cpu_ms,gpu_cold_ms,gpu_over_cpu_x
+1.2,8-query pass,179,862,4.8
+7.5,aggregate all,281,375,1.33
+7.5,group by 1000,188,240,1.28
+7.5,range filter,104,234,2.25
+18.9,aggregate all,653,938,1.44
+18.9,group by 1000,459,573,1.25
+18.9,range filter,260,542,2.08

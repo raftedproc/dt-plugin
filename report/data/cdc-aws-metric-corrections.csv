@@ -1,0 +1,9 @@
+metric,old_value,new_value,reason,evidence_status
+catch-up after load (live 5500),3.25-3.57 s (S2 range over 7 runs),0.16 s estimate / 0.32 s upper bound (1 run),old value was the polling gate (2 checks with 2 s sleep) not the catch-up,confirmed: commit 5b739f0 and live-5500-a-a2 summary.csv
+catch-up upper bound,not reported,0.32 s in the one corrected run (the brief says at most 0.66 s: not found in files),sampler period resolution,partly confirmed
+commit age (live),median 1.2-1.9 s (S2),median 0.89 s (s2r 5500),old value overstated by 0.5 s on average because commit time is whole seconds,confirmed: commit 5eae747
+apply lag resolution,reported as plain numbers,1 s resolution; upper bound = value + 1 s,plugin counter is truncated to whole seconds,confirmed: commit 5eae747 and summary.csv resolution_s
+drain window,applied window only (records/s until applied>=received),applied window plus durable window after FORCE CHECKPOINT,deferred WAL write (8-26 CPU-s) happened after the window and depended on timing of the last auto checkpoint,confirmed: commit 003ea0d; durable fields in drain-main-a1
+FSST compression,empty disabled_compression_methods on S2 and s2k runs,dict_fsst and fsst disabled on s2r,S2 value empty; writing and checking the tuning added 16.12 (e5346a9); s2k base profile shows DictFSST Compress 22.27% inclusive,confirmed: settings-replica.txt and run JSON settings; commit e5346a9
+replica volume throughput,125 MB/s (stand.md and S2 plan table),500 MB/s on arm-article rep (terraform.tfvars),raised before S2 per round-4 review note in bench.md; cli and src stay 125,confirmed in terraform.tfvars and bench.md 7.13 round 4
+plugin defaults 11% of base,labelled as plugin defaults,workers=1 + apply_pipeline=OFF + apply_accumulate=OFF only (batch_bytes 32 MiB and the rest unchanged),variant plain in drain_knobs.yml,confirmed: run_plain 18.9k vs run_base 168.0k = 11.2%

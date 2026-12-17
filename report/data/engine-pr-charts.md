@@ -1,0 +1,2 @@
+- engine-pr-switch-effect.csv: горизонтальные столбцы; x = variant, y = applied_records_per_s_median (записей/с, медиана трёх прогонов, диапазон из range_low и range_high как усы); заголовок «Скорость применения CDC на AWS: базовая сборка, все переключатели, и без каждого из них».
+- engine-pr-ci.csv: таблица или тепловая карта; строки = job и mariadb_version, цвет = conclusion; заголовок «Состояние CI в PR 24 на момент закрытия».
