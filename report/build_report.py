@@ -64,7 +64,7 @@ blockquote p { margin: 1mm 0; }
 .figure .cap { color: #6E5E50; font-size: 9pt; margin-top: 1.5mm; text-align: left; }
 .toc { columns: 2; column-gap: 8mm; padding-left: 5mm; }
 .toc li { margin: 0.8mm 0; }
-.placeholder { background: #FFF7EA; border: 1.5px dashed #C8611B; border-radius: 6px; padding: 3mm 4mm;
+.placeholder { background: #FFF7EA; border: 1.5px dashed #C8611B; border-radius: 4px; padding: 0.3mm 1.5mm;
                color: #6E5E50; font-style: italic; }
 """ % {"page": PAGE}
 
@@ -152,7 +152,7 @@ def chart(spec):
         ax.invert_yaxis()
         tops = [num(r[spec["err_hi"]]) if spec.get("err_hi") else v for v, r in zip(values, rows)]
         for pos, value, top in zip(positions, values, tops):
-            ax.text(top, pos, "  " + spec.get("fmt", "{:,.0f}").format(value).replace(",", " "),
+            ax.text(top, pos, "  " + spec.get("fmt", "{:,.0f}").format(value).replace(",", "\u202f").replace(".", ","),
                     va="center", fontsize=7.5, color=INK)
         style_axes(ax, spec["title"], spec.get("xlabel", ""), spec.get("ylabel", ""))
         ax.grid(axis="y", visible=False)
@@ -203,6 +203,24 @@ def figure_html(path, caption):
             % (path, html.escape(caption)))
 
 
+LIST_ITEM = re.compile(r"^((?:> ?)*)\s*(?:[-*+]|\d+\.)\s")
+
+
+def separate_lists(text):
+    out = []
+    fenced = False
+    previous = ""
+    for line in text.split("\n"):
+        if line.lstrip("> ").startswith("```"):
+            fenced = not fenced
+        item = None if fenced else LIST_ITEM.match(line)
+        if item and previous.strip("> \t") and not LIST_ITEM.match(previous) and not previous.lstrip("> ").startswith("|"):
+            out.append(item.group(1).rstrip() if item.group(1) else "")
+        out.append(line)
+        previous = line
+    return "\n".join(out)
+
+
 def main():
     import diagrams
 
@@ -230,30 +248,33 @@ def main():
     def insert(match):
         source = HERE / "inserts" / (match.group(1) + ".md")
         if source.exists():
-            return source.read_text(encoding="utf-8")
-        return '\n<div class="placeholder">Результаты добавляются: замер ещё идёт.</div>\n'
+            return source.read_text(encoding="utf-8").strip()
+        return '<span class="placeholder">уточняется: проверка ещё идёт</span>'
+
+    def expand(text):
+        text = separate_lists(text)
+        text = re.sub(r"\{\{([\w-]+)\}\}", insert, text)
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+        text = re.sub(r"\{\{chart:([\w-]+)\}\}", figure, text)
+        return re.sub(r"\{\{diagram:([\w-]+)\}\}", diagram, text)
 
     body = []
     headings = []
     for name in config["sections"]:
-        text = (HERE / "sections" / (name + ".md")).read_text(encoding="utf-8")
-        text = re.sub(r"\{\{([\w-]+)\}\}", insert, text)
-        text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
-        text = re.sub(r"\{\{chart:([\w-]+)\}\}", figure, text)
-        text = re.sub(r"\{\{diagram:([\w-]+)\}\}", diagram, text)
+        text = expand((HERE / "sections" / (name + ".md")).read_text(encoding="utf-8"))
         rendered = markdown.markdown(text, extensions=["tables", "fenced_code", "sane_lists", "toc"])
         for anchor, title in re.findall(r'<h2 id="([^"]+)">(.*?)</h2>', rendered):
             headings.append((anchor, title))
         body.append(rendered)
     toc = ['<ol class="toc">'] + ['<li><a href="#%s">%s</a></li>' % h for h in headings] + ["</ol>"]
-    cover = re.sub(r"<!--.*?-->", "", (HERE / "cover.md").read_text(encoding="utf-8"), flags=re.S)
+    cover = expand((HERE / "cover.md").read_text(encoding="utf-8"))
     title, _, rest = cover.partition("\n")
     subtitle, _, rest = rest.strip().partition("\n")
     band = ('<div class="cover-band"><h1>%s</h1><div class="sub">%s</div></div>'
             % (html.escape(title.lstrip("# ").strip()), html.escape(subtitle.strip("* ").strip())))
     page = ("<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>%s</title><style>%s</style>"
             "</head><body><div class=\"cover\">%s%s<h2>Содержание</h2>%s</div>%s</body></html>"
-            % (html.escape(config["title"]), CSS, band, markdown.markdown(rest, extensions=["tables"]),
+            % (html.escape(config["title"]), CSS, band, markdown.markdown(rest, extensions=["tables", "sane_lists"]),
                "\n".join(toc), "\n".join(body)))
     (OUT / "report.html").write_text(page, encoding="utf-8")
     pdf = OUT / config.get("pdf", "report.pdf")
