@@ -18,8 +18,6 @@ ARTIFACTS=${ARTIFACTS:-${BENCH_ARTIFACTS_ROOT:-local/artifacts/bench}}
 NAMES=(
   duckdb_cdc_exp_key_arena
   duckdb_cdc_exp_dedup_batch
-  duckdb_cdc_exp_stage_clear_batch
-  duckdb_cdc_exp_spool_read_buffer
   duckdb_cdc_exp_crc32_hw
   duckdb_cdc_exp_count_single_pass
   duckdb_cdc_exp_known_once

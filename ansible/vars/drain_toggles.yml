@@ -7,12 +7,6 @@ bench_drain_variants:
   - name: dedup_batch
     cnf: >-
       duckdb-cdc-exp-dedup-batch=ON;
-  - name: stage_clear_batch
-    cnf: >-
-      duckdb-cdc-exp-stage-clear-batch=ON;
-  - name: spool_read_buffer
-    cnf: >-
-      duckdb-cdc-exp-spool-read-buffer=ON;
   - name: crc32_hw
     cnf: >-
       duckdb-cdc-exp-crc32-hw=ON;

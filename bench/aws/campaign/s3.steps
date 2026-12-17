@@ -23,8 +23,6 @@ longrun-compaction|55|0|run|rate=30000,minpct=95,timeout=130|{stand} harness run
 compact-bigtable|60|0|plain|metrics=1,timeout=150|OUT={out} STAND_CMD={stand_cmd} bench/aws/compact_big.sh {shape} {ws}
 toggle-key_arena|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_key_arena PREFIX={label} {stand} harness toggle_series.sh
 toggle-dedup_batch|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_dedup_batch PREFIX={label} {stand} harness toggle_series.sh
-toggle-stage_clear_batch|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_stage_clear_batch PREFIX={label} {stand} harness toggle_series.sh
-toggle-spool_read_buffer|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_spool_read_buffer PREFIX={label} {stand} harness toggle_series.sh
 toggle-crc32_hw|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_crc32_hw PREFIX={label} {stand} harness toggle_series.sh
 toggle-count_single_pass|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_count_single_pass PREFIX={label} {stand} harness toggle_series.sh
 toggle-known_once|20|0|plain|metrics=1,siblings=1,timeout=90|RUNS=2 FILL=45 TABLES=8 TABLE_SIZE=10000000 THREADS=128 ONLY=duckdb_cdc_exp_known_once PREFIX={label} {stand} harness toggle_series.sh
