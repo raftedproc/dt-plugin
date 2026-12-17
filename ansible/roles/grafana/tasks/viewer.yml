@@ -55,6 +55,18 @@
   ansible.builtin.set_fact:
     grafana_viewer_id: "{{ grafana_viewer_created.json.id if grafana_viewer_lookup.status == 404 else grafana_viewer_lookup.json.id }}"
 
+- name: Check whether the viewer already has the current password
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/user"
+    url_username: "{{ grafana_viewer_user }}"
+    url_password: "{{ grafana_viewer_password }}"
+    force_basic_auth: true
+    status_code: [200, 401]
+  register: grafana_viewer_login
+  changed_when: false
+  no_log: true
+  when: grafana_viewer_lookup.status == 200
+
 - name: Set the viewer password
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ grafana_http_port }}/api/admin/users/{{ grafana_viewer_id }}/password"
@@ -66,9 +78,11 @@
     body:
       password: "{{ grafana_viewer_password }}"
     status_code: 200
-  changed_when: false
+  changed_when: true
   no_log: true
-  when: grafana_viewer_lookup.status == 200
+  when:
+    - grafana_viewer_lookup.status == 200
+    - grafana_viewer_login.status == 401
 
 - name: Keep the viewer read-only
   ansible.builtin.uri:
