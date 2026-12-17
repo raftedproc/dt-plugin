@@ -1,9 +1,20 @@
 ---
 bench_drain_profile: true
 bench_drain_variants:
-  - {name: base, cnf: ""}
-  - {name: w1, cnf: "duckdb-cdc-inject-workers=1"}
-  - {name: w1_nopipe_noacc, cnf: "duckdb-cdc-inject-workers=1;duckdb-cdc-apply-pipeline=OFF;duckdb-cdc-apply-accumulate=OFF"}
+  - name: base
+    cnf: >-
+      duckdb-cdc-exp-key-arena=OFF;duckdb-cdc-exp-dedup-batch=OFF;duckdb-cdc-exp-crc32-hw=OFF;
+      duckdb-cdc-exp-count-single-pass=OFF;duckdb-cdc-exp-known-once=OFF;duckdb-cdc-exp-read-ahead=OFF;
+  - name: w1
+    cnf: >-
+      duckdb-cdc-inject-workers=1;
+      duckdb-cdc-exp-key-arena=OFF;duckdb-cdc-exp-dedup-batch=OFF;duckdb-cdc-exp-crc32-hw=OFF;
+      duckdb-cdc-exp-count-single-pass=OFF;duckdb-cdc-exp-known-once=OFF;duckdb-cdc-exp-read-ahead=OFF;
+  - name: w1_nopipe_noacc
+    cnf: >-
+      duckdb-cdc-inject-workers=1;duckdb-cdc-apply-pipeline=OFF;duckdb-cdc-apply-accumulate=OFF;
+      duckdb-cdc-exp-key-arena=OFF;duckdb-cdc-exp-dedup-batch=OFF;duckdb-cdc-exp-crc32-hw=OFF;
+      duckdb-cdc-exp-count-single-pass=OFF;duckdb-cdc-exp-known-once=OFF;duckdb-cdc-exp-read-ahead=OFF;
   - name: all
     cnf: >-
       duckdb-cdc-exp-key-arena=ON;duckdb-cdc-exp-dedup-batch=ON;duckdb-cdc-exp-crc32-hw=ON;

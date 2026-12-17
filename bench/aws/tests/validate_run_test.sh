@@ -121,6 +121,14 @@ drain_run "$c/run_1.json" '{"switches": {"crc32_hw": {"requested": "ON", "in_eff
 validate "$c" --require-files 'run_*.json' --require-metrics 0 --canary 1
 if [ "$?" -eq 10 ] && grep -q 'switches requested ON never ran (crc32_hw)' "$tmp/v.txt"; then pass "a canary switch that never ran stops the campaign"; else fail "canary idle switch: $(cat "$tmp/v.txt")"; fi
 
+drain_run "$c/run_1.json" '{"requested": {"duckdb_cdc_exp_key_arena": "OFF", "duckdb_cdc_exp_read_ahead": "OFF", "duckdb_cdc_exp_crc32_hw": "ON"}, "settings": {"duckdb_cdc_exp_key_arena": "OFF", "duckdb_cdc_exp_read_ahead": "OFF", "duckdb_cdc_exp_crc32_hw": "ON"}, "switches": {"key_arena": {"requested": "OFF", "in_effect": "OFF", "runs": 0}, "read_ahead": {"requested": "OFF", "in_effect": "OFF", "runs": null}, "crc32_hw": {"requested": "ON", "in_effect": "ON", "runs": 40}}, "wal_bytes_after_checkpoint": 0}'
+validate "$c" --require-files 'run_*.json' --require-metrics 0 --canary 1
+if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "a canary switch requested OFF is not expected to run"; else fail "canary switch requested OFF: $(cat "$tmp/v.txt")"; fi
+
+drain_run "$c/run_1.json" '{"requested": {"duckdb_cdc_exp_known_once": "OFF"}, "settings": {"duckdb_cdc_exp_known_once": "ON"}, "switches": {"known_once": {"requested": "OFF", "in_effect": "ON", "runs": 9}}, "wal_bytes_after_checkpoint": 0}'
+validate "$c" --require-files 'run_*.json' --require-metrics 0 --canary 1
+if [ "$?" -eq 10 ] && grep -q 'duckdb_cdc_exp_known_once=ON (requested OFF)' "$tmp/v.txt"; then pass "a switch requested OFF that the server runs ON by default invalidates the run"; else fail "OFF request left at the ON default: $(cat "$tmp/v.txt")"; fi
+
 drain_run "$c/run_1.json" '{"switches": {}, "wal_bytes_after_checkpoint": 5000000}'
 validate "$c" --require-files 'run_*.json' --require-metrics 0 --canary 1
 if [ "$?" -eq 10 ] && grep -q '5000000 WAL bytes remain after FORCE CHECKPOINT' "$tmp/v.txt"; then pass "WAL left after the canary checkpoint stops the campaign"; else fail "canary wal: $(cat "$tmp/v.txt")"; fi

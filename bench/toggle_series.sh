@@ -68,15 +68,19 @@ run_arm() { # label [--set NAME=ON]
 
 for name in "${NAMES[@]}"; do
   if [ -n "$ONLY" ] && [ "$name" != "$ONLY" ]; then continue; fi
-  body=(); on=()
+  body=(); on=(); base_sets=(); on_sets=()
+  for other in "${NAMES[@]}"; do
+    base_sets+=(--set "$other=OFF")
+    if [ "$other" = "$name" ]; then on_sets+=(--set "$other=ON"); else on_sets+=(--set "$other=OFF"); fi
+  done
   for run in $(seq 1 "$RUNS"); do
     blabel="$PREFIX-$name-base-$run"; olabel="$PREFIX-$name-on-$run"
     if [ $((run % 2)) -eq 1 ]; then
-      v=$(run_arm "$blabel") || v=""; body+=("$v")
-      v=$(run_arm "$olabel" --set "$name=ON") || v=""; on+=("$v")
+      v=$(run_arm "$blabel" "${base_sets[@]}") || v=""; body+=("$v")
+      v=$(run_arm "$olabel" "${on_sets[@]}") || v=""; on+=("$v")
     else
-      v=$(run_arm "$olabel" --set "$name=ON") || v=""; on+=("$v")
-      v=$(run_arm "$blabel") || v=""; body+=("$v")
+      v=$(run_arm "$olabel" "${on_sets[@]}") || v=""; on+=("$v")
+      v=$(run_arm "$blabel" "${base_sets[@]}") || v=""; body+=("$v")
     fi
   done
   bm=$(median "${body[@]}"); om=$(median "${on[@]}")

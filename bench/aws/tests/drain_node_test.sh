@@ -103,7 +103,7 @@ if sql.startswith("SELECT duckdb_checkpoint(1)"):
     print("size_before=4096 size_after=8192")
     sys.exit(0)
 if sql.startswith("SHOW GLOBAL VARIABLES"):
-    print("duckdb_cdc_exp_key_arena\t" + os.environ.get("STUB_KEY_ARENA", "OFF"))
+    print("duckdb_cdc_exp_key_arena\t" + os.environ.get("STUB_KEY_ARENA", "ON"))
     print("duckdb_cdc_inject_workers\t" + os.environ.get("STUB_WORKERS", "4"))
     if os.environ.get("STUB_SPOOL"):
         print("duckdb_cdc_spool_bytes\t" + os.environ["STUB_SPOOL"])
