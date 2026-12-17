@@ -20,7 +20,6 @@ EVIDENCE = {
     "key_arena": "duckdb_cdc_key_arena_runs",
     "dedup_batch": "duckdb_cdc_dedup_batch_rows",
     "chunk_rows": "duckdb_cdc_chunk_rows_runs",
-    "spool_read_buffer": "duckdb_cdc_spool_read_buffer_reuses",
     "crc32_hw": "duckdb_cdc_crc32_hw_runs",
     "count_single_pass": "duckdb_cdc_count_single_pass_runs",
     "known_once": "duckdb_cdc_known_once_runs",

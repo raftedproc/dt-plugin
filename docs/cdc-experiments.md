@@ -45,7 +45,6 @@ given at startup, so the copy stays at its default while `SHOW VARIABLES` report
 | INTKEY | a single integer key does not need the generic encoding | `8c36944` | `exp_int_key` | off | removed: rejected, gone from the engine and the stage report at duckdb-engine db24fd3 | drain 200k/8t, hash equal, 856 tables | integer keys, 1M/10M | staging key only; key table and predicates unchanged |
 | DEDUPB | most images of a batch repeat a key the batch already holds | `7fc6896` | `exp_dedup_batch` | off | yes | drain 200k/8t, hash equal, stage rows 7.53M -> 2.58M, folded 4.95M | high repeat rate, live | one map per stage table; rows folded in place |
 | CHUNK | the chunk starts at 128 rows and doubles to the vector size | `be452db` | `exp_chunk_rows` (rows) | 0 | yes | drain 200k/8t, hash equal, allocations 6840 -> 4272 | 1M/10M | capacity, not layout; grows by doubling after the start |
-| RDBUF | every spool read allocates and frees its buffer | `3ab69ca` | `exp_spool_read_buffer` | off | yes | drain 200k/8t, hash equal, 1066 ranges read in 3.59 GB, 1057 without growing the buffer | drain 1M/10M, live | one buffer per spool; it grows to the largest range read and is released after a range above 4 MiB |
 | CRC32HW | zlib's table CRC is most of the spool read on Graviton | - | `exp_crc32_hw` | off | yes | `crc32_test`: every length 0-5000 and 64 KiB-4 MiB at alignments 0-15 and 2000 random buffers equal zlib, run for aarch64 under qemu with the instructions present | drain 3M on Graviton | aarch64 Linux only; elsewhere the switch is accepted and the counter stays at zero |
 | COUNT1 | the row counters walk every payload a second time and rebuild each table map's shape | - | `exp_count_single_pass` | off | yes | `row_counts_test` and `filter_events_test` decode every fixture both ways with one cache kept across payloads and require equal effects and counts, including a table id rebound to another shape | drain 3M | one cache per applier, bounded at 4096 table ids; an entry is reused only when the table map bytes are identical |
 | KNOWN1 | every transaction asks the engine whether each of its tables is described | - | `exp_known_once` | off | yes | no unit test reaches the applier; the cache is cleared at the same point as the engine's table descriptions | drain 3M with native decode | requires `native_decode` to save anything beyond the copies |
@@ -149,24 +148,6 @@ the allocations.
 Expected: allocations fall; the rows and the data are identical. The AWS question is whether the
 allocation count matters at 1M and 10M rows, not whether it falls.
 
-### RDBUF spool read buffer
-Every read of a batch allocates a buffer for the bytes it reads and frees it once the records are
-decoded out of it, so a drain hands the allocator a buffer of the batch size on every batch. The
-switch keeps one buffer in the spool and reads the next range into it, growing it only when a range
-is larger than any read before. A batch reads several ranges of at most 4 MiB, so the figures count
-ranges rather than batches. The records are copied out before the next read starts, so nothing
-points into the buffer after the call. `Duckdb_cdc_spool_read_buffer_reuses` counts the ranges that took the buffer without growing it,
-`Duckdb_cdc_spool_read_buffer_bytes` the bytes through it, and
-`Duckdb_cdc_spool_read_buffer_capacity` the largest size it reached. A record larger than 4 MiB
-is read as one range of its own size; after such a read the buffer is released, so one large
-transaction does not pin its size for the rest of the run. `Duckdb_cdc_spool_read_buffer_shrinks`
-counts those releases and `Duckdb_cdc_spool_read_buffer_runs` the spool reads made with the switch
-on, which is the counter the drain harness looks for.
-
-Expected: the allocator's share of the read path falls, which `spool_read_us` may not show at all
-because the read itself dominates it; the counters are what say the path ran. Refuted if the capacity it keeps costs more time than the allocations it removes at the row counts
-of the AWS scenarios; the capacity gauge and `spool_read_us` are the two sides.
-
 ### CRC32HW hardware CRC32
 On the AWS drain the spool read was 3.9 s of a 3M-record drain and `crc32_z` was 57% of it: the
 zlib on the replica computes the checksum with tables. ARMv8 has CRC32 instructions for the same
@@ -216,8 +197,7 @@ the same records a synchronous read would, because later appends cannot change a
 already full. Anything else (a partial read at the end of a backlog, a batch the applier stopped
 early at a DDL or a format change, a failed read, the switch turned off) is discarded and the batch
 is read on the apply thread as before. Only one read is ever in flight and the apply thread waits
-for it before any other spool read, so the shared read buffer and its counters are never touched by
-two threads at once. `Duckdb_cdc_read_ahead_runs` counts the batches taken from the read-ahead,
+for it before any other spool read, so two reads of the spool never run at once. `Duckdb_cdc_read_ahead_runs` counts the batches taken from the read-ahead,
 `Duckdb_cdc_read_ahead_discards` the reads thrown away and `Duckdb_cdc_read_ahead_us` the time the
 second thread spent reading. `spool_read_us` stays the time the apply thread spent getting its
 batch, which now includes waiting for the read-ahead.
@@ -243,7 +223,7 @@ catalogue, because a switch an operator can set and an echo can confirm is evide
 |---|---|---|---|---|
 | BATCH | batch bytes, batch timeout, accumulation, pipeline depth | EXISTING | the sysvars and the pipeline/accumulation path already exist; the matrix varies 32, 64, 128 and 256 MiB and the pipeline on the same binaries | measure in AWS |
 | ADAPT | adaptive accumulation while the backlog changes | REJECTED | nothing in the applier observes the arrival rate early enough to choose a batch size that the matrix cannot vary directly | revisit only with a producer-side signal |
-| SPOOLCOPY | payload views into the read buffer instead of a copy per record | BLOCKED | the decoder copies every event into the statement buffer it builds, and the read buffer is reused per range before the batch is decoded, so a view would dangle unless the batch decoder is restructured to decode range by range | a decoder that owns the range lifetime |
+| SPOOLCOPY | payload views into the range read instead of a copy per record | BLOCKED | the decoder copies every event into the statement buffer it builds, and each range read is replaced by the next before the batch is decoded, so a view would dangle unless the batch decoder is restructured to decode range by range | a decoder that owns the range lifetime |
 | MPREP | parallel preparation of independent tables before the ordered write | BLOCKED | separating preparation from the write transaction changes who owns the staged rows and where a failure unwinds; the unsafe multi-connection write stays a test-only path until the position protocol is redesigned | separate design with fault tests |
 | MERGEW | transactional write over several connections | REJECTED | it breaks the one-transaction flush and the position update, measured 3.6 times slower in merge time (not the whole drain), and is compiled only with `DUCKDB_CDC_TEST_HOOKS` | none |
 | GROUPCOMMIT | group commit | OPEN | the register prices `group_commit` at +5.9 % with measured support and keeps it open; it prices the overlap of the WAL fsync with the next batch, and one committer with one transaction in flight has nothing to overlap, so the gain needs the write protocol redesigned first | a write protocol with more than one transaction in flight |
@@ -268,7 +248,7 @@ that an AWS series does not silently leave a hypothesis unanswered.
 | H4 | flush immediately when the spool holds a full batch | REJECTED | the register records `fast_tail` as refuted; the existing batch-ready path still takes a full batch without waiting for the timeout |
 | H5 | combine WAL delete records in DuckDB | BLOCKED | a local DuckDB patch against the pin; the project builds the pinned source without patches, so this is a build variant with a maintained patch and separate data directories, not a runtime switch |
 | H6 | skip the DELETE for keys that cannot exist | REJECTED | measured in `docs/cdc-ideas-not-adopted.md`: skipping the delete of inserted rows moved the delete from 6.0 to 5.5 CPU units and gained no throughput; the target has no index on the key to make absence cheap |
-| H7 | leaner spool and event path (10 to 2 us per transaction) | BLOCKED | the read buffer and the batch fold are implemented; the remaining copies sit in the decoder that builds one statement per table, and a view into the read buffer cannot outlive the range read (see SPOOLCOPY) |
+| H7 | leaner spool and event path (10 to 2 us per transaction) | BLOCKED | the batch fold is implemented; the remaining copies sit in the decoder that builds one statement per table, and a view into a range read cannot outlive it (see SPOOLCOPY) |
 | H8 | wider DuckDB vectors (2048 to 4096) | IMPLEMENTED (build) | `DUCKDB_EXPERIMENT_VECTOR_SIZE` and `tools/build-duckdb-variant.sh`; only a variant and its own data directory |
 | H9 | measure, then remove, insert-WAL serialisation | BLOCKED | the measurement exists in the research notes, the removal is a DuckDB change and would need the same recovery argument as NO_WAL_WRITES |
 | H10 | adaptive batch timeout from the offered rate | REJECTED | the applier does not observe the offered rate before a batch closes; the matrix varies the timeout directly |
@@ -431,7 +411,6 @@ did not change. The performance answer belongs to the AWS matrix.
 | int key | 856 tables | equal |
 | dedup batch | 4.95M rows folded, stage rows 7.53M -> 2.58M | equal |
 | chunk rows | 856 stage tables, allocations 6840 -> 4272 | equal |
-| spool read buffer | 1066 ranges read, 1057 of them into the existing buffer, 3.59 GB through it | equal |
 
 The byte figure of the arena is not carried over: it was measured while the counter added the
 capacity of a fixed reserve, and the counter now reports the keys the arena holds.
