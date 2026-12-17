@@ -151,7 +151,7 @@ secret_ok() {
 require_secrets() {
   [ -f "$SECRETS" ] || die "no secrets file $SECRETS (copy ansible/secrets.example.yml, fill it in, chmod 600)"
   local missing=
-  for s in bench_password cdc_password monitor_password proxy_admin_password; do secret_ok "$s" 8 || missing="$missing $s"; done
+  for s in bench_password cdc_password monitor_password proxy_admin_password; do secret_ok "$s" 12 || missing="$missing $s"; done
   secret_ok demo_password 12 || missing="$missing demo_password"
   secret_ok grafana_admin_password 10 || missing="$missing grafana_admin_password"
   secret_ok grafana_viewer_password 10 || missing="$missing grafana_viewer_password"
@@ -242,7 +242,7 @@ run_demo_playbook() {
   ( cd "$PLAYBOOK_DIR" && ansible-playbook -i "$INVENTORY" playbooks/demo.yml \
       -e "@$SECRETS" -e "@$DEMO_VARS" \
       -e "demo_dataset_restore=$restore" -e "demo_dataset_bucket=$BUCKET" -e "demo_dataset_prefix=$PREFIX" \
-      -e "demo_dataset_region=$REGION" -e proxysql_placement=client "$@" )
+      -e "demo_dataset_region=$REGION" -e "duckdb_pair_dir=$PAIR_DIR" -e proxysql_placement=client "$@" )
 }
 
 case $CMD in
@@ -324,8 +324,10 @@ for part, p in sorted(m["parts"].items()):
     started=$(epoch)
     demo_set HOURS "$hours"
     if ! stand up ${up_args[@]+"${up_args[@]}"}; then
-      if [ -f "$STATE_FILE" ]; then stand grace "$FAIL_GRACE_MIN" || true; fi
-      die "bringing the machines up failed: whatever was created is destroyed within $FAIL_GRACE_MIN min. '$SELF status' shows it, '$SELF down' ends it now"
+      if [ -f "$STATE_FILE" ] && [ -f "$INVENTORY" ] && stand grace "$FAIL_GRACE_MIN"; then
+        die "bringing the machines up failed: whatever was created is destroyed within $FAIL_GRACE_MIN min. '$SELF status' shows it, '$SELF down' ends it now"
+      fi
+      die "bringing the machines up failed: whatever was created is destroyed by the watchdog at the $hours h deadline at the latest. '$SELF status' shows it, '$SELF down' ends it now"
     fi
     demo_set MODE "$mode"
     demo_set BUCKET "$BUCKET"

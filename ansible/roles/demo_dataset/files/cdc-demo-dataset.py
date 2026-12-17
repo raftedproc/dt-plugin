@@ -50,12 +50,12 @@ def main():
         sys.stdout.buffer.flush()
     elif args.command == "exists":
         try:
-            s3.head_object(Bucket=args.bucket, Key=args.key)
+            listing = s3.list_objects_v2(Bucket=args.bucket, Prefix=args.key, MaxKeys=1)
         except s3.exceptions.ClientError as error:
-            if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
-                sys.exit(1)
             sys.stderr.write("cannot check %s: %s\n" % (args.key, error))
             sys.exit(2)
+        if not any(item["Key"] == args.key for item in listing.get("Contents", [])):
+            sys.exit(1)
     else:
         base = args.key.rstrip("/") + "/"
         total = 0

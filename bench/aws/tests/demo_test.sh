@@ -374,6 +374,9 @@ class _Pages:
 class _Client:
     def get_paginator(self, name):
         return _Pages()
+    def list_objects_v2(self, Bucket, Prefix, MaxKeys):
+        keys = [k for k in os.environ.get("FAKE_KEYS", "").split(",") if k.startswith(Prefix)]
+        return {"Contents": [{"Key": k} for k in keys[:MaxKeys]]} if keys else {}
     def delete_objects(self, Bucket, Delete):
         with open(os.environ["FAKE_DELETED"], "a") as f:
             for o in Delete["Objects"]:
@@ -388,6 +391,9 @@ cp "$tmp/py/boto3/s3/__init__.py" "$tmp/py/boto3/s3/transfer.py" "$tmp/py2/boto3
 : > "$tmp/deleted"
 pruned=$(FAKE_DELETED=$tmp/deleted PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets prune datasets/sb8 s3 s2)
 if [ "$pruned" = 1 ] && [ "$(cat "$tmp/deleted")" = datasets/sb8/s1/source.tar.zst ]; then pass "prune keeps the new dataset and the previous one as a spare"; else fail "prune deleted: $(cat "$tmp/deleted")"; fi
+FAKE_KEYS=datasets/sb8/current.json.bak PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets exists datasets/sb8/current.json && rc=0 || rc=$?
+if [ "$rc" = 1 ]; then pass "exists answers 'missing' by listing, so a role without plain ListBucket still tells absent from denied"; else fail "exists on a missing key: rc=$rc"; fi
+if FAKE_KEYS=datasets/sb8/current.json PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets exists datasets/sb8/current.json; then pass "exists finds a stored key"; else fail "exists missed a stored key"; fi
 if FAKE_DELETED=$tmp/deleted FAKE_DELETE_ERROR=1 PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets prune datasets/sb8 s3 > /dev/null 2>&1; then fail "prune hid a failed delete"; else pass "prune reports objects S3 refused to delete"; fi
 
 python3 - "$ROOT" <<'PYEOF' && pass "demo reports reach the DuckDB replica through the report user, the index query stays on the primary, binlogs stay below the disk" || fail "demo routing and binlog settings"
