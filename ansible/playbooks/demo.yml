@@ -42,13 +42,6 @@
           (analytics) and one client host. See inventories/magento.
         quiet: true
 
-- name: Common packages on the analytics and client hosts
-  hosts: replica:client
-  tags: [common, demo]
-  roles:
-    - role: common
-      when: demo_deploy_stand | bool
-
 - name: Common packages on the OLTP host
   hosts: source
   tags: [common, demo]
@@ -57,6 +50,13 @@
       when:
         - demo_deploy_stand | bool
         - demo_manage_oltp | bool
+
+- name: Common packages on the analytics and client hosts
+  hosts: replica:client
+  tags: [common, demo]
+  roles:
+    - role: common
+      when: demo_deploy_stand | bool
 
 - name: OLTP server (MariaDB)
   hosts: source
