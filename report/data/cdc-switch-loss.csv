@@ -1,0 +1,7 @@
+switch,loss_pct
+count_single_pass,13.9
+read_ahead,13.9
+known_once,13.4
+dedup_batch,3.1
+key_arena,1.7
+crc32_hw,0.7

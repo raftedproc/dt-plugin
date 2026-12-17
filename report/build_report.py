@@ -14,6 +14,8 @@ matplotlib.use("svg")
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
+matplotlib.rcParams["font.family"] = ["Lato", "DejaVu Sans"]
+
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "out"
 SURFACE = "#FBF5EA"
@@ -22,39 +24,49 @@ MUTED = "#7A6A5C"
 GRID = "#E6D9C4"
 SERIES = ["#C8611B", "#1F6FB2", "#6E8B3D", "#9B4F7A", "#A9821C"]
 
+PAGE = "#F2E3CA"
+
 CSS = """
-@page { size: A4; margin: 16mm 15mm 18mm 15mm; background: %(surface)s; }
-html { background: %(surface)s; }
-body { font-family: 'Noto Sans', 'DejaVu Sans', sans-serif; color: %(ink)s; background: %(surface)s;
-       font-size: 10.5pt; line-height: 1.5; max-width: 180mm; margin: 0 auto; }
-h1 { font-size: 22pt; color: #8A3F0E; margin: 0 0 4mm 0; line-height: 1.2; }
-h2 { font-size: 15pt; color: #8A3F0E; border-bottom: 2px solid #E2B98F; padding-bottom: 1.5mm;
-     margin-top: 9mm; page-break-before: always; }
-h2.first, .cover h2 { page-break-before: avoid; }
-.cover h2 { margin-top: 5mm; }
-h3 { font-size: 12pt; color: #5C3A1E; margin-top: 6mm; }
-h4 { font-size: 10.5pt; color: #5C3A1E; }
+@page { size: A4; margin: 14mm 14mm 16mm 14mm; }
+html, body { background: %(page)s; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font-family: 'Lato', 'Noto Sans', sans-serif; color: #33271F; font-size: 11pt; line-height: 1.58;
+       max-width: 182mm; margin: 0 auto; }
+h1 { font-size: 27pt; color: #FFF6EA; margin: 0; line-height: 1.15; font-weight: 900; }
+h2 { font-size: 16pt; font-weight: 900; color: #FFF6EA; background: #8A3F0E; padding: 3mm 5mm; border-radius: 6px;
+     margin: 0 0 5mm 0; page-break-before: always; }
+.cover h2 { page-break-before: avoid; background: none; color: #8A3F0E; padding: 0; margin: 7mm 0 2mm 0;
+            border-bottom: 2px solid #D9A877; border-radius: 0; font-size: 15pt; }
+h3 { font-size: 13pt; font-weight: 900; color: #8A3F0E; margin: 7mm 0 2mm 0; padding-left: 3mm;
+     border-left: 4px solid #C8611B; page-break-after: avoid; }
+h4 { font-size: 11pt; font-weight: 900; color: #5C3A1E; margin: 4mm 0 1mm 0; page-break-after: avoid; }
+p { margin: 1.6mm 0 2.4mm 0; }
 p, li { orphans: 3; widows: 3; }
+li { margin: 0.8mm 0; }
+strong { color: #6B2F08; font-weight: 900; }
 a { color: #A04E14; text-decoration: none; }
-code { font-family: 'DejaVu Sans Mono', monospace; font-size: 8.8pt; background: #F1E4CF;
-       padding: 0 1mm; border-radius: 2px; }
-pre { background: #F1E4CF; padding: 3mm; border-radius: 3px; font-size: 8.5pt; white-space: pre-wrap; }
-table { border-collapse: collapse; width: 100%%; margin: 3mm 0 4mm 0; font-size: 9pt; page-break-inside: auto; }
+code { font-family: 'DejaVu Sans Mono', monospace; font-size: 8.6pt; background: #E9D3B2; color: #4A2A12;
+       padding: 0.2mm 1.2mm; border-radius: 3px; }
+pre { background: #E9D3B2; padding: 3mm; border-radius: 4px; font-size: 8.5pt; white-space: pre-wrap; }
+table { border-collapse: separate; border-spacing: 0; width: 100%%; margin: 3mm 0 4mm 0; font-size: 9.4pt;
+        background: #FBF5EA; border-radius: 6px; overflow: hidden; box-shadow: 0 0 0 1px #DEC29C; }
 tr { page-break-inside: avoid; }
-th { background: #EBD8BD; color: #4A3322; text-align: left; padding: 1.4mm 2mm; border-bottom: 1px solid #D4B994; }
-td { padding: 1.2mm 2mm; border-bottom: 1px solid #EADBC5; vertical-align: top; }
-tr:nth-child(even) td { background: #F7EEDF; }
-blockquote { margin: 3mm 0; padding: 2mm 4mm; background: #F4E6D0; border-left: 3px solid #C8611B; }
-.cover { padding: 18mm 0 6mm 0; }
-.cover .sub { color: %(muted)s; font-size: 11pt; }
-.figure { margin: 4mm 0 5mm 0; text-align: center; page-break-inside: avoid; }
+th { background: #C8611B; color: #FFF8EE; text-align: left; padding: 1.8mm 2.4mm; font-weight: 900; }
+td { padding: 1.5mm 2.4mm; border-top: 1px solid #EBD9BF; vertical-align: top; }
+tr:nth-child(even) td { background: #F6EAD7; }
+blockquote { margin: 3mm 0 4mm 0; padding: 2.6mm 4.5mm; background: #FFF7EA; border-left: 5px solid #C8611B;
+             border-radius: 0 6px 6px 0; box-shadow: 0 0 0 1px #EBCFA8; page-break-inside: avoid; }
+blockquote p { margin: 1mm 0; }
+.cover-band { background: #8A3F0E; border-radius: 8px; padding: 9mm 8mm 7mm 8mm; margin-bottom: 5mm; }
+.cover-band .sub { color: #F6D9B8; font-size: 12pt; margin-top: 3mm; font-weight: 700; }
+.figure { margin: 4mm 0 5mm 0; text-align: center; page-break-inside: avoid; background: #FBF5EA;
+          border-radius: 8px; padding: 3mm 3mm 2mm 3mm; box-shadow: 0 0 0 1px #E2C9A6; }
 .figure img { width: 100%%; }
-.figure .cap { color: %(muted)s; font-size: 8.8pt; margin-top: 1mm; }
-sup.src { color: %(muted)s; font-size: 6.8pt; }
-.refs { font-size: 8pt; color: %(muted)s; word-break: break-all; }
-.toc li { margin: 0.6mm 0; }
-.placeholder { background: #F4E6D0; border: 1px dashed #C8611B; padding: 3mm; }
-""" % {"surface": SURFACE, "ink": INK, "muted": MUTED}
+.figure .cap { color: #6E5E50; font-size: 9pt; margin-top: 1.5mm; text-align: left; }
+.toc { columns: 2; column-gap: 8mm; padding-left: 5mm; }
+.toc li { margin: 0.8mm 0; }
+.placeholder { background: #FFF7EA; border: 1.5px dashed #C8611B; border-radius: 6px; padding: 3mm 4mm;
+               color: #6E5E50; font-style: italic; }
+""" % {"page": PAGE}
 
 
 def read_csv(path):
@@ -186,52 +198,63 @@ def chart(spec):
     return target
 
 
+def figure_html(path, caption):
+    return ('\n<div class="figure"><img src="%s"><div class="cap">%s</div></div>\n'
+            % (path, html.escape(caption)))
+
+
 def main():
+    import diagrams
+
     config = json.loads((HERE / "report.json").read_text(encoding="utf-8"))
     OUT.mkdir(exist_ok=True)
-    charts = {spec["id"]: (chart(spec), spec) for spec in config.get("charts", [])}
-    refs = []
+    diagrams.write_all(OUT / "diagrams")
+    specs = list(config.get("charts", []))
+    for extra in sorted((HERE / "charts").glob("*.json")):
+        specs += json.loads(extra.read_text(encoding="utf-8"))
+    charts = {}
+    for spec in specs:
+        charts[spec["id"]] = (chart(spec), spec)
+    captions = config.get("diagram_captions", {})
 
     def figure(match):
         target, spec = charts[match.group(1)]
-        return ('\n<div class="figure"><img src="charts/%s"><div class="cap">%s</div></div>\n'
-                % (target.name, html.escape(spec.get("caption", ""))))
+        return figure_html("charts/" + target.name, spec.get("caption", ""))
 
-    def source(match):
-        path = match.group(1).strip()
-        path = path.replace("/home/aleksei/Projects/our_venture/cdc-bench-infra/", "")
-        path = path.replace("/home/aleksei/Projects/our_venture/", "")
-        path = re.sub(r"(^|[;,(]\s*)A/", r"\1local/artifacts/aws/htap-cdc4/", path)
-        path = re.sub(r"(^|[;,(]\s*)D/", r"\1docs/", path)
-        if path not in refs:
-            refs.append(path)
-        return '<sup class="src">[%d]</sup>' % (refs.index(path) + 1)
+    def diagram(match):
+        name = match.group(1)
+        if not (OUT / "diagrams" / (name + ".svg")).exists():
+            return '\n<div class="placeholder">Схема «%s» добавляется.</div>\n' % html.escape(name)
+        return figure_html("diagrams/%s.svg" % name, captions.get(name, ""))
+
+    def insert(match):
+        source = HERE / "inserts" / (match.group(1) + ".md")
+        if source.exists():
+            return source.read_text(encoding="utf-8")
+        return '\n<div class="placeholder">Результаты добавляются: замер ещё идёт.</div>\n'
 
     body = []
     headings = []
-    for index, name in enumerate(config["sections"]):
+    for name in config["sections"]:
         text = (HERE / "sections" / (name + ".md")).read_text(encoding="utf-8")
+        text = re.sub(r"\{\{([\w-]+)\}\}", insert, text)
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
         text = re.sub(r"\{\{chart:([\w-]+)\}\}", figure, text)
-        text = re.sub(r"<!--\s*src:\s*(.*?)\s*-->", source, text, flags=re.S)
+        text = re.sub(r"\{\{diagram:([\w-]+)\}\}", diagram, text)
         rendered = markdown.markdown(text, extensions=["tables", "fenced_code", "sane_lists", "toc"])
-        for level, anchor, title in re.findall(r'<h([23]) id="([^"]+)">(.*?)</h\1>', rendered):
-            headings.append((level, anchor, title))
-        if index == 0:
-            rendered = rendered.replace("<h2", '<h2 class="first"', 1)
+        for anchor, title in re.findall(r'<h2 id="([^"]+)">(.*?)</h2>', rendered):
+            headings.append((anchor, title))
         body.append(rendered)
-    toc = ["<ul class=\"toc\">"]
-    for level, anchor, title in headings:
-        if level == "2":
-            toc.append('<li><a href="#%s">%s</a></li>' % (anchor, title))
-    toc.append("</ul>")
-    ref_html = ['<h2 id="sources">Источники данных</h2><ol class="refs">']
-    ref_html += ["<li>%s</li>" % html.escape(path) for path in refs]
-    ref_html.append("</ol>")
-    cover = (HERE / "cover.md").read_text(encoding="utf-8")
+    toc = ['<ol class="toc">'] + ['<li><a href="#%s">%s</a></li>' % h for h in headings] + ["</ol>"]
+    cover = re.sub(r"<!--.*?-->", "", (HERE / "cover.md").read_text(encoding="utf-8"), flags=re.S)
+    title, _, rest = cover.partition("\n")
+    subtitle, _, rest = rest.strip().partition("\n")
+    band = ('<div class="cover-band"><h1>%s</h1><div class="sub">%s</div></div>'
+            % (html.escape(title.lstrip("# ").strip()), html.escape(subtitle.strip("* ").strip())))
     page = ("<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>%s</title><style>%s</style>"
-            "</head><body><div class=\"cover\">%s</div><h3>Содержание</h3>%s%s%s</body></html>"
-            % (html.escape(config["title"]), CSS, markdown.markdown(cover, extensions=["tables"]),
-               "\n".join(toc), "\n".join(body), "\n".join(ref_html)))
+            "</head><body><div class=\"cover\">%s%s<h2>Содержание</h2>%s</div>%s</body></html>"
+            % (html.escape(config["title"]), CSS, band, markdown.markdown(rest, extensions=["tables"]),
+               "\n".join(toc), "\n".join(body)))
     (OUT / "report.html").write_text(page, encoding="utf-8")
     pdf = OUT / config.get("pdf", "report.pdf")
     subprocess.run(["google-chrome", "--headless", "--disable-gpu", "--no-pdf-header-footer",
