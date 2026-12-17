@@ -36,6 +36,10 @@
   when: grafana_ui_enabled | bool
   tags: [grafana]
 
+- name: Restart Grafana for changed provisioning before checking it
+  ansible.builtin.meta: flush_handlers
+  tags: [grafana]
+
 - name: Verify Grafana and the provisioned dashboard
   ansible.builtin.import_tasks: verify.yml
   when:
