@@ -56,6 +56,10 @@ tr:nth-child(even) td { background: #F6EAD7; }
 blockquote { margin: 3mm 0 4mm 0; padding: 2.6mm 4.5mm; background: #FFF7EA; border-left: 5px solid #C8611B;
              border-radius: 0 6px 6px 0; box-shadow: 0 0 0 1px #EBCFA8; page-break-inside: avoid; }
 blockquote p { margin: 1mm 0; }
+.warn { margin: 3mm 0 4mm 0; padding: 2.6mm 4.5mm; background: #FBE1D6; border: 2px solid #B3361B; border-left: 7px solid #B3361B;
+        border-radius: 0 6px 6px 0; color: #4A1608; page-break-inside: avoid; }
+.warn p { margin: 1mm 0; }
+.warn strong:first-child { color: #B3361B; }
 .cover-band { background: #8A3F0E; border-radius: 8px; padding: 9mm 8mm 7mm 8mm; margin-bottom: 5mm; }
 .cover-band .sub { color: #F6D9B8; font-size: 12pt; margin-top: 3mm; font-weight: 700; }
 .figure { margin: 4mm 0 5mm 0; text-align: center; page-break-inside: avoid; background: #FBF5EA;
@@ -253,6 +257,7 @@ def main():
 
     def expand(text):
         text = separate_lists(text)
+        text = re.sub(r"^!> (.+)$", lambda m: '\n<div class="warn">%s</div>\n' % markdown.markdown(m.group(1)), text, flags=re.M)
         text = re.sub(r"\{\{([\w-]+)\}\}", insert, text)
         text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
         text = re.sub(r"\{\{chart:([\w-]+)\}\}", figure, text)

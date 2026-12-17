@@ -1,7 +1,0 @@
-- cdc-aws-live.csv: линейный график с точками; x = target_tps (только live/steady, исключить pilot), y = applied_tps_mean и source_tps_mean, серии по столбцам; заголовок "Live: ставка источника и скорость применения на реплике (tx/s)". Второй график: x = target_tps, y = apply_lag_p95_s и commit_age_p95_s, заголовок "Лаг применения (p95, разрешение 1 с) и возраст коммита".
-- cdc-aws-drain.csv: горизонтальные столбцы; y = variant, x = applied_median с интервалом applied_min..applied_max; вторая серия durable_uncontended_median; заголовок "Drain 3M транзакций: base, all и all_but_X (записей/с, медиана и min-max из 3 прогонов)".
-- cdc-aws-knobs.csv: столбцы; x = setting, y = applied_mean (записей/с, 2 прогона, показать оба как точки); заголовок "Настройки плагина: скорость drain".
-- cdc-aws-workers-s2r.csv: столбцы с min-max; x = variant, y = applied_median; заголовок "Число inject-воркеров: 1/2/4/8 (записей/с, 3 прогона)".
-- cdc-aws-base-history.csv: точки с min-max; x = label, y = applied_rec_per_s_median; цвет = fsst; заголовок "Скорость base drain по кампаниям (записей/с)".
-- cdc-aws-compaction.csv: столбцы; x = step, y = duckdb_bytes_before/after_delete/after_settle (ГБ); заголовок "Размер файла DuckDB до и после удаления половины строк".
-- cdc-aws-metric-corrections.csv и cdc-aws-cost.csv: таблицы, не графики.

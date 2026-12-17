@@ -1,4 +1,0 @@
-- branching-snapshot-vs-data.csv: линии, x = data_gib (лог. шкала), y = median_ms (лог. шкала), серии = fs, диапазон min-max как полоса; заголовок "Время создания ветки (снапшот/копия) от объема данных".
-- branching-copy-vs-branch.csv: линии, x = data_gib, y = median_s (лог. шкала), серии = method; заголовок "Полная копия и mariabackup против снапшота Btrfs".
-- branching-chain-depth.csv: линии, x = depth (1, 2, 8, 16, 32), y = create_level_median_ms, серии = fs; заголовок "Цена уровня цепочки веток от глубины".
-- branching-concurrent.csv (дополнительно): линии, x = k, y = all_ready_median_ms, серии = mechanism; заголовок "Время до готовности k одновременных веток".

@@ -26,7 +26,7 @@
 | binlog | ROW, FULL, CRC32; файл до 1 ГиБ; групповая запись `binlog_commit_wait_count=16`, `binlog_commit_wait_usec=1000` | — |
 | Прочее | `innodb_io_capacity` 2000, `innodb_io_capacity_max` 3000, `innodb_flush_neighbors=0` | DuckDB: память 16 ГиБ, порог контрольной точки 16 ГиБ; настройки плагина в разделе «Настройки плагина и их влияние» |
 
-Настройки источника взяты из конфигурации развёртывания и сверены с записанными перед шагами значениями: буфер InnoDB перед каждым шагом, формат binlog, сброс журналов, размер redo и `innodb_io_capacity` перед шагами третьего и четвёртого подъёмов стенда. Настройки реплики записаны в каждом прогоне, кроме серии настроек плагина, одиночных замеров ускорений движка и замеров размера файла.
+Настройки источника взяты из конфигурации развёртывания и сверены с записанными перед замерами значениями: буфер InnoDB перед каждым замером, формат binlog, сброс журналов, размер redo и `innodb_io_capacity` перед замерами третьего и четвёртого подъёмов стенда. Настройки реплики записаны в каждом прогоне, кроме серии настроек плагина, одиночных замеров ускорений движка и замеров размера файла.
 <!-- src: ansible/roles/mariadb/defaults/main.yml (article_arm: innodb_buffer_pool_size 20G, innodb_log_file_size 4G, io_capacity 2000/3000; max_binlog_size 1G; binlog_commit_wait 16/1000; sync_binlog 0; flush_log_at_trx_commit 2; flush_neighbors 0; replica buffer pool 1G); ansible/roles/mariadb/tasks/verify.yml (ROW/FULL/CRC32); campaign/logs/gate-*.source (var_innodb_buffer_pool_size 21474836480 во всех; gate-drain-main, gate-drain-chunk, gate-live-5500-a, gate-proxy-dedicated: ещё binlog_format/row_image/checksum, flush_log_at_trx_commit 2, sync_binlog 0, innodb_log_file_size 4294967296, innodb_io_capacity 2000); bench/*/run-1/settings-replica.txt и drain-main-a1, drain-chunk-a1, drain-combo-a2/run_*.json settings (innodb_buffer_pool_size 1073741824, innodb_flush_log_at_trx_commit 1, sync_binlog 0, duckdb_memory_limit 17179869184, duckdb_checkpoint_threshold 17179869184); drain-knobs-a1, drain-toggles-a1/run_*.json и compact-*/ без настроек -->
 
 ### Сборки и условия
@@ -72,7 +72,7 @@ sysbench oltp_write_only.lua --tables=8 --table-size=10000000 --auto-inc=off --t
 
 ### Правильность данных
 
-- На AWS перед каждым шагом и после него сверялось только число строк в каждой из 8 таблиц на источнике и реплике. Числа совпадали. Значения строк не сравнивались.
+- На AWS перед каждым замером и после него сверялось только число строк в каждой из 8 таблиц на источнике и реплике. Числа совпадали. Значения строк не сравнивались.
 - Интеграционный тест плагина 11 раз сравнивает содержимое таблиц источника и реплики целиком: после изменения ключа, удаления, перезапуска, аварийной остановки (SIGKILL), смены файла binlog и изменений структуры таблиц. Тест запускается с выключенными встроенным декодером, конвейером и накоплением, а на текущих коммитах полный набор тестов плагина не перезапускался. Путь, на котором получены скорости этого отчёта, по значениям строк не проверен.
 <!-- src: bench/aws/campaign.sh (gate: check_counts перед шагом; после шага check_counts "$logf.post"; node_counts.sh на источнике и реплике, diff, GATE FAIL при расхождении); bench/aws/node_counts.sh (select count(*) по sbtest*); dt-plugin mysql-test/duckdb/cdc_plugin_integration.py (11 вызовов drain(): snapshot SELECT * ORDER BY на обоих узлах; --duckdb-cdc-apply-pipeline=OFF --duckdb-cdc-apply-accumulate=OFF --duckdb-cdc-native-decode=OFF) -->
 

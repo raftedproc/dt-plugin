@@ -1,3 +1,0 @@
-- changes-toggles.csv: горизонтальные столбики; x = gain_of_switch_pct (прирост от включения ключа к конфигурации all), y = variant (без base, all); одна серия; заголовок "Что даёт каждый ключ: all против all_but_X, медиана 3 прогонов, drain 3M транзакций".
-- changes-toggles.csv: столбики с разбросом; x = variant, y = applied_records_per_s_median, интервал applied_min-applied_max; заголовок "Скорость применения (записей/с): base, all и all_but_X".
-- changes-inject-workers.csv: линия или столбики; x = inject_workers, y = applied_records_per_s_median; заголовок "Число inject-воркеров не меняет скорость drain (все ключи выключены)".
