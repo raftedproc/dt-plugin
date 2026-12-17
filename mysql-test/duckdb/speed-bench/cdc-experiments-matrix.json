@@ -10,8 +10,7 @@
   "read_ahead",
   "key_arena",
   "dedup_batch",
-  "chunk_rows",
-  "stage_clear_batch"
+  "chunk_rows"
  ],
  "experiment_values": {
   "chunk_rows": "2048"
@@ -36,8 +35,7 @@
     "duckdb-cdc-exp-read_ahead": "ON",
     "duckdb-cdc-exp-key_arena": "ON",
     "duckdb-cdc-exp-dedup_batch": "ON",
-    "duckdb-cdc-exp-chunk_rows": "8192",
-    "duckdb-cdc-exp-stage_clear_batch": "ON"
+    "duckdb-cdc-exp-chunk_rows": "8192"
    }
   },
   "batch-32": {
@@ -295,8 +293,5 @@
  ],
  "experiment_off": {
   "chunk_rows": "0"
- },
- "expected_zero": [
-  "stage_clear_batch"
- ]
+ }
 }

@@ -207,10 +207,6 @@ struct Statistics
   ulonglong dedup_batch_runs= 0;
   ulonglong dedup_batch_rows= 0;
   ulonglong chunk_rows_runs= 0;
-  ulonglong stage_clear_batch_runs= 0;
-  ulonglong stage_clear_batch_tables= 0;
-  ulonglong stage_clear_calls= 0;
-  ulonglong stage_clear_tables_seen= 0;
   ulonglong flush_stage_rows= 0;
   ulonglong flush_keys= 0;
   ulonglong flush_keys_total= 0;
@@ -1032,10 +1028,6 @@ static void Run()
       statistics.dedup_batch_runs= report.dedup_batch_runs;
       statistics.dedup_batch_rows= report.dedup_batch_rows;
       statistics.chunk_rows_runs= report.chunk_rows_runs;
-      statistics.stage_clear_batch_runs= report.stage_clear_batch_runs;
-      statistics.stage_clear_batch_tables= report.stage_clear_batch_tables;
-      statistics.stage_clear_calls= report.stage_clear_calls;
-      statistics.stage_clear_tables_seen= report.stage_clear_tables_seen;
     }
     statistics.injection_us+= stages.injection_us;
     statistics.injection_wait_us+= stages.injection_wait_us;
@@ -1938,10 +1930,6 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_dedup_batch_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::dedup_batch_runs>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_dedup_batch_rows", reinterpret_cast<char *>(ShowCounter<&Statistics::dedup_batch_rows>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_chunk_rows_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::chunk_rows_runs>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_stage_clear_batch_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_clear_batch_runs>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_stage_clear_batch_tables", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_clear_batch_tables>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_stage_clear_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_clear_calls>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_stage_clear_tables_seen", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_clear_tables_seen>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_flush_only_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_flush_only_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_merge_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_merge_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_clear_us>), SHOW_SIMPLE_FUNC},
