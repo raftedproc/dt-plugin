@@ -397,7 +397,7 @@ if [ "$rc" = 1 ]; then pass "exists answers 'missing' by listing, so a role with
 if FAKE_KEYS=datasets/sb8/current.json PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets exists datasets/sb8/current.json; then pass "exists finds a stored key"; else fail "exists missed a stored key"; fi
 if FAKE_DELETED=$tmp/deleted FAKE_DELETE_ERROR=1 PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets prune datasets/sb8 s3 > /dev/null 2>&1; then fail "prune hid a failed delete"; else pass "prune reports objects S3 refused to delete"; fi
 
-python3 - "$ROOT" <<'PYEOF' && pass "demo reports reach the DuckDB replica through the report user, the index query stays on the primary, binlogs stay below the disk" || fail "demo routing and binlog settings"
+python3 - "$ROOT" <<'PYEOF' && pass "demo reports reach the DuckDB replica through the report user, the index query stays on the primary, binlogs stay below the disk, Grafana sets the session zone as an offset (no time zone tables needed)" || fail "demo routing and binlog settings"
 import re, sys, yaml
 root = sys.argv[1]
 d = yaml.safe_load(open(root + "/ansible/vars/demo_aws.yml"))
@@ -407,6 +407,7 @@ assert d["mariadb_source_binlog_space_limit"] == "100G"
 g = yaml.safe_load(open(root + "/ansible/roles/grafana/defaults/main.yml"))
 assert g["grafana_home_dashboard_uid"] != g["grafana_dashboard_uid"]
 assert "grafana_home_dashboard_uid" in open(root + "/ansible/roles/grafana/tasks/viewer.yml").read()
+assert re.search(r'(?m)^\s+timezone: "\+00:00"$', open(root + "/ansible/roles/grafana/templates/datasource.yml.j2").read())
 PYEOF
 
 printf '\n'
