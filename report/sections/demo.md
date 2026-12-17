@@ -3,13 +3,13 @@
 > **Коротко.**
 >
 > - Стенд рассчитан на подъём одной командой `bench/aws/demo.sh up`: три машины на AWS, данные из сохранённого в S3 набора, живая нагрузка 200 транзакций/с и Grafana с двумя дашбордами. Через заданное время (по умолчанию 4 часа) стенд должен удалять себя сам; на AWS это удаление ещё не проверено.
-> - Проверка на AWS: {{demo-status}}
+> - Проверка на AWS: {{demo-status}}.
 > - Тесты сценария с подставными terraform, aws и ansible (70 проверок) и тесты схемы и запросов дашбордов (94 проверки) проходят.
 > - Вариант для внешней команды (тот же плейбук на трёх готовых хостах) с её инвентарём не запускался.
 
 ### Из чего состоит стенд
 
-Три машины в одной зоне доступности (`us-east-1c`), процессоры arm (Graviton), диски gp3. Стенд замеров описан в разделе «Как мерили: стенд на AWS и тестовая нагрузка». <!-- src: terraform/envs/demo/terraform.tfvars -->
+Три машины в зоне доступности `us-east-1c`, процессоры Graviton. <!-- src: terraform/envs/demo/terraform.tfvars -->
 
 | Машина | Роль | Тип | Диск | Что на ней работает |
 |---|---|---|---|---|
@@ -19,7 +19,7 @@
 
 <!-- src: terraform/envs/demo/terraform.tfvars; ansible/vars/demo_aws.yml; ansible/roles/grafana/README.md -->
 
-Диск источника здесь пропускает 500 МиБ/с, а на стенде замеров 125 МиБ/с, поэтому предел источника со стенда замеров на демо-стенд не переносится. <!-- src: terraform/envs/demo/terraform.tfvars (src throughput 500); terraform/envs/arm-article/terraform.tfvars (src throughput 125) -->
+Диск источника здесь быстрее, чем на стенде замеров (там 125 МиБ/с), поэтому предел источника из замеров на демо-стенд не переносится. <!-- src: terraform/envs/demo/terraform.tfvars (src throughput 500); terraform/envs/arm-article/terraform.tfvars (src throughput 125) -->
 
 Метрики собирают два таймера: на реплике (состояние CDC, память и размер DuckDB) и на клиенте (транзакции источника и статистика ProxySQL). Оба пишут в таблицу `cdc_demo.metrics` на реплике, Grafana читает её как обычную базу MySQL. <!-- src: ansible/roles/grafana/README.md; ansible/roles/grafana/templates/datasource.yml.j2 -->
 

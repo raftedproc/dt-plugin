@@ -7,4 +7,4 @@
 | 2048 | 266 465 | 264 683–279 418 | 11,1 |
 <!-- src: local/artifacts/aws/htap-cdc4/bench/drain-chunk-a1/run_*.json records_per_s, cpu_us_per_record; сборка: local/artifacts/pair/arm64/BUILD_INFO (engine_commit d34781a, plugin_commit 5dc3957) -->
 
-С 512 и 2048 строками медианы ниже на 5–6 %, диапазоны частично перекрываются: ускорения нет. По умолчанию `chunk_rows` остаётся 0.
+С 512 и 2048 строками медианы ниже на 5–6 %, диапазоны частично перекрываются: ускорения не видно. По умолчанию `chunk_rows` равен 0.
