@@ -314,7 +314,7 @@ if "$AWS_DIR/stand.sh" demo htap-cdc4 status > /dev/null 2>&1; then fail "stand.
 pf=$("$AWS_DIR/preflight.sh" --shape demo 2>&1)
 if grep -q '== engine and CDC pair (arm64)' <<< "$pf"; then pass "preflight knows the demo shape (arm64 pair)"; else fail "preflight --shape demo"; fi
 
-python3 - "$ROOT" <<'PY' && pass "the dataset and load plays of demo.yml are off unless asked for; the source creates its CA before the replica copies it" || fail "demo.yml defaults"
+python3 - "$ROOT" <<'PY' && pass "the dataset and load plays of demo.yml are off unless asked for; the source creates its CA before the replica copies it; the CDC checkpoint is read as text (its columns are binary)" || fail "demo.yml defaults"
 import sys, yaml
 root = sys.argv[1]
 gv = yaml.safe_load(open(root + "/ansible/group_vars/all.yml"))
@@ -332,6 +332,9 @@ assert names.index("Common packages on the OLTP host") < names.index("Common pac
 save = {p.get("name"): p for p in yaml.safe_load(open(root + "/ansible/playbooks/demo_dataset.yml")) if isinstance(p, dict)}
 assert save["Save the demo dataset"].get("any_errors_fatal") is True
 assert save["Resume the live demo load"].get("tags") == ["resume"]
+for f in ("save.yml", "restore.yml"):
+    t = open(root + "/ansible/roles/demo_dataset/tasks/" + f).read()
+    assert "CAST(`identity` AS CHAR)" in t and "CAST(`file` AS CHAR)" in t and "SELECT `identity`" not in t, f
 PY
 
 mkdir -p "$tmp/py/boto3/s3"

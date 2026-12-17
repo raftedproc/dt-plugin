@@ -138,7 +138,8 @@
     - name: Read the durable CDC checkpoint
       ansible.mysql.mysql_query:
         query: >-
-          SELECT `identity`, `source_database`, `file`, `position`
+          SELECT CAST(`identity` AS CHAR) AS `identity`, CAST(`source_database` AS CHAR) AS `source_database`,
+          CAST(`file` AS CHAR) AS `file`, `position`
           FROM `_duckdb_cdc`.`checkpoints` WHERE `stream` = %s
         positional_args:
           - "{{ demo_dataset_cdc_stream }}"
