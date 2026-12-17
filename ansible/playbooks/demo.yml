@@ -143,6 +143,7 @@
 
 - name: Demo metrics store and analytics sampler
   hosts: replica
+  force_handlers: true
   tags: [grafana, demo]
   roles:
     - role: grafana
@@ -153,6 +154,7 @@
 
 - name: Grafana and the client sampler
   hosts: client
+  force_handlers: true
   tags: [grafana, demo]
   roles:
     - role: grafana

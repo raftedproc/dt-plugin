@@ -397,7 +397,7 @@ if [ "$rc" = 1 ]; then pass "exists answers 'missing' by listing, so a role with
 if FAKE_KEYS=datasets/sb8/current.json PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets exists datasets/sb8/current.json; then pass "exists finds a stored key"; else fail "exists missed a stored key"; fi
 if FAKE_DELETED=$tmp/deleted FAKE_DELETE_ERROR=1 PYTHONPATH=$tmp/py2 python3 "$helper" --bucket b --region r --prefix datasets prune datasets/sb8 s3 > /dev/null 2>&1; then fail "prune hid a failed delete"; else pass "prune reports objects S3 refused to delete"; fi
 
-python3 - "$ROOT" <<'PYEOF' && pass "demo reports reach the DuckDB replica through the report user, the index query stays on the primary, binlogs stay below the disk, Grafana sets the session zone as an offset (no time zone tables needed) and restarts for changed provisioning before its checks" || fail "demo routing and binlog settings"
+python3 - "$ROOT" <<'PYEOF' && pass "demo reports reach the DuckDB replica through the report user, the index query stays on the primary, binlogs stay below the disk, Grafana sets the session zone as an offset (no time zone tables needed) and restarts for changed provisioning before its checks, even when a later task fails" || fail "demo routing and binlog settings"
 import re, sys, yaml
 root = sys.argv[1]
 d = yaml.safe_load(open(root + "/ansible/vars/demo_aws.yml"))
@@ -411,6 +411,8 @@ assert re.search(r'(?m)^\s+timezone: "\+00:00"$', open(root + "/ansible/roles/gr
 gt = [t for t in yaml.safe_load(open(root + "/ansible/roles/grafana/tasks/main.yml"))]
 order = [t.get("ansible.builtin.meta") or t.get("ansible.builtin.import_tasks") for t in gt]
 assert order.index("flush_handlers") < order.index("verify.yml")
+dp = {p.get("name"): p for p in yaml.safe_load(open(root + "/ansible/playbooks/demo.yml")) if isinstance(p, dict)}
+assert dp["Grafana and the client sampler"].get("force_handlers") is True and dp["Demo metrics store and analytics sampler"].get("force_handlers") is True
 PYEOF
 
 printf '\n'
