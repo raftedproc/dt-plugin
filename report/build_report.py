@@ -30,7 +30,8 @@ body { font-family: 'Noto Sans', 'DejaVu Sans', sans-serif; color: %(ink)s; back
 h1 { font-size: 22pt; color: #8A3F0E; margin: 0 0 4mm 0; line-height: 1.2; }
 h2 { font-size: 15pt; color: #8A3F0E; border-bottom: 2px solid #E2B98F; padding-bottom: 1.5mm;
      margin-top: 9mm; page-break-before: always; }
-h2.first { page-break-before: avoid; }
+h2.first, .cover h2 { page-break-before: avoid; }
+.cover h2 { margin-top: 5mm; }
 h3 { font-size: 12pt; color: #5C3A1E; margin-top: 6mm; }
 h4 { font-size: 10.5pt; color: #5C3A1E; }
 p, li { orphans: 3; widows: 3; }
