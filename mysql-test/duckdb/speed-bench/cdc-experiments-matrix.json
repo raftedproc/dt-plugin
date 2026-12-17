@@ -3,6 +3,7 @@
  "all_variant": "all-on",
  "baseline_variant": "baseline",
  "experiments": [
+  "spool_read_buffer",
   "crc32_hw",
   "count_single_pass",
   "known_once",
@@ -27,6 +28,7 @@
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
    "settings": {
+    "duckdb-cdc-exp-spool_read_buffer": "ON",
     "duckdb-cdc-exp-crc32_hw": "ON",
     "duckdb-cdc-exp-count_single_pass": "ON",
     "duckdb-cdc-exp-known_once": "ON",

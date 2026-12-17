@@ -27,6 +27,12 @@ public:
   uint64_t Append(const std::string &file, uint64_t pos, const std::string &payload);
   uint64_t AppendBatch(const std::vector<SpoolRecord> &records);
   std::vector<SpoolRecord> ReadAfter(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr);
+  void ReuseReadBuffer(bool reuse);
+  void ReadBufferStats(uint64_t &reads, uint64_t &reused, uint64_t &bytes);
+  size_t ReadBufferCapacity();
+  uint64_t ReadBufferRuns() const;
+  uint64_t ReadBufferShrinks() const;
+  size_t ReadBufferHeld() const;
   uint64_t PendingBytes(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr) const;
   // Resident bytes of the in-memory index. It is charged to the process but to no spool
   // budget, because the budget covers the files only. Entries are released only when a whole
