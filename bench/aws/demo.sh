@@ -226,6 +226,14 @@ watchdog_text() {
   if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "alive (pid $p)"; else echo "NOT RUNNING on this machine: only the node backstop will stop the stand"; fi
 }
 
+stop_stale_watchdog() {
+  [ -f "$STATE_FILE" ] && return 0
+  local p
+  p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || return 0
+  if [ -n "$p" ] && grep -q " $SHAPE $WS watchdog" <<< "$(ps -o command= -p "$p" 2>/dev/null)"; then kill "$p" 2>/dev/null || true; fi
+  rm -f "$STATE_DIR/watchdog.pid"
+}
+
 keep_lifetime() {
   local hours
   hours=$(demo_get HOURS)
@@ -323,6 +331,7 @@ for part, p in sorted(m["parts"].items()):
     if [ "$yes" -eq 1 ]; then up_args+=(--yes); fi
     started=$(epoch)
     demo_set HOURS "$hours"
+    stop_stale_watchdog
     if ! stand up ${up_args[@]+"${up_args[@]}"}; then
       if [ -f "$STATE_FILE" ] && [ -f "$INVENTORY" ] && stand grace "$FAIL_GRACE_MIN"; then
         die "bringing the machines up failed: whatever was created is destroyed within $FAIL_GRACE_MIN min. '$SELF status' shows it, '$SELF down' ends it now"
@@ -450,6 +459,7 @@ for part, p in sorted(m["parts"].items()):
     args=()
     for a in "$@"; do case $a in --yes) args+=(--yes) ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
     stand down ${args[@]+"${args[@]}"}
+    stop_stale_watchdog
     if [ -f "$DEMO_ENV" ]; then mv "$DEMO_ENV" "$DEMO_ENV.destroyed.$(epoch)"; fi
     if data_ready && b=$(data_out bucket) && [ -n "$b" ]; then echo "the saved dataset stays in s3://$b/ ('$SELF data-status')"; fi
     ;;

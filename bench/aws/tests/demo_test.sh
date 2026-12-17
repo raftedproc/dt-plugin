@@ -155,6 +155,21 @@ grep -q "user 'demo'" "$tmp/o.txt" && pass "up names the read-only login" || fai
 out=$(FAKE_DATASET=1 "$DEMO" up --yes 2>&1)
 if [ "$?" -ne 0 ] && grep -q 'already recorded' <<< "$out"; then pass "a second up does not start a second stand"; else fail "second up: $out"; fi
 
+bash -c 'exec -a "stand.sh demo htap-demo watchdog --until 1" sleep 300' &
+old_wd=$!
+sleep 300 &
+other=$!
+sleep 1
+echo "$old_wd" > "$tmp/state/htap-demo/watchdog.pid"
+"$DEMO" down --yes > /dev/null 2>&1
+sleep 1
+if ! kill -0 "$old_wd" 2>/dev/null && [ ! -f "$tmp/state/htap-demo/watchdog.pid" ]; then pass "down stops the watchdog of the destroyed stand, so it cannot outlive it into the next up"; else fail "the old watchdog survived down"; fi
+echo "$other" > "$tmp/state/htap-demo/watchdog.pid"
+"$DEMO" down --yes > /dev/null 2>&1
+if kill -0 "$other" 2>/dev/null; then pass "a pid file pointing at another process kills nothing"; else fail "down killed a process that is not our watchdog"; fi
+kill "$other" "$old_wd" 2>/dev/null
+wait "$other" "$old_wd" 2>/dev/null
+
 reset
 "$DEMO" up --yes > "$tmp/o.txt" 2>&1
 case $(grep '^playbook ' "$LOG") in *demo_dataset_restore=false*) pass "without a saved dataset the data is loaded from scratch" ;; *) fail "no-dataset mode: $(grep '^playbook ' "$LOG")" ;; esac
