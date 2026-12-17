@@ -9,6 +9,8 @@
 
 Час демо-стенда по прайсу AWS on-demand (us-east-1): две m7g.2xlarge — 0,65 USD, m7g.xlarge — 0,16 USD, диски — 0,05 USD, их дополнительная пропускная способность — 0,04 USD, три публичных IPv4-адреса — 0,015 USD. <!-- src: bench/aws/prices.tsv (m7g.2xlarge 0,3264, m7g.xlarge 0,1632); terraform/envs/demo/terraform.tfvars (200+200+40 ГБ, 500/500/125 МиБ/с); gp3 0,08 USD за ГБ-месяц, 0,04 за МиБ/с-месяц сверх 125; IPv4 0,005 USD/ч -->
 
+Проверки демо-стенда на AWS: {{demo-cost}}.
+
 Сохранённый набор данных демо-стенда в S3 стоит {{demo-storage}} и хранится до `demo.sh data-destroy`; машины после `down` не стоят ничего.
 
 Стенд замеров работал суммарно {{aws-hours}}. Цена его часа посчитана скриптом кампании (`bench/aws/campaign.sh`) без четырёх публичных IPv4-адресов, они добавили бы 0,02 USD/ч. <!-- src: report/data/cdc-aws-cost.csv; bench/aws/campaign.sh hourly_cost (цены машин из bench/aws/prices.tsv, цены gp3 в самом скрипте; 0,9792 за машины + 53,4/730 за диски = 1,052; IPv4 не считается); terraform/envs/arm-article (200+200+40 ГБ, prx 40 ГБ в main.tf) -->
