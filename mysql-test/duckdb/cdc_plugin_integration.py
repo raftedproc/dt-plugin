@@ -218,7 +218,8 @@ def setup():
                      '--duckdb-cdc-database=cdc_test',
                      '--duckdb-cdc-spool-directory=' + str(ROOT / 'spool'),
                      '--duckdb-cdc-batch-bytes=65536', '--duckdb-cdc-batch-timeout-ms=100',
-                     '--max-allowed-packet=16384'])
+                     '--duckdb-cdc-apply-pipeline=OFF', '--duckdb-cdc-apply-accumulate=OFF',
+                     '--duckdb-cdc-native-decode=OFF', '--max-allowed-packet=16384'])
     for node in ('source', 'target'):
         version = sql(node, 'SELECT VERSION()')[0]
         SUMMARY.setdefault('versions', {})[node] = version

@@ -141,7 +141,7 @@ void Cell(std::string &out, const std::string &value)
 }
 }
 
-static std::atomic<bool> native_decode{false};
+static std::atomic<bool> native_decode{true};
 static std::atomic<bool> count_single_pass{true};
 static std::atomic<bool> known_once{true};
 

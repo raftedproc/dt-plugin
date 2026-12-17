@@ -43,11 +43,11 @@ namespace cdc
 
 static my_bool enabled= false;
 static my_bool apply_hold= false;
-static my_bool native_decode= false;
+static my_bool native_decode= true;
 // The reader and apply threads read these three while a SQL thread may change them, so the
 // sysvar keeps its plain variable and every update is mirrored into an atomic.
 static std::atomic<my_bool> apply_hold_now{false};
-static std::atomic<my_bool> native_decode_now{false};
+static std::atomic<my_bool> native_decode_now{true};
 static std::atomic<ulonglong> reader_max_tps_now{0};
 static std::atomic<bool> exp_count_single_pass_now{true};
 static std::atomic<bool> exp_known_once_now{true};
@@ -80,9 +80,9 @@ static ulonglong vacuum_max_table_rows= 20000000;
 static my_bool vacuum_online= false;
 static ulonglong vacuum_copy_rows_per_sec= 0;
 static unsigned int inject_workers= 1;
-static my_bool apply_pipeline= false;
+static my_bool apply_pipeline= true;
 static ulonglong reader_max_tps= 0;
-static my_bool apply_accumulate= false;
+static my_bool apply_accumulate= true;
 static ulonglong accumulate_bytes= 512ULL * 1024 * 1024;
 static my_bool exp_crc32_hw= true;
 static my_bool exp_count_single_pass= true;
@@ -1707,7 +1707,7 @@ static MYSQL_SYSVAR_BOOL(enabled, enabled, PLUGIN_VAR_OPCMDARG,
                          "Enable the DuckDB CDC worker", nullptr, UpdateEnabled, false);
 static MYSQL_SYSVAR_BOOL(native_decode, native_decode, PLUGIN_VAR_OPCMDARG,
                          "Decode row events in the plugin into in-memory per-table buffers instead of BINLOG statements when every column type of the batch is supported (staged modes only)",
-                         nullptr, UpdateNativeDecode, false);
+                         nullptr, UpdateNativeDecode, true);
 static MYSQL_SYSVAR_BOOL(apply_hold, apply_hold, PLUGIN_VAR_OPCMDARG,
                          "Keep receiving into the spool but do not apply (for drain tests)",
                          nullptr, UpdateApplyHold, false);
@@ -1753,9 +1753,9 @@ static MYSQL_SYSVAR_ULONGLONG(spool_group_timeout_ms, spool_group_timeout_ms,
 static MYSQL_SYSVAR_UINT(inject_workers, inject_workers, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "CDC connections that stage a batch in parallel before one ordered flush (1 disables)", nullptr, nullptr, 1, 1, 64, 0);
 static MYSQL_SYSVAR_BOOL(apply_pipeline, apply_pipeline, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
-    "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, false);
+    "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, true);
 static MYSQL_SYSVAR_BOOL(apply_accumulate, apply_accumulate, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
-    "CDC pipeline flushes every batch staged so far in one transaction when the previous flush ends", nullptr, nullptr, false);
+    "CDC pipeline flushes every batch staged so far in one transaction when the previous flush ends", nullptr, nullptr, true);
 static MYSQL_SYSVAR_ULONGLONG(accumulate_bytes, accumulate_bytes, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "CDC staged statement bytes at which staging waits for the running flush; staged statements live in memory, so the maximum is 2 GiB", nullptr, nullptr,
     512ULL * 1024 * 1024, 1024, 2ULL * 1024 * 1024 * 1024, 0);

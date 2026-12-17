@@ -164,9 +164,9 @@ Other local checks:
 
 ```
 duckdb_cdc_inject_workers = 4
-duckdb_cdc_apply_pipeline = ON
-duckdb_cdc_apply_accumulate = ON
-duckdb_cdc_native_decode = ON
+duckdb_cdc_apply_pipeline = ON                   # default
+duckdb_cdc_apply_accumulate = ON                 # default
+duckdb_cdc_native_decode = ON                    # default
 duckdb_cdc_checkpoint_wal_bytes = 268435456      # 256 MiB
 duckdb_cdc_checkpoint_max_interval_ms = 0        # off; see item 11
 duckdb_checkpoint_threshold = 17179869184        # 16 GiB, so DuckDB does not checkpoint inside a commit
@@ -186,10 +186,10 @@ New variables on this branch, with their defaults:
 | Variable | Default | What it does |
 |---|---|---|
 | `duckdb_cdc_inject_workers` | 1 | connections that stage a batch in parallel (1 disables) |
-| `duckdb_cdc_apply_pipeline` | OFF | stage the next batch while the previous one commits |
-| `duckdb_cdc_apply_accumulate` | OFF | commit every batch staged so far in one transaction; needs `duckdb_cdc_apply_pipeline` |
+| `duckdb_cdc_apply_pipeline` | ON | stage the next batch while the previous one commits |
+| `duckdb_cdc_apply_accumulate` | ON | commit every batch staged so far in one transaction; needs `duckdb_cdc_apply_pipeline` |
 | `duckdb_cdc_accumulate_bytes` | 512 MiB | staged statement bytes at which staging waits for the running flush |
-| `duckdb_cdc_native_decode` | OFF | decode row events in the plugin instead of BINLOG statements |
+| `duckdb_cdc_native_decode` | ON | decode row events in the plugin instead of BINLOG statements; row events of a table with a column type it does not support still go through BINLOG |
 | `duckdb_cdc_checkpoint_wal_bytes` | 0 | log size at which the background checkpoint runs; 0 leaves checkpoints to DuckDB |
 | `duckdb_cdc_checkpoint_max_interval_ms` | 0 | also checkpoint after this many ms if the log is not empty; 0 is off; needs `duckdb_cdc_checkpoint_wal_bytes` above 0 and is capped at 86400000 (a day) |
 | `duckdb_cdc_vacuum_swap` | OFF | compact by copying one table and swapping it in; needs `duckdb_cdc_checkpoint_wal_bytes` and `duckdb_cdc_database`, so it cannot be combined with `include_tables` |
