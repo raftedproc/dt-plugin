@@ -1,9 +1,12 @@
 # CDC apply-speed experiments
 
-This branch carries the apply-speed mechanisms that are still worth an experiment, each behind
-its own switch and each with a counter that proves the path ran. Nothing here is on by default:
-with every switch off the branch behaves like the pair before the experiments (engine `b45c238`,
-plugin `4901890` on `cdc-apply-speed`) except for the timers and
+This branch carries the apply-speed mechanisms, each behind its own switch and each with a counter
+that proves the path ran. The six boolean switches that the AWS drain below measured as a gain are
+on by default: `key_arena` and `dedup_batch` in the engine, `crc32_hw`, `count_single_pass`,
+`known_once` and `read_ahead` in the CDC plugin. `chunk_rows` is still being measured and defaults
+to 0, the growth from 128 rows. A run that needs a switch off sets it off explicitly; a switch left
+out runs at its default. With every switch set off the branch behaves like the pair before the
+experiments (engine `b45c238`, plugin `4901890` on `cdc-apply-speed`) except for the timers and
 counters that are always on, which the first matrix pair measures as part of the branch side, and for
 the per-table merge dispatch, which a product build no longer takes from the environment. The matrix in
 `mysql-test/duckdb/speed-bench` compares the two as its first pair.
@@ -38,13 +41,13 @@ given at startup, so the copy stays at its default while `SHOW VARIABLES` report
 
 | ID | Hypothesis | Commit | Toggle | Default | Implemented | Correctness | AWS scenario | Limitations |
 |----|-----------|--------|--------|---------|-------------|-------------|--------------|-------------|
-| ARENA | one heap allocation per text key is avoidable | `576016d` | `exp_key_arena` | off | yes | drain 200k/8t, hash equal, 856 arenas | drain-text-200k carries composite text keys; integer keys show the overhead | arena per stage table; no reuse across batches yet; `key_arena_bytes` reports the keys and the index it holds, not a reserve |
-| DEDUPB | most images of a batch repeat a key the batch already holds | `7fc6896` | `exp_dedup_batch` | off | yes | `dt_native_stage_test`: adjacent and non-adjacent repeats, insert then delete, delete then insert, key moves, NULL images, a fold into a flushed chunk, text keys with and without the arena | high repeat rate, live | a row is folded only into the row staged just before it in the same stage table; a repeat that is not adjacent stays a row and the merge resolves it |
+| ARENA | one heap allocation per text key is avoidable | `576016d` | `exp_key_arena` | on | yes | drain 200k/8t, hash equal, 856 arenas | drain-text-200k carries composite text keys; integer keys show the overhead | arena per stage table; no reuse across batches yet; `key_arena_bytes` reports the keys and the index it holds, not a reserve |
+| DEDUPB | most images of a batch repeat a key the batch already holds | `7fc6896` | `exp_dedup_batch` | on | yes | `dt_native_stage_test`: adjacent and non-adjacent repeats, insert then delete, delete then insert, key moves, NULL images, a fold into a flushed chunk, text keys with and without the arena | high repeat rate, live | a row is folded only into the row staged just before it in the same stage table; a repeat that is not adjacent stays a row and the merge resolves it |
 | CHUNK | the chunk starts at 128 rows and doubles to the vector size | `be452db` | `exp_chunk_rows` (rows) | 0 | yes | drain 200k/8t, hash equal, allocations 6840 -> 4272 | 1M/10M | capacity, not layout; grows by doubling after the start |
-| CRC32HW | zlib's table CRC is most of the spool read on Graviton | - | `exp_crc32_hw` | off | yes | `crc32_test`: every length 0-5000 and 64 KiB-4 MiB at alignments 0-15 and 2000 random buffers equal zlib, run for aarch64 under qemu with the instructions present | drain 3M on Graviton | aarch64 Linux only; elsewhere the switch is accepted and the counter stays at zero |
-| COUNT1 | the row counters walk every payload a second time and rebuild each table map's shape | - | `exp_count_single_pass` | off | yes | `row_counts_test` and `filter_events_test` decode every fixture both ways with one cache kept across payloads and require equal effects and counts, including a table id rebound to another shape | drain 3M | one cache per applier, bounded at 4096 table ids; an entry is reused only when the table map bytes are identical |
-| KNOWN1 | every transaction asks the engine whether each of its tables is described | - | `exp_known_once` | off | yes | no unit test reaches the applier; the cache is cleared at the same point as the engine's table descriptions | drain 3M with native decode | requires `native_decode` to save anything beyond the copies |
-| RAHEAD | the apply thread waits for its own spool read before every batch | - | `exp_read_ahead` | off | yes | local two-server smoke: 5011-record backlog with DDL, a 5.7 MB transaction and all switches on, tables equal to the source, 61 batches served ahead and 11 discarded | drain 3M | one batch ahead; used only when the read was full and starts at the staged sequence |
+| CRC32HW | zlib's table CRC is most of the spool read on Graviton | - | `exp_crc32_hw` | on | yes | `crc32_test`: every length 0-5000 and 64 KiB-4 MiB at alignments 0-15 and 2000 random buffers equal zlib, run for aarch64 under qemu with the instructions present | drain 3M on Graviton | aarch64 Linux with the CRC32 instructions only; elsewhere the switch is accepted, the checksum stays zlib's and the counter stays at zero |
+| COUNT1 | the row counters walk every payload a second time and rebuild each table map's shape | - | `exp_count_single_pass` | on | yes | `row_counts_test` and `filter_events_test` decode every fixture both ways with one cache kept across payloads and require equal effects and counts, including a table id rebound to another shape | drain 3M | one cache per applier, bounded at 4096 table ids; an entry is reused only when the table map bytes are identical |
+| KNOWN1 | every transaction asks the engine whether each of its tables is described | - | `exp_known_once` | on | yes | no unit test reaches the applier; the cache is cleared at the same point as the engine's table descriptions | drain 3M with native decode | requires `native_decode` to save anything beyond the copies; without it each table is still validated once, as with the switch off |
+| RAHEAD | the apply thread waits for its own spool read before every batch | - | `exp_read_ahead` | on | yes | local two-server smoke: 5011-record backlog with DDL, a 5.7 MB transaction and all switches on, tables equal to the source, 61 batches served ahead and 11 discarded | drain 3M | one batch ahead; used only when the read was full and starts at the staged sequence |
 | WAKE | the reader polls for work instead of waiting on an event | - | - | - | existing | idle and batch waits already wake on the spool notify | live replication | no switch remains: the wake already happens in `Pause`, so the mechanism was left as measured behaviour |
 | DRESERVE | the decode output vectors grow while the payload is walked | - | - | - | existing | `EffectViews` already reserves the statement arrays from their exact counts | - | no switch: a payload does not say how many statements it holds before it is walked; reserving by size over-allocates row-event payloads |
 
@@ -294,7 +297,9 @@ that an AWS series does not silently leave a hypothesis unanswered.
 two modules and its own flags, so the two sides of a pair can differ. The matrix is staged: the
 baseline against the branch with everything off, then one mechanism on against that baseline, then
 all compatible mechanisms on, then the same with one left out. The last shape measures the marginal
-contribution of a mechanism to the whole configuration.
+contribution of a mechanism to the whole configuration. `exp-off`, the batch, worker, pipeline and
+thread variants and `vec4096` name the six boolean switches off, because a switch left out is on;
+`baseline` is the build before the switches and names none.
 
 Each repeat of a pair reverses the two variants, so a warm cache or a drift in the machine cannot be
 read as a property of one side, while a run id stays tied to its planned pair and a resumed series
@@ -345,11 +350,11 @@ python3 matrix.py aggregate --out /data/cdc-matrix/plan
 python3 matrix.py verify    --config cdc-experiments-matrix.json --out /data/cdc-matrix/plan
 ```
 
-A local smoke of one mechanism against the off build:
+A local smoke of one mechanism against the same build with that switch off:
 
 ```
 sudo python3 drain.py drain --root .cache/perf \
-  --variants "off|<engine>/build/ha_duckdb.so|<plugin>/build/duckdb_cdc.so,\
+  --variants "off|<engine>/build/ha_duckdb.so|<plugin>/build/duckdb_cdc.so|--duckdb-cdc-exp-key_arena=OFF,\
 on|<engine>/build/ha_duckdb.so|<plugin>/build/duckdb_cdc.so|--duckdb-cdc-exp-key_arena=ON" \
   --runs 1 --series smoke-key-arena
 ```

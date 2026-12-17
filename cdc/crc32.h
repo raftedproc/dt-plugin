@@ -70,7 +70,7 @@ inline uint32_t Crc32Zlib(std::string_view data)
   return static_cast<uint32_t>(crc);
 }
 
-inline std::atomic<bool> crc32_hardware_requested{false};
+inline std::atomic<bool> crc32_hardware_requested{true};
 
 #if defined(__aarch64__) && defined(__linux__)
 __attribute__((target("+crc"))) inline uint32_t Crc32Hardware(std::string_view data)
