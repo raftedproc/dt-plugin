@@ -27,6 +27,7 @@ cdc_plugin_source_host: "{{ cdc_source_hostname }}"
 cdc_plugin_source_port: "{{ cdc_source_port | default(3306) }}"
 cdc_plugin_source_user: "{{ cdc_user }}"
 cdc_plugin_source_tls_ca: "{{ mariadb_tls_dir | default('/etc/mysql/tls') }}/source-ca.pem"
+cdc_plugin_source_ca_path: "{{ mariadb_tls_dir | default('/etc/mysql/tls') }}/ca.pem"
 cdc_plugin_server_id: 112405
 cdc_plugin_database: "{{ cdc_database }}"
 cdc_plugin_stream: "{{ cdc_stream | default('cdc-bench') }}"

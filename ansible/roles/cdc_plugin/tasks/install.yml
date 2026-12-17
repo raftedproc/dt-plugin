@@ -171,13 +171,7 @@
     - not ansible_check_mode
 
 - name: Ensure the source CA file for the CDC client
-  ansible.builtin.copy:
-    src: "{{ mariadb_tls_dir | default('/etc/mysql/tls') }}/ca.pem"
-    dest: "{{ cdc_plugin_source_tls_ca }}"
-    remote_src: true
-    owner: root
-    group: root
-    mode: "0644"
+  ansible.builtin.import_tasks: source_ca.yml
 
 - name: Ensure the CDC spool directory
   ansible.builtin.file:
