@@ -2,54 +2,51 @@
 
 > **Коротко.**
 >
-> - Демо-стенд сейчас проверяется на AWS, результаты будут в подразделе «Проверка на AWS».
 > - Стенд поднимается одной командой `bench/aws/demo.sh up`: три машины на AWS, данные из сохранённого в S3 набора, живая нагрузка 200 транзакций/с и Grafana с двумя дашбордами. Через заданное время (по умолчанию 4 часа) стенд удаляет себя сам.
-> - Скрипты проверены тестами с подставными terraform, aws и ansible: 70 проверок сценария и 94 проверки дашбордов проходят.
-> - Вариант для внешней команды (плейбук на трёх готовых хостах) ещё нигде не запускался.
+> - Проверка на AWS: {{demo-status}}
+> - Тесты сценария с подставными terraform, aws и ansible (70 проверок) и тесты схемы и запросов дашбордов (94 проверки) проходят.
+> - Вариант для внешней команды (тот же плейбук на трёх готовых хостах) с её инвентарём не запускался.
 
 ### Из чего состоит стенд
 
-Стенд состоит из трёх машин в одной зоне доступности (`us-east-1c`), все на процессорах arm (Graviton), диски gp3. Стенд замеров описан в разделе «Как мерили: стенд на AWS и тестовая нагрузка»; здесь только то, что относится к демо. <!-- src: terraform/envs/demo/terraform.tfvars -->
+Три машины в одной зоне доступности (`us-east-1c`), процессоры arm (Graviton), диски gp3. Стенд замеров описан в разделе «Как мерили: стенд на AWS и тестовая нагрузка». <!-- src: terraform/envs/demo/terraform.tfvars -->
 
 | Машина | Роль | Тип | Диск | Что на ней работает |
 |---|---|---|---|---|
-| `src` | источник | m7g.2xlarge (8 vCPU) | 200 ГБ gp3, 3000 IOPS, 500 МБ/с | MariaDB 13.2.1 с базой `cdc_bench` (8 таблиц sysbench по 10 млн строк); сюда пишет живая нагрузка |
-| `rep` | реплика | m7g.2xlarge (8 vCPU) | 200 ГБ gp3, 3000 IOPS, 500 МБ/с | MariaDB с движком DuckDB и модулем CDC, который применяет изменения источника; таблица метрик `cdc_demo.metrics` |
-| `cli` | клиент | m7g.xlarge (4 vCPU) | 40 ГБ gp3, 3000 IOPS, 125 МБ/с | sysbench (живая нагрузка и отчётные запросы), ProxySQL, Grafana в Docker, сборщик метрик источника и прокси |
+| `src` | источник | m7g.2xlarge (8 vCPU) | 200 ГБ gp3, 3000 IOPS, 500 МиБ/с | MariaDB 13.2.1 с базой `cdc_bench` (8 таблиц sysbench по 10 млн строк); сюда пишет живая нагрузка |
+| `rep` | реплика | m7g.2xlarge (8 vCPU) | 200 ГБ gp3, 3000 IOPS, 500 МиБ/с | MariaDB с движком DuckDB и модулем CDC; таблица метрик `cdc_demo.metrics` |
+| `cli` | клиент | m7g.xlarge (4 vCPU) | 40 ГБ gp3, 3000 IOPS, 125 МиБ/с | sysbench (живая нагрузка и отчётные запросы), ProxySQL, Grafana в Docker, сборщик метрик источника и прокси |
 
 <!-- src: terraform/envs/demo/terraform.tfvars; ansible/vars/demo_aws.yml; ansible/roles/grafana/README.md -->
 
-Диск источника здесь пропускает 500 МБ/с, а на стенде замеров 125 МБ/с. Поэтому предел источника, измеренный на стенде замеров, на демо-стенд не переносится. <!-- src: terraform/envs/demo/terraform.tfvars (src throughput 500); terraform/envs/arm-article/terraform.tfvars (src throughput 125) -->
+Диск источника здесь пропускает 500 МиБ/с, а на стенде замеров 125 МиБ/с, поэтому предел источника со стенда замеров на демо-стенд не переносится. <!-- src: terraform/envs/demo/terraform.tfvars (src throughput 500); terraform/envs/arm-article/terraform.tfvars (src throughput 125) -->
 
-Метрики собирают два таймера: на реплике (состояние CDC, память и размер DuckDB) и на клиенте (транзакции источника и статистика ProxySQL). Оба пишут в таблицу `cdc_demo.metrics` на реплике, а Grafana читает её как обычную базу MySQL. <!-- src: ansible/roles/grafana/README.md; ansible/roles/grafana/templates/datasource.yml.j2 -->
+Метрики собирают два таймера: на реплике (состояние CDC, память и размер DuckDB) и на клиенте (транзакции источника и статистика ProxySQL). Оба пишут в таблицу `cdc_demo.metrics` на реплике, Grafana читает её как обычную базу MySQL. <!-- src: ansible/roles/grafana/README.md; ansible/roles/grafana/templates/datasource.yml.j2 -->
 
-Живая нагрузка: 200 транзакций/с записи (sysbench `oltp_write_only`, 4 потока) идут через ProxySQL в источник. Параллельно идут 2 потока отчётных запросов со случайной паузой до 1 с между запросами. Семь отчётов идут под пользователем `report`, и прокси отправляет все его запросы в реплику DuckDB. Запрос по индексу `ORDER BY k LIMIT 20` идёт под пользователем приложения и попадает в источник. <!-- src: ansible/vars/demo_aws.yml (rate 200, threads 4, query_streams 2, pause_ms 1000, report default_hostgroup 30); ansible/roles/demo_load/defaults/main.yml; ansible/roles/demo_load/files/cdc-demo-queries.sh (pause = RANDOM % (pause_ms + 1)) -->
+Живая нагрузка: 200 транзакций/с записи (sysbench `oltp_write_only`, 4 потока) через ProxySQL в источник и 2 потока отчётных запросов со случайной паузой до 1 с. Семь отчётов идут под пользователем `report`, и прокси отправляет все его запросы в реплику DuckDB. Запрос по индексу `ORDER BY k LIMIT 20` идёт под пользователем приложения и попадает в источник. <!-- src: ansible/vars/demo_aws.yml (rate 200, threads 4, query_streams 2, pause_ms 1000, report default_hostgroup 30); ansible/roles/demo_load/defaults/main.yml; ansible/roles/demo_load/files/cdc-demo-queries.sh (pause = RANDOM % (pause_ms + 1)) -->
 
-Откуда берутся данные: готовый набор лежит в закрытом бакете S3 как архив каталогов данных обеих баз (tar и zstd). Архив выбран вместо снапшотов дисков EBS: диск из снапшота EBS подгружает блоки при первом чтении, и первые минуты демо работали бы на медленном диске. Доступ к бакету есть только у источника и реплики. <!-- src: docs/stand.md §1.10.5-1.10.7; terraform/envs/demo-data/main.tf; terraform/envs/demo/main.tf (iam_instance_profile_roles source, replica) -->
+Готовый набор данных лежит в закрытом бакете S3 как архив каталогов данных обеих баз (tar и zstd); доступ к бакету есть только у источника и реплики. Архив выбран вместо снапшотов EBS: диск из снапшота подгружает блоки при первом чтении, и первые минуты демо шли бы на медленном диске. <!-- src: docs/stand.md §1.10.5-1.10.7; terraform/envs/demo-data/main.tf; terraform/envs/demo/main.tf (iam_instance_profile_roles source, replica) -->
 
-### Что делает одна команда
+### Что делает `demo.sh up`
 
-`bench/aws/demo.sh up` по шагам:
-
-1. Проверяет, что в AWS нет чужих машин с тегом `cluster=htap-demo`, что сохранённый набор подходит к текущим версиям MariaDB и пары «движок + CDC» (по манифесту), и что S3 отвечает. Любая ошибка S3, кроме «набора нет», останавливает команду.
-2. Показывает план terraform и после подтверждения поднимает три машины, выставляет им срок жизни.
-3. Настраивает машины плейбуком: MariaDB, движок DuckDB и CDC, ProxySQL, sysbench, Grafana.
-4. Скачивает сохранённый набор из S3 и распаковывает его. Если набора нет или указан `--fresh`, данные создаются с нуля, это намного дольше. Реплика продолжает CDC с позиции в журнале источника, которую плагин хранит в самой базе DuckDB, поэтому заново копировать данные не нужно.
+1. Проверяет, что в AWS нет чужих машин с тегом `cluster=htap-demo`, что сохранённый набор подходит к версиям MariaDB и пары «движок + CDC» (по манифесту) и что S3 отвечает. Любая ошибка S3, кроме «набора нет», останавливает команду.
+2. Показывает план terraform и после подтверждения поднимает три машины со сроком жизни.
+3. Настраивает машины плейбуком `playbooks/demo.yml`: MariaDB, движок DuckDB и CDC, ProxySQL, sysbench, Grafana.
+4. Скачивает и распаковывает сохранённый набор. Если набора нет или указан `--fresh`, данные создаются с нуля, это намного дольше. Реплика продолжает CDC с позиции, которую плагин хранит в самой базе DuckDB.
 5. Запускает живую нагрузку и сборщики метрик.
-6. Печатает адрес Grafana, логин `demo`, команду ssh-туннеля и время, когда стенд удалит себя.
+6. Печатает адрес Grafana, логин `demo`, команду ssh-туннеля и время самоудаления.
 
-Остальные команды: `tunnel` (туннель к Grafana), `url`, `status`, `extend H` (продлить, не больше 12 часов от подъёма), `save` (сохранить данные работающего стенда в S3, демо на несколько минут встаёт на паузу), `provision` (повторить настройку), `down` (удалить стенд, данные в S3 остаются), `data-init`, `data-status` и `data-destroy` (создать бакет с набором, показать его состояние, удалить его). <!-- src: bench/aws/demo.sh (usage) -->
+Остальные команды (`tunnel`, `url`, `status`, `extend`, `save`, `provision`, `down`, `data-init`, `data-status`, `data-destroy`) описаны в `demo.sh --help`. <!-- src: bench/aws/demo.sh (usage) -->
 
-**Как стенд удаляет себя.** Защита в четыре уровня:
+**Самоудаление.**
 
-1. Сторож на управляющей машине удаляет стенд в срок: по умолчанию через 4 часа после подъёма, допустимо от 1 до 12 часов. `extend` сдвигает срок, но не дальше 12 часов от подъёма.
-2. Каждая машина сама выключается через 2 часа после срока. Это выключение задаётся уже при загрузке машины и переставляется при продлении.
-3. При выключении AWS удаляет машину вместе с диском. Остаются группа безопасности и запись в состоянии terraform, поэтому `down` всё равно нужен.
-4. Если настройка машин упала, срок сокращается до 90 минут от сбоя, а машины выключаются сами через час после нового срока. То же при сбое подъёма, если машины уже поднялись и их список для ansible записан. Если подъём упал до этого, действует полный срок.
+- Сторож на управляющей машине удаляет стенд в срок: по умолчанию через 4 часа, допустимо 1–12 часов; `extend` продлевает не дальше 12 часов от подъёма.
+- Каждая машина сама выключается через 2 часа после срока, и AWS удаляет её вместе с диском; группа безопасности и состояние terraform остаются до `down`.
+- Если настройка упала после подъёма машин, срок сокращается до 90 минут, а машины выключаются через час после него.
 
-<!-- src: bench/aws/demo.sh (DEFAULT_HOURS 4, MAX_HOURS 12, FAIL_GRACE_MIN 90; up: grace только при STATE_FILE и INVENTORY); bench/aws/stand.sh (ensure: узлы выключаются в want + 7200; grace: want = сейчас + 90 мин, узлы в want + 3600; CDC_BENCH_BACKSTOP_HOURS = часы + 2 в user-data); terraform/modules/bench-cluster/main.tf (instance_initiated_shutdown_behavior terminate, delete_on_termination true) -->
+<!-- src: bench/aws/demo.sh (DEFAULT_HOURS 4, MAX_HOURS 12, FAIL_GRACE_MIN 90; up: grace только при STATE_FILE и INVENTORY); bench/aws/stand.sh (ensure: узлы выключаются в want + 7200; grace: want = сейчас + 90 мин, узлы в want + 3600; CDC_BENCH_BACKSTOP_HOURS = часы + 2 в user-data, переставляется при extend); terraform/modules/bench-cluster/main.tf (instance_initiated_shutdown_behavior terminate, delete_on_termination true) -->
 
-**Доступ.** Порт Grafana (3000) снаружи закрыт по умолчанию, смотреть можно через ssh-туннель. Прямой доступ открывается только для адресов, заданных ключом `--grafana-cidr` (блок не шире /8). Пользователь `demo` имеет роль Viewer: смотрит дашборды и ничего не меняет. Анонимного входа нет.
+**Доступ.** Порт Grafana (3000) снаружи закрыт по умолчанию, смотреть можно через ssh-туннель. Прямой доступ открывается только для адресов из ключа `--grafana-cidr` (блок не шире /8). Пользователь `demo` имеет роль Viewer, анонимного входа нет.
 
 {{diagram:demo-stand}}
 <!-- diagram-facts:
@@ -80,53 +77,32 @@ lifetime: operator watchdog destroys the stand after 4 h by default (1-12 h); ea
 - **`cdc-demo-story`, для зрителя:** время отчёта на DuckDB рядом с InnoDB, свежесть данных на реплике, p95 записи (замер на клиенте), что запись не страдает и реплика успевает, куда прокси отправляет запросы.
 - **`cdc-demo`, инженерный:** скорость получения и применения CDC, лаг применения и накопленная очередь, состояние CDC, память и размер файла DuckDB, транзакции и p95 записи, запросы и соединения ProxySQL по группам серверов.
 
-Времена InnoDB на дашборде для зрителя (и время DuckDB для запроса по индексу) не живые, а вшитые в настройки дашборда. Они сняты на первом стенде замеров ProxySQL, при двух запросах одновременно, и не совпадают с числами раздела про ProxySQL: по InnoDB расхождение до 4 %, а `ORDER BY k LIMIT 20` на DuckDB записан как 15,3 мс против 6,68 мс в том разделе. Ускорение на дашборде считается как это вшитое время InnoDB, делённое на живое время DuckDB. <!-- src: ansible/roles/grafana/defaults/main.yml (grafana_report_reference, grafana_reference_note «measured 16.12 … 2 parallel report streams»); ansible/roles/grafana/templates/cdc-demo-story-dashboard.json.j2 (r.innodb_ms / d.ms); report/data/proxysql-queries.csv; панели: cdc-demo-story-dashboard.json.j2, cdc-demo-dashboard.json.j2 -->
+На дашборде для зрителя время DuckDB живое, а времена InnoDB для семи отчётов вшиты в настройки дашборда; у запроса по индексу наоборот: время InnoDB живое, вшито время DuckDB. Вшитые времена InnoDB отличаются от медиан раздела о ProxySQL не больше чем на 4 %; вшитое время DuckDB для `ORDER BY k LIMIT 20` 15,3 мс, а в замерах 6,68 мс. Ускорение на дашборде — вшитое время InnoDB, делённое на живое время DuckDB. <!-- src: ansible/roles/grafana/defaults/main.yml (grafana_report_reference: Q1 3505, Q2 55,5, Q4 5411, Q5 1970, Q6 5168, Q7 3494, Q8 3821, Q3 innodb 0,4 duckdb 15,3; grafana_reference_note «measured … 2 parallel report streams … median through ProxySQL»); ansible/roles/grafana/templates/cdc-demo-story-dashboard.json.j2 (r.innodb_ms / d.ms; панель app: primary_ms живое, r.duckdb_ms вшитое); пять из семи значений InnoDB совпадают с медианами proxy-client-a1 через прокси (Q1 3504,2, Q2 55,58, Q4 5411,0, Q5 1970,15, Q8 3820,91), Q6 и Q7 нет; 15,3 не совпадает ни с одним прогоном первого подъёма; report/data/proxysql-queries.csv -->
 
 ### Вариант для внешней команды: плейбук на трёх готовых хостах
 
-> **Этот вариант ещё нигде не запускался**, ни на AWS, ни на домашнем стенде. Проверены только `--syntax-check`, `ansible-lint` и статические проверки. Перед запуском нужно учесть:
->
-> - модули движка `ha_duckdb.so` и плагина `duckdb_cdc.so` вместе с файлом `SHA256SUMS` должны лежать на управляющей машине в `local/artifacts/pair/<arch>/` (`arm64` или `amd64`), иначе плейбук не поставит движок и плагин;
-> - хостам нужен выход на `github.com`: пакет ProxySQL скачивается оттуда;
-> - живая нагрузка по умолчанию выключена, включается переменной `demo_live_load=true`;
-> - таблицы по умолчанию по 1 млн строк, а не по 10 млн, поэтому ускорение на дашборде с ними не сопоставимо: вшитые времена InnoDB сняты на 10 млн строк;
-> - сохранённого набора в S3 нет, данные создаются на хостах с нуля.
-
-<!-- src: ansible/group_vars/all.yml (duckdb_pair_dir = repo_root/local/artifacts/pair/duckdb_pair_arch, duckdb_pair_sums lookup SHA256SUMS, demo_live_load false); ansible/roles/proxysql (get_url с github.com/sysown/proxysql/releases); ansible/inventories/magento/group_vars/all.yml (demo_bench_table_size 1000000); docs/demo-contract.md §1, §9 -->
-
-Тот же стенд ставится плейбуком `playbooks/demo.yml` на три готовых хоста. AWS-ключи и terraform не нужны, плейбук работает только с выданным инвентарём.
-
 | Роль | Минимум | Что ставит плейбук |
 |---|---|---|
-| OLTP (источник) | 4 vCPU, 16 ГБ RAM, 100 ГБ, Ubuntu 24.04 | MariaDB 13.2.1, база `cdc_bench` с фикстурой |
-| Аналитика (реплика) | 8 vCPU, 32 ГБ RAM, 150 ГБ, Ubuntu 24.04 | MariaDB 13.2.1, движок DuckDB, модуль CDC `duckdb_cdc.so` |
-| Клиент | 4 vCPU, 8 ГБ RAM, 50 ГБ, Ubuntu 24.04 | sysbench, ProxySQL, Docker, Grafana |
+| OLTP (источник) | 4 vCPU, 16 ГиБ RAM, диск 100 ГБ, Ubuntu 24.04 | MariaDB 13.2.1, база `cdc_bench` с фикстурой |
+| Аналитика (реплика) | 8 vCPU, 32 ГиБ RAM, диск 150 ГБ, Ubuntu 24.04 | MariaDB 13.2.1, движок DuckDB, модуль CDC `duckdb_cdc.so` |
+| Клиент | 4 vCPU, 8 ГиБ RAM, диск 50 ГБ, Ubuntu 24.04 | sysbench, ProxySQL, Docker, Grafana |
 
-Что нужно от внешней команды:
+Тот же плейбук `playbooks/demo.yml` работает с выданным инвентарём, AWS-ключи и terraform не нужны. На AWS его запускает `demo.sh` со своими значениями; с инвентарём и значениями для готовых хостов (`inventories/magento`) он не запускался, проверены только `--syntax-check`, `ansible-lint` и статические проверки. Здесь таблицы по 1 млн строк, поэтому ускорение на дашборде с ними не сопоставимо (вшитые времена InnoDB сняты на 10 млн строк); набора в S3 нет, данные создаются на хостах; живая нагрузка включается только с `demo_live_load=true`. Нужны: модули `ha_duckdb.so` и `duckdb_cdc.so` с файлом `SHA256SUMS` на управляющей машине в `local/artifacts/pair/<arch>/`; пользователь с sudo без пароля на хостах; выход к `archive.mariadb.org`, `github.com` (пакет ProxySQL), репозиториям Ubuntu и Docker Hub; порт 3306 от реплики к источнику и от клиента к обоим. Версии зафиксированы: MariaDB 13.2.1, Grafana 13.3.3, ProxySQL 3.0.13. Начальная копия для CDC снимается только при остановленной записи: плейбук останавливается, если позиция binlog источника сдвинулась за 5 с. Резервная выгрузка в `/opt/snapshot/<метка>` идёт без остановки CDC и согласована только внутри каждой таблицы. Плейбук не настраивает firewall, DNS и TLS для Grafana, пароль администратора Grafana виден в `docker inspect`. <!-- src: docs/demo-contract.md §2, §9; ansible/group_vars/all.yml (duckdb_pair_dir, SHA256SUMS, demo_live_load false, demo_snapshot_enabled true); ansible/vars/demo_aws.yml (demo_snapshot_enabled false); ansible/roles/proxysql/tasks/install.yml (get_url с github.com); ansible/inventories/magento/group_vars/all.yml (demo_bench_table_size 1000000); bench/aws/demo.sh run_demo_playbook (playbooks/demo.yml с vars/demo_aws.yml); ansible/roles/cdc_plugin/tasks/position.yml (два SHOW MASTER STATUS через 5 с, «Require a quiet source»); roles/cdc_plugin/files/snapshot_load.sh (--single-transaction); ansible/roles/snapshot/README.md -->
 
-- SSH-ключ и пользователь с sudo без пароля на всех трёх хостах;
-- выход в интернет к `archive.mariadb.org`, `github.com`, репозиториям Ubuntu и Docker Hub;
-- порт 3306 от реплики к источнику и от клиента к обоим, порт 3000 для Grafana (лучше через туннель); порты ProxySQL (6032, 6033) открывать не нужно, они только локальные;
-- версии зафиксированы: MariaDB 13.2.1, Grafana 13.3.3, ProxySQL 3.0.13. Другие не проверялись.
-
-Фикстура: восемь таблиц `sbtest1..8` в базе `cdc_bench`, по 1 млн строк (`demo_bench_table_size`). Схемы Magento (приложения внешней команды, его база стоит на OLTP-хосте) плейбук не читает и не меняет. Он не настраивает firewall, DNS и TLS для Grafana и не является промышленной установкой (пароль администратора Grafana виден в `docker inspect`). Начальная копия данных для CDC в этом варианте согласована по каждой таблице отдельно (один `SELECT` на таблицу), а не по всей базе. <!-- src: docs/demo-contract.md §2-§3, §9 -->
+**Открытый вопрос: источник на рабочем сервере Magento.** Нужно решить, где у внешней команды будет источник: на отдельном хосте, куда плейбук сам ставит MariaDB и фикстуру, или на рабочем сервере Magento. Для рабочего сервера есть режим `demo_manage_oltp=false`, но в нём плейбук не трогает этот хост и пропускает фикстуру и начальную копию для CDC, поэтому CDC не включается. Базу `cdc_bench`, начальную копию и позицию binlog там нужно готовить вручную; на сервере Magento демо не проверялось. <!-- src: ansible/playbooks/demo.yml (plays «Demo fixture», «Initial CDC snapshot and stream» с условием demo_manage_oltp; play «Analytics server…» cdc_plugin_manage_switch false); docs/demo-contract.md §2.1, §9 -->
 
 ### Проверка на AWS
 
 {{demo-live}}
 
-### Статические проверки и тесты с подставными сервисами
+### Тесты с подставными сервисами
 
-| Что | Статус |
+| Что | Результат |
 |---|---|
-| `bench/aws/tests/demo_test.sh` (сценарий `demo.sh` с подставными terraform, aws и ansible) | 70 проверок прошли, 0 не прошли |
-| `bench/aws/tests/demo_dashboard_test.sh` (схема и запросы дашбордов, сборщики метрик) | 94 проверки прошли, 0 не прошли |
-| terraform-окружения `demo` и `demo-data` | проверены `terraform validate` и тестами с подставным провайдером; повторно не запускались |
+| `bench/aws/tests/demo_test.sh`: сценарий `demo.sh` с подставными terraform, aws и ansible | 70 проверок прошли, 0 не прошли |
+| `bench/aws/tests/demo_dashboard_test.sh`: схема и запросы дашбордов, сборщики метрик | 94 проверки прошли, 0 не прошли |
+| terraform-окружения `demo` и `demo-data` | проверены `terraform validate` и тестами с подставным провайдером; на текущем коде не запускались |
 
 <!-- src: запуск обоих тестов на текущем коде (70 PASS / 0 FAIL, 94 PASS / 0 FAIL); docs/stand.md §1.10.9 -->
 
-Эти тесты проверяют логику скриптов и запросы дашбордов, но не заменяют запуск на реальных машинах. Время подъёма (15–20 минут с набором из S3, 45–60 минут с нуля) пока остаётся оценкой.
-
-### Открытый вопрос: подключение к базе Magento
-
-В режиме `demo_manage_oltp=false` плейбук ничего не ставит на OLTP-хост, то есть не создаёт ни фикстуру, ни начальную копию данных для CDC. Дамп OLTP тогда требует своих учётных данных (`snapshot_oltp_user`, `snapshot_oltp_password`) или `snapshot_oltp_enabled=false`. Базу `cdc_bench` с фикстурой на существующем сервере готовят вручную. Демонстрация на реальных таблицах Magento не делалась. <!-- src: docs/demo-contract.md; ansible/playbooks/demo.yml -->
+Время подъёма (15–20 минут с набором из S3, 45–60 минут с нуля) — оценка, а не замер. <!-- src: docs/stand.md §1.10 (таблица «Итого ~15–20 мин / ~45–60 мин») -->

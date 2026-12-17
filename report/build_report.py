@@ -34,7 +34,7 @@ body { font-family: 'Lato', 'Noto Sans', sans-serif; color: #33271F; font-size: 
 h1 { font-size: 27pt; color: #FFF6EA; margin: 0; line-height: 1.15; font-weight: 900; }
 h2 { font-size: 16pt; font-weight: 900; color: #FFF6EA; background: #8A3F0E; padding: 3mm 5mm; border-radius: 6px;
      margin: 0 0 5mm 0; page-break-before: always; }
-.cover h2 { page-break-before: avoid; background: none; color: #8A3F0E; padding: 0; margin: 7mm 0 2mm 0;
+.cover h2 { page-break-before: avoid; page-break-after: avoid; background: none; color: #8A3F0E; padding: 0; margin: 7mm 0 2mm 0;
             border-bottom: 2px solid #D9A877; border-radius: 0; font-size: 15pt; }
 h3 { font-size: 13pt; font-weight: 900; color: #8A3F0E; margin: 7mm 0 2mm 0; padding-left: 3mm;
      border-left: 4px solid #C8611B; page-break-after: avoid; }
