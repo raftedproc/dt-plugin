@@ -49,13 +49,12 @@ case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
 printf 'terraform %s ws=%s %s\n' "$(basename "$dir")" "${TF_WORKSPACE:-}" "${args[*]}" >> "$FAKE_LOG"
 case ${args[0]} in
   output)
-    [ -f "$FAKE_DATA/applied" ] || exit 1
-    case ${args[2]} in
-      bucket) printf '%s' "${FAKE_BUCKET:-htap-demo-data-123456789012}" ;;
-      prefix) printf 'datasets' ;;
-      instance_profile) printf 'htap-demo-data-node' ;;
-      *) exit 1 ;;
-    esac
+    [ "${args[1]}" = -json ] || exit 1
+    if [ -f "$FAKE_DATA/applied" ]; then
+      printf '{"bucket":{"value":"%s"},"prefix":{"value":"datasets"},"instance_profile":{"value":"htap-demo-data-node"}}' "${FAKE_BUCKET:-htap-demo-data-123456789012}"
+    else
+      printf '{}'
+    fi
     ;;
   workspace)
     [ "${args[1]}" = new ] || [ -f "$FAKE_DATA/applied" ] || [ -f "$FAKE_DATA/ws" ] || exit 1
@@ -322,6 +321,8 @@ if [ "$?" -ne 0 ] && ! grep -q '^terraform demo-data ws=htap-demo-data destroy' 
 : > "$LOG"
 "$DEMO" data-destroy --yes > "$tmp/o.txt" 2>&1
 if grep -q '^aws --region us-east-1 s3 rm s3://htap-demo-data-123456789012/ --recursive' "$LOG" && grep -q '^terraform demo-data ws=htap-demo-data destroy' "$LOG"; then pass "data-destroy empties exactly our bucket and destroys envs/demo-data"; else fail "data-destroy: $(cat "$LOG")"; fi
+out=$("$DEMO" data-status 2>&1)
+if [ "$?" -ne 0 ] && grep -q "run '.*data-init' once" <<< "$out" && ! grep -q 'does not belong' <<< "$out"; then pass "after data-destroy the commands ask for data-init"; else fail "after data-destroy: $out"; fi
 
 types=$("$AWS_DIR/stand.sh" demo htap-demo types 2>&1)
 if [ "$(printf '%s\n' "$types" | grep -c '^\(src\|rep\|cli\) ')" -eq 3 ] && [ "$(printf '%s\n' "$types" | grep -c .)" -eq 3 ]; then pass "stand.sh plans exactly the three demo nodes"; else fail "stand.sh demo types: $types"; fi

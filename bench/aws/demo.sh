@@ -103,7 +103,11 @@ data_make() {
 
 data_ready() { data_make init > /dev/null 2>&1; }
 
-data_out() { ( cd "$DATA_DIR" && TF_WORKSPACE=$DATA_WS "$TF" output -raw "$1" 2>/dev/null ); }
+data_out() {
+  local json
+  json=$(cd "$DATA_DIR" && TF_WORKSPACE=$DATA_WS "$TF" output -json 2>/dev/null) || return 1
+  printf '%s' "$json" | python3 -I -c 'import json, sys; v = json.load(sys.stdin).get(sys.argv[1], {}).get("value"); sys.exit(1) if not isinstance(v, str) or not v else print(v)' "$1"
+}
 
 require_data() {
   data_ready || die "the dataset store does not exist yet: run '$SELF data-init' once (bucket and node role, no running cost)"
