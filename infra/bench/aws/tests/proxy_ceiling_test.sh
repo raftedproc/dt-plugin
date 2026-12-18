@@ -23,6 +23,11 @@ if [ "$cmd" = ssh ]; then
     printf 'thread 11 Admin %s\nthread 12 MySQLWorker0 %s\nthread 13 MySQLWorker1 %s\n' "$((n * 500))" "$((n * 400))" "$((n * 100))"
     printf 'ena bw_out_allowance_exceeded %s\n' "$n"
   done
+  if [ -n "${FAKE_CHILD_PIDS:-}" ]; then
+    sleep 300 &
+    echo $! >> "$FAKE_CHILD_PIDS"
+    wait
+  fi
   exit 0
 fi
 [ "$cmd" = harness ] || exit 0
@@ -111,6 +116,11 @@ run_ramp ceil-a4 RATES="0 2000 3000"
 rows=$(rows_of ceil-a4)
 [ "$rows" = "0:a 0:b 2000:b 2000:a 3000:a 3000:b " ] && pass "an unlimited run does not stop the ramp" || fail "rows: $rows"
 grep -q -- '--rate 0 ' "$FAKE_LOG" && pass "rate 0 reaches the harness" || fail "no unlimited run"
+
+FAKE_CHILD_PIDS=$tmp/children run_ramp ceil-a9 RATES="2000" SCENARIOS=b
+left=0
+while read -r pid; do kill -0 "$pid" 2>/dev/null && { left=$((left + 1)); kill "$pid"; }; done < "$tmp/children"
+[ "$left" -eq 0 ] && pass "stopping the sampler also stops the process the stand command started" || fail "$left sampler child process(es) left running"
 
 run_ramp ceil-a5 RATES="2000 x"
 [ "$?" -eq 2 ] && pass "a bad rate is a usage error" || fail "bad rate accepted"

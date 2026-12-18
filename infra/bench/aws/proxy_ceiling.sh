@@ -110,6 +110,7 @@ sampler_start() {
 }
 
 sampler_stop() {
+  pkill -TERM -P "$SAMPLER_PID" 2>/dev/null || true
   kill "$SAMPLER_PID" 2>/dev/null || true
   wait "$SAMPLER_PID" 2>/dev/null || true
 }
