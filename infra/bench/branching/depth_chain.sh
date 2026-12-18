@@ -43,7 +43,7 @@ cleanup() {
   [ -S "$RUN/server.sock" ] && e4_stop "$RUN"
   if [ "$FS" = thin ]; then
     for m in "$E4_ROOT/$NAME".m*; do mountpoint -q "$m" && umount "$m"; rmdir "$m" 2>/dev/null; done
-    vgremove -q -f "$VG" >/dev/null 2>&1
+    [ -n "$THIN_LOOP" ] && vgremove -q -f "$VG" >/dev/null 2>&1
     [ -n "$THIN_LOOP" ] && losetup -d "$THIN_LOOP"
     rm -f "$E4_ROOT/$NAME.img"
   else

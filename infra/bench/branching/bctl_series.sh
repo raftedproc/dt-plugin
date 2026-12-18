@@ -6,7 +6,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CMD=${1:?usage: bctl_series.sh init|ledger|chain|parallel|queued|stress|integrity|teardown [options]}
 shift
 LAB=${BCTL_LAB:-/mnt/branch-ssd/e4/bc}
-BIN=${BCTL_BIN:-/home/aleksei/Projects/our_venture/mdb-branching-localfix/target/release/branchctl}
+BIN=${BCTL_BIN:-$(cd "$HERE/../../../.." && pwd)/mdb-branching-localfix/target/release/branchctl}
 PREFIX=/mnt/branch-ssd/mariadb-13.2.2
 CLIENT=$PREFIX/bin/mariadb
 OUT=
