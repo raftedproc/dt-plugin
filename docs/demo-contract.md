@@ -317,6 +317,10 @@ Restore никогда не пишет в `cdc_bench`: дамп идёт в `cdc
   путь в `cdc_plugin_source_ca_path`. Сертификат сервера должен быть выдан на
   имя `cdc-src` (`cdc_source_hostname`): плейбук прописывает это имя
   в `/etc/hosts` аналитики на адрес OLTP-хоста.
+* При `demo_manage_oltp=false` плейбук только пишет настройки CDC и не
+  включает его: таблицы DuckDB, начальную загрузку и позицию binlog
+  (`cdc_plugin_source_file`, `cdc_plugin_source_position`) готовите вы, затем
+  CDC включается на аналитике командой `SET GLOBAL duckdb_cdc_enabled=ON`.
 * Снапшот потаблично консистентен (один `SELECT` на таблицу), а не
   кластерно: при живом потоке поздние таблицы содержат более новые строки.
   Позиции `Duckdb_cdc_applied` до и после выгрузки записаны в манифест.
