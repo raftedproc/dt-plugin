@@ -182,6 +182,56 @@ static int Run()
   auto empty= DecodeEffects(Format() + Query("COMMIT"), "db").rows;
   Need(empty.images == 0 && empty.changes == 0 && empty.unknown == 0);
 
+  step= 13;
+  auto images_of= [&](uint64_t id, const std::string &table_types, const std::string &table_metadata,
+                      const std::string &values, unsigned images) {
+    std::string body(8, 0);
+    body[0]= char(id);
+    body[6]= 1;
+    body+= char(table_types.size());
+    body+= char((1u << table_types.size()) - 1);
+    for (unsigned image= 0; image < images; ++image)
+    {
+      body+= char(0);
+      body+= values;
+    }
+    return DecodeEffects(Format() + TableMap(id, "w" + std::to_string(id), table_types, table_metadata) +
+                  Event(23, body), "db").rows;
+  };
+  auto key_value= [](int key) { return std::string(reinterpret_cast<const char *>(&key), 4); };
+  const std::string integer(1, char(3));
+
+  const std::string long_text(130, 'x');
+  const std::string short_text(60, 'y');
+  auto sysbench= images_of(21, integer + integer + char(254) + char(254),
+                           std::string("\xEE\xE0\xFE\xF0", 4),
+                           key_value(1) + key_value(2) + char(130) + char(0) + long_text + char(60) + short_text, 2);
+  Need(sysbench.images == 2 && sysbench.changes == 2 && sysbench.unknown == 0);
+
+  step= 14;
+  auto decimal= images_of(22, integer + char(246), std::string("\x14\x04", 2),
+                          key_value(1) + std::string(10, char(0x80)), 2);
+  Need(decimal.images == 2 && decimal.changes == 2 && decimal.unknown == 0);
+
+  step= 15;
+  auto bits= images_of(23, integer + char(16) + char(16), std::string("\x00\x02\x02\x01", 4),
+                       key_value(1) + std::string(2, char(1)) + std::string(2, char(1)), 2);
+  Need(bits.images == 2 && bits.changes == 2 && bits.unknown == 0);
+
+  step= 16;
+  auto fractional= images_of(24, integer + char(18) + char(17) + char(19), std::string("\x06\x03\x00", 3),
+                             key_value(1) + std::string(8, char(1)) + std::string(6, char(1)) +
+                                 std::string(3, char(1)),
+                             2);
+  Need(fractional.images == 2 && fractional.changes == 2 && fractional.unknown == 0);
+
+  step= 17;
+  auto real_numbers= images_of(25, integer + char(4) + char(5) + char(15), std::string("\x04\x08\x2C\x01", 4),
+                               key_value(1) + std::string(4, char(1)) + std::string(8, char(1)) + char(2) + char(0) +
+                                   "ab",
+                               2);
+  Need(real_numbers.images == 2 && real_numbers.changes == 2 && real_numbers.unknown == 0);
+
   // What the counting pass costs. One INSERT event of 5000 rows is decoded many times over, so the
   // per-row figure is the marginal cost of the walk itself, and it is printed next to the cost of
   // the decode it rides on and next to the cost of one steady_clock reading pair.

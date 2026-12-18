@@ -1018,7 +1018,6 @@ static void Run()
       if (!pending_bytes)
       {
         auto idle_started= std::chrono::steady_clock::now();
-        ++statistics.idle_calls;
         applier.Settle();
         reclaim();
         publish_timings();
@@ -1028,6 +1027,7 @@ static void Run()
           auto us= std::chrono::duration_cast<std::chrono::microseconds>(
               std::chrono::steady_clock::now() - idle_started).count();
           std::lock_guard<std::mutex> guard(lock);
+          ++statistics.idle_calls;
           statistics.idle_wait_us+= static_cast<ulonglong>(us);
         }
         continue;
