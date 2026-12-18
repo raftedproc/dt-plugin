@@ -1,0 +1,42 @@
+---
+- name: Wait for a running CDC stream
+  vars:
+    cdc_plugin_now: >-
+      {{ cdc_plugin_state.query_result[0] | default([])
+         | items2dict(key_name='Variable_name', value_name='Value') }}
+  block:
+    - name: Poll the CDC state until the stream runs and reads the source
+      ansible.mysql.mysql_query:
+        query: "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      register: cdc_plugin_state
+      changed_when: false
+      until: >-
+        cdc_plugin_now.Duckdb_cdc_state | default('') == 'ERROR'
+        or (cdc_plugin_now.Duckdb_cdc_state | default('') == 'RUNNING'
+            and cdc_plugin_now.Duckdb_cdc_source_connected | default('0') | string == '1')
+      retries: "{{ [cdc_plugin_wait_running_seconds | int // 2, 2] | max }}"
+      delay: 2
+
+    - name: Require a stream that runs and reads the source
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_now.Duckdb_cdc_state | default('') == 'RUNNING'
+          - cdc_plugin_now.Duckdb_cdc_source_connected | default('0') | string == '1'
+        quiet: true
+  rescue:
+    - name: Report why the CDC stream is not running
+      ansible.builtin.fail:
+        msg: >-
+          {{ 'CDC stopped with an error'
+             if cdc_plugin_now.Duckdb_cdc_state | default('') == 'ERROR'
+             else 'CDC did not reach RUNNING with a source connection within '
+                  ~ cdc_plugin_wait_running_seconds ~ ' s' }}:
+          state {{ cdc_plugin_now.Duckdb_cdc_state | default('unknown') }},
+          source_connected {{ cdc_plugin_now.Duckdb_cdc_source_connected | default('unknown') }},
+          last error "{{ cdc_plugin_now.Duckdb_cdc_error | default('') }}".
+          {{ 'The stream is alive and applies a backlog with a full spool; it reads the source again when the spool has room. Run the play again later or raise cdc_plugin_wait_running_seconds.'
+             if cdc_plugin_now.Duckdb_cdc_state | default('') == 'BACKPRESSURE'
+             else 'Check the source TLS path, the duckdb_cdc account (REQUIRE SSL), the binlog position and /var/log/mysql/error.log on the replica.' }}

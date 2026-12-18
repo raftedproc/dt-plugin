@@ -38,6 +38,26 @@
     - cdc_plugin_enable | bool
     - not ansible_check_mode
 
+- name: Read the CDC state before the switch is changed
+  ansible.mysql.mysql_query:
+    query: "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_state'"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  register: cdc_plugin_state_before
+  changed_when: false
+  when:
+    - cdc_plugin_enable | bool
+    - not ansible_check_mode
+
+- name: Stop a stream that is switched on but ended with an error
+  ansible.builtin.import_tasks: stop.yml
+  when:
+    - cdc_plugin_enable | bool
+    - not ansible_check_mode
+    - cdc_plugin_switch.query_result[0][0].cdc_enabled | int == 1
+    - (cdc_plugin_state_before.query_result[0] | map(attribute='Value') | first | default('')) == 'ERROR'
+
 - name: Enable CDC
   ansible.mysql.mysql_variables:
     variable: duckdb_cdc_enabled
@@ -49,7 +69,9 @@
   when:
     - cdc_plugin_enable | bool
     - not ansible_check_mode
-    - cdc_plugin_switch.query_result[0][0].cdc_enabled | int != 1
+    - >-
+      cdc_plugin_switch.query_result[0][0].cdc_enabled | int != 1
+      or (cdc_plugin_state_before.query_result[0] | map(attribute='Value') | first | default('')) == 'ERROR'
 
 - name: Disable CDC when the role asks for a stopped plugin
   ansible.mysql.mysql_variables:
@@ -64,31 +86,8 @@
     - not ansible_check_mode
     - cdc_plugin_switch.query_result[0][0].cdc_enabled | int == 1
 
-- name: Wait for the CDC state
-  ansible.mysql.mysql_query:
-    query: "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"
-    login_user: root
-    login_unix_socket: "{{ cdc_plugin_socket }}"
-    config_file: ""
-  register: cdc_plugin_state
-  changed_when: false
-  failed_when: false
-  until: "(cdc_plugin_state.query_result | default([]) | flatten | join(' ')) is search('RUNNING|ERROR|STOPPED')"
-  retries: "{{ (cdc_plugin_wait_running_seconds | int // 2) }}"
-  delay: 2
-  when:
-    - cdc_plugin_enable | bool
-    - not ansible_check_mode
-
-- name: Fail when the CDC plugin reported an error
-  ansible.builtin.assert:
-    that:
-      - (cdc_plugin_state.query_result | default([]) | flatten | join(' ')) is not search('ERROR')
-    fail_msg: >-
-      CDC reported an error: {{ cdc_plugin_state.query_result | default('no status') }}.
-      Check the source TLS path, the duckdb_cdc account (REQUIRE SSL), the
-      binlog position and /var/log/mysql/error.log.
-    quiet: true
+- name: Wait until the stream runs and reads the source
+  ansible.builtin.import_tasks: wait_running.yml
   when:
     - cdc_plugin_enable | bool
     - not ansible_check_mode
@@ -107,10 +106,12 @@
 - name: Require the CDC module to be active
   ansible.builtin.assert:
     that:
-      - (cdc_plugin_plugins.query_result | default([]) | flatten | join(' ')) is search('DUCKDB_CDC')
-      - (cdc_plugin_plugins.query_result | default([]) | flatten | join(' ')) is search('ACTIVE')
+      - >-
+        cdc_plugin_plugins.query_result[0] | default([])
+        | selectattr('PLUGIN_NAME', 'equalto', 'DUCKDB_CDC')
+        | selectattr('PLUGIN_STATUS', 'equalto', 'ACTIVE') | list | length == 1
     fail_msg: >-
-      DUCKDB_CDC is not ACTIVE ({{ cdc_plugin_plugins.query_result | default('nothing') }}).
+      DUCKDB_CDC is not ACTIVE ({{ cdc_plugin_plugins.query_result | default(cdc_plugin_plugins.msg | default('nothing')) }}).
       Check that duckdb_cdc.so is in {{ cdc_plugin_plugin_dir }} and that
       the server log has no plugin load error.
     quiet: true

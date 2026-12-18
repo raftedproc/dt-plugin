@@ -15,10 +15,19 @@ cdc_plugin_so_name: duckdb_cdc.so
 cdc_plugin_config_dir: /etc/mysql/mariadb.conf.d
 cdc_plugin_config_file: z90-duckdb-cdc.cnf
 cdc_plugin_enable: true
-# Whether the role may change the runtime switch (SET GLOBAL
-# duckdb_cdc_enabled). A play that only renders the configuration sets this to
-# false, so a provisioning run cannot stop a stream that is already running.
+# Whether the role may start a stream for the first time or stop it (SET
+# GLOBAL duckdb_cdc_enabled). A play that only renders the configuration sets
+# this to false, so a provisioning run cannot stop a stream that is already
+# running. The configuration starts the server with the switch off, so such a
+# play still switches a stream that was already bootstrapped back on after a
+# restart; cdc_plugin_resume_after_restart=false leaves it off. The role knows
+# its own bootstrap by the cdc-snapshot.done marker. Where the tables and the
+# position are prepared by hand and no marker exists,
+# cdc_plugin_resume_from_checkpoint=true takes a checkpoint row of the stream
+# as the sign that it has run before.
 cdc_plugin_manage_switch: true
+cdc_plugin_resume_after_restart: true
+cdc_plugin_resume_from_checkpoint: false
 cdc_plugin_manage_etc_hosts: true
 
 # Source connection (the source name is resolved through /etc/hosts on AWS,
@@ -68,6 +77,7 @@ cdc_plugin_snapshot_done_file: "{{ cdc_bench_root | default('/srv/cdc-bench') }}
 cdc_plugin_tables: "{{ range(1, (bench_tables | default(8) | int) + 1) | map('string') | map('regex_replace', '^', 'sbtest') | list }}"
 
 cdc_plugin_wait_running_seconds: 600
+cdc_plugin_wait_stopped_seconds: 240
 cdc_plugin_socket: /run/mysqld/mysqld.sock
 cdc_plugin_server_binary: /usr/sbin/mariadbd
 cdc_plugin_validate_config: true

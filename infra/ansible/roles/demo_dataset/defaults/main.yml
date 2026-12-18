@@ -21,6 +21,10 @@ demo_dataset_drained_helper: /usr/local/sbin/cdc-demo-drained
 demo_dataset_config_dir: /etc/cdc-demo
 demo_dataset_source_cnf: "{{ demo_dataset_config_dir }}/source-monitor.cnf"
 demo_dataset_restored_marker: "{{ demo_dataset_config_dir }}/dataset-restored.json"
+demo_dataset_staging_dir: "{{ demo_dataset_datadir | regex_replace('/+$', '') }}.dataset-restore"
+demo_dataset_restore_force: false
+demo_dataset_save_clusters:
+  - htap-demo
 demo_dataset_source_host: "{{ cdc_source_hostname | default('cdc-src') }}"
 demo_dataset_source_port: "{{ cdc_source_port | default(3306) }}"
 demo_dataset_monitor_user: "{{ monitor_user | default('monitor') }}"

@@ -1,6 +1,17 @@
 ---
 - import_playbook: _secrets.yml  # noqa: name[play]
 
+- name: Refuse to save from anything but our AWS demo stand
+  hosts: source:replica
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [pause, dataset]
+  tasks:
+    - name: Check the stand before the load is paused and MariaDB is stopped
+      ansible.builtin.include_role:
+        name: demo_dataset
+        tasks_from: guard.yml
+
 - name: Pause the live demo load
   hosts: client
   tags: [pause]
@@ -17,6 +28,9 @@
     - role: demo_dataset
       vars:
         demo_dataset_action: save
+      when:
+        - demo_deploy_stand | bool
+        - demo_manage_oltp | bool
 
 - name: Resume the live demo load
   hosts: client

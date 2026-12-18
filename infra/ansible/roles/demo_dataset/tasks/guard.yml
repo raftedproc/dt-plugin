@@ -1,0 +1,20 @@
+---
+- name: Refuse to save the dataset from anything but our AWS demo stand
+  ansible.builtin.assert:
+    that:
+      - demo_deploy_stand | default(true) | bool
+      - demo_manage_oltp | default(true) | bool
+      - cluster | default('') in demo_dataset_save_clusters
+      - instance_id | default('') is match('^i-[0-9a-f]{8,}$')
+    fail_msg: >-
+      Saving the dataset purges the binary logs of the OLTP server, stops
+      MariaDB on the OLTP and the analytics host and uploads both data
+      directories. It runs only on our AWS demo stand: an inventory generated
+      from terraform (cluster one of {{ demo_dataset_save_clusters | join(', ') }},
+      every host with its EC2 instance_id) with demo_deploy_stand=true and
+      demo_manage_oltp=true. {{ inventory_hostname }} has cluster
+      '{{ cluster | default('') }}', instance_id '{{ instance_id | default('') }}',
+      demo_deploy_stand={{ demo_deploy_stand | default(true) }},
+      demo_manage_oltp={{ demo_manage_oltp | default(true) }}.
+      Nothing was stopped, purged or uploaded.
+    quiet: true

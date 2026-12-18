@@ -40,7 +40,11 @@
         # here on every run, so a repeated site.yml always reported changes,
         # --tags engine/mariadb stopped a running stream, and
         # site_prepare_data=false left CDC switched off for good.
-        # The snapshot play below is the only place that manages the switch.
+        # The snapshot play below starts the stream for the first time and
+        # is the only place that may stop it. The configuration starts the
+        # server with the switch off, so after a restart in this play the role
+        # switches a stream that was already bootstrapped back on
+        # (cdc_plugin_resume_after_restart).
         cdc_plugin_manage_switch: false
 
 - name: Client sysbench fixture

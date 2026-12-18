@@ -6,6 +6,16 @@
     fail_msg: "cdc_plugin_install_mode must be 'so' or 'deb'."
     quiet: true
 
+- name: Require the engine and CDC pair before anything is installed from it
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: pair.yml
+  when:
+    - cdc_plugin_install_mode == 'so'
+    - cdc_plugin_install_artifact | bool
+    - duckdb_pair_dir | default('') | length > 0
+    - cdc_plugin_so_src | dirname == duckdb_pair_dir
+
 - name: Install duckdb_cdc.so from the control host
   when:
     - cdc_plugin_install_mode == 'so'

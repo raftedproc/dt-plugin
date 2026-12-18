@@ -1,4 +1,13 @@
 ---
+- name: Require the engine and CDC pair before anything is installed from it
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: pair.yml
+  when:
+    - duckdb_engine_install_mode == 'so'
+    - duckdb_pair_dir | default('') | length > 0
+    - duckdb_engine_so_src | dirname == duckdb_pair_dir
+
 - name: Require the runtime libraries of the plugin (it does not load without them)
   ansible.builtin.apt:
     lock_timeout: 600

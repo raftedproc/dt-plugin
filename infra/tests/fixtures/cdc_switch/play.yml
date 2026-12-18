@@ -1,0 +1,9 @@
+---
+- name: CDC switch tasks against the fake server
+  hosts: replica
+  gather_facts: false
+  tasks:
+    - name: Run the task file under test
+      ansible.builtin.include_role:
+        name: cdc_plugin
+        tasks_from: "{{ tasks_file }}"

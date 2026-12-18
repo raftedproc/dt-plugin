@@ -35,6 +35,120 @@
           neither can take the snapshot.
         quiet: true
 
+    - name: Require a spool directory that holds nothing but the spool
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_spool_directory is match('^/[^/]+/[^/]+')
+          - >-
+            cdc_plugin_spool_directory | regex_replace('/+$', '')
+            != mariadb_datadir | default('/var/lib/mysql') | regex_replace('/+$', '')
+        fail_msg: >-
+          A new snapshot empties the CDC spool directory, and
+          cdc_plugin_spool_directory={{ cdc_plugin_spool_directory }} is the
+          MariaDB data directory itself or a top-level directory, not a
+          directory that holds only the spool. Nothing was removed.
+        quiet: true
+
+    - name: Read the source binlog position before anything is replaced
+      ansible.mysql.mysql_query:
+        query: "SHOW MASTER STATUS"
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      delegate_to: "{{ source_host }}"
+      register: cdc_plugin_position_before
+      changed_when: false
+
+    - name: Require the source at the position the stream will start from
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_position_before.query_result[0] | length == 1
+          - >-
+            cdc_plugin_position_first.query_result is not defined
+            or (cdc_plugin_position_before.query_result[0][0].File == cdc_plugin_effective_file
+                and cdc_plugin_position_before.query_result[0][0].Position | string
+                    == cdc_plugin_effective_position | string)
+        fail_msg: >-
+          {{ 'The source has no binary log (SHOW MASTER STATUS is empty).'
+             if cdc_plugin_position_before.query_result[0] | length != 1
+             else 'The source was written to after the snapshot position was taken: the stream is set to start at '
+                  ~ cdc_plugin_effective_file ~ ':' ~ cdc_plugin_effective_position
+                  ~ ', and the source binlog is now at '
+                  ~ cdc_plugin_position_before.query_result[0][0].File ~ ':'
+                  ~ cdc_plugin_position_before.query_result[0][0].Position ~ '.' }}
+          Nothing was stopped, removed or replaced. Stop the writers on the
+          source and run the play again.
+        quiet: true
+
+    - name: Stop the CDC stream before its tables are replaced
+      ansible.builtin.import_tasks: stop.yml
+
+    - name: Forget the snapshot that is about to be replaced
+      ansible.builtin.file:
+        path: "{{ cdc_plugin_snapshot_done_file }}"
+        state: absent
+
+    - name: Look for the bookkeeping tables of the CDC module
+      ansible.mysql.mysql_query:
+        query: >-
+          SELECT TABLE_NAME AS table_name FROM information_schema.TABLES
+          WHERE TABLE_SCHEMA = '_duckdb_cdc'
+          AND TABLE_NAME IN ('checkpoints', 'ddl_intents', 'ddl_recovery')
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      register: cdc_plugin_bookkeeping
+      changed_when: false
+
+    - name: Remove the checkpoint of the stream that is bootstrapped again
+      ansible.mysql.mysql_query:
+        query: "DELETE FROM `_duckdb_cdc`.`{{ item }}` WHERE `stream` = %s"
+        positional_args:
+          - "{{ cdc_plugin_stream }}"
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      loop: "{{ cdc_plugin_bookkeeping.query_result[0] | map(attribute='table_name') | list }}"
+
+    - name: Count what is left of the old stream
+      ansible.mysql.mysql_query:
+        query: "SELECT COUNT(*) AS left_rows FROM `_duckdb_cdc`.`{{ item }}` WHERE `stream` = %s"
+        positional_args:
+          - "{{ cdc_plugin_stream }}"
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      loop: "{{ cdc_plugin_bookkeeping.query_result[0] | map(attribute='table_name') | list }}"
+      register: cdc_plugin_bookkeeping_left
+      changed_when: false
+
+    - name: Require that the old checkpoint is gone
+      ansible.builtin.assert:
+        that:
+          - item.query_result[0][0].left_rows | int == 0
+        fail_msg: >-
+          _duckdb_cdc.{{ item.item }} still holds a row of the stream
+          {{ cdc_plugin_stream }}: with a new bootstrap position the stream
+          would stop with 'stream identity or database mismatch'. Nothing was
+          reloaded.
+        quiet: true
+      loop: "{{ cdc_plugin_bookkeeping_left.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Remove the spool of the stream that is bootstrapped again
+      ansible.builtin.command:
+        argv:
+          - find
+          - "{{ cdc_plugin_spool_directory }}"
+          - -mindepth
+          - "1"
+          - -print
+          - -delete
+        removes: "{{ cdc_plugin_spool_directory }}"
+      register: cdc_plugin_spool_reset
+      changed_when: cdc_plugin_spool_reset.stdout | default('') | length > 0
+
     - name: Read the source DDL for every table
       ansible.builtin.command:
         argv:
@@ -149,6 +263,39 @@
       delegate_to: "{{ cdc_plugin_snapshot_client }}"
       become: false
       when: cdc_plugin_snapshot_client | length > 0
+
+    - name: Read the source binlog position after the load
+      ansible.mysql.mysql_query:
+        query: "SHOW MASTER STATUS"
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      delegate_to: "{{ source_host }}"
+      register: cdc_plugin_position_after
+      changed_when: false
+
+    - name: Require that the source was not written to during the snapshot
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_position_after.query_result[0] | length == 1
+          - cdc_plugin_position_after.query_result[0][0].File == cdc_plugin_position_before.query_result[0][0].File
+          - >-
+            cdc_plugin_position_after.query_result[0][0].Position | string
+            == cdc_plugin_position_before.query_result[0][0].Position | string
+        fail_msg: >-
+          The source was written to during the snapshot: its binlog was at
+          {{ cdc_plugin_position_before.query_result[0][0].File }}:{{
+          cdc_plugin_position_before.query_result[0][0].Position }} before the
+          tables were loaded and is at
+          {{ (cdc_plugin_position_after.query_result[0] | first | default({})).File | default('?') }}:{{
+          (cdc_plugin_position_after.query_result[0] | first | default({})).Position | default('?') }}
+          after it. The stream is set to start at
+          {{ cdc_plugin_effective_file }}:{{ cdc_plugin_effective_position }}, so
+          the DuckDB tables may hold rows newer than the start position, and
+          replaying the binlog over them would apply those changes twice. The
+          snapshot is not marked as done and CDC stays off. Stop the writers on
+          the source and run the play again.
+        quiet: true
 
     - name: Copy the row-count verifier to the client
       ansible.builtin.copy:

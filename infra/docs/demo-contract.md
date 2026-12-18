@@ -81,18 +81,23 @@ Control-хост (ваш ноутбук или CI) — не отдельная �
 Магенты, сначала поставьте `demo_manage_oltp=false` (см. §9): установка
 MariaDB поверх существующего MySQL недопустима.
 
-### 2.4 Артефакт `duckdb_cdc.so`
+### 2.4 Артефакты: пара `ha_duckdb.so` и `duckdb_cdc.so`
 
-Модуль CDC не входит в релиз и не скачивается ролью. Положите его на
-control-хост:
+Движок DuckDB и модуль CDC ставятся парой из одной сборки. Роли их не
+скачивают: положите пару на control-хост в каталог архитектуры аналитики
+(`amd64` или `arm64`):
 
 ```
-ansible/artifacts/duckdb/duckdb_cdc.so
+local/artifacts/pair/<amd64|arm64>/ha_duckdb.so
+local/artifacts/pair/<amd64|arm64>/duckdb_cdc.so
+local/artifacts/pair/<amd64|arm64>/SHA256SUMS
 ```
 
-Путь и checksum задаются переменными `cdc_plugin_so_src` и
-`cdc_plugin_so_sha256` (см. `ansible/group_vars/all.yml`). Без артефакта
-плейбук честно остановится на роли `cdc_plugin` с сообщением о файле.
+`SHA256SUMS` — вывод `sha256sum ha_duckdb.so duckdb_cdc.so`; с ним роли
+сверяют оба файла на control-хосте и на аналитике. Каталог задаётся
+переменной `duckdb_pair_dir` (см. `ansible/group_vars/all.yml`). Если
+каталога или `SHA256SUMS` нет, плейбук останавливается до установки и
+называет путь, которого не хватает.
 
 ### 2.5 Чего плейбук не делает
 
@@ -118,7 +123,7 @@ ansible/artifacts/duckdb/duckdb_cdc.so
 | `demo_manage_oltp` | `true` | ставить MariaDB и фикстуру на OLTP |
 | `demo_prepare_data` | `true` | готовить фикстуру и начальный снапшот CDC |
 | `demo_bench_table_size` | `1000000` | строк в таблице фикстуры |
-| `demo_bench_tables` | `8` | число таблиц фикстуры |
+| `demo_bench_tables` | `8` | число таблиц фикстуры; то же число берут начальная загрузка CDC, сохранённый набор данных, нагрузка и снапшот (`bench_tables` отдельно задавать не нужно) |
 | `demo_bench_threads` | `8` | потоки sysbench prepare |
 | `demo_grafana_enabled` | `true` | ставить Grafana и сборщики |
 | `demo_snapshot_enabled` | `true` | снимать демо-снапшот в конце |

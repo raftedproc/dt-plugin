@@ -1,0 +1,38 @@
+---
+- name: Look for the engine and CDC pair on the control host
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ duckdb_pair_dir }}"
+    - "{{ duckdb_pair_dir }}/SHA256SUMS"
+  delegate_to: localhost
+  vars:
+    ansible_become: false
+  register: common_pair_files
+
+- name: Require the engine and CDC pair on the control host
+  ansible.builtin.assert:
+    that:
+      - common_pair_files.results | rejectattr('stat.exists') | list | length == 0
+    fail_msg: >-
+      {{ common_pair_files.results | rejectattr('stat.exists') | map(attribute='item') | join(' and ') }}
+      {{ 'is' if common_pair_files.results | rejectattr('stat.exists') | list | length == 1 else 'are' }}
+      missing on the control host. The roles install ha_duckdb.so and
+      duckdb_cdc.so from {{ duckdb_pair_dir }} and take their checksums from
+      SHA256SUMS in the same directory. Put the three files there
+      (bench/aws/preflight.sh checks the pair) or pass
+      -e duckdb_pair_dir=/path/to/the/pair.
+    quiet: true
+
+- name: Require both modules in SHA256SUMS
+  ansible.builtin.assert:
+    that:
+      - common_pair_sums is search('(?m)^[0-9a-f]{64}[ ]+[*]?ha_duckdb[.]so[ ]*$')
+      - common_pair_sums is search('(?m)^[0-9a-f]{64}[ ]+[*]?duckdb_cdc[.]so[ ]*$')
+    fail_msg: >-
+      {{ duckdb_pair_dir }}/SHA256SUMS on the control host has no sha256 line
+      for ha_duckdb.so or for duckdb_cdc.so. Write it with
+      `sha256sum ha_duckdb.so duckdb_cdc.so > SHA256SUMS` in that directory.
+    quiet: true
+  vars:
+    common_pair_sums: "{{ lookup('ansible.builtin.file', duckdb_pair_dir ~ '/SHA256SUMS') }}"

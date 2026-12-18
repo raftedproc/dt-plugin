@@ -133,10 +133,32 @@ sysbench fixture → initial snapshot/CDC → ProxySQL с проверкой п�
 включает live-прогон и сбор метрик.
 
 `site_prepare_data=false` не выключает уже работающий поток: плэй реплики
-только рендерит конфиг CDC (`cdc_plugin_manage_switch: false`), а
-runtime-переключателем `duckdb_cdc_enabled` управляет только snapshot-плей.
-Поэтому повторный `site.yml` не даёт пары OFF/ON и не останавливает CDC на
-стенде, который просто провижинится заново.
+только рендерит конфиг CDC (`cdc_plugin_manage_switch: false`), а первый
+запуск и остановку потока делает только snapshot-плей. Поэтому повторный
+`site.yml` не даёт пары OFF/ON и не останавливает CDC на стенде, который
+просто провижинится заново.
+
+Конфиг запускает сервер с `duckdb-cdc-enabled=OFF`, поэтому после любого
+рестарта MariaDB поток выключен. Плей реплики (`site.yml`, `demo.yml`,
+`engine.yml`, в том числе с `--tags`) сам включает его обратно, если поток
+на этом хосте уже был поднят: есть `cdc-snapshot.done`, конфиг CDC на месте
+и сервер запущен с позицией binlog. После включения плей ждёт состояния
+`RUNNING` с подключённым источником; ошибка потока или таймаут роняют плей
+с текстом `Duckdb_cdc_error`. При `demo_manage_oltp=false` маркера нет,
+и признаком служит строка потока в `_duckdb_cdc.checkpoints`
+(`cdc_plugin_resume_from_checkpoint`). Отключается это
+`-e cdc_plugin_resume_after_restart=false`. Рестарт вне плейбука (ребут
+хоста) поток не включает: запустите плей реплики ещё раз или выполните
+`SET GLOBAL duckdb_cdc_enabled=ON`.
+
+Повторный snapshot (`-e cdc_plugin_force_snapshot=true` или нет
+`cdc-snapshot.done`) сначала выключает поток и ждёт `STOPPED`, затем удаляет
+строку потока из `_duckdb_cdc.checkpoints` (и журналов DDL) и очищает каталог
+спула: позиция binlog входит в идентичность потока, и старый checkpoint дал
+бы `stream identity or database mismatch`. Позиция источника читается до
+остановки потока и после загрузки таблиц; если она сдвинулась, плей падает
+с сообщением, что в источник писали во время snapshot, маркер не ставится
+и CDC остаётся выключенным.
 
 ## Идемпотентность и check mode
 
@@ -174,27 +196,26 @@ local/artifacts/pair/<amd64|arm64>/{ha_duckdb.so,duckdb_cdc.so,SHA256SUMS,BUILD_
 на control-хосте и на узле и ищут строку `duckdb_pair_tag` (`2.0.1-3;duckdb-api=10`)
 в обоих файлах; после рестарта `DUCKDB` и `DUCKDB_CDC` должны быть ACTIVE. Пару
 собирают на Ubuntu 24.04 (`libssl.so.3`). Проверка заранее: `bench/aws/preflight.sh`.
+Если каталога пары или `SHA256SUMS` на control-хосте нет, роли `duckdb_engine`,
+`cdc_plugin` и `demo_dataset` останавливают плей до установки и называют путь,
+которого не хватает (`roles/common/tasks/pair.yml`).
 
 Размещение ProxySQL: `-e proxysql_placement=client|source|dedicated`
 (по умолчанию `client`); `dedicated` требует узла группы `proxy`
 (`enable_proxy = true` в terraform). Плей «Select the ProxySQL host» проверяет,
 что узел выбран ровно один.
 
-Отдельный путь для одного плагина (режим «только CDC-файл»):
-
-`duckdb_cdc.so` не входит в GitHub release и не скачивается ролью. Его
-нужно положить на control-хост:
+Отдельный файл одного модуля CDC используется только на локальном стенде
+(`group_vars/local.yml`):
 
 ```
-ansible/artifacts/duckdb/duckdb_cdc.so          # AWS
 local/artifacts/duckdb_cdc.so                   # homelab
 ```
 
-Для AWS путь задаётся `cdc_plugin_so_src` (по умолчанию
-`{{ cdc_bench_artifacts_dir }}/duckdb/duckdb_cdc.so`); checksum
-рекомендуется передавать через `cdc_plugin_so_sha256`. Без артефакта
-`engine.yml`/`local.yml` работают в режиме «только движок», а `cdc.yml`
-честно падает на отсутствии файла.
+На AWS `cdc_plugin_so_src` по умолчанию указывает на `duckdb_cdc.so` из пары
+(`{{ duckdb_pair_dir }}/duckdb_cdc.so`), а checksum берётся из `SHA256SUMS`.
+Свой файл задаётся парой `-e cdc_plugin_so_src=… -e cdc_plugin_so_sha256=…`.
+Без локального файла `local.yml` работает в режиме «только движок».
 
 ## Проверки и линт
 

@@ -13,6 +13,16 @@
       source and one replica host.
     quiet: true
 
+- name: Check the stand before a save touches it
+  ansible.builtin.import_tasks: guard.yml
+  when: demo_dataset_action == 'save'
+
+- name: Require the engine and CDC pair the manifest describes
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: pair.yml
+  when: demo_dataset_action in ['save', 'restore']
+
 - name: Name the part of the dataset this host holds
   ansible.builtin.set_fact:
     demo_dataset_part: "{{ 'source' if inventory_hostname in groups['source'] else 'replica' }}"

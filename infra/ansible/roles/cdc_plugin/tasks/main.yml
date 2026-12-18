@@ -20,3 +20,8 @@
   ansible.builtin.import_tasks: enable.yml
   when: cdc_plugin_manage_switch | bool
   tags: [cdc, verify]
+
+- name: Resume a bootstrapped stream that a restart switched off
+  ansible.builtin.import_tasks: resume.yml
+  when: not (cdc_plugin_manage_switch | bool)
+  tags: [cdc, verify]

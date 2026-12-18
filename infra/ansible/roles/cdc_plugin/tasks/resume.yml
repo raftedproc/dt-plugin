@@ -1,0 +1,98 @@
+---
+- name: Check whether a CDC stream was bootstrapped on this host
+  ansible.builtin.stat:
+    path: "{{ cdc_plugin_snapshot_done_file }}"
+  register: cdc_plugin_resume_marker
+
+- name: Check whether the CDC module is still configured on this host
+  ansible.builtin.stat:
+    path: "{{ cdc_plugin_config_dir }}/{{ cdc_plugin_config_file }}"
+  register: cdc_plugin_resume_config
+
+- name: Resume the bootstrapped CDC stream
+  when:
+    - not ansible_check_mode
+    - cdc_plugin_enable | bool
+    - cdc_plugin_resume_after_restart | bool
+    - not (cdc_plugin_force_snapshot | bool)
+    - cdc_plugin_resume_config.stat.exists
+    - cdc_plugin_resume_marker.stat.exists or cdc_plugin_resume_from_checkpoint | bool
+  vars:
+    cdc_plugin_resume_now: >-
+      {{ cdc_plugin_resume_vars.query_result[0] | default([])
+         | items2dict(key_name='Variable_name', value_name='Value') }}
+    cdc_plugin_resume_bootstrapped: >-
+      {{ cdc_plugin_resume_marker.stat.exists
+         or (cdc_plugin_resume_checkpoint.query_result[0] | default([]) | first | default({})).stream_rows
+            | default(0) | int > 0 }}
+    cdc_plugin_resume_due: >-
+      {{ cdc_plugin_resume_bootstrapped | bool
+         and cdc_plugin_resume_now.duckdb_cdc_source_file | default('') | length > 0
+         and cdc_plugin_resume_now.duckdb_cdc_enabled | default('') | string | upper not in ['ON', '1'] }}
+  block:
+    - name: Read the CDC switch and the bootstrap position the server runs with
+      ansible.mysql.mysql_query:
+        query: >-
+          SHOW GLOBAL VARIABLES WHERE Variable_name IN
+          ('duckdb_cdc_enabled', 'duckdb_cdc_source_file')
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      register: cdc_plugin_resume_vars
+      changed_when: false
+
+    - name: Require the CDC module on a host with a bootstrapped stream
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_resume_now.duckdb_cdc_enabled is defined
+        fail_msg: >-
+          {{ cdc_plugin_snapshot_done_file }} says a CDC stream was bootstrapped
+          here and {{ cdc_plugin_config_dir }}/{{ cdc_plugin_config_file }} is in
+          place, but the server has no duckdb_cdc_enabled variable: the CDC
+          module is not loaded. Check duckdb_cdc.so in
+          {{ cdc_plugin_plugin_dir }} and the server log.
+        quiet: true
+      when: cdc_plugin_resume_marker.stat.exists
+
+    - name: Look for the checkpoint table of a stream that was started by hand
+      ansible.mysql.mysql_query:
+        query: >-
+          SELECT TABLE_NAME AS table_name FROM information_schema.TABLES
+          WHERE TABLE_SCHEMA = '_duckdb_cdc' AND TABLE_NAME = 'checkpoints'
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      register: cdc_plugin_resume_checkpoint_table
+      changed_when: false
+      when:
+        - not cdc_plugin_resume_marker.stat.exists
+        - cdc_plugin_resume_now.duckdb_cdc_enabled is defined
+
+    - name: Look for the checkpoint of a stream that was started by hand
+      ansible.mysql.mysql_query:
+        query: "SELECT COUNT(*) AS stream_rows FROM `_duckdb_cdc`.`checkpoints` WHERE `stream` = %s"
+        positional_args:
+          - "{{ cdc_plugin_stream }}"
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      register: cdc_plugin_resume_checkpoint
+      changed_when: false
+      when:
+        - not cdc_plugin_resume_marker.stat.exists
+        - cdc_plugin_resume_now.duckdb_cdc_enabled is defined
+        - cdc_plugin_resume_checkpoint_table.query_result[0] | length > 0
+
+    - name: Switch the bootstrapped CDC stream on again
+      ansible.mysql.mysql_variables:
+        variable: duckdb_cdc_enabled
+        value: "ON"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      when: cdc_plugin_resume_due | bool
+
+    - name: Wait until the resumed stream runs and reads the source
+      ansible.builtin.import_tasks: wait_running.yml
+      when: cdc_plugin_resume_due | bool

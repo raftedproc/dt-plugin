@@ -10,3 +10,12 @@
 - name: Verify the engine
   ansible.builtin.import_tasks: verify.yml
   tags: [engine, verify]
+
+- name: Resume a bootstrapped CDC stream after a play without the CDC role
+  ansible.builtin.include_role:
+    name: cdc_plugin
+    tasks_from: resume.yml
+    apply:
+      tags: [engine, verify]
+  when: "'cdc_plugin' not in ansible_play_role_names"
+  tags: [engine, verify]

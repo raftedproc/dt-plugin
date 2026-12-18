@@ -187,5 +187,110 @@ else
   fi
 fi
 
+loader=$A_DIR/roles/cdc_plugin/files/snapshot_load.sh
+if [ ! -f "$loader" ]; then
+  report SKIP ansible:snapshot-load "roles/cdc_plugin/files/snapshot_load.sh does not exist"
+else
+  fake=$work/loader
+  mkdir -p "$fake/bin" "$fake/run"
+  cat > "$fake/bin/mariadb-dump" <<'FAKE'
+#!/bin/sh
+for t; do :; done
+case " ${FAKE_FAIL:-} " in *" $t "*) echo "dump of $t failed" >&2; exit 3 ;; esac
+echo "INSERT $t"
+FAKE
+  cat > "$fake/bin/mariadb" <<'FAKE'
+#!/bin/sh
+exec cat > /dev/null
+FAKE
+  chmod +x "$fake/bin/mariadb-dump" "$fake/bin/mariadb"
+  load() { PATH=$fake/bin:$PATH run_capture "$fake/out.log" 30 bash "$loader" "$fake/run/source.cnf" "$fake/run/replica.cnf" db "$@"; }
+  bad=""
+  load 2 t1 t2 t3 || bad="$bad all-tables-load"
+  i=0
+  while [ "$i" -lt 20 ]; do
+    i=$((i + 1))
+    if FAKE_FAIL=t1 load 4 t1; then bad="$bad lone-failed-job"; break; fi
+  done
+  if FAKE_FAIL=t3 load 2 t1 t2 t3 t4; then bad="$bad failed-job-among-four"; fi
+  grep -q 'load of t3 failed' "$fake/out.log" || bad="$bad failed-table-not-named"
+  if FAKE_FAIL=t2 load 1 t1 t2 t3; then bad="$bad failed-job-serial"; fi
+  if load 0 t1; then bad="$bad zero-parallel-accepted"; fi
+  if [ -z "$bad" ]; then
+    report PASS ansible:snapshot-load "a failed table load fails the script and names the table"
+  else
+    report FAIL ansible:snapshot-load "wrong result for:$bad"
+  fi
+fi
+
+CDC_FIX=$SMOKE_TESTS_DIR/fixtures/cdc_switch
+if [ ! -d "$CDC_FIX" ] || [ ! -f "$A_DIR/roles/cdc_plugin/tasks/enable.yml" ]; then
+  report SKIP ansible:cdc-switch "fixtures/cdc_switch or the cdc_plugin role does not exist"
+elif ! has ansible-playbook; then
+  report SKIP ansible:cdc-switch "ansible-playbook is not installed"
+else
+  cdc=$work/cdc
+  mkdir -p "$cdc/cfg"
+  printf '[defaults]\nretry_files_enabled = False\n' > "$cdc/ansible.cfg"
+  : > "$cdc/cfg/z90-duckdb-cdc.cnf"
+  active='"plugins":[["DUCKDB","ACTIVE"],["DUCKDB_CDC","ACTIVE"]]'
+  cdc_case() {
+    local name=$1 tasks=$2 state=$3 want=$4 pattern=$5 rc
+    shift 5
+    printf '%s' "$state" > "$cdc/db.json"
+    say "-- ansible: cdc_plugin $tasks, $name"
+    (
+      export ANSIBLE_CONFIG=$cdc/ansible.cfg ANSIBLE_ROLES_PATH=$A_DIR/roles ANSIBLE_NOCOLOR=1
+      export ANSIBLE_COLLECTIONS_PATH=$CDC_FIX/collections:${ANSIBLE_COLLECTIONS_PATH:-$HOME/.ansible/collections:/usr/share/ansible/collections}
+      run_capture "$cdc/$name.log" 120 ansible-playbook -i "$CDC_FIX/hosts.yml" "$CDC_FIX/play.yml" \
+        -e "tasks_file=$tasks" -e "cdc_plugin_socket=$cdc/db.json" \
+        -e "cdc_plugin_snapshot_done_file=$cdc/marker" -e "cdc_plugin_config_dir=$cdc/cfg" \
+        -e cdc_plugin_effective_file=bin.000001 -e cdc_plugin_effective_position=4 \
+        -e cdc_plugin_wait_running_seconds=4 -e cdc_plugin_wait_stopped_seconds=4 "$@"
+    )
+    rc=$?
+    if is_timeout "$rc"; then
+      report SKIP "ansible:cdc-switch:$name" "timed out"
+    elif grep -qE "couldn't resolve module/action|Error loading plugin" "$cdc/$name.log"; then
+      report SKIP "ansible:cdc-switch:$name" "a collection the role needs is not installed"
+    elif [ "$want" = ok ] && [ "$rc" -ne 0 ]; then
+      report FAIL "ansible:cdc-switch:$name" "the play failed: $(error_line "$cdc/$name.log")"
+      show_log "$cdc/$name.log"
+    elif [ "$want" = fail ] && [ "$rc" -eq 0 ]; then
+      report FAIL "ansible:cdc-switch:$name" "the play passed, it must fail"
+    elif ! grep -q "$pattern" "$cdc/$name.log" "$cdc/db.json"; then
+      report FAIL "ansible:cdc-switch:$name" "expected '$pattern' in the play output or the server state"
+      show_log "$cdc/$name.log"
+    else
+      report PASS "ansible:cdc-switch:$name" "$tasks behaves as expected"
+    fi
+  }
+  cdc_case start enable.yml \
+    '{"enabled":false,"state":"STOPPED","on_script":["STOPPED","CONNECTING","RUNNING"],'"$active"'}' \
+    ok '"state": "RUNNING"'
+  cdc_case stays-stopped enable.yml \
+    '{"enabled":false,"state":"STOPPED","on_script":["STOPPED"],'"$active"'}' \
+    fail 'CDC did not reach RUNNING'
+  cdc_case error enable.yml \
+    '{"enabled":false,"state":"STOPPED","on_script":["RECOVERING",{"state":"ERROR","error":"stream identity or database mismatch"}],'"$active"'}' \
+    fail 'last error .*stream identity or database mismatch'
+  cdc_case no-source-connection enable.yml \
+    '{"enabled":false,"state":"STOPPED","on_script":[{"state":"RUNNING","connected":0}],'"$active"'}' \
+    fail 'CDC did not reach RUNNING'
+  cdc_case module-inactive enable.yml \
+    '{"enabled":true,"state":"RUNNING","connected":1,"plugins":[["DUCKDB","ACTIVE"],["DUCKDB_CDC","INACTIVE"]]}' \
+    fail 'DUCKDB_CDC is not ACTIVE'
+  cdc_case never-stops stop.yml \
+    '{"enabled":true,"state":"RUNNING","connected":1,"off_script":["RUNNING"]}' \
+    fail 'CDC did not stop'
+  cdc_case resume-without-marker resume.yml \
+    '{"enabled":false,"state":"STOPPED","source_file":"bin.000001"}' \
+    ok '"enabled": \{0,1\}false'
+  : > "$cdc/marker"
+  cdc_case resume-after-restart resume.yml \
+    '{"enabled":false,"state":"STOPPED","source_file":"bin.000001","on_script":["CONNECTING","RUNNING"]}' \
+    ok '"enabled": true'
+fi
+
 finish
 exit $?

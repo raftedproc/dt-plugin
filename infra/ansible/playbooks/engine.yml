@@ -4,7 +4,8 @@
 #
 #   ansible-playbook -i ansible/inventories/aws/hosts.yml ansible/playbooks/engine.yml
 #
-# No database secrets are needed: users and CDC are not touched.
+# No database secrets are needed: users are not touched. A CDC stream that was
+# already bootstrapped on the replica is switched back on after the restart.
 - name: Engine prerequisites
   hosts: replica
   tags: [common, mariadb, engine]

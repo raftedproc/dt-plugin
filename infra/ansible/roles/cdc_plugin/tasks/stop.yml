@@ -1,0 +1,57 @@
+---
+- name: Read the CDC switch before the stream is stopped
+  ansible.mysql.mysql_query:
+    query: "SHOW GLOBAL VARIABLES LIKE 'duckdb_cdc_enabled'"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  register: cdc_plugin_stop_switch
+  changed_when: false
+
+- name: Switch the CDC stream off
+  ansible.mysql.mysql_variables:
+    variable: duckdb_cdc_enabled
+    value: "OFF"
+    mode: global
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  when:
+    - cdc_plugin_stop_switch.query_result[0] | length > 0
+    - cdc_plugin_stop_switch.query_result[0][0].Value | string | upper in ['ON', '1']
+
+- name: Wait until the CDC stream has stopped
+  when: cdc_plugin_stop_switch.query_result[0] | length > 0
+  vars:
+    cdc_plugin_stop_now: >-
+      {{ cdc_plugin_stop_state.query_result[0] | default([])
+         | items2dict(key_name='Variable_name', value_name='Value') }}
+  block:
+    - name: Poll the CDC state until it is STOPPED
+      ansible.mysql.mysql_query:
+        query: "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"
+        login_user: root
+        login_unix_socket: "{{ cdc_plugin_socket }}"
+        config_file: ""
+      register: cdc_plugin_stop_state
+      changed_when: false
+      until: cdc_plugin_stop_now.Duckdb_cdc_state | default('') == 'STOPPED'
+      retries: "{{ [cdc_plugin_wait_stopped_seconds | int // 2, 2] | max }}"
+      delay: 2
+
+    - name: Require a stopped stream
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_stop_now.Duckdb_cdc_state | default('') == 'STOPPED'
+        quiet: true
+  rescue:
+    - name: Report a CDC stream that did not stop
+      ansible.builtin.fail:
+        msg: >-
+          CDC did not stop within {{ cdc_plugin_wait_stopped_seconds }} s after
+          duckdb_cdc_enabled=OFF: state
+          {{ cdc_plugin_stop_now.Duckdb_cdc_state | default('unknown') }}, error
+          "{{ cdc_plugin_stop_now.Duckdb_cdc_error | default('') }}".
+          Nothing was removed or reloaded. Check /var/log/mysql/error.log on the
+          replica; a stream that stays in ERROR with the switch off needs a
+          server restart.
