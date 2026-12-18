@@ -78,7 +78,7 @@ def parse(p):
 total, idle = cb[0] - ca[0], cb[1] - ca[1]
 cores = os.cpu_count()
 busy = (total - idle) / total * cores if total > 0 else 0
-keys = [k for k in tb if k in ta and tb[k][0] == "proxysql"]
+keys = [k for k in tb if k in ta and tb[k][0].startswith(("MySQLWorker", "MySQLIdle"))]
 if keys:
     d = [tb[k][1] - ta[k][1] for k in keys]
     print(f"{busy:.2f}\t{100.0 * max(d) / clk / secs:.0f}\t{sum(d) / clk / secs:.2f}")
@@ -105,8 +105,8 @@ run_one() {
   t1=$(date +%s.%N)
   wait "$sb" || true
   local tps p95
-  tps=$(awk -v w="$WARMUP" '/^\[ [0-9]+s \]/ {s = $2 + 0; if (s > w) {n++; sum += $7}} END {if (n) printf "%.1f", sum / n}' "$log")
-  p95=$(awk -v w="$WARMUP" '/^\[ [0-9]+s \]/ {s = $2 + 0; if (s > w) print $14}' "$log" | sort -n | awk '{v[NR] = $1} END {if (NR) print v[int((NR + 1) / 2)]}')
+  tps=$(awk -v w="$WARMUP" '/^\[ [0-9]+s \] thds:/ {s = $2 + 0; if (s > w) {n++; sum += $7}} END {if (n) printf "%.1f", sum / n}' "$log")
+  p95=$(awk -v w="$WARMUP" '/^\[ [0-9]+s \] thds:/ {s = $2 + 0; if (s > w) print $14}' "$log" | sort -n | awk '{v[NR] = $1} END {if (NR) print v[int((NR + 1) / 2)]}')
   printf '%s\t%s\t%s\t%s\t%s\n' "$rate" "$path" "${tps:--}" "${p95:--}" "$(load "$work/a" "$work/b" "$(awk -v a="$t0" -v b="$t1" 'BEGIN {print b - a}')")"
 }
 
