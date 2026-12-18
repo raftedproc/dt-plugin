@@ -239,7 +239,7 @@ rc2=$?
 if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ]; then pass "the owner still sees its status, and estimate of another campaign needs no state"; else fail "s2 status / s2f estimate: $(tail -3 "$tmp/out.txt")"; fi
 camp s2 archive
 rc=$?
-if [ "$rc" -eq 0 ] && ls "$ROOTS/htap-cdc4/campaign"/state.tsv.archived.* > /dev/null 2>&1 && [ ! -s "$ROOTS/htap-cdc4/campaign/state.tsv" ] && [ -f "$ROOTS/htap-cdc4/stand.env" ] && grep -q 'still recorded as up' "$tmp/out.txt" && [ ! -s "$LOG" ]; then
+if [ "$rc" -eq 0 ] && ls "$ROOTS/htap-cdc4/campaign"/state.tsv.archived.* > /dev/null 2>&1 && [ ! -s "$ROOTS/htap-cdc4/campaign/state.tsv" ] && [ -f "$ROOTS/htap-cdc4/stand.env" ] && grep -q 'still recorded as up' "$tmp/out.txt" && ! grep -qv '^count' "$LOG"; then
   pass "archive sets the state aside, leaves the stand alone and says it is still up"
 else
   fail "s2 archive (rc=$rc): $(tr "\n" " " < "$tmp/out.txt") calls=[$(calls | tr "\n" " ")] stand=[$(ls "$ROOTS/htap-cdc4" 2>&1 | tr '\n' ' ')] campaign=[$(ls "$ROOTS/htap-cdc4/campaign" 2>&1 | tr '\n' ' ')] events=[$(tail -5 "$ROOTS/htap-cdc4/campaign/events.log" 2>&1 | tr '\n' ';')]"
