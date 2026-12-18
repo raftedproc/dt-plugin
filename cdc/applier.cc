@@ -1034,9 +1034,6 @@ struct Applier::Impl : Link
         Duration duration{timings.decode_us};
         effect = DecodeEffects(record.payload, database, selection.get(), single_pass);
       }
-      timings.row_events+= effect.rows.images;
-      timings.row_changes+= effect.rows.changes;
-      timings.row_events_unknown+= effect.rows.unknown;
       Require(!selection || effect.transaction_end || record.payload == effect.format,
               "incomplete filtered transaction payload");
       Require(!selection || static_cast<unsigned char>(effect.format[effect.format.size() - 5]) == 1,
@@ -1053,6 +1050,9 @@ struct Applier::Impl : Link
       }
       auto key = FormatKey(effect.format);
       if (!effects.empty() && key != format) break;
+      timings.row_events+= effect.rows.images;
+      timings.row_changes+= effect.rows.changes;
+      timings.row_events_unknown+= effect.rows.unknown;
       format = std::move(key);
       CheckBinlog(effect.format);
       for (const auto &statement : effect.statements) CheckBinlog(statement);

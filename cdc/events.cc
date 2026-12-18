@@ -357,10 +357,10 @@ struct RowShape
 // Bytes of a packed decimal of the given precision and scale (MySQL's decimal_bin_size).
 uint8_t DecimalWidth(uint8_t precision, uint8_t scale)
 {
-  static const uint8_t digits[]= {0, 1, 1, 2, 2, 3, 3, 4, 4, 4};
-  const uint8_t whole= precision > scale ? uint8_t(precision - scale) : 0;
-  const uint8_t fraction= scale <= precision ? scale : precision;
-  return uint8_t(digits[whole] + digits[fraction]);
+  static const uint8_t digits[]= {0, 1, 1, 2, 2, 3, 3, 4, 4};
+  const unsigned whole= precision > scale ? unsigned(precision - scale) : 0;
+  const unsigned fraction= scale <= precision ? scale : precision;
+  return uint8_t(whole / 9 * 4 + digits[whole % 9] + fraction / 9 * 4 + digits[fraction % 9]);
 }
 
 // One column of a table map: its value width, taken from the type and the metadata that follows
@@ -368,12 +368,14 @@ uint8_t DecimalWidth(uint8_t precision, uint8_t scale)
 // means the rest of the metadata cannot be trusted and the whole map is unknown.
 bool ColumnFromMap(uint8_t type, std::string_view event, size_t &offset, size_t end, ColumnSkip &out)
 {
+  size_t start= offset;
   auto metadata= [&](unsigned length) {
     if (length > end - offset) return false;
+    start= offset;
     offset+= length;
     return true;
   };
-  auto byte= [&](unsigned at) { return static_cast<unsigned char>(event[offset + at]); };
+  auto byte= [&](unsigned at) { return static_cast<unsigned char>(event[start + at]); };
   switch (type)
   {
   // Types without metadata.
@@ -409,7 +411,7 @@ bool ColumnFromMap(uint8_t type, std::string_view event, size_t &offset, size_t 
   {
     if (!metadata(2)) return false;
     unsigned real= byte(0), max_length= byte(1);
-    if ((real & 0x30) != 0x30) { real= real | 0x30; max_length= (((real & 0x30) ^ 0x30) << 4) | max_length; }
+    if ((real & 0x30) != 0x30) { max_length= (((real & 0x30) ^ 0x30) << 4) | max_length; real= real | 0x30; }
     if (real == 254)
     {
       out.kind= Skip::Length; out.width= max_length > 255 ? 2 : 1; return true;
@@ -419,11 +421,15 @@ bool ColumnFromMap(uint8_t type, std::string_view event, size_t &offset, size_t 
   case 16:                                                     // BIT
     if (!metadata(2)) return false;
     out.kind= Skip::Fixed;
-    out.width= uint8_t((unsigned(byte(0)) * 8 + unsigned(byte(1)) + 7) / 8);
+    out.width= uint8_t(unsigned(byte(1)) + (byte(0) ? 1 : 0));
     return true;
-  case 17: out.kind= Skip::Fixed; out.width= 4; return metadata(1);   // TIMESTAMP2
-  case 18: out.kind= Skip::Fixed; out.width= 5; return metadata(1);   // DATETIME2
-  case 19: out.kind= Skip::Fixed; out.width= 3; return metadata(1);   // TIME2
+  case 17: case 18: case 19:                                   // TIMESTAMP2, DATETIME2, TIME2
+  {
+    if (!metadata(1)) return false;
+    if (byte(0) > 6) return false;
+    const unsigned base= type == 17 ? 4 : type == 18 ? 5 : 3;
+    out.kind= Skip::Fixed; out.width= uint8_t(base + (byte(0) + 1) / 2); return true;
+  }
   case 245:                                                    // JSON
     if (!metadata(1)) return false;
     out.kind= Skip::Length; out.width= byte(0); return true;
