@@ -524,6 +524,25 @@ def prepare():
     log('fixture ready', meta)
 
 
+def percentile(values, percent):
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    position = (len(ordered) - 1) * percent / 100.0
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+def age_stats(ages, limit):
+    valid = [x for x in ages if x <= limit]
+    return {'age_p50': st.median(valid) if valid else None,
+            'age_p99': percentile(valid, 99),
+            'age_samples': len(valid),
+            'age_dropped': len(ages) - len(valid),
+            'age_dropped_max': max((x for x in ages if x > limit), default=None)}
+
+
 def cpu_seconds(pid):
     fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
@@ -778,9 +797,8 @@ def threads():
             while sb.poll() is None and time.monotonic() < deadline:
                 values = status(base)
                 ac = int(values.get('duckdb_cdc_applied_commit_timestamp', 0))
-                age = max(0, int(time.time()) - ac) if ac else None
-                if age is not None and age <= a.seconds + 60:
-                    ages.append(age)
+                if ac:
+                    ages.append(max(0, int(time.time()) - ac))
                 if len(aggregations) < a.aggregations * 3:
                     aggregations.append((time.monotonic(), aggregation_seconds(base, 'big')))
                 time.sleep(1)
@@ -789,14 +807,12 @@ def threads():
                 raise RuntimeError('sysbench failed: ' + out[-500:])
             c1, th1 = cpu_seconds(pid), thread_cpu(pid)
             applied1 = int(status(base)['duckdb_cdc_applied'])
-            valid = [x for x in ages if x is not None]
             applied = applied1 - applied0
             r = {'threads': threads, 'run': i, 'applied': applied,
                  'cpu_us_per_tx': round((c1 - c0) / max(1, applied) * 1e6, 1),
-                 'age_p50': st.median(valid) if valid else None,
-                 'age_p99': sorted(valid)[min(len(valid) - 1, int(len(valid) * 0.99))] if valid else None,
                  'aggregation_s': [x[1] for x in aggregations],
                  'loadavg': os.getloadavg()[0]}
+            r.update(age_stats(ages, a.seconds + 60))
         else:
             for _ in range(a.runs * 2):
                 aggregations.append((time.monotonic(), aggregation_seconds(base, 'big')))
@@ -814,8 +830,9 @@ def threads():
         if a.load:
             summary[str(t)]['applied_median'] = st.median([r['applied'] for r in rows])
             summary[str(t)]['cpu_us_per_tx_median'] = st.median([r['cpu_us_per_tx'] for r in rows])
-            summary[str(t)]['age_p50_max'] = max(r['age_p50'] for r in rows)
-            summary[str(t)]['age_p99_max'] = max(r['age_p99'] for r in rows)
+            summary[str(t)]['age_p50_max'] = max((r['age_p50'] for r in rows if r['age_p50'] is not None), default=None)
+            summary[str(t)]['age_p99_max'] = max((r['age_p99'] for r in rows if r['age_p99'] is not None), default=None)
+            summary[str(t)]['age_dropped'] = sum(r['age_dropped'] for r in rows)
     log('summary', json.dumps(summary))
     (ROOT / ('threads-' + time.strftime('%Y%m%d-%H%M%S') + '.json')).write_text(
         json.dumps({'args': vars(a) | {'root': str(a.root)}, 'results': results, 'summary': summary}, indent=1, default=str))
