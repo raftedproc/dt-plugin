@@ -74,8 +74,13 @@ LOGS=$CDIR/logs
 VALID=$CDIR/validity
 LOCK=$CDIR/lock
 INVENTORY=$ROOT/ansible/inventories/aws/$WS.yml
-mkdir -p "$CDIR" "$LOGS" "$VALID"
-touch "$STATE" "$EVENTS"
+case $PHASE in
+  estimate | steps) ;;
+  *)
+    mkdir -p "$CDIR" "$LOGS" "$VALID"
+    touch "$STATE" "$EVENTS"
+    ;;
+esac
 
 CURRENT=
 CURRENT_START=
@@ -97,7 +102,7 @@ metrics_prefix() { printf '%q ' env "CDC_BENCH_INVENTORY=$INVENTORY" "$METRICS_C
 alive() { [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; }
 log() { printf '%s %s\n' "$(now)" "$*" | tee -a "$EVENTS" >&2; }
 
-state_line() { grep -m1 "^$1	" "$STATE" || true; }
+state_line() { grep -s -m1 "^$1	" "$STATE" || true; }
 state_field() { state_line "$1" | cut -f"$2"; }
 state_status() { state_field "$1" 2; }
 state_attempts() { local a; a=$(state_field "$1" 6); echo "${a:-0}"; }
