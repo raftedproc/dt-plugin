@@ -242,7 +242,7 @@ rc=$?
 if [ "$rc" -eq 0 ] && ls "$ROOTS/htap-cdc4/campaign"/state.tsv.archived.* > /dev/null 2>&1 && [ ! -s "$ROOTS/htap-cdc4/campaign/state.tsv" ] && [ -f "$ROOTS/htap-cdc4/stand.env" ] && grep -q 'still recorded as up' "$tmp/out.txt" && [ ! -s "$LOG" ]; then
   pass "archive sets the state aside, leaves the stand alone and says it is still up"
 else
-  fail "s2 archive (rc=$rc): $(cat "$tmp/out.txt") $(calls)"
+  fail "s2 archive (rc=$rc): $(cat "$tmp/out.txt") calls=[$(calls)] stand=[$(ls "$ROOTS/htap-cdc4" 2>&1 | tr '\n' ' ')] campaign=[$(ls "$ROOTS/htap-cdc4/campaign" 2>&1 | tr '\n' ' ')] events=[$(tail -5 "$ROOTS/htap-cdc4/campaign/events.log" 2>&1 | tr '\n' ';')]"
 fi
 camp s2f up --keep
 rc=$?
