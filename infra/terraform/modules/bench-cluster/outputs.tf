@@ -8,6 +8,8 @@ locals {
       public_ip         = instance.public_ip
       private_ip        = instance.private_ip
       availability_zone = instance.availability_zone
+      volume_iops       = instance.root_block_device[0].iops
+      volume_throughput = instance.root_block_device[0].throughput
     }
   }
 }

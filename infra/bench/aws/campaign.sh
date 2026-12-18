@@ -60,7 +60,10 @@ GATE_LOAD_WAIT=${GATE_LOAD_WAIT:-1200}
 GATE_BACKLOG_WAIT=${GATE_BACKLOG_WAIT:-3600}
 PEAK_WITH=${PEAK_WITH:-}
 UP_TYPES=${UP_TYPES:-}
-export PLAN_WITH=${PLAN_WITH:-$UP_TYPES}
+UP_VOLUMES=${UP_VOLUMES:-}
+PLAN_WITH=${PLAN_WITH:-$UP_TYPES}
+for v in $UP_VOLUMES; do PLAN_WITH="$PLAN_WITH volume:$v"; done
+export PLAN_WITH
 PROXY=${PROXY:-false}
 export CDC_BENCH_MAX_HOURS=$MAX_HOURS CDC_BENCH_PLAN_PROXY=$PROXY
 STEPS_FILE=${CAMPAIGN_STEPS_FILE:-$HERE/campaign/$STAND.steps}
@@ -679,6 +682,7 @@ do_preflight() {
 do_up() {
   local types=() t
   for t in $UP_TYPES; do types+=(--type "$t"); done
+  for t in $UP_VOLUMES; do types+=(--volume "$t"); done
   stand up --yes ${PROXY_FLAG:-} ${types[@]+"${types[@]}"} || return $?
 }
 

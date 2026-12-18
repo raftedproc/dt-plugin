@@ -157,6 +157,20 @@ variable "instance_type_overrides" {
   }
 }
 
+variable "volume_overrides" {
+  description = "gp3 IOPS and throughput per node key that replace the shape default. Written by stand.sh up --volume."
+  type = map(object({
+    volume_iops       = number
+    volume_throughput = number
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for key in keys(var.volume_overrides) : contains(concat(keys(var.nodes), ["prx"]), key)])
+    error_message = "volume_overrides may only name nodes of the shape (or prx)."
+  }
+}
+
 variable "allowed_account_ids" {
   description = "AWS account ids the provider may act in; empty means no restriction. stand.sh passes CDC_BENCH_AWS_ACCOUNT here."
   type        = list(string)

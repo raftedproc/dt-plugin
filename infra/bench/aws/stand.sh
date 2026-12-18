@@ -19,8 +19,9 @@ WORKSPACE  terraform workspace; must equal the cluster name of the shape (htap-c
 
 Commands
   preflight [--placement P]       checks on the control machine, no AWS calls
-  up [--proxy] [--yes] [--type NODE=TYPE]...   state file, quota check, plan, apply, inventory, ssh and cloud-init wait;
-                                  --type starts NODE as TYPE instead of the shape default
+  up [--proxy] [--yes] [--type NODE=TYPE]... [--volume NODE=IOPS:MBPS]...
+                                  state file, quota check, plan, apply, inventory, ssh and cloud-init wait;
+                                  --type and --volume start NODE with that instance type or gp3 IOPS and MB/s instead of the shape default
   inventory                       rewrite the per-stand inventory from terraform output
   provision [--placement P] [ansible args]   site.yml; records the ProxySQL placement
   placement P                     switch ProxySQL placement (tag proxysql only)
@@ -106,15 +107,26 @@ aws_cli() { aws --region "$REGION" "$@"; }
 
 write_overrides() {
   python3 - "$OVERRIDES" "$@" <<'PY'
-import json, os, sys
+import json, os, re, sys
 path = sys.argv[1]
-cur = json.load(open(path))["instance_type_overrides"] if os.path.exists(path) else {}
+data = json.load(open(path)) if os.path.exists(path) else {}
+types = data.get("instance_type_overrides", {})
+volumes = data.get("volume_overrides", {})
 for a in sys.argv[2:]:
     k, _, v = a.partition("=")
     if not k or not v:
         sys.exit("bad argument " + a)
-    cur[k] = v
-json.dump({"instance_type_overrides": cur}, open(path, "w"))
+    if k.startswith("volume:"):
+        m = re.fullmatch(r"(\d+):(\d+)", v)
+        if not m:
+            sys.exit("bad volume " + a + ": give NODE=IOPS:MBPS")
+        volumes[k[len("volume:"):]] = {"volume_iops": int(m.group(1)), "volume_throughput": int(m.group(2))}
+    else:
+        types[k] = v
+out = {"instance_type_overrides": types}
+if volumes:
+    out["volume_overrides"] = volumes
+json.dump(out, open(path, "w"))
 PY
 }
 
@@ -150,12 +162,19 @@ if proxy == "true":
     if m:
         nodes["prx"] = [m.group(1), "40", "3000", "125"]
 if os.path.exists(ovr):
-    for k, t in json.load(open(ovr)).get("instance_type_overrides", {}).items():
+    data = json.load(open(ovr))
+    for k, t in data.get("instance_type_overrides", {}).items():
         if k in nodes:
             nodes[k][0] = t
+    for k, v in data.get("volume_overrides", {}).items():
+        if k in nodes:
+            nodes[k][2] = str(v["volume_iops"])
+            nodes[k][3] = str(v["volume_throughput"])
 for item in with_.split():
     k, _, t = item.partition("=")
-    if k in nodes and t:
+    if k.startswith("volume:") and k[7:] in nodes and t.count(":") == 1:
+        nodes[k[7:]][2], nodes[k[7:]][3] = t.split(":")
+    elif k in nodes and t:
         nodes[k][0] = t
 for k, v in nodes.items():
     print(k, *v)
@@ -348,6 +367,7 @@ case $CMD in
         --proxy) proxy=true; shift ;;
         --yes) yes=1; shift ;;
         --type) [ -n "${2:-}" ] || { echo "--type needs NODE=TYPE" >&2; exit 2; }; types+=("$2"); shift 2 ;;
+        --volume) [ -n "${2:-}" ] || { echo "--volume needs NODE=IOPS:MBPS" >&2; exit 2; }; types+=("volume:$2"); shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
       esac
     done

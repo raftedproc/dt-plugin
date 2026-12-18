@@ -95,6 +95,34 @@ run "instance_type_override_replaces_one_node" {
   }
 }
 
+run "volume_override_replaces_iops_and_throughput" {
+  command = apply
+
+  variables {
+    volume_overrides = { src = { volume_iops = 12000, volume_throughput = 500 } }
+  }
+
+  assert {
+    condition     = output.nodes["src"].volume_iops == 12000 && output.nodes["src"].volume_throughput == 500
+    error_message = "the source root volume must take the overridden IOPS and throughput"
+  }
+
+  assert {
+    condition     = output.nodes["rep"].volume_iops == 16000
+    error_message = "nodes without an override keep the shape volume"
+  }
+}
+
+run "volume_override_of_unknown_node_is_rejected" {
+  command = plan
+
+  variables {
+    volume_overrides = { nope = { volume_iops = 12000, volume_throughput = 500 } }
+  }
+
+  expect_failures = [var.volume_overrides]
+}
+
 run "override_of_unknown_node_is_rejected" {
   command = plan
 

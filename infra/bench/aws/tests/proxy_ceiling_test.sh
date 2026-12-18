@@ -14,7 +14,16 @@ cat > "$tmp/stand" <<'X'
 shift 2
 cmd=$1
 shift
-printf '%s %s\n' "$cmd" "$*" >> "$FAKE_LOG"
+printf '%s %s\n' "$cmd" "$(printf '%s ' "$@" | tr '\n' ' ')" >> "$FAKE_LOG"
+if [ "$cmd" = ssh ]; then
+  [ "$1" = proxy ] || exit 1
+  n=$(cat "$FAKE_TICKS" 2>/dev/null || echo 0)
+  echo $((n + 1)) > "$FAKE_TICKS"
+  printf 'clk 100 now %s.0\n' "$((1000 + n * 10))"
+  printf 'thread 11 proxysql 5\nthread 12 MySQL_Thread %s\n' "$((n * 800))"
+  printf 'ena bw_out_allowance_exceeded 0\n'
+  exit 0
+fi
 [ "$cmd" = harness ] || exit 0
 rate= label= scen=
 while [ $# -gt 0 ]; do
@@ -28,11 +37,21 @@ done
 cap=$FAKE_CAP_A
 [ "$scen" = b ] && cap=$FAKE_CAP_B
 tps=$rate
-[ "$rate" -gt "$cap" ] && tps=$cap
+if [ "$rate" -eq 0 ] || [ "$rate" -gt "$cap" ]; then tps=$cap; fi
+p95=10
+[ "$scen" = b ] && [ "$rate" = "$FAKE_SLOW_RATE" ] && p95=31
 mkdir -p "$FAKE_BENCH/$label/run-1"
-printf '    transactions:                        %s (%s.50 per sec.)\n' "$((tps * 120))" "$tps" > "$FAKE_BENCH/$label/run-1/sysbench-measure.txt"
-printf '         95th percentile:                        %s.25\n' "$((rate / 100))" >> "$FAKE_BENCH/$label/run-1/sysbench-measure.txt"
-[ "$rate" = "$FAKE_RC_RATE" ] && [ "$scen" = b ] && exit 3
+{
+  printf '    queries:                             %s (%s.00 per sec.)\n' "$((tps * 2400))" "$((tps * 20))"
+  printf '    transactions:                        %s (%s.50 per sec.)\n' "$((tps * 120))" "$tps"
+  printf '         95th percentile:                        %s.25\n' "$p95"
+} > "$FAKE_BENCH/$label/run-1/sysbench-measure.txt"
+if [ "$rate" = "$FAKE_RC_RATE" ] && [ "$scen" = "${FAKE_RC_SCEN:-b}" ]; then
+  if [ "${FAKE_RC:-3}" = 1 ]; then
+    printf '[ 1s ] thds: 256 tps: %s.00 qps: 100.00 (r/w/o: 1/1/1) lat (ms,95%%): 900.10 err/s: 0.00 reconn/s: 0.00\n[ 1s ] queue length: 77, concurrency: 256\n' "$((tps - 1))" > "$FAKE_BENCH/$label/run-1/sysbench-measure.txt"
+  fi
+  exit "${FAKE_RC:-3}"
+fi
 exit 0
 X
 cat > "$tmp/metrics" <<'X'
@@ -41,30 +60,58 @@ printf 'metrics %s\n' "$*" >> "$FAKE_LOG"
 X
 chmod +x "$tmp/stand" "$tmp/metrics"
 
+run_ramp() {
+  local out=$1
+  shift
+  : > "$FAKE_LOG"
+  rm -f "$FAKE_TICKS"
+  env OUT="$tmp/bench/$out" STAND_CMD="$tmp/stand" "$@" "$AWS_DIR/proxy_ceiling.sh" arm-article htap-cdc4 -- "$tmp/metrics" extra > "$tmp/out.txt" 2>&1
+}
+rows_of() { tail -n +2 "$tmp/bench/$1/summary.tsv" | cut -f1,2 | tr '\t\n' ': '; }
+
 mkdir -p "$tmp/bench"
-export FAKE_LOG=$tmp/calls.log FAKE_BENCH=$tmp/bench FAKE_CAP_A=9000 FAKE_CAP_B=3500 FAKE_RC_RATE=none
-OUT=$tmp/bench/ceil-a1 RATES="2000 3000 4000 5000" STAND_CMD=$tmp/stand "$AWS_DIR/proxy_ceiling.sh" arm-article htap-cdc4 -- "$tmp/metrics" extra > "$tmp/out.txt" 2>&1
+export FAKE_LOG=$tmp/calls.log FAKE_BENCH=$tmp/bench FAKE_TICKS=$tmp/ticks FAKE_CAP_A=9000 FAKE_CAP_B=3500 FAKE_RC_RATE=none FAKE_SLOW_RATE=none
+
+run_ramp ceil-a1 RATES="2000 3000 4000 5000"
 rc=$?
 [ "$rc" -eq 0 ] && pass "a ramp that hits the ceiling exits 0" || fail "exit code $rc: $(tail -5 "$tmp/out.txt")"
-rows=$(tail -n +2 "$tmp/bench/ceil-a1/summary.tsv" | cut -f1,2 | tr '\t\n' ': ')
-[ "$rows" = "2000:a 2000:b 3000:a 3000:b 4000:a 4000:b " ] && pass "the ramp stops after the first rate a scenario misses" || fail "rows: $rows"
+rows=$(rows_of ceil-a1)
+[ "$rows" = "2000:a 2000:b 3000:b 3000:a 4000:a 4000:b " ] && pass "the order alternates and the ramp stops after the first rate a scenario misses" || fail "rows: $rows"
 line=$(awk -F'\t' '$1==4000 && $2=="b"' "$tmp/bench/ceil-a1/summary.tsv")
-[ "$line" = $'4000\tb\t3500.50\t40.25\t0' ] && pass "summary carries delivered tx/s and p95" || fail "summary line: $line"
-grep -q '^metrics extra mark ceil-a1-r3000-b start$' "$FAKE_LOG" && grep -q '^metrics extra report ceil-a1-r3000-b$' "$FAKE_LOG" \
-  && pass "every run gets its own metrics window through the given metrics command" || fail "marks: $(grep metrics "$FAKE_LOG" | head -3)"
-order=$(grep 'ceil-a1-r2000-a' "$FAKE_LOG" | awk '{print ($1 == "metrics" ? $3 "-" $5 : $1)}' | tr '\n' ' ')
-[ "$order" = "mark-start harness mark-end report- " ] && pass "the window wraps the harness run" || fail "order: $order"
+[ "$line" = $'4000\tb\t3500.50\t70000.00\t10.25\t-\tfinal\t80\t0' ] && pass "summary carries tx/s, queries/s, p95 and the busiest proxy thread" || fail "summary line: $line"
+line=$(awk -F'\t' '$1==4000 && $2=="a"' "$tmp/bench/ceil-a1/summary.tsv")
+[ "$(cut -f8 <<< "$line")" = - ] && pass "direct runs do not probe the proxy" || fail "direct line: $line"
+[ -s "$tmp/bench/ceil-a1/ceil-a1-r2000-b.proxy-after.txt" ] && grep -q '^ena ' "$tmp/bench/ceil-a1/ceil-a1-r2000-b.proxy-after.txt" \
+  && pass "proxy thread and ENA counters are kept next to the step" || fail "no proxy probe file"
+order=$(sed -n '/mark ceil-a1-r2000-b start/,/report ceil-a1-r2000-b/p' "$FAKE_LOG" | awk '{print ($1 == "metrics" ? $3 "-" $5 : $1)}' | tr '\n' ' ')
+[ "$order" = "mark-start ssh harness ssh mark-end report- " ] && pass "the metrics window wraps the probes and the harness run" || fail "order: $order"
 grep -q -- '--threads 256 .*--label ceil-a1-r2000-a' "$FAKE_LOG" && pass "default 256 client threads" || fail "threads: $(grep harness "$FAKE_LOG" | head -1)"
 
-: > "$FAKE_LOG"
-export FAKE_CAP_B=9000 FAKE_RC_RATE=3000
-OUT=$tmp/bench/ceil-a2 RATES="2000 3000 4000" SCENARIOS=b STAND_CMD=$tmp/stand "$AWS_DIR/proxy_ceiling.sh" arm-article htap-cdc4 -- "$tmp/metrics" > "$tmp/out.txt" 2>&1
+FAKE_CAP_B=9000 FAKE_SLOW_RATE=3000 run_ramp ceil-a2 RATES="2000 3000 4000"
+rows=$(rows_of ceil-a2)
+[ "$rows" = "2000:a 2000:b 3000:b 3000:a " ] && pass "a p95 above three times the first rate stops the ramp" || fail "rows: $rows"
+
+FAKE_CAP_B=9000 FAKE_RC_RATE=3000 run_ramp ceil-a3 RATES="2000 3000 4000" SCENARIOS=b
 rc=$?
-[ "$rc" -eq 3 ] && pass "a failed harness run is reported in the exit code" || fail "exit code $rc"
-[ "$(tail -n +2 "$tmp/bench/ceil-a2/summary.tsv" | wc -l)" -eq 3 ] && pass "a failed run that delivered its rate does not stop the ramp" || fail "$(cat "$tmp/bench/ceil-a2/summary.tsv")"
+[ "$rc" -eq 0 ] && pass "a ceiling run (rc 3) leaves the step to the validator" || fail "exit code $rc"
+[ "$(rows_of ceil-a3)" = "2000:b 3000:b 4000:b " ] && pass "a ceiling run that held its rate does not stop the ramp" || fail "$(rows_of ceil-a3)"
+[ "$(awk -F'\t' '$1==3000 {print $9}' "$tmp/bench/ceil-a3/summary.tsv")" = 3 ] && pass "the harness exit code is kept in the summary" || fail "rc column: $(cat "$tmp/bench/ceil-a3/summary.tsv")"
 grep -q 'scenario a' "$FAKE_LOG" && fail "scenario a ran although SCENARIOS=b" || pass "SCENARIOS limits the scenarios"
 
-OUT=$tmp/bench/ceil-a3 RATES="2000 x" STAND_CMD=$tmp/stand "$AWS_DIR/proxy_ceiling.sh" arm-article htap-cdc4 -- "$tmp/metrics" > /dev/null 2>&1
+FAKE_CAP_B=9000 FAKE_RC_RATE=3000 FAKE_RC=1 run_ramp ceil-a7 RATES="2000 3000 4000"
+rc=$?
+[ "$rc" -eq 0 ] && [ "$(rows_of ceil-a7)" = "2000:a 2000:b 3000:b " ] && pass "a hard harness failure ends the ramp and keeps the step alive" || fail "rc $rc rows $(rows_of ceil-a7)"
+line=$(awk -F'\t' '$1==3000' "$tmp/bench/ceil-a7/summary.tsv")
+[ "$line" = $'3000\tb\t2999.00\t100.00\t900.1\t77\tinterval\t80\t1' ] && pass "a run without a final report is read from its per-second lines" || fail "line: $line"
+FAKE_RC_RATE=2000 FAKE_RC_SCEN=a FAKE_RC=1 run_ramp ceil-a8 RATES="2000 3000"
+[ "$?" -eq 1 ] && pass "a failure of the very first run fails the step" || fail "first-run failure not reported"
+
+run_ramp ceil-a4 RATES="0 2000 3000"
+rows=$(rows_of ceil-a4)
+[ "$rows" = "0:a 0:b 2000:b 2000:a 3000:a 3000:b " ] && pass "an unlimited run does not stop the ramp" || fail "rows: $rows"
+grep -q -- '--rate 0 ' "$FAKE_LOG" && pass "rate 0 reaches the harness" || fail "no unlimited run"
+
+run_ramp ceil-a5 RATES="2000 x"
 [ "$?" -eq 2 ] && pass "a bad rate is a usage error" || fail "bad rate accepted"
 "$AWS_DIR/proxy_ceiling.sh" arm-article htap-cdc4 > /dev/null 2>&1
 [ "$?" -eq 2 ] && pass "a missing metrics command is a usage error" || fail "missing metrics command accepted"
@@ -76,7 +123,7 @@ exit 0
 X
 chmod +x "$tmp/mfail"
 : > "$FAKE_LOG"
-OUT=$tmp/bench/ceil-a4 RATES="2000" STAND_CMD=$tmp/stand "$AWS_DIR/proxy_ceiling.sh" arm-article htap-cdc4 -- "$tmp/mfail" > /dev/null 2>&1
+OUT=$tmp/bench/ceil-a6 RATES="2000" STAND_CMD=$tmp/stand "$AWS_DIR/proxy_ceiling.sh" arm-article htap-cdc4 -- "$tmp/mfail" > /dev/null 2>&1
 rc=$?
 [ "$rc" -eq 31 ] && ! grep -q harness "$FAKE_LOG" && pass "no load runs without a metrics window" || fail "metrics failure: rc $rc"
 
