@@ -228,7 +228,9 @@ def separate_lists(text):
 def main():
     import diagrams
 
-    config = json.loads((HERE / "report.json").read_text(encoding="utf-8"))
+    config_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE / "report.json"
+    base = config_path.parent
+    config = json.loads(config_path.read_text(encoding="utf-8"))
     OUT.mkdir(exist_ok=True)
     diagrams.write_all(OUT / "diagrams")
     specs = list(config.get("charts", []))
@@ -250,7 +252,7 @@ def main():
         return figure_html("diagrams/%s.svg" % name, captions.get(name, ""))
 
     def insert(match):
-        source = HERE / "inserts" / (match.group(1) + ".md")
+        source = base / "inserts" / (match.group(1) + ".md")
         if source.exists():
             return source.read_text(encoding="utf-8").strip()
         return '<span class="placeholder">уточняется: проверка ещё идёт</span>'
@@ -266,21 +268,21 @@ def main():
     body = []
     headings = []
     for name in config["sections"]:
-        text = expand((HERE / "sections" / (name + ".md")).read_text(encoding="utf-8"))
+        text = expand((base / "sections" / (name + ".md")).read_text(encoding="utf-8"))
         rendered = markdown.markdown(text, extensions=["tables", "fenced_code", "sane_lists", "toc"])
         for anchor, title in re.findall(r'<h2 id="([^"]+)">(.*?)</h2>', rendered):
             headings.append((anchor, title))
         body.append(rendered)
     toc = ['<ol class="toc">'] + ['<li><a href="#%s">%s</a></li>' % h for h in headings] + ["</ol>"]
-    cover = expand((HERE / "cover.md").read_text(encoding="utf-8"))
+    cover = expand((base / "cover.md").read_text(encoding="utf-8"))
     title, _, rest = cover.partition("\n")
     subtitle, _, rest = rest.strip().partition("\n")
     band = ('<div class="cover-band"><h1>%s</h1><div class="sub">%s</div></div>'
             % (html.escape(title.lstrip("# ").strip()), html.escape(subtitle.strip("* ").strip())))
     page = ("<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>%s</title><style>%s</style>"
-            "</head><body><div class=\"cover\">%s%s<h2>Содержание</h2>%s</div>%s</body></html>"
+            "</head><body><div class=\"cover\">%s%s%s</div>%s</body></html>"
             % (html.escape(config["title"]), CSS, band, markdown.markdown(rest, extensions=["tables", "sane_lists"]),
-               "\n".join(toc), "\n".join(body)))
+               "<h2>Содержание</h2>" + "\n".join(toc) if config.get("toc", True) else "", "\n".join(body)))
     (OUT / "report.html").write_text(page, encoding="utf-8")
     pdf = OUT / config.get("pdf", "report.pdf")
     subprocess.run(["google-chrome", "--headless", "--disable-gpu", "--no-pdf-header-footer",

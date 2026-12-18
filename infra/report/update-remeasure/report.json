@@ -1,0 +1,8 @@
+{
+ "title": "Дополнение к сводному отчёту: дозамеры репликации на AWS",
+ "pdf": "cdc-project-report-update-remeasure.pdf",
+ "sections": [
+  "remeasure"
+ ],
+ "toc": false
+}

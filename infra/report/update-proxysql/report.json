@@ -1,0 +1,8 @@
+{
+ "title": "Дополнение к сводному отчёту: потолок ProxySQL и прокси на демо-стенде",
+ "pdf": "cdc-project-report-update-proxysql.pdf",
+ "sections": [
+  "proxysql-ceiling"
+ ],
+ "toc": false
+}
