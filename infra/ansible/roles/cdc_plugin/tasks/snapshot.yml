@@ -42,33 +42,42 @@
         fail_msg: "cdc_plugin_snapshot_method must be dump or load_data, got {{ cdc_plugin_snapshot_method }}."
         quiet: true
 
-    - name: Count the nullable columns of the snapshot tables on the source
+    - name: Count the columns that the text load cannot carry on the source
       ansible.mysql.mysql_query:
         query: >-
-          SELECT COUNT(*) AS nullable_columns FROM information_schema.COLUMNS
+          SELECT COALESCE(SUM(IS_NULLABLE = 'YES'), 0) AS nullable_columns,
+          COALESCE(SUM(EXTRA LIKE '%%INVISIBLE%%'), 0) AS invisible_columns,
+          COALESCE(SUM(IS_GENERATED = 'ALWAYS'), 0) AS generated_columns
+          FROM information_schema.COLUMNS
           WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN ({{ (['%s'] * (cdc_plugin_tables | length)) | join(',') }})
-          AND IS_NULLABLE = 'YES'
         positional_args: "{{ [cdc_plugin_database] + cdc_plugin_tables }}"
         login_user: root
         login_unix_socket: "{{ cdc_plugin_socket }}"
         config_file: ""
       delegate_to: "{{ source_host }}"
-      register: cdc_plugin_nullable_columns
+      register: cdc_plugin_load_data_columns
       changed_when: false
       when: cdc_plugin_snapshot_method == 'load_data'
 
-    - name: Require columns that the text load can carry
-      ansible.builtin.assert:
-        that:
-          - cdc_plugin_nullable_columns.query_result[0][0].nullable_columns | int == 0
-        fail_msg: >-
-          cdc_plugin_snapshot_method=load_data writes NULL as the text NULL,
-          so the source tables must have only NOT NULL columns, and
-          {{ cdc_plugin_nullable_columns.query_result[0][0].nullable_columns }}
-          nullable columns were found. Nothing was stopped, removed or replaced.
-          Use cdc_plugin_snapshot_method=dump for these tables.
-        quiet: true
-      when: cdc_plugin_snapshot_method == 'load_data'
+    - name: Choose the snapshot method that the tables allow
+      ansible.builtin.set_fact:
+        cdc_plugin_snapshot_method_used: >-
+          {{ 'dump' if (cdc_plugin_snapshot_method == 'load_data'
+                        and (cdc_plugin_load_data_columns.query_result[0][0].nullable_columns | int
+                             + cdc_plugin_load_data_columns.query_result[0][0].invisible_columns | int
+                             + cdc_plugin_load_data_columns.query_result[0][0].generated_columns | int) > 0)
+             else cdc_plugin_snapshot_method }}
+
+    - name: Say why the snapshot falls back to mariadb-dump
+      ansible.builtin.debug:
+        msg: >-
+          cdc_plugin_snapshot_method=load_data cannot carry these tables
+          ({{ cdc_plugin_load_data_columns.query_result[0][0] }}): the text load writes
+          NULL as the word NULL and SELECT * leaves invisible and generated columns out.
+          The snapshot uses mariadb-dump.
+      when:
+        - cdc_plugin_snapshot_method == 'load_data'
+        - cdc_plugin_snapshot_method_used == 'dump'
 
     - name: Require a spool directory that holds nothing but the spool
       ansible.builtin.assert:
@@ -292,7 +301,7 @@
               cdc_plugin_database,
               cdc_plugin_snapshot_parallel | string] + cdc_plugin_tables }}
       environment:
-        SNAPSHOT_METHOD: "{{ cdc_plugin_snapshot_method }}"
+        SNAPSHOT_METHOD: "{{ cdc_plugin_snapshot_method_used }}"
       async: "{{ cdc_plugin_snapshot_timeout }}"
       poll: 10
       register: cdc_snapshot_load

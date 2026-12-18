@@ -244,6 +244,10 @@ case $args in
     echo "REP $table $args" >> "$FAKE_CALLS"
     cat > /dev/null
     case " ${FAKE_FAIL_REP:-} " in *" $table "*) echo "load of $table refused" >&2; exit 4 ;; esac
+    case " ${FAKE_WARN:-} " in
+      *" $table "*) printf 'Warning\t1265\tData truncated for column c at row 1\n3\n' ;;
+      *) echo 0 ;;
+    esac
     ;;
 esac
 FAKE
@@ -267,9 +271,13 @@ FAKE
   grep -q 'load of t3 failed' "$ld/out.log" || bad="$bad failed-read-not-named"
   FAKE_FAIL_REP=t2 load_text 2 t1 t2 t3 t4 && bad="$bad failed-load-passes"
   grep -q 'load of t2 failed' "$ld/out.log" || bad="$bad failed-load-not-named"
+  FAKE_WARN=t2 load_text 2 t1 t2 t3 t4 && bad="$bad warnings-pass"
+  grep -q 'load of t2 failed' "$ld/out.log" && grep -q 't2: LOAD DATA reported 3 warnings' "$ld/run/logs/t2.log" || bad="$bad warnings-not-named"
+  grep -q 'Data truncated' "$ld/run/logs/t2.log" || bad="$bad warning-text-lost"
+  load_text 2 t1 t2 t3 t4 || bad="$bad clean-load-fails-after-warning-case"
   SNAPSHOT_METHOD=bogus PATH=$ld/bin:$PATH run_capture "$ld/bogus.log" 30 bash "$loader" "$ld/run/source.cnf" "$ld/run/replica.cnf" db 1 t1 && bad="$bad unknown-method-accepted"
   if [ -z "$bad" ]; then
-    report PASS ansible:snapshot-load-text "load_data reads one consistent snapshot per table, loads it with LOCAL INFILE and fails on a bad read or load"
+    report PASS ansible:snapshot-load-text "load_data reads one consistent snapshot per table, loads it with LOCAL INFILE and fails on a bad read, a failed load or any warning"
   else
     report FAIL ansible:snapshot-load-text "wrong result for:$bad"
   fi
@@ -297,6 +305,16 @@ then
   report PASS ansible:proxysql-verify "the route check reads one row and still matches the report rule and the digest pattern"
 else
   report FAIL ansible:proxysql-verify "the default verify query, the report rule and the digest pattern disagree"
+fi
+
+snap=$A_DIR/roles/cdc_plugin/tasks/snapshot.yml
+if [ ! -f "$snap" ]; then
+  report SKIP ansible:load-data-guard "roles/cdc_plugin/tasks/snapshot.yml does not exist"
+elif grep -q "IS_NULLABLE = 'YES'" "$snap" && grep -q "EXTRA LIKE '%%INVISIBLE%%'" "$snap" && grep -q "IS_GENERATED = 'ALWAYS'" "$snap" \
+  && grep -q "cdc_plugin_snapshot_method_used: >-" "$snap" && grep -q "SNAPSHOT_METHOD: \"{{ cdc_plugin_snapshot_method_used }}\"" "$snap"; then
+  report PASS ansible:load-data-guard "the text load is refused (dump is used) for nullable, invisible and generated columns"
+else
+  report FAIL ansible:load-data-guard "snapshot.yml does not check nullable, invisible and generated columns before load_data"
 fi
 
 CDC_FIX=$SMOKE_TESTS_DIR/fixtures/cdc_switch

@@ -476,7 +476,7 @@ source; `mariadb` + `duckdb_engine` + `cdc_plugin` (`cdc_plugin_enable: false`)
    гоняет `mariadb-dump --single-transaction --quick --no-create-info` из
    source в replica построчно-потоково (`snapshot_load.sh`), параллельность —
    `cdc_plugin_snapshot_parallel` (1). Быстрый вариант (`-e @vars/fixture_fast.yml`,
-   в кампаниях включён по умолчанию, `FIXTURE_FAST=0` возвращает старый путь):
+   в кампаниях передаётся всегда; роль сама берёт `dump` для таблиц с NULL-, невидимыми и вычисляемыми колонками):
    `cdc_plugin_snapshot_method=load_data` и 8 таблиц параллельно; подробности и
    замеры в `bench.md` 7.14.
 4. **Сверка.** `verify_counts.sh` сравнивает `COUNT(*)` по каждой таблице и
