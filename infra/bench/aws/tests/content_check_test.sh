@@ -14,6 +14,12 @@ cat > "$tmp/stand" <<'X'
 shift 2
 cmd=$1
 shift
+if [ -n "${FAKE_REFUSE_FIRST:-}" ]; then
+  seen=$(cat "$FAKE_DIR/seen" 2>/dev/null || echo 0)
+  seen=$((seen + 1))
+  echo "$seen" > "$FAKE_DIR/seen"
+  if [ "$seen" -le "$FAKE_REFUSE_FIRST" ]; then echo "ssh: connect to host port 22: Connection refused" >&2; exit 255; fi
+fi
 if [ "$cmd" = ssh ]; then
   calls=$(cat "$FAKE_DIR/heads" 2>/dev/null || echo 0)
   calls=$((calls + 1))
@@ -101,6 +107,11 @@ if [ "$rc" -eq 3 ] && grep -q "state=BACKPRESSURE" "$tmp/log"; then pass "a repl
 FAKE_CATCHING_UP=1 run
 rc=$?
 if [ "$rc" -eq 3 ] && [ ! -f "$tmp/out/content.tsv" ]; then pass "a replica that still receives is not quiet"; else fail "catching up: rc=$rc"; cat "$tmp/log"; fi
+
+rm -f "$tmp/fake/seen" 2>/dev/null
+FAKE_REFUSE_FIRST=2 run
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q "asking again" "$tmp/log" && [ -f "$tmp/out/content.tsv" ]; then pass "a node that refuses a probe is asked again"; else fail "refused probe: rc=$rc"; cat "$tmp/log"; fi
 
 FAKE_PROBE_EMPTY=client run
 rc=$?

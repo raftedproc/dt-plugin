@@ -61,11 +61,18 @@ quiet=0
 began=$(date +%s)
 last=
 while :; do
-  stand script client "$here/node_probe.sh" > "$OUT/probe.client"
-  stand script source "$here/node_probe.sh" > "$OUT/probe.source"
-  stand script replica "$here/node_probe.sh" > "$OUT/probe.replica"
-  head=$(head_of_source)
-  [ -n "$head" ] || { echo "cannot read the binlog head of the source" >&2; exit 4; }
+  if ! { stand script client "$here/node_probe.sh" > "$OUT/probe.client" \
+    && stand script source "$here/node_probe.sh" > "$OUT/probe.source" \
+    && stand script replica "$here/node_probe.sh" > "$OUT/probe.replica" \
+    && head=$(head_of_source) && [ -n "$head" ]; }; then
+    quiet=0
+    last=
+    waited=$(( $(date +%s) - began ))
+    [ "$waited" -lt "$WAIT_S" ] || { echo "the nodes could not be probed for $waited s" >&2; exit 4; }
+    echo "a node did not answer the probe, asking again" >&2
+    sleep "$POLL_S"
+    continue
+  fi
   state=$(value "$OUT/probe.replica" status_duckdb_cdc_state)
   case $state in
     RUNNING | CONNECTING | BACKPRESSURE | RECOVERING) ;;
