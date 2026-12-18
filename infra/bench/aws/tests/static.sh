@@ -332,17 +332,18 @@ import re, sys
 def flat(path):
     out = {}
     for line in open(path):
-        m = re.match(r'^([a-z_]+):\s*([^#\s]+)', line)
+        m = re.match(r'^([a-z_]+):\s*(.+?)\s*$', line)
         if m:
             out[m.group(1)] = m.group(2)
     return out
 fast, base = flat(sys.argv[1]), flat(sys.argv[2])
 assert fast["cdc_plugin_snapshot_method"] == "load_data"
+assert "inventory_hostname" in fast["cdc_plugin_snapshot_client"], "the snapshot pipeline must run on the replica itself"
 assert int(fast["cdc_plugin_snapshot_parallel"]) > int(base["cdc_plugin_snapshot_parallel"])
 assert base["cdc_plugin_snapshot_method"] == "dump", "the role default must stay on the original path"
 PYEOF
 then
-  pass "fixture_fast.yml switches the snapshot to LOAD DATA with parallel loads while the role default keeps the dump path"
+  pass "fixture_fast.yml switches the snapshot to LOAD DATA on the replica with parallel loads while the role default keeps the dump path"
 else
   fail "fixture_fast.yml or the cdc_plugin snapshot defaults"
 fi

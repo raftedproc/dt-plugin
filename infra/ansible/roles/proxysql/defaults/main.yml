@@ -41,6 +41,7 @@ proxysql_app_password: "{{ bench_password | default('') }}"
 proxysql_extra_users: []
 
 proxysql_enable_report_rules: true
+proxysql_phase: full
 # Rule 1 uses match_pattern, which ProxySQL matches against the raw query text
 # as the client sent it, not against digest_text. The pattern has no space
 # after the comma ("id,k") because the report queries are written that way;

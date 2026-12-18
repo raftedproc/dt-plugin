@@ -11,22 +11,40 @@
 # Tags: common, mariadb, engine, cdc, proxysql, bench, collect
 - import_playbook: _secrets.yml  # noqa: name[play]
 
+- name: Gather facts once for every later play
+  hosts: source:replica:client:proxy
+  gather_facts: true
+  tags: [always]
+  tasks: []
+
 - name: Common packages, certificates and build dependencies
   hosts: source:replica:client:proxy
+  gather_facts: false
   tags: [common]
   roles:
     - role: common
 
 - name: MariaDB source
   hosts: source
+  gather_facts: false
   tags: [mariadb]
   roles:
     - role: mariadb
       vars:
         mariadb_mode: source
 
+- name: Client sysbench fixture, started in the background
+  hosts: client
+  gather_facts: false
+  tags: [bench]
+  roles:
+    - role: bench
+      vars:
+        bench_action: "{{ 'prepare_start' if site_prepare_data | bool else 'setup' }}"
+
 - name: MariaDB replica with the DuckDB engine
   hosts: replica
+  gather_facts: false
   tags: [mariadb, engine, cdc]
   roles:
     - role: mariadb
@@ -47,16 +65,94 @@
         # (cdc_plugin_resume_after_restart).
         cdc_plugin_manage_switch: false
 
-- name: Client sysbench fixture
+- name: Select the ProxySQL host
+  hosts: source:proxy:client
+  gather_facts: false
+  tags: [proxysql]
+  tasks:
+    - name: Require a known ProxySQL placement
+      ansible.builtin.assert:
+        that:
+          - proxysql_placement in ['source', 'dedicated', 'client']
+        fail_msg: "proxysql_placement must be source, dedicated or client, got {{ proxysql_placement }}."
+        quiet: true
+      run_once: true
+
+    - name: Require exactly one host for the chosen placement
+      ansible.builtin.assert:
+        that:
+          - groups.get(proxysql_host_group, []) | length == 1
+        fail_msg: >-
+          proxysql_placement={{ proxysql_placement }} needs exactly one host in the
+          inventory group "{{ proxysql_host_group }}" (found
+          {{ groups.get(proxysql_host_group, []) | length }}). The dedicated placement
+          needs the proxy node: terraform apply with enable_proxy=true, then
+          regenerate the inventory.
+        quiet: true
+      run_once: true
+
+    - name: Put the chosen host into the proxysql_node group
+      ansible.builtin.group_by:
+        key: proxysql_node
+      when: inventory_hostname in groups[proxysql_host_group]
+
+- name: Base packages on a dedicated ProxySQL node
+  hosts: proxysql_node:&proxy
+  gather_facts: false
+  tags: [proxysql]
+  roles:
+    - role: common
+
+- name: Point the proxysql alias at the chosen node on every host
+  hosts: source:replica:client:proxy
+  gather_facts: false
+  tags: [proxysql]
+  tasks:
+    - name: Write the proxysql alias
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\sproxysql$'
+        line: "{{ proxysql_node_private_ip }} proxysql"
+        state: present
+      when: common_manage_host_aliases | default(true) | bool
+
+    - name: Collect service facts
+      ansible.builtin.service_facts:
+      when: common_manage_host_aliases | default(true) | bool
+
+    - name: Stop ProxySQL on every host that is not the chosen node
+      ansible.builtin.systemd:
+        name: proxysql
+        state: stopped
+        enabled: false
+      when:
+        - common_manage_host_aliases | default(true) | bool
+        - inventory_hostname not in groups.proxysql_node
+        - "'proxysql.service' in ansible_facts.services"
+
+- name: ProxySQL installation and routing
+  hosts: proxysql_node
+  gather_facts: false
+  tags: [proxysql]
+  roles:
+    - role: proxysql
+      vars:
+        proxysql_phase: install
+        proxysql_verify_report_rule: false
+
+- name: Wait for the sysbench fixture
   hosts: client
+  gather_facts: false
   tags: [bench]
   roles:
     - role: bench
       vars:
-        bench_action: "{{ 'prepare' if site_prepare_data | bool else 'setup' }}"
+        bench_action: prepare_wait
+      when: site_prepare_data | bool
 
 - name: Initial snapshot and CDC catch-up
   hosts: replica
+  gather_facts: false
   tags: [cdc, bench]
   # The pre_task below runs before the role, so it cannot see role-level vars
   # (they are applied only inside the role). Keep the switch here, at play level,
@@ -93,78 +189,18 @@
         cdc_plugin_enable: true
       when: site_prepare_data | bool
 
-- name: Select the ProxySQL host
-  hosts: source:proxy:client
-  gather_facts: false
-  tags: [proxysql]
-  tasks:
-    - name: Require a known ProxySQL placement
-      ansible.builtin.assert:
-        that:
-          - proxysql_placement in ['source', 'dedicated', 'client']
-        fail_msg: "proxysql_placement must be source, dedicated or client, got {{ proxysql_placement }}."
-        quiet: true
-      run_once: true
-
-    - name: Require exactly one host for the chosen placement
-      ansible.builtin.assert:
-        that:
-          - groups.get(proxysql_host_group, []) | length == 1
-        fail_msg: >-
-          proxysql_placement={{ proxysql_placement }} needs exactly one host in the
-          inventory group "{{ proxysql_host_group }}" (found
-          {{ groups.get(proxysql_host_group, []) | length }}). The dedicated placement
-          needs the proxy node: terraform apply with enable_proxy=true, then
-          regenerate the inventory.
-        quiet: true
-      run_once: true
-
-    - name: Put the chosen host into the proxysql_node group
-      ansible.builtin.group_by:
-        key: proxysql_node
-      when: inventory_hostname in groups[proxysql_host_group]
-
-- name: Base packages on a dedicated ProxySQL node
-  hosts: proxysql_node:&proxy
-  tags: [proxysql]
-  roles:
-    - role: common
-
-- name: Point the proxysql alias at the chosen node on every host
-  hosts: source:replica:client:proxy
-  tags: [proxysql]
-  tasks:
-    - name: Write the proxysql alias
-      ansible.builtin.lineinfile:
-        path: /etc/hosts
-        regexp: '\sproxysql$'
-        line: "{{ proxysql_node_private_ip }} proxysql"
-        state: present
-      when: common_manage_host_aliases | default(true) | bool
-
-    - name: Collect service facts
-      ansible.builtin.service_facts:
-      when: common_manage_host_aliases | default(true) | bool
-
-    - name: Stop ProxySQL on every host that is not the chosen node
-      ansible.builtin.systemd:
-        name: proxysql
-        state: stopped
-        enabled: false
-      when:
-        - common_manage_host_aliases | default(true) | bool
-        - inventory_hostname not in groups.proxysql_node
-        - "'proxysql.service' in ansible_facts.services"
-
 - name: ProxySQL routing and report-rule verification
   hosts: proxysql_node
+  gather_facts: false
   tags: [proxysql]
   roles:
     - role: proxysql
       vars:
+        proxysql_phase: verify
         proxysql_verify_report_rule: "{{ site_prepare_data | bool }}"
 
 - name: Optional live run right after deployment
+  gather_facts: false
   hosts: source:replica:client:proxy
   tags: [bench, collect]
   roles:
@@ -176,6 +212,7 @@
       when: site_run_bench | bool
 
 - name: Optional live bench
+  gather_facts: false
   hosts: client
   tags: [bench]
   roles:
@@ -185,6 +222,7 @@
       when: site_run_bench | bool
 
 - name: Fetch bench collectors
+  gather_facts: false
   hosts: source:replica:client:proxy
   tags: [bench, collect]
   roles:

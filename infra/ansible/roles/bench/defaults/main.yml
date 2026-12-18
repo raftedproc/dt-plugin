@@ -35,6 +35,21 @@ bench_run_file_patterns:
   - summary.json
   - summary.md
 bench_prepare_timeout: 21600
+bench_helper_files:
+  - workload.lua
+  - rowupd.lua
+  - insert.lua
+  - query_stream.sh
+  - sample_cdc.sh
+  - summarize.py
+  - drain_node.py
+bench_prepare_light_writes: true
+bench_prepare_log_file_size: 32G
+bench_prepare_dirty_pages_max: 1000
+bench_prepare_dirty_wait: 3600
+bench_source_root_socket: /run/mysqld/mysqld.sock
+bench_source_datadir: /var/lib/mysql
+bench_source_server_binary: /usr/sbin/mariadbd
 
 bench_source_host: "{{ source_private_ip }}"
 bench_source_port: "{{ source_port | default(3306) }}"

@@ -317,6 +317,55 @@ else
   report FAIL ansible:load-data-guard "snapshot.yml does not check nullable, invisible and generated columns before load_data"
 fi
 
+site=$A_DIR/playbooks/site.yml
+if [ ! -f "$site" ] || ! has python3 || ! python3 -c 'import yaml' 2> /dev/null; then
+  report SKIP ansible:site-order "site.yml, python3 or PyYAML is missing"
+elif python3 -I - "$A_DIR" <<'PYEOF'
+import sys, yaml
+root = sys.argv[1]
+plays = yaml.safe_load(open(root + "/playbooks/site.yml"))
+names = [p.get("name", "") for p in plays]
+def idx(prefix):
+    hits = [i for i, n in enumerate(names) if n.startswith(prefix)]
+    assert hits, "no play named " + prefix
+    return hits[0]
+start = idx("Client sysbench fixture, started")
+replica = idx("MariaDB replica")
+proxy = idx("ProxySQL installation")
+wait = idx("Wait for the sysbench fixture")
+snap = idx("Initial snapshot")
+verify = idx("ProxySQL routing and report-rule verification")
+source = idx("MariaDB source")
+assert source < start < replica < proxy < wait < snap < verify, names
+def role_vars(play, role):
+    for r in play["roles"]:
+        if r["role"] == role:
+            return r.get("vars", {})
+assert "prepare_start" in role_vars(plays[start], "bench")["bench_action"]
+assert role_vars(plays[wait], "bench")["bench_action"] == "prepare_wait"
+assert role_vars(plays[proxy], "proxysql")["proxysql_phase"] == "install"
+assert role_vars(plays[verify], "proxysql")["proxysql_phase"] == "verify"
+first = [p for p in plays if p.get("gather_facts") is True and p.get("tasks") == []]
+assert len(first) == 1, "exactly one play gathers facts for the rest"
+later = [p.get("name") for p in plays[names.index(first[0]["name"]) + 1:] if p.get("gather_facts") is not False]
+assert not later, "plays that gather facts again: %s" % later
+bench = root + "/roles/bench/tasks/"
+st = open(bench + "prepare_start.yml").read()
+wt = open(bench + "prepare_wait.yml").read()
+assert "poll: 0" in st and "innodb_doublewrite = OFF" in st and "innodb_log_file_size" in st
+assert "Innodb_buffer_pool_pages_dirty" in wt and "innodb_doublewrite = {{" in wt and "innodb_log_file_size = {{" in wt
+assert wt.index("Innodb_buffer_pool_pages_dirty") < wt.index("innodb_doublewrite = {{"), "restore after the pages are written"
+ver = open(root + "/roles/mariadb/tasks/verify.yml").read()
+assert "innodb_doublewrite != 'OFF'" in ver
+common = open(root + "/roles/common/defaults/main.yml").read()
+assert "common_install_mariadb_test: \"{{ common_tls_mode == 'mariadb_test'" in common
+PYEOF
+then
+  report PASS ansible:site-order "prepare starts in the background after the source, the snapshot waits for it, ProxySQL verifies after the snapshot, facts are gathered once, the source settings come back after the pages are written"
+else
+  report FAIL ansible:site-order "site.yml order, the prepare tasks or the verify checks changed in a way the provision depends on"
+fi
+
 CDC_FIX=$SMOKE_TESTS_DIR/fixtures/cdc_switch
 if [ ! -d "$CDC_FIX" ] || [ ! -f "$A_DIR/roles/cdc_plugin/tasks/enable.yml" ]; then
   report SKIP ansible:cdc-switch "fixtures/cdc_switch or the cdc_plugin role does not exist"

@@ -1,0 +1,167 @@
+---
+- name: Read the number of sbtest tables on the source
+  ansible.mysql.mysql_query:
+    query: "SELECT COUNT(*) AS tables_count FROM information_schema.tables WHERE table_schema='{{ bench_db }}' AND table_name REGEXP '^sbtest[0-9]+$'"
+    login_host: "{{ bench_source_host }}"
+    login_port: "{{ bench_source_port }}"
+    login_user: "{{ bench_user }}"
+    login_password: "{{ bench_password }}"
+    login_db: "{{ bench_db }}"
+    config_file: ""
+  register: bench_prepare_tables
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Remember the current fixture size
+  ansible.builtin.set_fact:
+    bench_existing_tables: "{{ bench_prepare_tables.query_result[0][0].tables_count | default(0) | int }}"
+
+- name: Skip prepare when the fixture is already complete
+  ansible.builtin.debug:
+    msg: >-
+      {{ bench_existing_tables }} sbtest tables already exist; prepare is
+      skipped. Use -e bench_force=true to rebuild.
+  changed_when: false
+  when:
+    - bench_existing_tables | int == bench_tables | int
+    - not bench_force | bool
+
+- name: Refuse to overwrite a partially prepared fixture
+  ansible.builtin.assert:
+    that:
+      - bench_existing_tables | int == 0 or bench_existing_tables | int == bench_tables | int or bench_force | bool
+    fail_msg: >-
+      {{ bench_existing_tables }} sbtest tables exist, expected 0 or
+      {{ bench_tables }}. Re-run with -e bench_force=true to clean and rebuild.
+    quiet: true
+
+- name: Clean the old fixture before a forced prepare
+  ansible.builtin.command:
+    argv:
+      - sysbench
+      - "{{ bench_workdir }}/{{ bench_lua }}"
+      - --db-driver=mysql
+      - "--mysql-host={{ bench_source_host }}"
+      - "--mysql-port={{ bench_source_port }}"
+      - "--mysql-user={{ bench_user }}"
+      - "--config-file={{ bench_workdir }}/password.sysbench"
+      - "--mysql-db={{ bench_db }}"
+      - --mysql-ssl=off
+      - "--tables={{ bench_tables }}"
+      - "--table-size={{ bench_table_size }}"
+      - "--threads={{ bench_threads }}"
+      - cleanup
+  args:
+    chdir: "{{ bench_workdir }}"
+  no_log: true
+  changed_when: true
+  when:
+    - bench_force | bool
+    - bench_existing_tables | int != 0
+
+- name: Remember whether the fixture has to be built
+  ansible.builtin.set_fact:
+    bench_prepare_needed: "{{ bench_force | bool or bench_existing_tables | int == 0 }}"
+    bench_prepare_light_applied: false
+
+- name: Lighten the source writes for the load
+  when:
+    - bench_prepare_needed | bool
+    - bench_prepare_light_writes | bool
+  delegate_to: "{{ source_host }}"
+  block:
+    - name: Read the server defaults that the configuration files give
+      ansible.builtin.command:
+        argv:
+          - "{{ bench_source_server_binary }}"
+          - --print-defaults
+      register: bench_source_print_defaults
+      changed_when: false
+      check_mode: false
+
+    - name: Read the live redo size and doublewrite setting
+      ansible.mysql.mysql_query:
+        query: "SELECT @@innodb_log_file_size AS log_size, @@innodb_doublewrite AS doublewrite"
+        login_user: root
+        login_unix_socket: "{{ bench_source_root_socket }}"
+        config_file: ""
+      register: bench_source_live
+      changed_when: false
+      check_mode: false
+
+    - name: Read the free space of the data disk
+      ansible.builtin.command:
+        argv: [df, --output=avail, -B1, "{{ bench_source_datadir }}"]
+      register: bench_source_df
+      changed_when: false
+      check_mode: false
+
+    - name: Work out the redo size for the load and the values to restore
+      ansible.builtin.set_fact:
+        bench_prepare_log_target: >-
+          {{ [bench_prepare_log_file_size | human_to_bytes,
+              (bench_source_df.stdout_lines[-1] | trim | int) // 3] | min }}
+        bench_prepare_log_restore: >-
+          {{ ((bench_source_print_defaults.stdout | regex_findall('--innodb[-_]log[-_]file[-_]size=([0-9]+[KkMmGgTt]?)') | last | default('96M'))
+              | human_to_bytes) }}
+        bench_prepare_doublewrite_restore: >-
+          {{ (bench_source_print_defaults.stdout | regex_findall('--innodb[-_]doublewrite=([A-Za-z0-9]+)') | last | default('ON')) | upper }}
+        bench_prepare_dirty_pct_restore: >-
+          {{ bench_source_print_defaults.stdout | regex_findall('--innodb[-_]max[-_]dirty[-_]pages[-_]pct=([0-9.]+)') | last | default('90') }}
+        bench_prepare_dirty_lwm_restore: >-
+          {{ bench_source_print_defaults.stdout | regex_findall('--innodb[-_]max[-_]dirty[-_]pages[-_]pct[-_]lwm=([0-9.]+)') | last | default('0') }}
+        bench_prepare_io_capacity_restore: >-
+          {{ bench_source_print_defaults.stdout | regex_findall('--innodb[-_]io[-_]capacity=([0-9]+)') | last | default('200') }}
+
+    - name: Require values that are safe to restore
+      ansible.builtin.assert:
+        that:
+          - bench_prepare_doublewrite_restore in ['ON', 'OFF', 'FAST']
+          - bench_prepare_log_restore | int > 0
+        fail_msg: "Cannot work out the configured doublewrite setting and redo size from {{ bench_source_print_defaults.stdout }}."
+        quiet: true
+
+    - name: Stop flushing every write twice and give the redo log room
+      ansible.mysql.mysql_query:
+        query: >-
+          {{ ['SET GLOBAL innodb_doublewrite = OFF']
+             + (['SET GLOBAL innodb_log_file_size = ' ~ bench_prepare_log_target]
+                if bench_prepare_log_target | int > bench_source_live.query_result[0][0].log_size | int else []) }}
+        login_user: root
+        login_unix_socket: "{{ bench_source_root_socket }}"
+        config_file: ""
+      changed_when: true
+
+    - name: Remember that the settings are lowered
+      ansible.builtin.set_fact:
+        bench_prepare_light_applied: true
+
+- name: Prepare the sysbench fixture on the source
+  ansible.builtin.command:
+    argv:
+      - sysbench
+      - "{{ bench_workdir }}/{{ bench_lua }}"
+      - --db-driver=mysql
+      - "--mysql-host={{ bench_source_host }}"
+      - "--mysql-port={{ bench_source_port }}"
+      - "--mysql-user={{ bench_user }}"
+      - "--config-file={{ bench_workdir }}/password.sysbench"
+      - "--mysql-db={{ bench_db }}"
+      - --mysql-storage-engine=innodb
+      - --mysql-ssl=off
+      - --auto-inc=off
+      - "--tables={{ bench_tables }}"
+      - "--table-size={{ bench_table_size }}"
+      - "--threads={{ bench_threads }}"
+      - "--rand-seed={{ bench_rand_seed }}"
+      - prepare
+  args:
+    chdir: "{{ bench_workdir }}"
+  async: "{{ bench_prepare_timeout }}"
+  poll: 0
+  register: bench_prepare_job
+  no_log: true
+  changed_when: true
+  when: bench_prepare_needed | bool
+

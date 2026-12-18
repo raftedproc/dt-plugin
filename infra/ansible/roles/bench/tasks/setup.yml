@@ -12,34 +12,52 @@
   when: bench_install_packages | bool
 
 - name: Ensure the bench directories exist
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: directory
-    owner: "{{ cdc_bench_user }}"
-    group: "{{ cdc_bench_group }}"
-    mode: "0755"
-  loop:
-    - "{{ bench_root }}"
-    - "{{ bench_workdir }}"
-    - "{{ bench_results_root }}"
-    - "{{ bench_results_root }}/{{ bench_run_label }}"
+  ansible.builtin.command:
+    argv:
+      - install
+      - -d
+      - -o
+      - "{{ cdc_bench_user }}"
+      - -g
+      - "{{ cdc_bench_group }}"
+      - -m
+      - "0755"
+      - "{{ bench_root }}"
+      - "{{ bench_workdir }}"
+      - "{{ bench_results_root }}"
+      - "{{ bench_results_root }}/{{ bench_run_label }}"
+  changed_when: false
+  check_mode: false
+
+- name: Create a temporary file for the helper archive on the controller
+  ansible.builtin.tempfile:
+    state: file
+    suffix: .bench-files.tgz
+  delegate_to: localhost
+  become: false
+  run_once: true
+  changed_when: false
+  check_mode: false
+  register: bench_files_archive
+
+- name: Pack the workloads and helper scripts once on the controller
+  ansible.builtin.command:
+    argv: "{{ ['tar', '--format=ustar', '-C', role_path ~ '/files', '-czf', bench_files_archive.path] + bench_helper_files }}"
+  environment:
+    COPYFILE_DISABLE: "1"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  changed_when: false
+  check_mode: false
 
 - name: Install the sysbench workloads and helper scripts
-  ansible.builtin.copy:
-    src: "{{ item }}"
-    dest: "{{ bench_workdir }}/{{ item }}"
+  ansible.builtin.unarchive:
+    src: "{{ bench_files_archive.path }}"
+    dest: "{{ bench_workdir }}"
     owner: "{{ cdc_bench_user }}"
     group: "{{ cdc_bench_group }}"
     mode: "0755"
-  loop:
-    - workload.lua
-    - rowupd.lua
-    - insert.lua
-    - query_stream.sh
-    - sample_cdc.sh
-    - summarize.py
-    - drain_node.py
-  no_log: false
 
 - name: Write the source credentials
   ansible.builtin.template:
@@ -95,29 +113,44 @@
     quiet: true
   when: not ansible_check_mode
 
-- name: Create the bench directory on the replica
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: directory
-    owner: "{{ cdc_bench_user }}"
-    group: "{{ cdc_bench_group }}"
-    mode: "0755"
-  loop:
-    - "{{ bench_root }}"
-    - "{{ bench_workdir }}"
-    - "{{ bench_results_root }}"
-  delegate_to: "{{ replica_host }}"
+- name: Create the bench directories and install the helper scripts on the replica
   when: replica_host | length > 0
+  delegate_to: "{{ replica_host }}"
+  block:
+    - name: Create the bench directory on the replica
+      ansible.builtin.command:
+        argv:
+          - install
+          - -d
+          - -o
+          - "{{ cdc_bench_user }}"
+          - -g
+          - "{{ cdc_bench_group }}"
+          - -m
+          - "0755"
+          - "{{ bench_root }}"
+          - "{{ bench_workdir }}"
+          - "{{ bench_results_root }}"
+      changed_when: false
+      check_mode: false
 
-- name: Install the replica-side helper scripts
-  ansible.builtin.copy:
-    src: "{{ item }}"
-    dest: "{{ bench_workdir }}/{{ item }}"
-    owner: "{{ cdc_bench_user }}"
-    group: "{{ cdc_bench_group }}"
-    mode: "0755"
-  loop:
-    - drain_node.py
-    - sample_cdc.sh
-  delegate_to: "{{ replica_host }}"
-  when: replica_host | length > 0
+    - name: Install the replica-side helper scripts
+      ansible.builtin.unarchive:
+        src: "{{ bench_files_archive.path }}"
+        dest: "{{ bench_workdir }}"
+        include:
+          - drain_node.py
+          - sample_cdc.sh
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0755"
+
+- name: Remove the helper archive from the controller
+  ansible.builtin.file:
+    path: "{{ bench_files_archive.path }}"
+    state: absent
+  delegate_to: localhost
+  become: false
+  run_once: true
+  changed_when: false
+  check_mode: false

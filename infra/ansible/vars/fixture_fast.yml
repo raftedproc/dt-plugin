@@ -1,3 +1,4 @@
 ---
 cdc_plugin_snapshot_method: load_data
 cdc_plugin_snapshot_parallel: 8
+cdc_plugin_snapshot_client: "{{ inventory_hostname }}"

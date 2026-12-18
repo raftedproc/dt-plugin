@@ -33,5 +33,5 @@ if command -v mariadb >/dev/null 2>&1 && [ "$(svc mariadb mariadbd)" = active ];
   sudo -n mariadb -NBe "show global variables like 'duckdb_cdc_%'" 2>/dev/null | awk -F'\t' '{print "var_" tolower($1) "=" $2}'
   sudo -n mariadb -NBe "show global status like 'Duckdb_cdc_%'" 2>/dev/null | awk -F'\t' '{print "status_" tolower($1) "=" $2}'
   sudo -n mariadb -NBe "show global variables where Variable_name like 'duckdb%' and Variable_name not like 'duckdb_cdc_%'" 2>/dev/null | awk -F'\t' '{print "var_" tolower($1) "=" $2}'
-  sudo -n mariadb -NBe "show global variables where Variable_name in ('version','innodb_buffer_pool_size','max_connections','sync_binlog','innodb_flush_log_at_trx_commit','innodb_flush_method','innodb_io_capacity','innodb_log_file_size','binlog_format','binlog_row_image','binlog_checksum','log_bin','thread_handling')" 2>/dev/null | awk -F'\t' '{print "var_" tolower($1) "=" $2}'
+  sudo -n mariadb -NBe "show global variables where Variable_name in ('version','innodb_buffer_pool_size','max_connections','sync_binlog','innodb_flush_log_at_trx_commit','innodb_flush_method','innodb_io_capacity','innodb_log_file_size','innodb_doublewrite','binlog_format','binlog_row_image','binlog_checksum','log_bin','thread_handling')" 2>/dev/null | awk -F'\t' '{print "var_" tolower($1) "=" $2}'
 fi
