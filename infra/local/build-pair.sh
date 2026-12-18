@@ -23,6 +23,7 @@ REPO
 apt-get update -q
 apt-get install -y -q libmariadb-dev
 
+git config --global --add safe.directory '*'
 cd "$ENGINE_SRC"
 ./build.sh -t RelWithDebInfo -j "$JOBS" -c --build-dir /build/engine --sdk-prefix /build/sdk
 
