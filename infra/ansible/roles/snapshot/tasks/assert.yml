@@ -1,0 +1,92 @@
+---
+- name: Require a known snapshot action
+  ansible.builtin.assert:
+    that:
+      - snapshot_action in ['snapshot', 'verify', 'restore']
+    fail_msg: >-
+      snapshot_action must be snapshot, verify or restore, got
+      '{{ snapshot_action }}'.
+    quiet: true
+
+- name: Require a snapshot label
+  ansible.builtin.assert:
+    that:
+      - snapshot_label | length > 0
+    fail_msg: >-
+      snapshot_label is empty: pass -e snapshot_label=demo-... for verify
+      and restore, or let the default timestamp label generate a new one.
+    quiet: true
+
+- name: Require a known snapshot on this host
+  ansible.builtin.stat:
+    path: "{{ snapshot_run_dir }}/{{ snapshot_manifest_name }}"
+  register: snapshot_manifest_file
+  changed_when: false
+  when: snapshot_action in ['verify', 'restore']
+
+- name: Refuse to verify or restore a missing snapshot
+  ansible.builtin.assert:
+    that:
+      - snapshot_manifest_file.stat.exists | default(false) | bool
+    fail_msg: >-
+      {{ snapshot_run_dir }}/{{ snapshot_manifest_name }} does not exist.
+      List {{ snapshot_root }} and pass the right -e snapshot_label=.
+    quiet: true
+  when: snapshot_action in ['verify', 'restore']
+
+- name: Require an explicit restore confirmation
+  ansible.builtin.assert:
+    that:
+      - snapshot_restore_confirm | bool
+    fail_msg: >-
+      restore writes into {{ snapshot_restore_database }} and <table>{{ snapshot_restore_table_suffix }}.
+      Pass -e snapshot_restore_confirm=true explicitly; cdc_bench is never touched.
+    quiet: true
+  when: snapshot_action == 'restore'
+
+- name: Keep the restore away from the working schema
+  ansible.builtin.assert:
+    that:
+      - snapshot_restore_database != snapshot_analytics_database
+      - snapshot_restore_table_suffix | length > 0
+      - snapshot_restore_oltp or snapshot_restore_duckdb
+    fail_msg: >-
+      The restore target must differ from {{ snapshot_analytics_database }}
+      and the table suffix must be non-empty: the demo stands is read-only
+      for this role except for the scratch names.
+    quiet: true
+  when: snapshot_action == 'restore'
+
+- name: Require the OLTP dump credentials
+  ansible.builtin.assert:
+    that:
+      - snapshot_oltp_user | length > 0
+      - snapshot_oltp_password | length > 0
+    fail_msg: >-
+      The OLTP dump needs the bench account and its password. Import
+      playbooks/_secrets.yml or pass -e @ansible/secrets.yml.
+    quiet: true
+  when:
+    - snapshot_action == 'snapshot'
+    - snapshot_oltp_enabled | bool
+
+- name: Read the free space above the snapshot root
+  ansible.builtin.command:
+    argv: [df, --output=avail, -B1M, "{{ snapshot_root | dirname }}"]
+  register: snapshot_free_space
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: snapshot_action == 'snapshot'
+
+- name: Require enough free space
+  ansible.builtin.assert:
+    that:
+      - (snapshot_free_space.stdout_lines[1] | trim | int) >= snapshot_min_free_mb | int
+    fail_msg: >-
+      {{ snapshot_root }} needs at least {{ snapshot_min_free_mb }} MB free,
+      available: {{ snapshot_free_space.stdout_lines[1] | trim }} MB.
+    quiet: true
+  when:
+    - snapshot_action == 'snapshot'
+    - snapshot_free_space.rc | default(1) | int == 0

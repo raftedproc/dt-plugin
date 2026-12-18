@@ -1,0 +1,84 @@
+---
+# Base tooling shared by the source, replica and client.
+mariadb_version: "13.2.1"
+mariadb_repo_url: "https://archive.mariadb.org/mariadb-{{ mariadb_version }}/repo/ubuntu"
+mariadb_repo_suite: noble
+mariadb_repo_component: main
+mariadb_key_url: "https://mariadb.org/mariadb_release_signing_key.pgp"
+mariadb_keyring: /etc/apt/keyrings/mariadb.gpg
+common_require_ubuntu_2404: true
+common_install_packages: true
+common_install_perf: true
+common_install_mariadb_test: "{{ inventory_hostname in ((groups['source'] | default([])) + (groups['replica'] | default([]))) }}"
+common_update_cache: true
+
+common_base_packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - lsb-release
+  - sysstat
+  - procps
+  - iotop
+  - htop
+  - gdb
+  - strace
+  - rsync
+  - git
+  - jq
+  - python3
+  - python3-apt
+  - python3-pip
+  - python3-pymysql
+  - mariadb-client
+  - sysbench
+
+common_build_packages:
+  - cmake
+  - gcc
+  - g++
+  - make
+  - ninja-build
+  - ccache
+  - zlib1g-dev
+  - libssl-dev
+  - libcurl4-openssl-dev
+  - libmariadb-dev
+  - libmariadbd-dev
+
+common_extra_packages: []
+common_sysbench_version: "1.0.20"
+
+common_perf_packages:
+  - linux-tools-common
+common_perf_verify: true
+
+common_mariadb_test_package: mariadb-test
+mariadb_package_version: "1:13.2.1+maria~ubu2404"
+
+common_sysctl_settings:
+  kernel.perf_event_paranoid: "-1"
+  kernel.kptr_restrict: "0"
+
+# TLS material used by MariaDB and by the CDC client.
+#   mariadb_test - copy the certificates shipped in mariadb-test/std_data
+#                  (CA-signed test material; the CDC client verifies the CA
+#                  chain, not the hostname).
+#   generate     - create a private CA and a server certificate with SANs
+#                  for cdc_source_hostname/source_private_ip.
+#   provided     - expect the files to exist already (Docker/CI mounts).
+common_tls_mode: mariadb_test
+common_stage_tls: "{{ (cdc_node_role | default('')) in ['source', 'replica'] }}"
+common_tls_dir: /etc/mysql/tls
+common_tls_mariadb_test_dir: /usr/share/mariadb/mariadb-test/std_data
+common_tls_ca_source: cacert.pem
+common_tls_cert_source: server-cert.pem
+common_tls_key_source: server-key.pem
+common_tls_days: 3650
+common_tls_ca_cn: cdc-bench-ca
+
+common_manage_host_aliases: true
+common_host_aliases:
+  source: "{{ source_private_ip | default('') }}"
+  replica: "{{ replica_private_ip | default('') }}"
+  proxysql: "{{ proxysql_node_private_ip | default('') }}"

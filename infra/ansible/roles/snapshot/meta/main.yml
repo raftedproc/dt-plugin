@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: cdc-bench-infra
+  role_name: snapshot
+  description: Read-only demo snapshot of the CDC stand (mariadb-dump plus Parquet analytics) with a checksum manifest and a scratch-name restore.
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions: [noble]
+dependencies: []

@@ -1,0 +1,37 @@
+---
+- name: Restart MariaDB
+  ansible.builtin.service:
+    name: "{{ mariadb_service_name }}"
+    state: restarted
+  when: mariadb_manage_service | bool
+  listen: mariadb restart
+
+- name: Restart MariaDB container
+  community.docker.docker_container:
+    name: "{{ mariadb_container_name }}"
+    state: started
+    restart: true
+  delegate_to: localhost
+  vars:
+    ansible_become: false
+  when:
+    - not mariadb_manage_service | bool
+    - mariadb_container_name | length > 0
+  listen: mariadb restart
+
+- name: Wait for the MariaDB container to become healthy
+  community.docker.docker_container_info:
+    name: "{{ mariadb_container_name }}"
+  register: mariadb_container_state
+  until: >-
+    mariadb_container_state.container.State.Status == 'running' and
+    (mariadb_container_state.container.State.Health.Status | default('healthy')) == 'healthy'
+  retries: 90
+  delay: 2
+  delegate_to: localhost
+  vars:
+    ansible_become: false
+  when:
+    - not mariadb_manage_service | bool
+    - mariadb_container_name | length > 0
+  listen: mariadb restart

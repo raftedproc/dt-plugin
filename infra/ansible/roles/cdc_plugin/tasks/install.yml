@@ -1,0 +1,192 @@
+---
+- name: Require a supported install mode
+  ansible.builtin.assert:
+    that:
+      - cdc_plugin_install_mode in ['so', 'deb']
+    fail_msg: "cdc_plugin_install_mode must be 'so' or 'deb'."
+    quiet: true
+
+- name: Install duckdb_cdc.so from the control host
+  when:
+    - cdc_plugin_install_mode == 'so'
+    - cdc_plugin_install_artifact | bool
+  block:
+    - name: Require the .so path
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_so_src | length > 0
+        fail_msg: >-
+          Set cdc_plugin_so_src to the duckdb_cdc.so built from the
+          cdc-apply-speed branch (v2.0.2). The engine release v2.0.1 ships
+          only ha_duckdb.so.
+        quiet: true
+
+    - name: Check the .so on the controller
+      ansible.builtin.stat:
+        path: "{{ cdc_plugin_so_src }}"
+        get_checksum: true
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      vars:
+        ansible_become: false
+      register: cdc_plugin_so_local
+      when: not ansible_check_mode
+
+    - name: Fail when the .so is missing on the controller
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_so_local.stat.exists
+        fail_msg: >-
+          {{ cdc_plugin_so_src }} does not exist on the control host.
+          Build it with ./build.sh -t RelWithDebInfo -c in the
+          fancy-duckdb-engine checkout, or set cdc_plugin_install_mode=deb.
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Require the expected checksum of the CDC .so before the copy
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_so_local.stat.checksum == cdc_plugin_so_sha256
+        fail_msg: >-
+          {{ cdc_plugin_so_src }} has sha256 {{ cdc_plugin_so_local.stat.checksum | default('') }},
+          SHA256SUMS expects {{ cdc_plugin_so_sha256 }}.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - cdc_plugin_so_sha256 | length > 0
+
+    - name: Look for the version tag inside the CDC .so
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -a
+          - -c
+          - -F
+          - --
+          - "{{ cdc_plugin_so_tag }}"
+          - "{{ cdc_plugin_so_src }}"
+      delegate_to: localhost
+      vars:
+        ansible_become: false
+      register: cdc_plugin_so_tag_check
+      changed_when: false
+      failed_when: cdc_plugin_so_tag_check.rc not in [0, 1]
+      when:
+        - not ansible_check_mode
+        - cdc_plugin_so_tag | length > 0
+
+    - name: Require the version tag in the CDC .so
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_so_tag_check.rc == 0
+        fail_msg: >-
+          {{ cdc_plugin_so_src }} does not contain "{{ cdc_plugin_so_tag }}":
+          the engine would refuse to load this plugin.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - cdc_plugin_so_tag | length > 0
+
+    - name: Install duckdb_cdc.so
+      ansible.builtin.copy:
+        src: "{{ cdc_plugin_so_src }}"
+        dest: "{{ cdc_plugin_plugin_dir }}/{{ cdc_plugin_so_name }}"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: mariadb restart
+
+- name: Install duckdb_cdc.so from a .deb
+  when: cdc_plugin_install_mode == 'deb'
+  block:
+    - name: Require a .deb source
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_deb_src | length > 0 or cdc_plugin_deb_url | length > 0
+        fail_msg: "Set cdc_plugin_deb_src or cdc_plugin_deb_url for install_mode=deb."
+        quiet: true
+
+    - name: Copy the CDC .deb to the host
+      ansible.builtin.copy:
+        src: "{{ cdc_plugin_deb_src }}"
+        dest: /var/tmp/mariadb-plugin-duckdb-cdc.deb
+        mode: "0644"
+      when: cdc_plugin_deb_src | length > 0
+
+    - name: Download the CDC .deb
+      ansible.builtin.get_url:
+        url: "{{ cdc_plugin_deb_url }}"
+        dest: /var/tmp/mariadb-plugin-duckdb-cdc.deb
+        checksum: "{{ ('sha256:' + cdc_plugin_deb_sha256) if cdc_plugin_deb_sha256 | length > 0 else omit }}"
+        mode: "0644"
+      when: cdc_plugin_deb_src | length == 0
+
+    - name: Install the CDC .deb
+      ansible.builtin.apt:
+        lock_timeout: 600
+        deb: /var/tmp/mariadb-plugin-duckdb-cdc.deb
+        state: present
+      notify: mariadb restart
+
+- name: Verify an artifact that was mounted instead of installed
+  ansible.builtin.stat:
+    path: "{{ cdc_plugin_plugin_dir }}/{{ cdc_plugin_so_name }}"
+  register: cdc_plugin_installed_so
+  when:
+    - cdc_plugin_install_mode == 'so'
+    - not cdc_plugin_install_artifact | bool
+
+- name: Require the mounted CDC module
+  ansible.builtin.assert:
+    that:
+      - cdc_plugin_installed_so.stat.exists
+    fail_msg: >-
+      {{ cdc_plugin_plugin_dir }}/{{ cdc_plugin_so_name }} is missing.
+      local/up.sh mounts local/artifacts/ into the analytics container;
+      put duckdb_cdc.so there or build it.
+    quiet: true
+  when:
+    - cdc_plugin_install_mode == 'so'
+    - not cdc_plugin_install_artifact | bool
+    - not ansible_check_mode
+
+- name: Check the installed CDC module checksum
+  ansible.builtin.stat:
+    path: "{{ cdc_plugin_plugin_dir }}/{{ cdc_plugin_so_name }}"
+    get_checksum: true
+    checksum_algorithm: sha256
+  register: cdc_plugin_so_stat
+  when:
+    - cdc_plugin_so_sha256 | length > 0
+    - not ansible_check_mode
+
+- name: Require the expected CDC module checksum
+  ansible.builtin.assert:
+    that:
+      - cdc_plugin_so_stat.stat.checksum == cdc_plugin_so_sha256
+    fail_msg: "duckdb_cdc.so checksum mismatch: {{ cdc_plugin_so_stat.stat.checksum | default('missing') }}"
+    quiet: true
+  when:
+    - cdc_plugin_so_sha256 | length > 0
+    - not ansible_check_mode
+
+- name: Ensure the source CA file for the CDC client
+  ansible.builtin.import_tasks: source_ca.yml
+
+- name: Ensure the CDC spool directory
+  ansible.builtin.file:
+    path: "{{ cdc_plugin_spool_directory }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: "0700"
+
+- name: Map the source name to its private address on the replica
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: "\\s{{ cdc_source_hostname | regex_escape }}$"
+    line: "{{ cdc_source_address }} {{ cdc_source_hostname }}"
+    state: present
+  when:
+    - cdc_plugin_manage_etc_hosts | bool
+    - cdc_source_address | length > 0

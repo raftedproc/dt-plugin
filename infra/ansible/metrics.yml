@@ -1,0 +1,3 @@
+---
+# Convenience entry point; the real playbook lives in playbooks/.
+- import_playbook: playbooks/metrics.yml  # noqa: name[play]

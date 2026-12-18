@@ -1,0 +1,107 @@
+---
+- name: "Look up on the analytics server: {{ snapshot_table }}"
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: >-
+      SELECT ENGINE AS engine FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA = '{{ snapshot_analytics_database }}'
+      AND TABLE_NAME = '{{ snapshot_table }}'
+  register: snapshot_table_lookup
+  changed_when: false
+
+- name: "Require a DuckDB table: {{ snapshot_table }}"
+  ansible.builtin.assert:
+    that:
+      - snapshot_table_lookup.query_result | default([]) | length == 1
+      - snapshot_table_lookup.query_result[0][0].engine | default('') == 'DuckDB'
+    fail_msg: >-
+      {{ snapshot_analytics_database }}.{{ snapshot_table }} is not a DuckDB
+      table on {{ inventory_hostname }}. Check snapshot_tables and the CDC
+      snapshot; the demo does not create tables from the OLTP dump.
+    quiet: true
+
+- name: "Read the schema: {{ snapshot_table }}"
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "SHOW CREATE TABLE `{{ snapshot_analytics_database }}`.`{{ snapshot_table }}`"
+  register: snapshot_table_schema
+  changed_when: false
+
+- name: "Store the schema: {{ snapshot_table }}"
+  ansible.builtin.copy:
+    content: "{{ snapshot_table_schema.query_result[0][0]['Create Table'] }}\n"
+    dest: "{{ snapshot_parquet_dir }}/{{ snapshot_table }}.schema.sql"
+    owner: root
+    group: root
+    mode: "0640"
+
+- name: "Count the live rows: {{ snapshot_table }}"
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "SELECT COUNT(*) AS rows_count FROM `{{ snapshot_analytics_database }}`.`{{ snapshot_table }}`"
+  register: snapshot_table_rows
+  changed_when: false
+
+- name: "Export to Parquet: {{ snapshot_table }}"
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - "--socket={{ snapshot_analytics_socket }}"
+      - -N
+      - -B
+      - -e
+      - >-
+        SELECT run_in_duckdb('COPY (SELECT * FROM `{{ snapshot_analytics_database }}`.`{{ snapshot_table }}`)
+        TO ''{{ snapshot_parquet_dir }}/{{ snapshot_table }}.parquet''
+        (FORMAT parquet, COMPRESSION {{ snapshot_parquet_compression }})')
+    creates: "{{ snapshot_parquet_dir }}/{{ snapshot_table }}.parquet"
+
+- name: "Own the Parquet file as the database server: {{ snapshot_table }}"
+  ansible.builtin.file:
+    path: "{{ snapshot_parquet_dir }}/{{ snapshot_table }}.parquet"
+    owner: "{{ snapshot_db_user }}"
+    group: "{{ snapshot_db_group }}"
+    mode: "0640"
+
+- name: "Count the exported rows: {{ snapshot_table }}"
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - "--socket={{ snapshot_analytics_socket }}"
+      - -N
+      - -B
+      - -e
+      - >-
+        SELECT run_in_duckdb('SELECT count(*) FROM read_parquet(''{{ snapshot_parquet_dir }}/{{ snapshot_table }}.parquet'')')
+  register: snapshot_table_parquet_rows
+  changed_when: false
+  failed_when: false
+
+- name: "Extract the exported row count: {{ snapshot_table }}"
+  ansible.builtin.set_fact:
+    snapshot_table_parquet_numbers: "{{ snapshot_table_parquet_rows.stdout | regex_findall('[0-9]+') }}"
+
+- name: "Require a readable Parquet file: {{ snapshot_table }}"
+  ansible.builtin.assert:
+    that:
+      - snapshot_table_parquet_numbers | length > 0
+    fail_msg: >-
+      read_parquet() did not return a row count for {{ snapshot_table }}:
+      {{ snapshot_table_parquet_rows.stderr | default(snapshot_table_parquet_rows.stdout) | default('no output') }}
+    quiet: true
+
+- name: "Remember the metadata: {{ snapshot_table }}"
+  ansible.builtin.set_fact:
+    snapshot_tables_meta: >-
+      {{ snapshot_tables_meta | combine({ snapshot_table: {
+           'engine': snapshot_table_lookup.query_result[0][0].engine,
+           'live_rows': snapshot_table_rows.query_result[0][0].rows_count | int,
+           'parquet_rows': snapshot_table_parquet_numbers[0] | int,
+           'parquet': 'analytics/' ~ snapshot_table ~ '.parquet',
+           'schema': 'analytics/' ~ snapshot_table ~ '.schema.sql' } }) }}

@@ -1,0 +1,17 @@
+---
+- name: Build the percentile report for the run window
+  ansible.builtin.command:
+    argv:
+      - "{{ metrics_bin_dir }}/cdc-metrics"
+      - report
+      - "{{ metrics_label }}"
+      - --out-dir
+      - "{{ metrics_report_out }}"
+  changed_when: true
+
+- name: Fetch the report
+  ansible.builtin.fetch:
+    src: "{{ metrics_report_out }}/{{ metrics_label }}.{{ item }}"
+    dest: "{{ metrics_artifacts_dir }}/reports/{{ metrics_label }}.{{ item }}"
+    flat: true
+  loop: [md, csv]

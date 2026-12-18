@@ -1,0 +1,93 @@
+---
+- name: Install base, build and measurement packages
+  ansible.builtin.apt:
+    lock_timeout: 600
+    name: "{{ (common_base_packages + common_build_packages + common_extra_packages) | unique }}"
+    state: present
+    update_cache: "{{ common_update_cache }}"
+    cache_valid_time: 3600
+  when: common_install_packages | bool
+
+- name: Install mariadb-test (TLS material and MTR tools)
+  ansible.builtin.apt:
+    lock_timeout: 600
+    name: "{{ common_mariadb_test_package }}={{ mariadb_package_version }}"
+    state: present
+  when:
+    - common_install_packages | bool
+    - common_install_mariadb_test | bool
+
+- name: Read the installed sysbench version
+  ansible.builtin.command:
+    argv: [sysbench, --version]
+  register: common_sysbench_version_check
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: common_install_packages | bool
+
+- name: Require sysbench 1.0.20
+  ansible.builtin.assert:
+    that:
+      - common_sysbench_version_check.stdout is search(common_sysbench_version)
+    fail_msg: >-
+      sysbench {{ common_sysbench_version }} is required (Ubuntu 24.04 ships
+      it); found: {{ common_sysbench_version_check.stdout | default('not installed') }}
+    quiet: true
+  when:
+    - common_install_packages | bool
+    - not ansible_check_mode
+
+- name: Install perf userspace tooling
+  ansible.builtin.apt:
+    lock_timeout: 600
+    name: "{{ common_perf_packages }}"
+    state: present
+  when: common_install_perf | bool
+
+- name: Install the kernel-matched perf package
+  when:
+    - common_install_perf | bool
+    - not ansible_check_mode
+  block:
+    - name: Install linux-tools for the running kernel
+      ansible.builtin.apt:
+        lock_timeout: 600
+        name: "linux-tools-{{ ansible_kernel }}"
+        state: present
+  rescue:
+    - name: Explain the generic perf fallback
+      ansible.builtin.debug:
+        msg: >-
+          linux-tools-{{ ansible_kernel }} is not available; falling back to
+          linux-tools-generic. perf may report a kernel mismatch on this host.
+      changed_when: false
+
+    - name: Install the generic perf package
+      ansible.builtin.apt:
+        lock_timeout: 600
+        name: linux-tools-generic
+        state: present
+
+- name: Verify perf starts
+  ansible.builtin.command:
+    argv: [perf, --version]
+  register: common_perf_version
+  changed_when: false
+  failed_when: false
+  when:
+    - common_install_perf | bool
+    - not ansible_check_mode
+
+- name: Require a working perf
+  ansible.builtin.assert:
+    that:
+      - common_perf_version.rc == 0
+    fail_msg: >-
+      perf is not usable. Install matching linux-tools for kernel
+      {{ ansible_kernel }} or set common_install_perf=false.
+    quiet: true
+  when:
+    - common_install_perf | bool
+    - common_perf_verify | bool
+    - not ansible_check_mode

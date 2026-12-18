@@ -1,0 +1,6 @@
+# Managed by Ansible (role duckdb_engine). Do not edit on the host.
+[mysqld]
+plugin-maturity=gamma
+plugin-load-add={{ duckdb_engine_plugin_file }}
+{% if duckdb_engine_allow_run_in_duckdb | bool %}duckdb-allow-run-in-duckdb=ON
+{% endif %}

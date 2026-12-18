@@ -1,0 +1,17 @@
+---
+# R7: ProxySQL runs in its own container on the homelab stand (local/compose.yaml)
+# and playbooks/local.yml does not install or configure it, so nothing listens on
+# 127.0.0.1:6033 inside the client container. group_vars/client.yml sets
+# bench_use_proxysql: true, which is right on AWS (ProxySQL is installed on the
+# client host there) but sends sysbench into a closed port here; the bench goes
+# to the source instead, exactly like bench/tasks/prepare.yml already does.
+#
+# This lives in host_vars on purpose: the host is named like its group (`client`),
+# and for that case ansible-core applies inventory group_vars/client.yml over
+# host vars declared inside hosts.yml ("Found both group and host with same
+# name"). host_vars/ still wins, so the override holds.
+#
+# To route local runs through ProxySQL, set bench_use_proxysql: true and
+# bench_proxysql_host: proxysql (the compose service name) after
+# `./local/up.sh` and the proxysql role have configured it.
+bench_use_proxysql: false

@@ -1,0 +1,120 @@
+---
+- name: Read the existing CDC configuration
+  ansible.builtin.slurp:
+    src: "{{ cdc_plugin_config_dir }}/{{ cdc_plugin_config_file }}"
+  register: cdc_plugin_existing_config
+  failed_when: false
+  no_log: true
+
+# regex_search returns None when the pattern does not match, so the result is
+# coerced to a list before first: a fresh host has no config yet, and asking
+# for group 1 of a failed match aborted the whole role.
+# The patterns use single backslashes: YAML single quotes are literal, so
+# '\\S' would reach the regex engine as a literal backslash.
+- name: Extract the existing binlog file
+  ansible.builtin.set_fact:
+    cdc_plugin_existing_file: >-
+      {{ (cdc_plugin_existing_config.content | default('', true) | b64decode
+          | regex_search('(?m)^duckdb-cdc-source-file=(\S+)', '\1')
+          | default([], true) | list | first) | default('', true) }}
+    cdc_plugin_existing_position: >-
+      {{ (cdc_plugin_existing_config.content | default('', true) | b64decode
+          | regex_search('(?m)^duckdb-cdc-source-position=(\S+)', '\1')
+          | default([], true) | list | first) | default('', true) }}
+  no_log: true
+
+- name: Start from explicitly supplied values
+  ansible.builtin.set_fact:
+    cdc_plugin_effective_file: "{{ cdc_plugin_source_file }}"
+    cdc_plugin_effective_position: "{{ cdc_plugin_source_position }}"
+
+# R14: snapshot.yml checks the same marker before it reloads the tables, but it
+# is imported after this file and is skipped when cdc_plugin_bootstrap_snapshot
+# is false. It keeps its own stat so that --tags snapshot still works.
+- name: Check whether the snapshot marker survives this run
+  ansible.builtin.stat:
+    path: "{{ cdc_plugin_snapshot_done_file }}"
+  register: cdc_plugin_position_marker
+  when: cdc_plugin_bootstrap_snapshot | bool
+
+- name: Reuse the position already written in the configuration
+  ansible.builtin.set_fact:
+    cdc_plugin_effective_file: "{{ cdc_plugin_existing_file }}"
+    cdc_plugin_effective_position: "{{ cdc_plugin_existing_position }}"
+  when:
+    - cdc_plugin_effective_file | length == 0
+    - cdc_plugin_existing_file | length > 0
+    - cdc_plugin_existing_position | string | length > 0
+    # ...unless this run takes a new snapshot (force, or no marker): the
+    # tables are reloaded as of T1, so the old position T0 < T1 would replay
+    # everything that is already in the load.
+    - >-
+      not (cdc_plugin_bootstrap_snapshot | bool)
+      or ((cdc_plugin_position_marker.stat | default({'exists': false})).exists | bool
+          and not (cdc_plugin_force_snapshot | bool))
+
+- name: Capture the source binlog position (first sample)
+  ansible.mysql.mysql_query:
+    query: "SHOW MASTER STATUS"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  delegate_to: "{{ source_host }}"
+  register: cdc_plugin_position_first
+  changed_when: false
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode
+
+- name: Wait before the second binlog sample
+  ansible.builtin.pause:
+    seconds: 5
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode
+
+- name: Capture the source binlog position (second sample)
+  ansible.mysql.mysql_query:
+    query: "SHOW MASTER STATUS"
+    login_user: root
+    login_unix_socket: "{{ cdc_plugin_socket }}"
+    config_file: ""
+  delegate_to: "{{ source_host }}"
+  register: cdc_plugin_position_second
+  changed_when: false
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode
+
+- name: Require a quiet source for the snapshot position
+  ansible.builtin.assert:
+    that:
+      - cdc_plugin_position_first.query_result[0][0].File == cdc_plugin_position_second.query_result[0][0].File
+      - cdc_plugin_position_first.query_result[0][0].Position == cdc_plugin_position_second.query_result[0][0].Position
+    fail_msg: >-
+      The source binlog moved while the snapshot position was sampled
+      ({{ cdc_plugin_position_first.query_result[0][0].File }}:{{ cdc_plugin_position_first.query_result[0][0].Position }} ->
+      {{ cdc_plugin_position_second.query_result[0][0].File }}:{{ cdc_plugin_position_second.query_result[0][0].Position }}). Stop the writers
+      or pass the position explicitly.
+    quiet: true
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode
+
+- name: Use the captured binlog position
+  ansible.builtin.set_fact:
+    cdc_plugin_effective_file: "{{ cdc_plugin_position_first.query_result[0][0].File }}"
+    cdc_plugin_effective_position: "{{ cdc_plugin_position_first.query_result[0][0].Position }}"
+  when:
+    - cdc_plugin_capture_position | bool
+    - cdc_plugin_effective_file | length == 0
+    - source_host | length > 0
+    - not ansible_check_mode

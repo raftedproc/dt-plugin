@@ -1,0 +1,32 @@
+---
+- name: Render /etc/proxysql.cnf
+  ansible.builtin.template:
+    src: proxysql.cnf.j2
+    dest: "{{ proxysql_config_file }}"
+    owner: "{{ proxysql_config_owner }}"
+    group: "{{ proxysql_config_group }}"
+    mode: "0640"
+  no_log: true
+  notify: proxysql restart
+
+# The file above is what a start with an empty datadir reads; on an existing
+# datadir it is ignored, which is why every managed setting is also applied
+# through apply.yml. The start is here, not in install.yml, so that the very
+# first start already sees the rendered file.
+- name: Start and enable ProxySQL
+  ansible.builtin.service:
+    name: "{{ proxysql_service_name }}"
+    state: started
+    enabled: true
+  when: proxysql_manage_service | bool
+
+- name: Apply the ProxySQL configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for the ProxySQL admin interface
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ proxysql_admin_port }}"
+    timeout: 120
+    delay: 1
+  when: not ansible_check_mode

@@ -1,0 +1,24 @@
+DELETE FROM mysql_servers;
+INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, comment) VALUES
+  (10, 'source', 3306, 4000, 'local-oltp-source'),
+  (30, 'replica', 3306, 4000, 'local-duckdb-replica');
+LOAD MYSQL SERVERS TO RUNTIME;
+SAVE MYSQL SERVERS TO DISK;
+
+DELETE FROM mysql_users;
+INSERT INTO mysql_users (username, password, default_hostgroup, transaction_persistent) VALUES
+  ('app', '__BENCH_PASSWORD__', 10, 1);
+LOAD MYSQL USERS TO RUNTIME;
+SAVE MYSQL USERS TO DISK;
+
+UPDATE global_variables SET variable_value='monitor' WHERE variable_name='mysql-monitor_username';
+UPDATE global_variables SET variable_value='__MONITOR_PASSWORD__' WHERE variable_name='mysql-monitor_password';
+UPDATE global_variables SET variable_value='false' WHERE variable_name='mysql-have_ssl';
+LOAD MYSQL VARIABLES TO RUNTIME;
+SAVE MYSQL VARIABLES TO DISK;
+
+DELETE FROM mysql_query_rules;
+INSERT INTO mysql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES
+  (1, 1, '^SELECT (k % 100 AS bucket|k % 1000 AS b,|id,k FROM sbtest[0-9]+ ORDER BY k)', 30, 1);
+LOAD MYSQL QUERY RULES TO RUNTIME;
+SAVE MYSQL QUERY RULES TO DISK;

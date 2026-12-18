@@ -1,0 +1,22 @@
+fs,depth,create_level_median_ms,min_ms,max_ms,chains
+Btrfs,1,14,11,28,3
+Btrfs,2,13,13,17,3
+Btrfs,4,14,14,20,3
+Btrfs,8,14,13,14,3
+Btrfs,16,20,18,21,3
+Btrfs,24,22,21,22,3
+Btrfs,32,16,15,16,3
+XFS reflink,1,30,30,97,3
+XFS reflink,2,38,37,56,3
+XFS reflink,4,50,48,74,3
+XFS reflink,8,76,74,105,3
+XFS reflink,16,105,97,107,3
+XFS reflink,24,109,105,113,3
+XFS reflink,32,112,109,207,3
+LVM thin,1,331,327,1275,3
+LVM thin,2,339,327,414,3
+LVM thin,4,502,440,1685,3
+LVM thin,8,418,277,605,3
+LVM thin,16,392,339,448,3
+LVM thin,24,409,308,501,3
+LVM thin,32,336,325,463,3

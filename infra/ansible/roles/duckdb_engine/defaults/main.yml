@@ -1,0 +1,43 @@
+---
+# DuckDB storage engine for MariaDB 13.2.1.
+#
+# Install modes:
+#   repo - the mariadb-plugin-duckdb package from the MariaDB 13.2.1 archive
+#          repository (default; available for amd64 and arm64).
+#   deb  - a pinned release .deb, e.g. the v2.0.1 asset for 13.2.1/ubu2404.
+#   so   - a bare ha_duckdb.so copied into the plugin directory.
+duckdb_engine_install_mode: repo
+duckdb_engine_install_packages: true
+duckdb_engine_package: mariadb-plugin-duckdb
+duckdb_engine_package_version: "1:13.2.1-2.0.1+maria~ubu2404"
+duckdb_engine_deb_src: ""
+duckdb_engine_deb_url: ""
+duckdb_engine_deb_sha256: ""
+duckdb_engine_so_src: ""
+duckdb_engine_so_sha256: ""
+duckdb_engine_so_tag: ""
+duckdb_engine_plugin_dir: /usr/lib/mysql/plugin
+duckdb_engine_plugin_file: ha_duckdb.so
+duckdb_engine_config_dir: /etc/mysql/mariadb.conf.d
+duckdb_engine_config_file: duckdb.cnf
+# Loader files that count as "the engine will load": the release package ships
+# duckdb.cnf, a locally built pair ships 50-duckdb.cnf next to it.
+duckdb_engine_config_candidates:
+  - "{{ duckdb_engine_config_dir }}/duckdb.cnf"
+  - "{{ duckdb_engine_config_dir }}/50-duckdb.cnf"
+duckdb_engine_manage_config: "{{ duckdb_engine_install_mode == 'so' }}"
+duckdb_engine_manage_tuning: true
+duckdb_engine_tuning_file: 99-duckdb-tuning.cnf
+duckdb_engine_server_binary: /usr/sbin/mariadbd
+duckdb_engine_socket: /run/mysqld/mysqld.sock
+duckdb_engine_validate_config: true
+
+# Engine-level settings. The CDC configuration keeps only CDC options, so
+# there is exactly one place that tunes DuckDB itself.
+duckdb_engine_dml_in_batch: true
+duckdb_engine_allow_run_in_duckdb: true
+duckdb_engine_memory_limit: 17179869184
+duckdb_engine_checkpoint_threshold: 17179869184
+duckdb_engine_disabled_compression_methods: ""
+# Not every engine build exposes duckdb-disabled-compression-methods;
+# leave it unset unless a release explicitly documents the variable.

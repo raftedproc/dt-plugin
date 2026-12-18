@@ -1,0 +1,21 @@
+---
+# Demo contract values (docs/demo-contract.md). The inventory above supplies
+# the addresses; everything here can be overridden per run with -e.
+
+# direct  - the demo reads and checks each server on port 3306, no ProxySQL
+# proxied - reports go through ProxySQL :6033, the dashboard adds proxy panels
+demo_mode: proxied
+
+# The contract names. Default to the private addresses, because Grafana and
+# the samplers talk to each other inside the demo network; use -e to switch to
+# public names when the hosts are not in one VPC.
+oltp_host: "{{ hostvars[groups['oltp'][0]].private_ip | default(hostvars[groups['oltp'][0]].ansible_host, true) }}"
+analytics_host: "{{ hostvars[groups['analytics'][0]].private_ip | default(hostvars[groups['analytics'][0]].ansible_host, true) }}"
+proxysql_host: "{{ hostvars[groups['client'][0]].private_ip | default(hostvars[groups['client'][0]].ansible_host, true) }}"
+
+# The demo fixture is intentionally smaller than a benchmark run: eight
+# tables of one million rows load in minutes and still give the dashboard a
+# visible CDC stream.
+demo_bench_tables: 8
+demo_bench_table_size: 1000000
+demo_bench_threads: 8

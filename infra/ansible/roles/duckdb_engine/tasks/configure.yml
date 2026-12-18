@@ -1,0 +1,80 @@
+---
+- name: Write duckdb.cnf when installing a bare .so
+  ansible.builtin.template:
+    src: duckdb.cnf.j2
+    dest: "{{ duckdb_engine_config_dir }}/{{ duckdb_engine_config_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: mariadb restart
+  when: duckdb_engine_manage_config | bool
+
+- name: Write the shared DuckDB tuning drop-in
+  ansible.builtin.template:
+    src: 99-duckdb-tuning.cnf.j2
+    dest: "{{ duckdb_engine_config_dir }}/{{ duckdb_engine_tuning_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: mariadb restart
+  when: duckdb_engine_manage_tuning | bool
+
+- name: Validate the engine configuration
+  ansible.builtin.command:
+    argv:
+      - "{{ duckdb_engine_server_binary }}"
+      - --defaults-file=/etc/mysql/my.cnf
+      - --help
+  register: duckdb_engine_config_check
+  changed_when: false
+  # R15: the validation runs as the account the server runs as. --help still
+  # cannot see the plugin variables (duckdb-*), so the real check for those is
+  # the SHOW ENGINES assert in verify.yml after the restart.
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - duckdb_engine_validate_config | bool
+    - not ansible_check_mode
+
+- name: Check the engine files the server account must be able to read
+  ansible.builtin.command:
+    argv:
+      - test
+      - -r
+      - "{{ item }}"
+  loop:
+    - "{{ duckdb_engine_plugin_dir }}/{{ duckdb_engine_plugin_file }}"
+    - "{{ mariadb_datadir | default('/var/lib/mysql') }}"
+  register: duckdb_engine_access
+  changed_when: false
+  failed_when: false
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - duckdb_engine_validate_config | bool
+    - not ansible_check_mode
+
+- name: Require the server account to be able to read the engine files
+  ansible.builtin.assert:
+    that:
+      - duckdb_engine_access.results | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      {{ mariadb_server_user | default('mysql') }} cannot read
+      {{ duckdb_engine_access.results | selectattr('rc', 'ne', 0)
+         | map(attribute='item') | join(', ') }}.
+      Root can read these paths, mariadbd cannot: the engine would not load.
+    quiet: true
+  when:
+    - duckdb_engine_validate_config | bool
+    - not ansible_check_mode
+
+- name: Apply the engine configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for MariaDB with the engine
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 3306
+    timeout: 180
+    delay: 1
+  when: not ansible_check_mode

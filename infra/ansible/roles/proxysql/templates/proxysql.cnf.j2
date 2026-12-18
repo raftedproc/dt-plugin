@@ -1,0 +1,44 @@
+# Managed by Ansible (role proxysql). Contains passwords: 0640 root:{{ proxysql_config_group }}.
+#
+# R10: ProxySQL reads this file only when {{ proxysql_datadir }} has no
+# proxysql.db. On a datadir that already exists it starts from the database
+# and the values below are ignored, so everything the role manages is applied
+# through apply.sql.j2 as well; keep the two files in step.
+datadir="{{ proxysql_datadir }}"
+
+admin_variables=
+{
+  admin_credentials="{{ proxysql_admin_user }}:{{ proxy_admin_password }}"
+  mysql_ifaces="127.0.0.1:{{ proxysql_admin_port }}"
+}
+
+mysql_variables=
+{
+  threads={{ proxysql_threads }}
+  max_connections={{ proxysql_max_connections }}
+  monitor_username="{{ proxysql_monitor_user }}"
+  monitor_password="{{ proxysql_monitor_password }}"
+  monitor_history={{ proxysql_monitor_history }}
+  have_ssl={{ 'true' if proxysql_have_ssl | bool else 'false' }}
+}
+
+mysql_servers =
+(
+  { address="{{ proxysql_source_host }}" port={{ proxysql_source_port }} hostgroup={{ proxysql_source_hostgroup }} max_connections={{ proxysql_max_connections }} comment="mariadb-source" },
+  { address="{{ proxysql_replica_host }}" port={{ proxysql_replica_port }} hostgroup={{ proxysql_replica_hostgroup }} max_connections={{ proxysql_max_connections }} comment="duckdb-replica" }
+)
+
+mysql_users =
+(
+  { username="{{ proxysql_app_user }}" password="{{ proxysql_app_password }}" default_hostgroup={{ proxysql_source_hostgroup }} transaction_persistent=1 }
+{% for user in proxysql_extra_users %}
+  ,{ username="{{ user.username }}" password="{{ user.password }}" default_hostgroup={{ user.default_hostgroup }} transaction_persistent=1 }
+{% endfor %}
+)
+
+mysql_query_rules =
+(
+{% if proxysql_enable_report_rules | bool %}
+  { rule_id=1 active=1 match_pattern="{{ proxysql_report_pattern }}" destination_hostgroup={{ proxysql_replica_hostgroup }} apply=1 }
+{% endif %}
+)

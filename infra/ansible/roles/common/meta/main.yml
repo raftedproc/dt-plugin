@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: cdc-bench-infra
+  role_name: common
+  description: Base packages, sysctl and TLS material for the CDC bench hosts.
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions: [noble]
+dependencies: []

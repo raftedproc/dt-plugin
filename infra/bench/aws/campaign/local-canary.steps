@@ -1,0 +1,2 @@
+x-canary|1|0|plain|metrics=0,files=run_*.json|echo {label}
+after-canary|1|0|none|-|true

@@ -1,0 +1,10 @@
+# Managed by Ansible (role duckdb_engine). Do not edit on the host.
+[mariadbd]
+plugin-maturity=gamma
+duckdb-dml-in-batch={{ 'ON' if duckdb_engine_dml_in_batch | bool else 'OFF' }}
+{% if duckdb_engine_memory_limit %}duckdb-memory-limit={{ duckdb_engine_memory_limit }}
+{% endif %}
+{% if duckdb_engine_checkpoint_threshold %}duckdb-checkpoint-threshold={{ duckdb_engine_checkpoint_threshold }}
+{% endif %}
+{% if duckdb_engine_disabled_compression_methods %}duckdb-disabled-compression-methods={{ duckdb_engine_disabled_compression_methods }}
+{% endif %}

@@ -1,0 +1,12 @@
+---
+- name: Apply kernel settings needed by perf and the benchmarks
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/99-cdc-bench.conf
+    state: present
+    reload: true
+  loop: "{{ common_sysctl_settings | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}={{ item.value }}"
+  when: common_sysctl_settings | length > 0

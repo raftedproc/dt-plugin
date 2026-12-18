@@ -1,0 +1,95 @@
+---
+- name: Ensure the demo configuration directory exists
+  ansible.builtin.file:
+    path: "{{ snapshot_oltp_defaults_file | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Render the OLTP dump credentials
+  ansible.builtin.template:
+    src: oltp-dump.cnf.j2
+    dest: "{{ snapshot_oltp_defaults_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Remember where the OLTP dump goes
+  ansible.builtin.set_fact:
+    snapshot_oltp_dump_path: "{{ snapshot_oltp_dir }}/{{ snapshot_oltp_dump_name }}"
+    snapshot_oltp_dump_rel: "oltp/{{ snapshot_oltp_dump_name }}"
+
+- name: Read the OLTP server version
+  ansible.mysql.mysql_query:
+    login_host: "{{ snapshot_oltp_host }}"
+    login_port: "{{ snapshot_oltp_port }}"
+    login_user: "{{ snapshot_oltp_user }}"
+    login_password: "{{ snapshot_oltp_password }}"
+    config_file: ""
+    query: "SELECT VERSION() AS server_version"
+  register: snapshot_oltp_version
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Remember the OLTP server version
+  ansible.builtin.set_fact:
+    snapshot_oltp_server_version: >-
+      {{ (snapshot_oltp_version.query_result[0][0].server_version | default('unknown'))
+         if (snapshot_oltp_version.query_result | default([]) | length > 0
+             and snapshot_oltp_version.query_result[0] | length > 0)
+         else 'unknown' }}
+
+- name: Initialise the OLTP row count map
+  ansible.builtin.set_fact:
+    snapshot_oltp_row_counts: {}
+  when: snapshot_oltp_collect_row_counts | bool
+
+- name: Count the OLTP rows of every table
+  ansible.mysql.mysql_query:
+    login_host: "{{ snapshot_oltp_host }}"
+    login_port: "{{ snapshot_oltp_port }}"
+    login_user: "{{ snapshot_oltp_user }}"
+    login_password: "{{ snapshot_oltp_password }}"
+    config_file: ""
+    query: "SELECT COUNT(*) AS rows_count FROM `{{ snapshot_analytics_database }}`.`{{ snapshot_table }}`"
+  loop: "{{ snapshot_tables }}"
+  loop_control:
+    loop_var: snapshot_table
+    label: "{{ snapshot_table }}"
+  register: snapshot_oltp_rows
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: snapshot_oltp_collect_row_counts | bool
+
+- name: Remember the OLTP row counts
+  ansible.builtin.set_fact:
+    snapshot_oltp_row_counts: >-
+      {{ snapshot_oltp_row_counts | combine({ item.item:
+           (item.query_result[0][0].rows_count | int)
+           if (item.query_result | default([]) | length > 0 and item.query_result[0] | length > 0)
+           else -1 }) }}
+  loop: "{{ snapshot_oltp_rows.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: snapshot_oltp_collect_row_counts | bool
+
+- name: Dump the OLTP database from the source
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      mariadb-dump --defaults-file={{ snapshot_oltp_defaults_file }} \
+        {{ snapshot_oltp_dump_args }} {{ snapshot_analytics_database }} \
+        | gzip -9 > {{ snapshot_oltp_dump_path }}
+    executable: /bin/bash
+    creates: "{{ snapshot_oltp_dump_path }}"
+
+- name: Let root own the OLTP dump
+  ansible.builtin.file:
+    path: "{{ snapshot_oltp_dump_path }}"
+    owner: root
+    group: root
+    mode: "0640"

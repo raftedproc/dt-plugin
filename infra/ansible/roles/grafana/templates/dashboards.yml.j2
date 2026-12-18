@@ -1,0 +1,14 @@
+# Managed by Ansible (role grafana).
+apiVersion: 1
+
+providers:
+  - name: cdc-demo
+    orgId: 1
+    folder: CDC demo
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

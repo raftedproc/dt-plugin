@@ -1,0 +1,156 @@
+---
+- name: Check ProxySQL admin reachability and backends
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --defaults-extra-file=/root/.cdc-bench-proxysql.cnf
+      - -N
+      - -B
+      - -e
+      - "SELECT hostgroup_id, hostname, port FROM runtime_mysql_servers ORDER BY hostgroup_id"
+  register: proxysql_servers
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Require both backends in ProxySQL
+  ansible.builtin.assert:
+    that:
+      - proxysql_source_host in proxysql_servers.stdout
+      - proxysql_replica_host in proxysql_servers.stdout
+    fail_msg: >-
+      ProxySQL does not list both backends ({{ proxysql_servers.stdout | default('nothing') }}).
+      Check /var/lib/proxysql/proxysql.log and the admin SQL.
+    quiet: true
+  when: not ansible_check_mode
+
+# R10: the settings that used to live only in /etc/proxysql.cnf are applied
+# through apply.sql.j2 now. Check the running values, otherwise "the task
+# succeeded" would again be the only evidence.
+- name: Read the runtime settings ProxySQL was given
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --defaults-extra-file=/root/.cdc-bench-proxysql.cnf
+      - -N
+      - -B
+      - -e
+      - >-
+        SELECT variable_name, variable_value FROM runtime_global_variables
+        WHERE variable_name IN ('mysql-threads', 'mysql-max_connections', 'mysql-monitor_history')
+        ORDER BY variable_name
+  register: proxysql_runtime_settings
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Require the runtime settings that the cnf cannot apply
+  ansible.builtin.assert:
+    that:
+      - >-
+        (proxysql_runtime_settings.stdout_lines | map('regex_replace', '\t', '=') | sort)
+        == (['mysql-max_connections=' ~ (proxysql_max_connections | string),
+             'mysql-monitor_history=' ~ (proxysql_monitor_history | string),
+             'mysql-threads=' ~ (proxysql_threads | string)] | sort)
+    fail_msg: >-
+      ProxySQL runs with {{ proxysql_runtime_settings.stdout_lines | default('nothing') }},
+      but the role asked for mysql-threads={{ proxysql_threads }},
+      mysql-max_connections={{ proxysql_max_connections }},
+      mysql-monitor_history={{ proxysql_monitor_history }}.
+      /etc/proxysql.cnf is read only on an empty datadir; apply.sql.j2 must
+      carry every setting and mysql-threads needs the restart in apply.yml.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Query through ProxySQL as the application user
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --skip-ssl
+      - -h127.0.0.1
+      - "-P{{ proxysql_mysql_port }}"
+      - "-u{{ proxysql_app_user }}"
+      - "-p{{ proxysql_app_password }}"
+      - -N
+      - -B
+      - -e
+      - "SELECT 1"
+  register: proxysql_app_query
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: not ansible_check_mode
+
+- name: Require the application route through ProxySQL
+  ansible.builtin.assert:
+    that:
+      - proxysql_app_query.rc == 0
+    fail_msg: >-
+      SELECT 1 through ProxySQL :{{ proxysql_mysql_port }} failed:
+      {{ proxysql_app_query.stderr | default('no output') }}
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Run the report query through ProxySQL
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --skip-ssl
+      - -h127.0.0.1
+      - "-P{{ proxysql_mysql_port }}"
+      - "-u{{ proxysql_app_user }}"
+      - "-p{{ proxysql_app_password }}"
+      - "-D{{ proxysql_verify_database }}"
+      - -N
+      - -B
+      - -e
+      - "{{ proxysql_verify_query }}"
+  register: proxysql_report_query
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when:
+    - proxysql_verify_report_rule | bool
+    - not ansible_check_mode
+
+- name: Give ProxySQL a moment to aggregate the digest
+  ansible.builtin.pause:
+    seconds: "{{ proxysql_verify_wait_seconds | int }}"
+  when:
+    - proxysql_verify_report_rule | bool
+    - not ansible_check_mode
+
+- name: Read the report digest hostgroup from ProxySQL
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --defaults-extra-file=/root/.cdc-bench-proxysql.cnf
+      - -N
+      - -B
+      - -e
+      - >-
+        SELECT hostgroup, digest_text FROM stats_mysql_query_digest
+        WHERE digest_text LIKE '{{ proxysql_verify_digest_like }}'
+        ORDER BY count_star DESC LIMIT 1
+  register: proxysql_report_digest
+  changed_when: false
+  failed_when: false
+  when:
+    - proxysql_verify_report_rule | bool
+    - not ansible_check_mode
+
+- name: Require the report query to be routed to the DuckDB replica
+  ansible.builtin.assert:
+    that:
+      - proxysql_report_query.rc | default(1) | int == 0
+      - proxysql_report_digest.stdout | default('') | length > 0
+      - (proxysql_report_digest.stdout.split()[0] | default('')) == '30'
+    fail_msg: >-
+      The report query did not reach hostgroup 30.
+      Query error: {{ proxysql_report_query.stderr | default('none') }}.
+      Digest row: {{ proxysql_report_digest.stdout | default('none') }}.
+      Pattern: {{ proxysql_report_pattern }}
+    quiet: true
+  when:
+    - proxysql_verify_report_rule | bool
+    - not ansible_check_mode

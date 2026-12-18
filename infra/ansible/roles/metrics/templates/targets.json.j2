@@ -1,0 +1,1 @@
+{{ {'scrape_interval': metrics_scrape_interval, 'fresh_seconds': metrics_fresh_seconds | int, 'max_clock_offset_seconds': metrics_max_clock_offset_seconds | float, 'min_free_pct': metrics_min_free_pct_check | int, 'vm_port': metrics_vm_port | int, 'data_dir': metrics_vm_data_dir, 'jobs': metrics_jobs} | to_nice_json }}

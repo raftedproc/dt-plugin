@@ -1,0 +1,9 @@
+---
+duckdb_engine_install_mode: so
+duckdb_engine_so_src: "{{ duckdb_pair_dir }}/ha_duckdb.so"
+duckdb_engine_so_sha256: "{{ duckdb_pair_engine_sha256 }}"
+duckdb_engine_so_tag: "{{ duckdb_pair_tag }}"
+cdc_plugin_install_artifact: true
+cdc_plugin_so_src: "{{ duckdb_pair_dir }}/duckdb_cdc.so"
+cdc_plugin_so_sha256: "{{ duckdb_pair_cdc_sha256 }}"
+cdc_plugin_so_tag: "{{ duckdb_pair_tag }}"

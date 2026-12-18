@@ -1,0 +1,414 @@
+---
+- name: Check whether the drain session already finished
+  ansible.builtin.stat:
+    path: "{{ bench_results_root }}/{{ bench_drain_label }}/DONE"
+  register: bench_drain_marker
+
+- name: Run the drain harness
+  when: bench_force | bool or not bench_drain_marker.stat.exists
+  block:
+    - name: Create the drain result directory
+      ansible.builtin.file:
+        path: "{{ bench_results_root }}/{{ bench_drain_label }}"
+        state: directory
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0755"
+
+    - name: Apply the drain configuration before the fill
+      ansible.builtin.copy:
+        dest: "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/z95-drain.cnf"
+        content: "[mariadbd]\n{{ bench_drain_extra_cnf | split(';') | select | join('\n') }}\n"
+        mode: "0644"
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_early_cnf
+      when: bench_drain_extra_cnf | length > 0
+
+    - name: Restart the replica to pick up the drain configuration
+      ansible.builtin.service:
+        name: "{{ mariadb_service_name | default('mariadb') }}"
+        state: restarted
+      delegate_to: "{{ replica_host }}"
+      when:
+        - bench_drain_extra_cnf | length > 0
+        - mariadb_manage_service | default(true) | bool
+
+    - name: Start CDC again after the restart
+      ansible.mysql.mysql_variables:
+        variable: duckdb_cdc_enabled
+        value: "ON"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+
+    - name: Wait for the CDC reader after the restart
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_STATE'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_state_early
+      until: bench_drain_state_early.query_result[0][0].value in ['RUNNING', 'CONNECTING', 'BACKPRESSURE']
+      retries: 180
+      delay: 5
+      changed_when: false
+
+    - name: Ensure the replica is caught up before the session
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_PENDING_RECORDS'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_pending
+      until: bench_drain_pending.query_result[0][0].value | int == 0
+      retries: "{{ (bench_catchup_timeout | int / 5) | int }}"
+      delay: 5
+      changed_when: false
+
+    - name: Read the applied sequence before the fill
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_APPLIED'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_applied_before
+      changed_when: false
+
+    # R12: Duckdb_cdc_received is cumulative since the plugin started, so the
+    # wait below compares deltas against this baseline instead of comparing the
+    # running total with one fill's transaction count.
+    - name: Read the received counter before the fill
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_RECEIVED'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_received_before
+      changed_when: false
+
+    - name: Hold CDC before the fill
+      ansible.mysql.mysql_variables:
+        variable: duckdb_cdc_apply_hold
+        value: "ON"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+
+    - name: Fill the source with write traffic while apply is held
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          ulimit -n 1048576
+          sysbench {{ bench_workdir }}/{{ bench_lua }} \
+            --db-driver=mysql --mysql-host={{ bench_source_host }} --mysql-port={{ bench_source_port }} \
+            --mysql-user={{ bench_user }} --mysql-password={{ bench_password }} \
+            --mysql-db={{ bench_db }} --mysql-ssl=off --mysql-ignore-errors=1213,1020,1205,1062 \
+            --tables={{ bench_tables }} --table-size={{ bench_table_size }} --auto-inc=off \
+            --point-selects=0 --simple-ranges=0 --sum-ranges=0 --order-ranges=0 --distinct-ranges=0 \
+            --threads={{ bench_drain_threads }} --events={{ bench_drain_tx }} --time=0 \
+            --report-interval=10 --rand-seed={{ bench_drain_seed }} run > {{ bench_results_root }}/{{ bench_drain_label }}/fill.txt 2>&1
+        executable: /bin/bash
+        chdir: "{{ bench_workdir }}"
+      no_log: true
+      changed_when: true
+
+    - name: Read the fill log
+      ansible.builtin.slurp:
+        src: "{{ bench_results_root }}/{{ bench_drain_label }}/fill.txt"
+      register: bench_drain_fill_log
+
+    - name: Extract the number of filled transactions
+      ansible.builtin.set_fact:
+        bench_drain_transactions: >-
+          {{ (bench_drain_fill_log.content | b64decode
+              | regex_search('transactions:[ ]+[0-9]+')
+              | default('transactions: 0'))
+             | regex_replace('^transactions:[ ]+', '') }}
+
+    # R12: one transaction does not always produce exactly one CDC record, so
+    # accept bench_drain_received_ratio of the fill as "the reader consumed it".
+    - name: Compute the number of records this fill should produce
+      ansible.builtin.set_fact:
+        bench_drain_expected_records: >-
+          {{ (bench_drain_transactions | int * (bench_drain_received_ratio | float)) | int }}
+
+    - name: Wait until the reader consumed the backlog
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_RECEIVED'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_received
+      # R12: the delta of this fill, not the cumulative counter: on the second
+      # and third session the total is already in the tens of millions and the
+      # old condition was true on the first poll.
+      until: >-
+        (bench_drain_received.query_result[0][0].value | int)
+        - (bench_drain_received_before.query_result[0][0].value | int)
+        >= (bench_drain_expected_records | int)
+      retries: "{{ (bench_catchup_timeout | int / 2) | int }}"
+      delay: 2
+      changed_when: false
+
+    - name: Read the applied sequence while apply was held
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_APPLIED'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_applied_held
+      changed_when: false
+
+    # R12: bench_drain_applied_before was read and never used. It is what makes
+    # "the backlog is real" checkable: if apply consumed the fill anyway, the
+    # drain measurement below measures nothing.
+    - name: Require apply to have stayed held during the fill
+      ansible.builtin.assert:
+        that:
+          - >-
+            (bench_drain_applied_held.query_result[0][0].value | int)
+            - (bench_drain_applied_before.query_result[0][0].value | int)
+            <= ((bench_drain_expected_records | int * (bench_drain_hold_ratio | float)) | int)
+        fail_msg: >-
+          CDC applied
+          {{ (bench_drain_applied_held.query_result[0][0].value | int
+              - bench_drain_applied_before.query_result[0][0].value | int) }}
+          records while duckdb_cdc_apply_hold was ON (allowed:
+          {{ (bench_drain_expected_records | int * (bench_drain_hold_ratio | float)) | int }}).
+          The drain throughput only means something when the backlog is held;
+          check duckdb_cdc_apply_hold and raise bench_drain_hold_ratio only if
+          this build finishes an in-flight batch after the switch.
+        quiet: true
+
+    - name: Stop CDC before taking the snapshot
+      ansible.mysql.mysql_variables:
+        variable: duckdb_cdc_enabled
+        value: "OFF"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+
+    - name: Wait for the CDC state to become STOPPED
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_STATE'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_state
+      until: bench_drain_state.query_result[0][0].value == 'STOPPED'
+      retries: 120
+      delay: 2
+      changed_when: false
+
+    - name: Stop MariaDB for the snapshot
+      ansible.builtin.service:
+        name: "{{ mariadb_service_name | default('mariadb') }}"
+        state: stopped
+      delegate_to: "{{ replica_host }}"
+      when: mariadb_manage_service | default(true) | bool
+
+    - name: Remove the previous snapshot
+      ansible.builtin.file:
+        path: "{{ bench_drain_snapshot_dir }}"
+        state: absent
+      delegate_to: "{{ replica_host }}"
+
+    - name: Create the snapshot directory
+      ansible.builtin.file:
+        path: "{{ bench_drain_snapshot_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: "{{ replica_host }}"
+
+    - name: Copy the replica datadir
+      ansible.builtin.command:
+        argv:
+          - cp
+          - -a
+          # R11: a reflink copy on btrfs/xfs costs no data space; other
+          # filesystems fall back to a normal copy.
+          - --reflink=auto
+          - /var/lib/mysql
+          - "{{ bench_drain_snapshot_dir }}/mysql"
+      delegate_to: "{{ replica_host }}"
+      changed_when: true
+
+    - name: Plan the runs, rotating the variant order every round
+      ansible.builtin.set_fact:
+        bench_drain_plan: >-
+          {%- set variants = bench_drain_variants or [{'name': '', 'cnf': ''}] -%}
+          {%- set plan = [] -%}
+          {%- for round in range(1, bench_drain_runs | int + 1) -%}
+          {%- set shift = (round - 1) % (variants | length) -%}
+          {%- for variant in variants[shift:] + variants[:shift] -%}
+          {%- set _ = plan.append({'round': round, 'position': loop.index, 'variant': variant}) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ plan }}
+
+    - name: Run the drain measurements
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ bench_workdir }}/drain_node.py"
+          - --name
+          - "{{ bench_drain_label }}_r{{ bench_drain_run_id }}"
+          - --round
+          - "{{ item.round }}"
+          - --position
+          - "{{ item.position }}"
+          - --variant
+          - "{{ item.variant.name }}"
+          # R12: the number of records this fill produced; drain_node.py waits
+          # for the delta, not for the cumulative counter.
+          - --target-records
+          - "{{ bench_drain_expected_records }}"
+          - --snapshot
+          - "{{ bench_drain_snapshot_dir }}"
+          - --extra-cnf
+          - "{{ [bench_drain_extra_cnf, item.variant.cnf | default('')] | select | join(';') }}"
+          - --timeout
+          - "{{ bench_drain_timeout }}"
+          - --checkpoint-timeout
+          - "{{ bench_drain_checkpoint_timeout }}"
+          - --profile-dir
+          - "{{ (bench_results_root ~ '/' ~ bench_drain_label ~ '/profile') if bench_drain_profile | bool else '' }}"
+      loop: "{{ bench_drain_plan }}"
+      loop_control:
+        label: "run {{ bench_drain_run_id }}"
+      vars:
+        bench_drain_run_id: "{{ ((item.variant.name ~ '_') if item.variant.name else '') ~ item.round }}"
+      async: "{{ bench_drain_timeout | int + bench_drain_checkpoint_timeout | int + 600 }}"
+      poll: 5
+      register: bench_drain_results
+      changed_when: true
+      failed_when: false
+      delegate_to: "{{ replica_host }}"
+
+    - name: List the profile reports on the replica
+      ansible.builtin.find:
+        paths: "{{ bench_results_root }}/{{ bench_drain_label }}/profile"
+        patterns: "*.txt"
+      register: bench_drain_profile_files
+      delegate_to: "{{ replica_host }}"
+      when: bench_drain_profile | bool
+
+    - name: Fetch the profile reports to the control host
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ bench_controller_results }}/{{ bench_drain_label }}/profile/"
+        flat: true
+      loop: "{{ bench_drain_profile_files.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      delegate_to: "{{ replica_host }}"
+      when: bench_drain_profile | bool
+
+    - name: Write each drain result next to the results
+      ansible.builtin.copy:
+        dest: "{{ bench_results_root }}/{{ bench_drain_label }}/run_{{ bench_drain_run_id }}.json"
+        content: "{{ bench_drain_run_json }}\n"
+        mode: "0644"
+      loop: "{{ bench_drain_results.results }}"
+      loop_control:
+        label: "run {{ bench_drain_run_id }}"
+      vars:
+        bench_drain_run_id: "{{ ((item.item.variant.name ~ '_') if item.item.variant.name else '') ~ item.item.round }}"
+        bench_drain_run_json: >-
+          {{ item.stdout
+             if (item.stdout | default('') | trim) is match('^\{.*\}$')
+             else ({'name': bench_drain_label ~ '_r' ~ bench_drain_run_id,
+                    'round': item.item.round, 'position': item.item.position, 'variant': item.item.variant.name,
+                    'error': 'drain_node.py left no JSON, rc ' ~ (item.rc | default('unknown') | string)
+                             ~ ', stdout: ' ~ (item.stdout | default('') | string)
+                             ~ ', stderr: ' ~ (item.stderr | default('') | string)
+                             ~ ', msg: ' ~ (item.msg | default('') | string)} | to_json) }}
+
+    - name: Publish the drain results to the control host
+      ansible.builtin.import_tasks: publish.yml
+      vars:
+        bench_publish_label: "{{ bench_drain_label }}"
+
+    - name: Require every drain run to be a real measurement
+      ansible.builtin.assert:
+        that:
+          - bench_drain_run.error is not defined
+          - bench_drain_run.records | int >= (bench_drain_expected_records | int * 0.9)
+          - bench_drain_run.records | int <= (bench_drain_expected_records | int * 1.5)
+        fail_msg: >-
+          drain run {{ bench_drain_run_id }} is not a valid measurement, see
+          {{ bench_drain_published }}/run_{{ bench_drain_run_id }}.json (expected about {{ bench_drain_expected_records }} records)
+        quiet: true
+      loop: "{{ bench_drain_results.results }}"
+      loop_control:
+        label: "run {{ bench_drain_run_id }}"
+      vars:
+        bench_drain_run_id: "{{ ((item.item.variant.name ~ '_') if item.item.variant.name else '') ~ item.item.round }}"
+        bench_drain_published: "{{ bench_controller_results }}/{{ bench_drain_label }}"
+        bench_drain_run: "{{ lookup('ansible.builtin.file', bench_drain_published ~ '/run_' ~ bench_drain_run_id ~ '.json') | from_json }}"
+      delegate_to: localhost
+      become: false
+
+  always:
+    - name: Remove the drain experiment configuration
+      ansible.builtin.file:
+        path: "{{ mariadb_config_dir | default('/etc/mysql/mariadb.conf.d') }}/z95-drain.cnf"
+        state: absent
+      delegate_to: "{{ replica_host }}"
+      when: bench_force | bool or not bench_drain_marker.stat.exists
+
+    - name: Remove the drain snapshot
+      ansible.builtin.file:
+        path: "{{ bench_drain_snapshot_dir }}"
+        state: absent
+      delegate_to: "{{ replica_host }}"
+
+    - name: Restart MariaDB after the drain session
+      ansible.builtin.service:
+        name: "{{ mariadb_service_name | default('mariadb') }}"
+        state: restarted
+      delegate_to: "{{ replica_host }}"
+      when:
+        - mariadb_manage_service | default(true) | bool
+        - bench_force | bool or not bench_drain_marker.stat.exists
+
+    - name: Re-enable CDC after the drain session
+      ansible.mysql.mysql_variables:
+        variable: "{{ item.name }}"
+        value: "{{ item.value }}"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      loop:
+        - name: duckdb_cdc_enabled
+          value: "ON"
+        - name: duckdb_cdc_apply_hold
+          value: "OFF"
+      loop_control:
+        label: "{{ item.name }}={{ item.value }}"
+      delegate_to: "{{ replica_host }}"
+      failed_when: false
+      when: bench_force | bool or not bench_drain_marker.stat.exists
+
+- name: Mark the drain session as done
+  ansible.builtin.copy:
+    dest: "{{ bench_results_root }}/{{ bench_drain_label }}/DONE"
+    content: "drain complete\n"
+    mode: "0644"
+  when:
+    - not ansible_check_mode
+    - bench_force | bool or not bench_drain_marker.stat.exists

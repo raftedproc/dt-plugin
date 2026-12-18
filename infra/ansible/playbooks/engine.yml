@@ -1,0 +1,17 @@
+---
+# Only the DuckDB storage engine on the replica: common packages, MariaDB
+# 13.2.1 if it is missing, ha_duckdb.so and duckdb.cnf, then SHOW ENGINES.
+#
+#   ansible-playbook -i ansible/inventories/aws/hosts.yml ansible/playbooks/engine.yml
+#
+# No database secrets are needed: users and CDC are not touched.
+- name: Engine prerequisites
+  hosts: replica
+  tags: [common, mariadb, engine]
+  roles:
+    - role: common
+    - role: mariadb
+      vars:
+        mariadb_mode: replica
+        mariadb_manage_users: false
+    - role: duckdb_engine

@@ -1,0 +1,72 @@
+---
+- name: Render the replica base configuration
+  ansible.builtin.template:
+    src: 97-replica-base.cnf.j2
+    dest: "{{ mariadb_config_dir }}/97-replica-base.cnf"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: mariadb restart
+
+- name: Validate the replica configuration
+  ansible.builtin.command:
+    argv:
+      - "{{ mariadb_server_binary }}"
+      - --defaults-file=/etc/mysql/my.cnf
+      - --help
+  register: mariadb_replica_config_check
+  changed_when: false
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - mariadb_validate_config | bool
+    - not ansible_check_mode
+
+# R15: --help parses options as the account above; these paths are what the
+# server actually opens at startup.
+- name: Check the files the server account must be able to read
+  ansible.builtin.command:
+    argv:
+      - test
+      - "{{ item.flag }}"
+      - "{{ item.path }}"
+  loop:
+    - { path: "{{ mariadb_config_dir }}/97-replica-base.cnf", flag: "-r" }
+    - { path: "{{ mariadb_datadir }}", flag: "-r" }
+    - { path: "{{ mariadb_socket | dirname }}", flag: "-w" }
+  loop_control:
+    label: "{{ item.flag }} {{ item.path }}"
+  register: mariadb_replica_access
+  changed_when: false
+  failed_when: false
+  become: "{{ ansible_become | default(false) | bool }}"
+  become_user: "{{ mariadb_server_user | default('mysql') }}"
+  when:
+    - mariadb_validate_config | bool
+    - not ansible_check_mode
+
+- name: Require the server account to be able to read the replica configuration
+  ansible.builtin.assert:
+    that:
+      - mariadb_replica_access.results | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      {{ mariadb_server_user | default('mysql') }} cannot access
+      {{ mariadb_replica_access.results | selectattr('rc', 'ne', 0)
+         | map(attribute='item.path') | join(', ') }}.
+      Root can read these paths, mariadbd cannot: the server would fail when
+      the configuration is applied.
+    quiet: true
+  when:
+    - mariadb_validate_config | bool
+    - not ansible_check_mode
+
+- name: Apply the replica configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for the replica to accept connections
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 3306
+    timeout: 180
+    delay: 1
+  when: not ansible_check_mode

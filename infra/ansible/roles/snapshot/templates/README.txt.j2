@@ -1,0 +1,29 @@
+CDC demo snapshot {{ snapshot_label }}
+
+Created: {{ ansible_date_time.iso8601 }}
+Host: {{ inventory_hostname }}
+Mode: {{ demo_mode | default('proxied') }}
+Database: {{ snapshot_analytics_database }}
+
+Contents
+--------
+analytics/*.parquet      one Parquet file per DuckDB table
+analytics/*.schema.sql   SHOW CREATE TABLE text for the same tables
+oltp/*.sql.gz            mariadb-dump of the OLTP database (single transaction)
+manifest.json            versions, sizes, sha256 checksums, row counts
+
+Verify
+------
+ansible-playbook -i inventories/magento/hosts.yml playbooks/demo.yml \
+  --tags snapshot -e snapshot_action=verify -e snapshot_label={{ snapshot_label }}
+
+Restore
+-------
+The restore writes into scratch names only: the OLTP dump goes into
+{{ snapshot_restore_database }} and each Parquet file into <table>{{ snapshot_restore_table_suffix }}.
+
+ansible-playbook -i inventories/magento/hosts.yml playbooks/demo.yml \
+  --tags snapshot -e snapshot_action=restore -e snapshot_label={{ snapshot_label }} \
+  -e snapshot_restore_confirm=true
+
+Files are owned by root (0640) and the Parquet directory by {{ snapshot_db_user }}; read them with sudo.

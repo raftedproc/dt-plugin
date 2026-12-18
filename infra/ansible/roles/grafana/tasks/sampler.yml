@@ -1,0 +1,68 @@
+---
+# The analytics sampler runs as root and connects over the local unix socket:
+# DuckDB counters and run_in_duckdb (needed for the memory pragma) require a
+# local SUPER connection. No password is stored for this scope.
+- name: Ensure the demo configuration directory exists
+  ansible.builtin.file:
+    path: "{{ grafana_metrics_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install the demo metrics sampler
+  ansible.builtin.copy:
+    src: cdc-demo-metrics.py
+    dest: "{{ grafana_metrics_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render the demo metrics service
+  ansible.builtin.template:
+    src: cdc-demo-metrics.service.j2
+    dest: "/etc/systemd/system/{{ grafana_metrics_service }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - grafana metrics reload
+    - grafana metrics restart
+
+- name: Render the demo metrics timer
+  ansible.builtin.template:
+    src: cdc-demo-metrics.timer.j2
+    dest: "/etc/systemd/system/{{ grafana_metrics_service }}.timer"
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - grafana metrics reload
+    - grafana metrics restart
+
+- name: Enable and start the demo metrics timer
+  ansible.builtin.systemd_service:
+    name: "{{ grafana_metrics_service }}.timer"
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Take the first analytics sample now
+  ansible.builtin.command:
+    argv:
+      - "{{ grafana_python }}"
+      - "{{ grafana_metrics_script }}"
+      - --scope
+      - analytics
+      - --database
+      - "{{ grafana_metrics_database }}"
+      - --table
+      - "{{ grafana_metrics_table }}"
+      - --report-table
+      - "{{ grafana_report_table }}"
+      - --socket
+      - "{{ grafana_metrics_socket }}"
+      - --retention-hours
+      - "{{ grafana_metrics_retention_hours | int }}"
+  changed_when: false
+  when: not ansible_check_mode

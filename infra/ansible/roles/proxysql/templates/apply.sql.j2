@@ -1,0 +1,40 @@
+-- Managed by Ansible (role proxysql). Applied through the admin interface.
+-- R10: this file is the authoritative path. /etc/proxysql.cnf is only read
+-- when the datadir has no proxysql.db, so threads, max_connections,
+-- monitor_history and the monitor credentials have to be applied here too.
+DELETE FROM stats_mysql_query_digest;
+UPDATE global_variables SET variable_value='{{ proxysql_monitor_user }}' WHERE variable_name='mysql-monitor_username';
+UPDATE global_variables SET variable_value='{{ proxysql_monitor_password }}' WHERE variable_name='mysql-monitor_password';
+UPDATE global_variables SET variable_value='{{ 'true' if proxysql_have_ssl | bool else 'false' }}' WHERE variable_name='mysql-have_ssl';
+UPDATE global_variables SET variable_value='{{ proxysql_max_connections }}' WHERE variable_name='mysql-max_connections';
+UPDATE global_variables SET variable_value='{{ proxysql_monitor_history }}' WHERE variable_name='mysql-monitor_history';
+LOAD MYSQL VARIABLES TO RUNTIME;
+SAVE MYSQL VARIABLES TO DISK;
+
+-- mysql-threads is not dynamic: LOAD MYSQL VARIABLES TO RUNTIME would reset
+-- it, so it is written after the load and persisted for the next start.
+-- apply.yml restarts ProxySQL when the running value differs.
+UPDATE global_variables SET variable_value='{{ proxysql_threads }}' WHERE variable_name='mysql-threads';
+SAVE MYSQL VARIABLES TO DISK;
+
+DELETE FROM mysql_servers;
+INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, comment) VALUES
+  ({{ proxysql_source_hostgroup }}, '{{ proxysql_source_host }}', {{ proxysql_source_port }}, {{ proxysql_max_connections }}, 'mariadb-source'),
+  ({{ proxysql_replica_hostgroup }}, '{{ proxysql_replica_host }}', {{ proxysql_replica_port }}, {{ proxysql_max_connections }}, 'duckdb-replica');
+LOAD MYSQL SERVERS TO RUNTIME;
+SAVE MYSQL SERVERS TO DISK;
+
+DELETE FROM mysql_users;
+INSERT INTO mysql_users (username, password, default_hostgroup, transaction_persistent) VALUES
+  ('{{ proxysql_app_user }}', '{{ proxysql_app_password }}', {{ proxysql_source_hostgroup }}, 1){% for user in proxysql_extra_users %},
+  ('{{ user.username }}', '{{ user.password }}', {{ user.default_hostgroup }}, 1){% endfor %};
+LOAD MYSQL USERS TO RUNTIME;
+SAVE MYSQL USERS TO DISK;
+
+DELETE FROM mysql_query_rules;
+{% if proxysql_enable_report_rules | bool %}
+INSERT INTO mysql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES
+  (1, 1, '{{ proxysql_report_pattern }}', {{ proxysql_replica_hostgroup }}, 1);
+{% endif %}
+LOAD MYSQL QUERY RULES TO RUNTIME;
+SAVE MYSQL QUERY RULES TO DISK;

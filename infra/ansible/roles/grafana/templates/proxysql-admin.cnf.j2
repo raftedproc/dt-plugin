@@ -1,0 +1,8 @@
+# Managed by Ansible (role grafana). Contains the admin password: 0600.
+# The sampler only issues SELECT statements against the stats tables.
+[client]
+skip-ssl
+host=127.0.0.1
+port={{ proxysql_admin_port | default(6032) }}
+user={{ proxysql_admin_user | default('admin') }}
+password={{ proxy_admin_password | default('') }}

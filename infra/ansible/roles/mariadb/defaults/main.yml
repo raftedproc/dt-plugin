@@ -1,0 +1,96 @@
+---
+# MariaDB 13.2.1 server. The archive repository and the version pin are set up
+# by the common role; this role installs the packages, renders the source or
+# replica configuration and manages the benchmark accounts.
+mariadb_mode: "{{ cdc_node_role | default('replica') }}"
+mariadb_install_packages: true
+mariadb_packages:
+  - mariadb-server
+  - mariadb-client
+mariadb_package_version: "1:13.2.1+maria~ubu2404"
+mariadb_manage_service: true
+mariadb_service_name: mariadb
+mariadb_container_name: ""
+mariadb_manage_users: true
+mariadb_users_force: false
+mariadb_verify: true
+
+mariadb_datadir: /var/lib/mysql
+mariadb_config_dir: /etc/mysql/mariadb.conf.d
+mariadb_server_binary: /usr/sbin/mariadbd
+mariadb_validate_config: true
+mariadb_tls_dir: /etc/mysql/tls
+mariadb_character_set_server: utf8mb4
+mariadb_collation_server: utf8mb4_general_ci
+
+# Source profile. `article_arm` matches the m7g/gp3 3000 IOPS stand;
+# `fast_x86` matches the m7i.8xlarge/r7a stand. Override with
+# -e mariadb_source_profile=fast_x86 or replace mariadb_source_tuning.
+mariadb_source_profiles:
+  article_arm:
+    innodb_buffer_pool_size: 20G
+    innodb_log_file_size: 4G
+    innodb_io_capacity: 2000
+    innodb_io_capacity_max: 3000
+  fast_x86:
+    innodb_buffer_pool_size: 64G
+    innodb_log_file_size: 8G
+    innodb_io_capacity: 8000
+    innodb_io_capacity_max: 16000
+mariadb_source_profile: article_arm
+mariadb_source_tuning: "{{ mariadb_source_profiles[mariadb_source_profile] }}"
+
+mariadb_source_server_id: 101
+mariadb_source_binlog_basename: source-bin
+mariadb_source_max_binlog_size: 1G
+mariadb_source_binlog_expire_seconds: 86400
+mariadb_source_binlog_space_limit: 150G
+mariadb_source_binlog_commit_wait_count: 16
+mariadb_source_binlog_commit_wait_usec: 1000
+mariadb_source_sync_binlog: 0
+mariadb_source_flush_log_at_trx_commit: 2
+mariadb_source_innodb_flush_neighbors: 0
+mariadb_source_max_connections: 5000
+mariadb_source_max_prepared_stmt_count: 1000000
+
+mariadb_replica_server_id: 3
+mariadb_replica_buffer_pool_size: 1G
+mariadb_replica_max_connections: 500
+mariadb_plugin_maturity: gamma
+
+# Accounts. Passwords come from playbooks/_secrets.yml.
+bench_user: bench
+loader_user: loader
+app_user: app
+monitor_user: monitor
+cdc_user: duckdb_cdc
+mariadb_cdc_user_host: "%"
+mariadb_cdc_user_require_ssl: true
+mariadb_socket: /run/mysqld/mysqld.sock
+mariadb_accounts_common:
+  - name: "{{ app_user }}"
+    host: "%"
+    password: "{{ bench_password }}"
+    priv: "{{ bench_database }}.*:ALL"
+  - name: "{{ monitor_user }}"
+    host: "%"
+    password: "{{ monitor_password }}"
+    priv: "*.*:USAGE,REPLICATION CLIENT"
+mariadb_accounts_source:
+  - name: "{{ bench_user }}"
+    host: "%"
+    password: "{{ bench_password }}"
+    priv: "{{ bench_database }}.*:ALL/*.*:BINLOG ADMIN,SELECT,RELOAD,LOCK TABLES,REPLICATION CLIENT,BINLOG MONITOR"
+  - name: "{{ cdc_user }}"
+    host: "{{ mariadb_cdc_user_host }}"
+    password: "{{ cdc_password }}"
+    plugin: mysql_native_password
+    priv: "*.*:REPLICATION SLAVE"
+    tls_requires:
+      ssl: true
+mariadb_accounts_replica:
+  - name: "{{ loader_user }}"
+    host: "%"
+    password: "{{ bench_password }}"
+    priv: "*.*:ALL"
+mariadb_accounts: "{{ mariadb_accounts_common + (mariadb_accounts_source if mariadb_mode == 'source' else mariadb_accounts_replica) }}"

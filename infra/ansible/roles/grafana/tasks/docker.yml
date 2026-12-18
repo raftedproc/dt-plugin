@@ -1,0 +1,43 @@
+---
+# Docker is the only external dependency of the demo UI. When Docker CE is
+# already installed, set grafana_install_docker=false and the role only
+# installs the Python SDK and starts the daemon.
+- name: Read the installed Docker CLI
+  ansible.builtin.command:
+    argv: [docker, --version]
+  register: grafana_docker_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install Docker
+  ansible.builtin.apt:
+    name: "{{ grafana_docker_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when:
+    - grafana_install_docker | bool
+    - grafana_docker_version.rc | default(1) | int != 0
+
+- name: Install the Docker SDK for Python
+  ansible.builtin.apt:
+    name: "{{ grafana_sdk_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Start and enable Docker
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: true
+  when: grafana_install_docker | bool
+
+- name: Wait for the Docker socket
+  ansible.builtin.wait_for:
+    path: /var/run/docker.sock
+    timeout: 60
+  when:
+    - grafana_install_docker | bool
+    - not ansible_check_mode

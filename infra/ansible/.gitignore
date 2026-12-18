@@ -1,0 +1,14 @@
+secrets.yml
+secrets.local.yml
+secrets.vault.yml
+inventories/aws/hosts.yml
+inventories/local/group_vars/all/secrets.yml
+artifacts/
+results/
+tls/
+*.retry
+
+host_vars/
+playbooks/host_vars
+__pycache__/
+*.pyc

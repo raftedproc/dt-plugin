@@ -1,0 +1,9 @@
+variant,setting,runs,applied_run1,applied_run2,applied_mean,vs_base_pct,cpu_us_per_rec_mean
+base,"base: stand tuned settings (workers 4, pipeline ON, accumulate ON, batch 32 MiB)",2,168008,167993,168000,0.0,15.6
+w1,inject_workers=1,2,162953,162970,162962,-3.0,15.8
+w2,inject_workers=2,2,167955,163050,165502,-1.5,15.7
+w8,inject_workers=8,2,162903,149605,156254,-7.0,16.4
+b8m,batch_bytes=8 MiB,2,163047,163019,163033,-3.0,16.5
+b128m,batch_bytes=128 MiB,2,154048,158441,156244,-7.0,15.4
+nopipe,apply_pipeline=OFF,2,50121,48725,49423,-70.6,37.1
+plain,"workers=1, pipeline OFF, accumulate OFF",2,19071,18673,18872,-88.8,75.2

@@ -1,0 +1,48 @@
+---
+- name: Check the operating system
+  ansible.builtin.import_tasks: assert.yml
+  tags: [common]
+
+- name: Configure the MariaDB 13.2.1 archive repository
+  ansible.builtin.import_tasks: repo.yml
+  tags: [common]
+
+- name: Install base, measurement and build packages
+  ansible.builtin.import_tasks: packages.yml
+  tags: [common]
+
+- name: Create the bench working directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ cdc_bench_user }}"
+    group: "{{ cdc_bench_group }}"
+    mode: "0755"
+  loop:
+    - "{{ cdc_bench_root }}"
+    - "{{ cdc_bench_root }}/bench"
+    - "{{ cdc_bench_root }}/results"
+    - "{{ cdc_bench_root }}/collect"
+  when: cdc_bench_root | length > 0
+
+- name: Apply kernel performance settings
+  ansible.builtin.import_tasks: sysctl.yml
+  tags: [common]
+
+- name: Stage TLS certificates
+  ansible.builtin.import_tasks: tls.yml
+  tags: [common, tls]
+
+- name: Map the stand role names to private addresses
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: "\\s{{ item.key | regex_escape }}$"
+    line: "{{ item.value }} {{ item.key }}"
+    state: present
+  loop: "{{ common_host_aliases | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - common_manage_host_aliases | bool
+    - item.value | length > 0
+  tags: [common]

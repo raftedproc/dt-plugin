@@ -1,0 +1,24 @@
+---
+- name: Install MariaDB 13.2.1
+  ansible.builtin.import_tasks: install.yml
+  tags: [mariadb]
+
+- name: Render the source configuration
+  ansible.builtin.import_tasks: source.yml
+  when: mariadb_mode == 'source'
+  tags: [mariadb, mysql-source]
+
+- name: Render the replica configuration
+  ansible.builtin.import_tasks: replica.yml
+  when: mariadb_mode == 'replica'
+  tags: [mariadb, mysql-replica]
+
+- name: Create the benchmark and CDC accounts
+  ansible.builtin.import_tasks: users.yml
+  when: mariadb_manage_users | bool
+  tags: [mariadb, users]
+
+- name: Verify the server settings
+  ansible.builtin.import_tasks: verify.yml
+  when: mariadb_verify | bool
+  tags: [mariadb, verify]

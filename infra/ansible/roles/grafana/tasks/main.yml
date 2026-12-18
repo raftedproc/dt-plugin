@@ -1,0 +1,56 @@
+---
+# grafana: the demo UI plus the two samplers that fill cdc_demo.metrics.
+#
+#   analytics -> metrics store, analytics sampler, no UI
+#   client    -> Grafana container, client sampler
+#
+# The split keeps every query next to the server it reads: DuckDB counters and
+# the DuckDB memory pragma need a local SUPER connection, while the ProxySQL
+# admin interface only listens on the client host.
+- name: Validate the demo Grafana inputs
+  ansible.builtin.import_tasks: assert.yml
+  tags: [grafana, always]
+
+- name: Create the demo metrics store on the analytics host
+  ansible.builtin.import_tasks: metrics_store.yml
+  when: grafana_sampler_scope == 'analytics'
+  tags: [grafana, grafana_metrics]
+
+- name: Install the analytics metrics sampler
+  ansible.builtin.import_tasks: sampler.yml
+  when: grafana_sampler_scope == 'analytics'
+  tags: [grafana, grafana_metrics]
+
+- name: Install Docker for Grafana
+  ansible.builtin.import_tasks: docker.yml
+  when: grafana_ui_enabled | bool
+  tags: [grafana]
+
+- name: Install the client metrics sampler
+  ansible.builtin.import_tasks: sampler_client.yml
+  when: grafana_sampler_scope == 'client'
+  tags: [grafana, grafana_metrics]
+
+- name: Provision the Grafana container
+  ansible.builtin.import_tasks: container.yml
+  when: grafana_ui_enabled | bool
+  tags: [grafana]
+
+- name: Restart Grafana for changed provisioning before checking it
+  ansible.builtin.meta: flush_handlers
+  tags: [grafana]
+
+- name: Verify Grafana and the provisioned dashboard
+  ansible.builtin.import_tasks: verify.yml
+  when:
+    - grafana_ui_enabled | bool
+    - grafana_verify | bool
+  tags: [grafana, grafana_verify]
+
+- name: Create the read-only viewer login
+  ansible.builtin.import_tasks: viewer.yml
+  when:
+    - grafana_ui_enabled | bool
+    - grafana_viewer_user | length > 0
+    - not ansible_check_mode
+  tags: [grafana, grafana_viewer]

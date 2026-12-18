@@ -1,0 +1,21 @@
+---
+# Handlers run in declaration order, so the systemd reload always precedes
+# the timer restart when both are notified by the same run.
+- name: Reload the demo metrics units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  listen: grafana metrics reload
+
+- name: Restart the demo metrics timer
+  ansible.builtin.systemd_service:
+    name: "{{ grafana_metrics_service }}.timer"
+    state: restarted
+  listen: grafana metrics restart
+
+- name: Restart the Grafana container
+  community.docker.docker_container:
+    name: "{{ grafana_container_name }}"
+    image: "{{ grafana_image }}"
+    state: started
+    restart: true
+  listen: grafana restart

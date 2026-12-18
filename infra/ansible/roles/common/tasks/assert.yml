@@ -1,0 +1,18 @@
+---
+- name: Require Ubuntu 24.04 (noble)
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == 'Ubuntu'
+      - ansible_distribution_release == 'noble'
+    fail_msg: >-
+      MariaDB 13.2.1 packages are pinned to Ubuntu 24.04 (noble).
+      This host is {{ ansible_distribution }} {{ ansible_distribution_release }}.
+    quiet: true
+  when: common_require_ubuntu_2404 | bool
+
+- name: Require a supported CPU architecture
+  ansible.builtin.assert:
+    that:
+      - ansible_architecture in ['x86_64', 'aarch64']
+    fail_msg: "Only x86_64 and aarch64 are supported, found {{ ansible_architecture }}."
+    quiet: true

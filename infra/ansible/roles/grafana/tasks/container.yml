@@ -1,0 +1,74 @@
+---
+- name: Ensure the Grafana provisioning directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ grafana_provisioning_dir }}/datasources"
+    - "{{ grafana_provisioning_dir }}/dashboards"
+    - "{{ grafana_dashboards_dir }}"
+
+# Grafana in the official image runs as UID 472. The provisioning files carry
+# the datasource password, so they are owned by that UID and mode 0600: the
+# container reads them, other users of the host do not.
+- name: Render the analytics datasource
+  ansible.builtin.template:
+    src: datasource.yml.j2
+    dest: "{{ grafana_provisioning_dir }}/datasources/cdc-analytics.yml"
+    owner: "{{ grafana_container_uid }}"
+    group: "{{ grafana_container_uid }}"
+    mode: "0600"
+  no_log: true
+  notify: grafana restart
+
+- name: Render the dashboard provider
+  ansible.builtin.template:
+    src: dashboards.yml.j2
+    dest: "{{ grafana_provisioning_dir }}/dashboards/cdc-demo.yml"
+    owner: "{{ grafana_container_uid }}"
+    group: "{{ grafana_container_uid }}"
+    mode: "0600"
+  notify: grafana restart
+
+- name: Render the CDC demo dashboards
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ grafana_dashboards_dir }}/{{ item.dest }}"
+    owner: "{{ grafana_container_uid }}"
+    group: "{{ grafana_container_uid }}"
+    mode: "0600"
+  loop:
+    - {src: cdc-demo-dashboard.json.j2, dest: cdc-demo.json}
+    - {src: cdc-demo-story-dashboard.json.j2, dest: cdc-demo-story.json}
+  notify: grafana restart
+
+- name: Ensure the Grafana data volume exists
+  community.docker.docker_volume:
+    name: "{{ grafana_volume_name }}"
+    state: present
+
+- name: Run the Grafana container
+  community.docker.docker_container:
+    name: "{{ grafana_container_name }}"
+    image: "{{ grafana_image }}"
+    state: started
+    restart_policy: unless-stopped
+    pull: "{{ grafana_pull_image }}"
+    ports:
+      - "{{ grafana_bind_address }}:{{ grafana_http_port }}:3000"
+    volumes:
+      - "{{ grafana_provisioning_dir }}:/etc/grafana/provisioning:ro"
+      - "{{ grafana_dashboards_dir }}:/var/lib/grafana/dashboards:ro"
+      - "{{ grafana_volume_name }}:/var/lib/grafana"
+    env:
+      GF_SECURITY_ADMIN_USER: "{{ grafana_admin_user | string }}"
+      GF_SECURITY_ADMIN_PASSWORD: "{{ grafana_admin_password | string }}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "{{ 'true' if grafana_anonymous_enabled | bool else 'false' }}"
+      GF_LOG_MODE: "console"

@@ -1,0 +1,3 @@
+proxy-client|95|0|plain|rate=2000,minpct=97,client=100,steal=3,timeout=200|{stand} harness run_proxysql.sh --scenario all --runs 3 --duration 180 --warmup 30 --rate 2000 --threads 128 --tables 8 --table-size 10000000 --repeats 20 --query-concurrency 1 --e-via-proxy --label {label}
+placement-source|15|0|none|-|{stand} placement source && {metrics} install && {metrics} check
+proxy-source|95|0|plain|rate=2000,minpct=97,client=100,steal=3,timeout=200|{stand} harness run_proxysql.sh --scenario all --runs 3 --duration 180 --warmup 30 --rate 2000 --threads 128 --tables 8 --table-size 10000000 --repeats 20 --query-concurrency 1 --e-via-proxy --label {label}

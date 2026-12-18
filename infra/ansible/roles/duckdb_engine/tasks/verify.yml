@@ -1,0 +1,60 @@
+---
+- name: Read the DuckDB engine support flag
+  ansible.mysql.mysql_query:
+    query: "SELECT SUPPORT AS support FROM information_schema.ENGINES WHERE ENGINE = 'DuckDB'"
+    login_user: root
+    login_unix_socket: "{{ duckdb_engine_socket }}"
+    config_file: ""
+  register: duckdb_engine_support
+  changed_when: false
+  # R15: a query that did not run must fail the play, not be reported as
+  # "the engine is not there" by the assert below.
+  when: not ansible_check_mode
+
+- name: Require DuckDB YES
+  ansible.builtin.assert:
+    that:
+      - duckdb_engine_support.query_result | default([]) | length == 1
+      - duckdb_engine_support.query_result[0][0].support == 'YES'
+    fail_msg: >-
+      SHOW ENGINES has no DuckDB=YES (got {{ duckdb_engine_support.query_result | default('nothing') }}).
+      Check that libatomic1 is installed, that ha_duckdb.so is in
+      {{ duckdb_engine_plugin_dir }} and that the server log has no plugin load error.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Restart now if the configuration changed, so the check below sees it
+  ansible.builtin.meta: flush_handlers
+
+- name: Read the DuckDB tuning in effect
+  ansible.mysql.mysql_query:
+    query: >-
+      SELECT VARIABLE_NAME AS name, VARIABLE_VALUE AS value FROM information_schema.GLOBAL_VARIABLES
+      WHERE VARIABLE_NAME IN ('DUCKDB_MEMORY_LIMIT', 'DUCKDB_CHECKPOINT_THRESHOLD', 'DUCKDB_DISABLED_COMPRESSION_METHODS', 'DUCKDB_DML_IN_BATCH')
+    login_user: root
+    login_unix_socket: "{{ duckdb_engine_socket }}"
+    config_file: ""
+  register: duckdb_engine_tuning_live
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - duckdb_engine_manage_tuning | bool
+
+- name: Require the DuckDB tuning file to be in effect
+  vars:
+    duckdb_engine_live: "{{ duckdb_engine_tuning_live.query_result[0] | items2dict(key_name='name', value_name='value') }}"
+  ansible.builtin.assert:
+    that:
+      - >-
+        not duckdb_engine_memory_limit
+        or (duckdb_engine_live.DUCKDB_MEMORY_LIMIT | default('0') | human_to_bytes) == (duckdb_engine_memory_limit | string | human_to_bytes)
+      - >-
+        not duckdb_engine_checkpoint_threshold
+        or (duckdb_engine_live.DUCKDB_CHECKPOINT_THRESHOLD | default('0') | human_to_bytes) == (duckdb_engine_checkpoint_threshold | string | human_to_bytes)
+      - (duckdb_engine_live.DUCKDB_DISABLED_COMPRESSION_METHODS | default('')) == duckdb_engine_disabled_compression_methods
+      - (duckdb_engine_live.DUCKDB_DML_IN_BATCH | default('')) == ('ON' if duckdb_engine_dml_in_batch | bool else 'OFF')
+    fail_msg: "the server does not run with the DuckDB tuning file: {{ duckdb_engine_live }}"
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - duckdb_engine_manage_tuning | bool

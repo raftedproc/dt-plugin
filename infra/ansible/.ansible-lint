@@ -1,0 +1,16 @@
+---
+# Production profile; run from ansible/:
+#   uvx ansible-lint
+# The homelab Docker stand is linted with the same rules as AWS.
+profile: production
+
+exclude_paths:
+  - inventories/test/
+
+warn_list:
+  - experimental
+
+# Account names and shared tuning knobs live in group_vars/all on purpose:
+# they are consumed by several roles (mariadb, bench, proxysql).
+skip_list:
+  - var-naming[no-role-prefix]

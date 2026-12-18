@@ -1,0 +1,142 @@
+---
+- name: Read the analytics server version
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "SELECT VERSION() AS server_version"
+  register: snapshot_analytics_version
+  changed_when: false
+
+- name: Read the DuckDB library version
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: >-
+      SELECT COALESCE((SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS
+      WHERE VARIABLE_NAME = 'DUCKDB_VERSION'), 'unknown') AS duckdb_version
+  register: snapshot_duckdb_version
+  changed_when: false
+
+- name: Read the plugin versions
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: >-
+      SELECT PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_STATUS FROM information_schema.PLUGINS
+      WHERE PLUGIN_NAME LIKE 'DUCKDB%'
+  register: snapshot_plugins
+  changed_when: false
+
+- name: Initialise the plugin map
+  ansible.builtin.set_fact:
+    snapshot_plugin_versions: {}
+
+- name: Remember the plugin versions
+  ansible.builtin.set_fact:
+    snapshot_plugin_versions: >-
+      {{ snapshot_plugin_versions | combine({ item.PLUGIN_NAME:
+           {'version': item.PLUGIN_VERSION, 'status': item.PLUGIN_STATUS} }) }}
+  loop: "{{ (snapshot_plugins.query_result | default([[]]) | first) | default([]) }}"
+  loop_control:
+    label: "{{ item.PLUGIN_NAME }}"
+
+- name: Build the snapshot manifest metadata
+  ansible.builtin.set_fact:
+    snapshot_manifest_meta:
+      schema_version: 1
+      tool: ansible/roles/snapshot
+      label: "{{ snapshot_label }}"
+      created_at_utc: "{{ ansible_date_time.iso8601 }}"
+      created_on: "{{ inventory_hostname }}"
+      demo_mode: "{{ demo_mode | default('proxied') }}"
+      database: "{{ snapshot_analytics_database }}"
+      endpoints:
+        oltp: "{{ snapshot_oltp_host }}:{{ snapshot_oltp_port }}"
+        analytics: "{{ snapshot_analytics_host }}:{{ snapshot_analytics_port }}"
+        proxysql: "{{ proxysql_host | default(client_private_ip | default(''), true) }}:{{ proxysql_mysql_port | default(6033) }}"
+      versions:
+        mariadb_analytics: "{{ snapshot_analytics_version.query_result[0][0].server_version }}"
+        mariadb_oltp: "{{ snapshot_oltp_server_version | default('not sampled', true) }}"
+        duckdb_library: "{{ snapshot_duckdb_version.query_result[0][0].duckdb_version | default('unknown', true) }}"
+        plugins: "{{ snapshot_plugin_versions }}"
+        proxysql_configured: "{{ proxysql_version | default('unknown') }}"
+        grafana_configured: "{{ grafana_version | default('unknown') }}"
+        ansible_core: "{{ ansible_version.full }}"
+      tables: "{{ snapshot_tables_meta | default({}) }}"
+      oltp:
+        enabled: "{{ snapshot_oltp_enabled | bool }}"
+        dump: "{{ snapshot_oltp_dump_rel | default('', true) }}"
+        row_counts: "{{ snapshot_oltp_row_counts | default({}) }}"
+        server_version: "{{ snapshot_oltp_server_version | default('not sampled', true) }}"
+      cdc:
+        applied_before: "{{ snapshot_cdc_before.query_result[0][0].applied | default('unknown', true) }}"
+        applied_after: "{{ snapshot_cdc_after.query_result[0][0].applied | default('unknown', true) }}"
+      restore:
+        command: >-
+          ansible-playbook -i inventories/magento/hosts.yml playbooks/demo.yml
+          --tags snapshot -e snapshot_action=restore
+          -e snapshot_label={{ snapshot_label }} -e snapshot_restore_confirm=true
+
+- name: Write the snapshot README
+  ansible.builtin.template:
+    src: README.txt.j2
+    dest: "{{ snapshot_run_dir }}/{{ snapshot_readme_name }}"
+    owner: root
+    group: root
+    mode: "0640"
+
+- name: List the snapshot files
+  ansible.builtin.find:
+    paths: "{{ snapshot_run_dir }}"
+    file_type: file
+    recurse: true
+  register: snapshot_files
+
+- name: Hash the snapshot files
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+    checksum_algorithm: sha256
+  loop: "{{ snapshot_files.files | sort(attribute='path') }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  register: snapshot_files_stat
+
+- name: Initialise the manifest file list
+  ansible.builtin.set_fact:
+    snapshot_manifest_files: []
+
+- name: Record every snapshot file
+  ansible.builtin.set_fact:
+    snapshot_manifest_files: >-
+      {{ snapshot_manifest_files + [{'path': item.item.path | replace(snapshot_run_dir + '/', ''),
+           'bytes': item.stat.size, 'sha256': item.stat.checksum,
+           'mtime': item.stat.mtime | int}] }}
+  loop: "{{ snapshot_files_stat.results }}"
+  loop_control:
+    label: "{{ item.item.path | basename }}"
+
+- name: Build the snapshot manifest
+  ansible.builtin.set_fact:
+    snapshot_manifest: >-
+      {{ snapshot_manifest_meta | combine({
+           'files': snapshot_manifest_files,
+           'totals': {'files': snapshot_manifest_files | length,
+                      'bytes': snapshot_manifest_files | map(attribute='bytes') | sum} }) }}
+
+- name: Write the snapshot manifest
+  ansible.builtin.copy:
+    content: "{{ snapshot_manifest | to_nice_json }}\n"
+    dest: "{{ snapshot_run_dir }}/{{ snapshot_manifest_name }}"
+    owner: root
+    group: root
+    mode: "0640"
+
+- name: Show the snapshot summary
+  ansible.builtin.debug:
+    msg: >-
+      Snapshot {{ snapshot_label }}: {{ snapshot_manifest.totals.files }} files,
+      {{ (snapshot_manifest.totals.bytes / 1048576) | round(1) }} MiB in
+      {{ snapshot_run_dir }}.

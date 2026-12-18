@@ -1,0 +1,130 @@
+---
+- name: Ensure the snapshot root exists
+  ansible.builtin.file:
+    path: "{{ snapshot_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure the snapshot run directory exists
+  ansible.builtin.file:
+    path: "{{ snapshot_run_dir }}"
+    state: directory
+    owner: root
+    group: "{{ snapshot_db_group }}"
+    mode: "0750"
+
+- name: Ensure the Parquet directory is writable by the database server
+  ansible.builtin.file:
+    path: "{{ snapshot_parquet_dir }}"
+    state: directory
+    owner: "{{ snapshot_db_user }}"
+    group: "{{ snapshot_db_group }}"
+    mode: "0750"
+
+- name: Ensure the OLTP directory exists
+  ansible.builtin.file:
+    path: "{{ snapshot_oltp_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Read the DuckDB engine support flag
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "SELECT SUPPORT AS support FROM information_schema.ENGINES WHERE ENGINE = 'DuckDB'"
+  register: snapshot_engine_support
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Require the DuckDB engine for the Parquet dump
+  ansible.builtin.assert:
+    that:
+      - snapshot_engine_support.query_result | default([]) | length == 1
+      - snapshot_engine_support.query_result[0][0].support | default('') == 'YES'
+    fail_msg: >-
+      The analytics host has no DuckDB engine (SHOW ENGINES has no
+      DuckDB=YES). Run the duckdb_engine role first, or take a SQL-only
+      snapshot with -e snapshot_parquet_enabled=false.
+    quiet: true
+  when:
+    - snapshot_parquet_enabled | bool
+    - not ansible_check_mode
+
+- name: Read the run_in_duckdb switch
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: "SELECT @@global.duckdb_allow_run_in_duckdb AS allowed"
+  register: snapshot_allow_run_in_duckdb
+  changed_when: false
+  when:
+    - snapshot_parquet_enabled | bool
+    - not ansible_check_mode
+
+- name: Require run_in_duckdb for the Parquet dump
+  ansible.builtin.assert:
+    that:
+      - snapshot_allow_run_in_duckdb.query_result[0][0].allowed | int == 1
+    fail_msg: >-
+      run_in_duckdb() is disabled on the analytics server. Enable
+      duckdb-allow-run-in-duckdb=ON (the duckdb_engine role sets
+      duckdb_engine_allow_run_in_duckdb=true) and restart MariaDB, or use
+      -e snapshot_parquet_enabled=false.
+    quiet: true
+  when:
+    - snapshot_parquet_enabled | bool
+    - not ansible_check_mode
+
+- name: Read the CDC applied position before the snapshot
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: >-
+      SELECT COALESCE((SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS
+      WHERE VARIABLE_NAME = 'DUCKDB_CDC_APPLIED'), 'unknown') AS applied
+  register: snapshot_cdc_before
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Start with an empty table metadata map
+  ansible.builtin.set_fact:
+    snapshot_tables_meta: {}
+
+- name: Snapshot every DuckDB table
+  ansible.builtin.include_tasks: snapshot_table.yml
+  loop: "{{ snapshot_tables }}"
+  loop_control:
+    loop_var: snapshot_table
+    label: "{{ snapshot_table }}"
+  when:
+    - snapshot_parquet_enabled | bool
+    - not ansible_check_mode
+
+- name: Dump the OLTP database
+  ansible.builtin.include_tasks: snapshot_oltp.yml
+  when:
+    - snapshot_oltp_enabled | bool
+    - not ansible_check_mode
+
+- name: Read the CDC applied position after the snapshot
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ snapshot_analytics_socket }}"
+    config_file: ""
+    query: >-
+      SELECT COALESCE((SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS
+      WHERE VARIABLE_NAME = 'DUCKDB_CDC_APPLIED'), 'unknown') AS applied
+  register: snapshot_cdc_after
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Write the manifest
+  ansible.builtin.include_tasks: manifest.yml
+  when: not ansible_check_mode

@@ -1,0 +1,52 @@
+---
+- name: Look for the source CA staged on the replica
+  ansible.builtin.stat:
+    path: "{{ mariadb_tls_dir | default('/etc/mysql/tls') }}/ca.pem"
+  register: cdc_plugin_staged_ca
+
+- name: Ensure the source CA file for the CDC client
+  ansible.builtin.copy:
+    src: "{{ mariadb_tls_dir | default('/etc/mysql/tls') }}/ca.pem"
+    dest: "{{ cdc_plugin_source_tls_ca }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  when: cdc_plugin_staged_ca.stat.exists
+
+- name: Take the source CA from the OLTP host when it was not staged here
+  when: not cdc_plugin_staged_ca.stat.exists
+  block:
+    - name: Look for the CA on the OLTP host
+      ansible.builtin.stat:
+        path: "{{ cdc_plugin_source_ca_path }}"
+      delegate_to: "{{ source_host }}"
+      register: cdc_plugin_source_ca_stat
+      when: source_host | default('') | length > 0
+
+    - name: Require the CA that signed the source server certificate
+      ansible.builtin.assert:
+        that:
+          - source_host | default('') | length > 0
+          - cdc_plugin_source_ca_stat.stat.exists
+        fail_msg: >-
+          The CDC client needs the CA that signed the source server certificate.
+          It is not under {{ mariadb_tls_dir | default('/etc/mysql/tls') }} on this
+          replica and not at {{ cdc_plugin_source_ca_path }} on the OLTP host
+          {{ source_host | default('(no source host in the inventory)') }}. Point
+          cdc_plugin_source_ca_path at the file named by the source's ssl_ca.
+        quiet: true
+
+    - name: Read the CA from the OLTP host
+      ansible.builtin.slurp:
+        src: "{{ cdc_plugin_source_ca_path }}"
+      delegate_to: "{{ source_host }}"
+      register: cdc_plugin_source_ca
+
+    - name: Install the OLTP host's CA for the CDC client
+      ansible.builtin.copy:
+        content: "{{ cdc_plugin_source_ca.content | b64decode }}"
+        dest: "{{ cdc_plugin_source_tls_ca }}"
+        owner: root
+        group: root
+        mode: "0644"

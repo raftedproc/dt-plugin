@@ -1,0 +1,35 @@
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+terraform.tfstate.d/
+*.plan
+.terraform.lock.hcl.bak
+
+# Secrets and generated configs
+secrets.env
+.env
+*.env
+client_env.sh
+env.sh
+*.cnf
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+hosts*.json
+inventory.ini
+inventory.yml
+
+# Logs and artifacts
+*.log
+artifacts/
+runs/
+
+# Editor/OS
+.DS_Store
+*.swp
+# The local stand ships two static MariaDB configs; they are not secrets.
+!local/config/99-local-source.cnf
+!local/config/99-local-replica.cnf

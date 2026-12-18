@@ -1,0 +1,33 @@
+---
+- name: Ensure the benchmark database exists
+  ansible.mysql.mysql_db:
+    name: "{{ bench_database }}"
+    state: present
+    login_user: root
+    login_unix_socket: "{{ mariadb_socket }}"
+    config_file: ""
+  when:
+    - mariadb_manage_users | bool
+    - not ansible_check_mode
+
+- name: Create or update the MariaDB accounts
+  ansible.mysql.mysql_user:
+    name: "{{ item.name }}"
+    host: "{{ item.host }}"
+    password: "{{ item.password }}"
+    plugin: "{{ item.plugin | default(omit) }}"
+    priv: "{{ item.priv }}"
+    tls_requires: "{{ item.tls_requires | default(omit) }}"
+    state: present
+    update_password: always
+    sql_log_bin: false
+    login_user: root
+    login_unix_socket: "{{ mariadb_socket }}"
+    config_file: ""
+  loop: "{{ mariadb_accounts }}"
+  loop_control:
+    label: "{{ item.name }}@{{ item.host }}"
+  no_log: true
+  when:
+    - mariadb_manage_users | bool
+    - not ansible_check_mode

@@ -1,0 +1,33 @@
+---
+- name: Read the installed ProxySQL version
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - "-f=${Version}"
+      - proxysql
+  register: proxysql_installed_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Download the ProxySQL package
+  ansible.builtin.get_url:
+    url: "{{ proxysql_deb_url }}"
+    dest: /var/tmp/proxysql_{{ proxysql_version }}.deb
+    checksum: "{{ ('sha256:' + proxysql_deb_sha256) if proxysql_deb_sha256 | length > 0 else omit }}"
+    mode: "0644"
+  when: not (proxysql_installed_version.stdout | default('') | trim).startswith(proxysql_version)
+
+- name: Install ProxySQL
+  ansible.builtin.apt:
+    lock_timeout: 600
+    deb: /var/tmp/proxysql_{{ proxysql_version }}.deb
+    state: present
+  when: not (proxysql_installed_version.stdout | default('') | trim).startswith(proxysql_version)
+
+# R10: the service is started in configure.yml, after /etc/proxysql.cnf has
+# been rendered. ProxySQL reads that file only when the datadir has no
+# proxysql.db, so a start before the render would seed the database from the
+# package defaults (admin:admin, default threads) and the rendered file would
+# never be used.

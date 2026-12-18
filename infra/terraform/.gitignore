@@ -1,0 +1,21 @@
+# Local Terraform artifacts: never committed.
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfstate.d/
+*.tfplan
+crash.log
+
+# Provider lock files are resolved per environment at init time; the provider
+# range is pinned in main.tf instead of committing four lock copies.
+.terraform.lock.hcl
+
+# Operator-specific values: state backend settings and local variable overlays.
+backend.hcl
+*.auto.tfvars
+
+# Generated Ansible inventories (host addresses) stay local.
+hosts*.yml
+hosts*.yaml
+
+*.active

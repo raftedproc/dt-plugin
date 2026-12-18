@@ -1,0 +1,14 @@
+[Unit]
+Description=cdc-bench sar fallback, one sample per second
+StartLimitIntervalSec=0
+
+[Service]
+Environment=LC_ALL=C
+ExecStart={{ metrics_bin_dir }}/cdc-metrics-rotate sar {{ metrics_log_dir }}/sar
+Restart=always
+RestartSec=1
+CPUAccounting=yes
+MemoryAccounting=yes
+
+[Install]
+WantedBy=multi-user.target

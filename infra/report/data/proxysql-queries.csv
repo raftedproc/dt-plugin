@@ -1,0 +1,33 @@
+query,target,target_ru,n,median_ms,p95_ms,min_ms,max_ms
+01_group_by_bucket,source-direct,InnoDB напрямую,20,3475.35,3481.12,3472.83,3492.84
+01_group_by_bucket,proxy-via-source,InnoDB через ProxySQL,20,3480.84,3483.00,3471.18,3483.21
+01_group_by_bucket,replica-direct,DuckDB напрямую,20,21.77,24.11,21.65,24.79
+01_group_by_bucket,proxy-routed,DuckDB через ProxySQL,20,22.03,23.16,21.85,24.40
+02_range_filter,source-direct,InnoDB напрямую,20,55.73,55.80,55.65,55.91
+02_range_filter,proxy-via-source,InnoDB через ProxySQL,20,56.76,57.03,56.59,57.27
+02_range_filter,replica-direct,DuckDB напрямую,20,2.81,2.94,2.56,2.98
+02_range_filter,proxy-routed,DuckDB через ProxySQL,20,2.96,3.14,2.83,3.16
+03_order_by_k,source-direct,InnoDB напрямую,20,0.60,0.67,0.54,0.69
+03_order_by_k,proxy-via-source,InnoDB через ProxySQL,20,0.78,0.89,0.67,1.05
+03_order_by_k,replica-direct,DuckDB напрямую,20,6.68,7.15,5.94,7.15
+03_order_by_k,proxy-routed,DuckDB через ProxySQL,20,6.94,7.40,6.14,7.40
+04_join_small,source-direct,InnoDB напрямую,20,5421.00,5428.08,5393.77,5430.74
+04_join_small,proxy-via-source,InnoDB через ProxySQL,20,5385.88,5406.39,5375.28,5412.38
+04_join_small,replica-direct,DuckDB напрямую,20,28.33,30.31,27.50,30.67
+04_join_small,proxy-routed,DuckDB через ProxySQL,20,28.21,29.97,27.95,30.81
+05_aggregate_columns,source-direct,InnoDB напрямую,20,2002.47,2004.70,2000.72,2004.83
+05_aggregate_columns,proxy-via-source,InnoDB через ProxySQL,20,2002.93,2011.47,2001.23,2012.90
+05_aggregate_columns,replica-direct,DuckDB напрямую,20,23.81,25.51,23.19,25.57
+05_aggregate_columns,proxy-routed,DuckDB через ProxySQL,20,23.78,25.18,23.14,26.04
+06_group_by_k1000,source-direct,InnoDB напрямую,20,4979.36,4985.18,4971.62,4986.60
+06_group_by_k1000,proxy-via-source,InnoDB через ProxySQL,20,4984.49,4991.52,4819.48,4991.74
+06_group_by_k1000,replica-direct,DuckDB напрямую,20,37.59,39.07,37.07,39.58
+06_group_by_k1000,proxy-routed,DuckDB через ProxySQL,20,38.11,41.09,37.45,41.35
+07_top_n_by_sum,source-direct,InnoDB напрямую,20,3464.27,3467.41,3462.09,3467.81
+07_top_n_by_sum,proxy-via-source,InnoDB через ProxySQL,20,3473.58,3475.11,3463.12,3476.44
+07_top_n_by_sum,replica-direct,DuckDB напрямую,20,21.05,23.37,20.91,23.91
+07_top_n_by_sum,proxy-routed,DuckDB через ProxySQL,20,21.19,23.04,20.79,23.49
+08_scan_columns,source-direct,InnoDB напрямую,20,3874.11,3880.14,3869.53,3892.69
+08_scan_columns,proxy-via-source,InnoDB через ProxySQL,20,3834.65,3840.67,3828.42,3846.10
+08_scan_columns,replica-direct,DuckDB напрямую,20,38.50,40.45,38.11,40.64
+08_scan_columns,proxy-routed,DuckDB через ProxySQL,20,38.75,40.37,38.24,40.84

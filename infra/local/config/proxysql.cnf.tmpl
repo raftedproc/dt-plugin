@@ -1,0 +1,33 @@
+datadir="/var/lib/proxysql"
+
+admin_variables=
+{
+  admin_credentials="admin:__PROXYSQL_ADMIN_PASSWORD__"
+  mysql_ifaces="0.0.0.0:6032"
+}
+
+mysql_variables=
+{
+  threads=4
+  max_connections=4000
+  monitor_username="monitor"
+  monitor_password="__MONITOR_PASSWORD__"
+  monitor_history=600000
+  have_ssl=false
+}
+
+mysql_servers =
+(
+  { address="source" port=3306 hostgroup=10 max_connections=4000 comment="local-oltp-source" },
+  { address="replica" port=3306 hostgroup=30 max_connections=4000 comment="local-duckdb-replica" }
+)
+
+mysql_users =
+(
+  { username="app" password="__BENCH_PASSWORD__" default_hostgroup=10 transaction_persistent=1 }
+)
+
+mysql_query_rules =
+(
+  { rule_id=1 active=1 match_pattern="^SELECT\s+(k\s*%\s*100\s+AS\s+bucket|k\s*%\s*1000\s+AS\s+b,|id,k\s+FROM\s+sbtest[0-9]+\s+ORDER\s+BY\s+k)" destination_hostgroup=30 apply=1 }
+)

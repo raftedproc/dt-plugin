@@ -1,0 +1,48 @@
+---
+- name: Require a known sampler scope
+  ansible.builtin.assert:
+    that:
+      - grafana_sampler_scope in ['', 'analytics', 'client']
+    fail_msg: >-
+      grafana_sampler_scope must be 'analytics' or 'client', got
+      '{{ grafana_sampler_scope }}'. playbooks/demo.yml sets it per play;
+      an empty value installs nothing.
+    quiet: true
+
+- name: Require the demo endpoints
+  ansible.builtin.assert:
+    that:
+      - demo_analytics_host | length > 0
+      - (grafana_sampler_scope != 'client') or (demo_oltp_host | length > 0)
+    fail_msg: >-
+      The demo contract needs analytics_host and oltp_host. Set them in the
+      inventory (inventories/magento/group_vars/all.yml) or pass
+      -e analytics_host=... -e oltp_host=....
+    quiet: true
+  when: grafana_sampler_scope | length > 0
+
+- name: Require the demo secrets
+  ansible.builtin.assert:
+    that:
+      - demo_password | length >= 12
+      - grafana_admin_password | length >= 10
+    fail_msg: >-
+      demo_password and grafana_admin_password are missing or too short.
+      playbooks/demo.yml asks for them (playbooks/_demo_secrets.yml), or
+      pass -e @ansible/secrets.yml with both keys filled in.
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - (grafana_ui_enabled | bool) or (grafana_sampler_scope | length > 0)
+
+- name: Require a valid ProxySQL endpoint in proxied mode
+  ansible.builtin.assert:
+    that:
+      - demo_proxysql_host | length > 0
+    fail_msg: >-
+      demo_mode=proxied needs proxysql_host (the host that runs ProxySQL).
+      Set it in the inventory or switch the demo to -e demo_mode=direct.
+    quiet: true
+  when:
+    - grafana_proxy_enabled | bool
+    - grafana_sampler_scope == 'client'

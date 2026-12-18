@@ -1,0 +1,9 @@
+stage,mode,minutes_estimate,note
+Машины ssh cloud-init,restore from S3,5,estimate not measured
+Пакеты MariaDB движок CDC,restore from S3,8,midpoint of 6-10; estimate not measured
+Данные,restore from S3,4,midpoint of 3-5; estimate not measured
+ProxySQL Grafana нагрузка,restore from S3,3,estimate not measured
+Машины ssh cloud-init,fresh load,5,estimate not measured
+Пакеты MariaDB движок CDC,fresh load,8,midpoint of 6-10; estimate not measured
+Данные,fresh load,38,midpoint of 30-45; estimate not measured
+ProxySQL Grafana нагрузка,fresh load,3,estimate not measured

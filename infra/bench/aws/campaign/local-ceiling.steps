@@ -1,0 +1,1 @@
+ceil-a|3|0|run|rate=200000,minpct=97|{stand} harness run_cdc_apply.sh --scenario live --rate 200000 --duration 20 --warmup 3 --threads 4 --tables 8 --table-size 20000 --label {label}

@@ -1,0 +1,6 @@
+query,cold_ms,hot_ms,cpu_ms,cpu_over_hot_x
+01 group by bucket,407.7,41.9,197.7,4.71
+03 order by k,368.4,28.1,61.2,2.17
+05 aggregate columns,2325.6,59.1,1377.0,23.3
+06 group by k1000,1872.2,103.1,1312.0,12.7
+08 scan columns,3436.7,153.4,2717.6,17.7

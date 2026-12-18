@@ -1,0 +1,12 @@
+---
+- name: Install the DuckDB engine
+  ansible.builtin.import_tasks: install.yml
+  tags: [engine]
+
+- name: Render the engine configuration
+  ansible.builtin.import_tasks: configure.yml
+  tags: [engine]
+
+- name: Verify the engine
+  ansible.builtin.import_tasks: verify.yml
+  tags: [engine, verify]

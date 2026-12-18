@@ -1,0 +1,45 @@
+---
+- name: Gather the address and architecture facts of every node
+  ansible.builtin.setup:
+    gather_subset: [min, network]
+  tags: [always]
+
+- name: Resolve the node roles of this host
+  ansible.builtin.set_fact:
+    metrics_is_server: "{{ inventory_hostname == metrics_server_host }}"
+    metrics_is_db: "{{ inventory_hostname in metrics_db_hosts }}"
+    metrics_is_replica: "{{ inventory_hostname in metrics_replica_hosts }}"
+    metrics_is_proxysql: "{{ inventory_hostname in metrics_proxysql_hosts }}"
+  tags: [always]
+
+- name: Install the collection on this node
+  ansible.builtin.import_tasks: install.yml
+  tags: [install]
+
+- name: Install the VictoriaMetrics server
+  ansible.builtin.import_tasks: server.yml
+  when: metrics_is_server | bool
+  tags: [install]
+
+- name: Check the fallback files of this node
+  ansible.builtin.import_tasks: check_node.yml
+  tags: [check]
+
+- name: Check the scraper
+  ansible.builtin.import_tasks: check_server.yml
+  when: metrics_is_server | bool
+  tags: [check]
+
+- name: Export from this node
+  ansible.builtin.import_tasks: export_node.yml
+  tags: [export, export_nodes, never]
+
+- name: Export from the server
+  ansible.builtin.import_tasks: export_server.yml
+  when: metrics_is_server | bool
+  tags: [export, export_server, never]
+
+- name: Report a run window
+  ansible.builtin.import_tasks: report.yml
+  when: metrics_is_server | bool
+  tags: [report, never]

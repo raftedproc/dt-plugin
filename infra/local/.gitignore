@@ -1,0 +1,13 @@
+.env
+# Atomic-write leftovers (.env.XXXXXX) carry passwords: never commit them.
+.env.*
+!.env.example
+secrets.yml
+.secrets.yml.*
+runtime/
+artifacts/
+# The lock now lives outside the clone, these are leftovers of older runs.
+.up.lock
+.up.lock.d/
+# reset.sh --full archives .env/secrets.yml/runtime here.
+.reset-backup-*/

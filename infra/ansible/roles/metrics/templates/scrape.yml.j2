@@ -1,0 +1,21 @@
+global:
+  scrape_interval: {{ metrics_scrape_interval }}
+  scrape_timeout: {{ metrics_scrape_timeout }}
+scrape_configs:
+{% for job in metrics_jobs %}
+  - job_name: {{ job.name }}
+    metrics_path: {{ job.path | default('/metrics') }}
+    static_configs:
+{% for t in job.targets %}
+      - targets: ["{{ t.address }}"]
+        labels:
+          node: {{ t.node }}
+          role: {{ t.role }}
+{% endfor %}
+{% endfor %}
+  - job_name: victoria
+    static_configs:
+      - targets: ["127.0.0.1:{{ metrics_vm_port }}"]
+        labels:
+          node: {{ inventory_hostname }}
+          role: metrics

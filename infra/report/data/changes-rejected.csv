@@ -1,0 +1,7 @@
+switch,repo,measurement,result,cause
+key_table_reuse,engine,drain-combo-a2 (1 run per side),no gain: 168068 vs 167598 / 160257 records/s,reuse pays DESCRIBE and two DELETE (about 2.4 ms) against create+drop (about 1.5 ms) per merge
+sort_keys,engine,drain-combo-a2 (1 run per side),no gain: 173813 without vs 160257 / 167598 with,DELETE is a hash join over an unindexed target; key order does not matter
+dedup_map,engine,drain-combo-a2 (1 run per side),no gain: 166297 without vs 160257 / 167598 with,saves about 25 ns per staged row; selection is about 1 s per drain
+int_key,engine,drain-combo-a2 (1 run per side),no gain: 167318 without vs 160257 / 167598 with,9-byte and 5-byte keys both fit std::string inline buffer
+stage_clear_batch,engine,drain-main-a1 (3 runs per side; SQL stage path),80296 vs 80630 records/s,clear is 1.2% of a record; native path never creates stage tables
+spool_read_buffer,plugin,drain-main-a1 (3 runs per side),268249 vs 268208 records/s,allocation already cheap; read is off the apply thread with read_ahead

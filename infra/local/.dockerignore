@@ -1,0 +1,35 @@
+# Build context is local/ (see compose.yaml), so without this file every build
+# sends the whole stand directory to the Docker daemon -- and over the network
+# with --context homelab. The Dockerfiles only need images/; everything below
+# stays on the host.
+
+# Secrets and private keys.
+.env
+.env.*
+secrets.yml
+.secrets.yml.*
+.reset-backup-*/
+*.key
+*.pem
+*.p12
+*.csr
+*.srl
+
+# Rendered configs (passwords in init SQL, proxysql.cnf), TLS material,
+# client workdirs, bench results and mounted plugin artifacts.
+runtime/
+artifacts/
+
+# Host bookkeeping and leftovers.
+.up.lock
+.up.lock.d/
+.git
+.gitignore
+.DS_Store
+*.log
+__pycache__/
+*.pyc
+*.pyo
+
+# Documentation is not part of any image.
+*.md

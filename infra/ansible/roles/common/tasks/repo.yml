@@ -1,0 +1,57 @@
+---
+- name: Install the MariaDB archive repository key and pin
+  when: common_install_packages | bool
+  block:
+    - name: Ensure the apt keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Fetch the MariaDB release signing key
+      ansible.builtin.get_url:
+        url: "{{ mariadb_key_url }}"
+        dest: /etc/apt/keyrings/mariadb.pgp
+        owner: root
+        group: root
+        mode: "0644"
+      register: common_mariadb_key
+
+    - name: Stat the dearmored MariaDB signing key
+      ansible.builtin.stat:
+        path: "{{ mariadb_keyring }}"
+      register: common_mariadb_keyring
+
+    - name: Dearmor the MariaDB signing key
+      ansible.builtin.command:
+        argv:
+          - gpg
+          - --dearmor
+          - --yes
+          - --output
+          - "{{ mariadb_keyring }}"
+          - /etc/apt/keyrings/mariadb.pgp
+        creates: "{{ mariadb_keyring }}"
+      when:
+        - not ansible_check_mode
+        - common_mariadb_key.changed or not common_mariadb_keyring.stat.exists
+
+    - name: Add the 13.2.1 archive repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by={{ mariadb_keyring }}] {{ mariadb_repo_url }} {{ mariadb_repo_suite }} {{ mariadb_repo_component }}"
+        filename: mariadb-{{ mariadb_version }}
+        state: present
+        update_cache: "{{ common_update_cache }}"
+
+    - name: Pin MariaDB packages to the 13.2.1 branch
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/99-cdc-bench-mariadb.pref
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          Package: mariadb-server mariadb-client mariadb-test mariadb-plugin-duckdb
+          Pin: version 1:{{ mariadb_version }}*
+          Pin-Priority: 1001

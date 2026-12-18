@@ -1,0 +1,27 @@
+-- Managed by Ansible (role mariadb). Contains passwords: root-only, 0600.
+{% macro pw(value) %}{{ value | replace("'", "''") }}{% endmacro %}
+CREATE DATABASE IF NOT EXISTS `{{ bench_database }}`;
+
+{% if mariadb_mode == 'source' %}
+CREATE USER IF NOT EXISTS '{{ bench_user }}'@'%' IDENTIFIED BY '{{ pw(bench_password) }}';
+ALTER USER '{{ bench_user }}'@'%' IDENTIFIED BY '{{ pw(bench_password) }}';
+GRANT ALL ON `{{ bench_database }}`.* TO '{{ bench_user }}'@'%';
+GRANT BINLOG ADMIN ON *.* TO '{{ bench_user }}'@'%';
+GRANT SELECT, RELOAD, LOCK TABLES, REPLICATION CLIENT, BINLOG MONITOR ON *.* TO '{{ bench_user }}'@'%';
+
+CREATE USER IF NOT EXISTS '{{ cdc_user }}'@'{{ mariadb_cdc_user_host }}' IDENTIFIED VIA mysql_native_password USING PASSWORD('{{ pw(cdc_password) }}'){% if mariadb_cdc_user_require_ssl %} REQUIRE SSL{% endif %};
+ALTER USER '{{ cdc_user }}'@'{{ mariadb_cdc_user_host }}' IDENTIFIED VIA mysql_native_password USING PASSWORD('{{ pw(cdc_password) }}'){% if mariadb_cdc_user_require_ssl %} REQUIRE SSL{% endif %};
+GRANT REPLICATION SLAVE ON *.* TO '{{ cdc_user }}'@'{{ mariadb_cdc_user_host }}';
+{% else %}
+CREATE USER IF NOT EXISTS '{{ loader_user }}'@'%' IDENTIFIED BY '{{ pw(bench_password) }}';
+ALTER USER '{{ loader_user }}'@'%' IDENTIFIED BY '{{ pw(bench_password) }}';
+GRANT ALL ON *.* TO '{{ loader_user }}'@'%';
+{% endif %}
+
+CREATE USER IF NOT EXISTS '{{ app_user }}'@'%' IDENTIFIED BY '{{ pw(bench_password) }}';
+ALTER USER '{{ app_user }}'@'%' IDENTIFIED BY '{{ pw(bench_password) }}';
+GRANT ALL ON `{{ bench_database }}`.* TO '{{ app_user }}'@'%';
+
+CREATE USER IF NOT EXISTS '{{ monitor_user }}'@'%' IDENTIFIED BY '{{ pw(monitor_password) }}';
+ALTER USER '{{ monitor_user }}'@'%' IDENTIFIED BY '{{ pw(monitor_password) }}';
+GRANT USAGE, REPLICATION CLIENT ON *.* TO '{{ monitor_user }}'@'%';

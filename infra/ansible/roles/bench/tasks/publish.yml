@@ -1,0 +1,35 @@
+---
+- name: Archive the result directory
+  community.general.archive:
+    path: "{{ bench_results_root }}/{{ bench_publish_label }}"
+    dest: "/tmp/{{ bench_publish_label }}.tgz"
+    format: gz
+    mode: "0644"
+
+- name: Ensure the local result directory exists
+  ansible.builtin.file:
+    path: "{{ bench_controller_results }}/{{ bench_publish_label }}"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  vars:
+    ansible_become: false
+
+- name: Fetch the result archive
+  ansible.builtin.fetch:
+    src: "/tmp/{{ bench_publish_label }}.tgz"
+    dest: "{{ bench_controller_results }}/{{ bench_publish_label }}.tgz"
+    flat: true
+
+- name: Unpack the result archive
+  ansible.builtin.command:
+    argv:
+      - tar
+      - -xzf
+      - "{{ bench_controller_results }}/{{ bench_publish_label }}.tgz"
+      - -C
+      - "{{ bench_controller_results }}"
+  delegate_to: localhost
+  vars:
+    ansible_become: false
+  changed_when: true

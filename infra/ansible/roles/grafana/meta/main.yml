@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: cdc-bench-infra
+  role_name: grafana
+  description: Grafana in Docker with a provisioned MySQL datasource, a provisioned CDC dashboard and a small metrics collector for the demo stand.
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions: [noble]
+dependencies: []

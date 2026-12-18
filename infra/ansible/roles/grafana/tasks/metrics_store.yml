@@ -1,0 +1,113 @@
+---
+# cdc_demo.metrics on the analytics host. The database is separate from
+# cdc_bench, so the demo never writes into the replicated schema and the
+# snapshot role can keep dumping only cdc_bench.
+- name: Ensure the demo metrics database exists
+  ansible.mysql.mysql_db:
+    name: "{{ grafana_metrics_database }}"
+    state: present
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+  when: not ansible_check_mode
+
+- name: Create the metrics table
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+    query: |
+      CREATE TABLE IF NOT EXISTS `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}` (
+        `sample_ts` datetime(6) NOT NULL,
+        `captured_by` varchar(16) NOT NULL,
+        KEY `sample_ts` (`sample_ts`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Read the precision of the sample timestamp
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+    query: >-
+      SELECT COALESCE(MAX(DATETIME_PRECISION), 0) AS sample_ts_precision
+      FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = '{{ grafana_metrics_database }}'
+      AND TABLE_NAME = '{{ grafana_metrics_table }}'
+      AND COLUMN_NAME = 'sample_ts'
+  register: grafana_metrics_ts_precision
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Store sample timestamps with microseconds
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+    query: >-
+      ALTER TABLE `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}`
+      MODIFY COLUMN `sample_ts` datetime(6) NOT NULL
+  when:
+    - not ansible_check_mode
+    - grafana_metrics_ts_precision.query_result[0][0].sample_ts_precision | int < 6
+
+- name: Add the metrics columns
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+    query: >-
+      ALTER TABLE `{{ grafana_metrics_database }}`.`{{ grafana_metrics_table }}`
+      {% for column in grafana_metrics_columns %}ADD COLUMN IF NOT EXISTS `{{ column.name }}` {{ column.type }}{{ '' if loop.last else ', ' }}{% endfor %}
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Create the report timing table
+  ansible.mysql.mysql_query:
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+    query: |
+      CREATE TABLE IF NOT EXISTS `{{ grafana_metrics_database }}`.`{{ grafana_report_table }}` (
+        `sample_ts` datetime(6) NOT NULL,
+        `query_id` varchar(16) NOT NULL,
+        `hostgroup` int NOT NULL,
+        `username` varchar(64) NOT NULL,
+        `calls` bigint NOT NULL,
+        `sum_time_us` bigint NOT NULL,
+        `interval_calls` bigint DEFAULT NULL,
+        `interval_time_us` bigint DEFAULT NULL,
+        KEY `sample_ts` (`sample_ts`),
+        KEY `query_ts` (`query_id`, `sample_ts`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Create the Grafana read-only account
+  ansible.mysql.mysql_user:
+    name: "{{ grafana_db_user }}"
+    host: "%"
+    password: "{{ demo_password }}"
+    priv: "{{ grafana_metrics_database }}.*:SELECT"
+    state: present
+    update_password: always
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+  no_log: true
+  when: not ansible_check_mode
+
+- name: Create the metrics writer account
+  ansible.mysql.mysql_user:
+    name: "{{ grafana_writer_user }}"
+    host: "%"
+    password: "{{ demo_password }}"
+    priv: "{{ grafana_metrics_database }}.*:SELECT,INSERT,DELETE"
+    state: present
+    update_password: always
+    login_user: root
+    login_unix_socket: "{{ grafana_metrics_socket }}"
+    config_file: ""
+  no_log: true
+  when: not ansible_check_mode

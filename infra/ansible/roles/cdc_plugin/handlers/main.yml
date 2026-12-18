@@ -1,0 +1,60 @@
+---
+# Handlers in Ansible are collected per play, not per playbook, so a role that
+# notifies `mariadb restart` fails with "The requested handler 'mariadb restart'
+# was not found" in any play that does not also contain the mariadb role.
+# cdc_plugin is used exactly that way: site.yml and local.yml apply it to
+# `replica` on its own for the initial snapshot (and the same is true for
+# duckdb_engine in engine.yml/cdc.yml), and the mariadb role is not in those
+# plays.
+#
+# The fix keeps the mariadb role as the single owner of the restart when it is
+# in the play, and gives this role its own restart for the plays where it is
+# not. Both handlers listen to the same topic; the fallback stays disabled
+# (`ansible_play_role_names`, ansible-core >= 2.11, min_ansible_version 2.16)
+# whenever `mariadb` is applied, so a play that has both roles still restarts
+# the server exactly once instead of twice.
+#
+# A meta dependency on the mariadb role was rejected: it would re-run the whole
+# mariadb role (users, config, verification) inside the snapshot play, with
+# mariadb_mode falling back to the node role, and it would need the database
+# secrets in a play that only loads the fixture.
+- name: Restart MariaDB for the CDC plugin
+  ansible.builtin.service:
+    name: "{{ mariadb_service_name | default('mariadb') }}"
+    state: restarted
+  when:
+    - "'mariadb' not in ansible_play_role_names"
+    - mariadb_manage_service | default(true) | bool
+  listen: mariadb restart
+
+- name: Restart the MariaDB container for the CDC plugin
+  community.docker.docker_container:
+    name: "{{ mariadb_container_name }}"
+    state: started
+    restart: true
+  delegate_to: localhost
+  vars:
+    ansible_become: false
+  when:
+    - "'mariadb' not in ansible_play_role_names"
+    - not (mariadb_manage_service | default(true) | bool)
+    - (mariadb_container_name | default('')) | length > 0
+  listen: mariadb restart
+
+- name: Wait for the MariaDB container to become healthy for the CDC plugin
+  community.docker.docker_container_info:
+    name: "{{ mariadb_container_name }}"
+  register: cdc_plugin_container_state
+  until: >-
+    cdc_plugin_container_state.container.State.Status == 'running' and
+    (cdc_plugin_container_state.container.State.Health.Status | default('healthy')) == 'healthy'
+  retries: 90
+  delay: 2
+  delegate_to: localhost
+  vars:
+    ansible_become: false
+  when:
+    - "'mariadb' not in ansible_play_role_names"
+    - not (mariadb_manage_service | default(true) | bool)
+    - (mariadb_container_name | default('')) | length > 0
+  listen: mariadb restart

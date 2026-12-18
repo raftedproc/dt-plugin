@@ -1,0 +1,307 @@
+---
+- name: Fix the stamp of the new dataset
+  ansible.builtin.set_fact:
+    demo_dataset_stamp: "{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+    demo_dataset_created_at: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+  run_once: true
+
+- name: Look for the dataset saved before
+  ansible.builtin.command:
+    argv: "{{ demo_dataset_helper_argv + ['exists', demo_dataset_base ~ '/current.json'] }}"
+  register: demo_dataset_previous_exists
+  changed_when: false
+  failed_when: demo_dataset_previous_exists.rc not in [0, 1]
+  run_once: true
+
+- name: Read the dataset saved before
+  ansible.builtin.command:
+    argv: "{{ demo_dataset_helper_argv + ['get', demo_dataset_base ~ '/current.json'] }}"
+  register: demo_dataset_previous_raw
+  changed_when: false
+  run_once: true
+  when: demo_dataset_previous_exists.rc == 0
+
+- name: Keep the stamp of the dataset saved before as the spare
+  ansible.builtin.set_fact:
+    demo_dataset_previous_stamp: >-
+      {{ (demo_dataset_previous_raw.stdout | from_json).stamp | default('')
+         if demo_dataset_previous_exists.rc == 0 else '' }}
+  run_once: true
+
+- name: Wait until CDC has applied every source transaction
+  ansible.builtin.command:
+    argv:
+      - "{{ demo_dataset_drained_helper }}"
+      - --socket
+      - "{{ demo_dataset_socket }}"
+      - --source-cnf
+      - "{{ demo_dataset_source_cnf }}"
+  register: demo_dataset_drain
+  changed_when: false
+  failed_when: demo_dataset_drain.rc not in [0, 1]
+  until: demo_dataset_drain.rc != 1
+  retries: "{{ (demo_dataset_drain_timeout | int) // 5 }}"
+  delay: 5
+  when: demo_dataset_part == 'replica'
+
+- name: Require a drained CDC stream
+  ansible.builtin.assert:
+    that:
+      - demo_dataset_drain.rc == 0
+    fail_msg: >-
+      CDC did not catch up with the source within {{ demo_dataset_drain_timeout }} s:
+      {{ demo_dataset_drain.stdout | default('') }}. The dataset is not saved.
+    quiet: true
+  when: demo_dataset_part == 'replica'
+
+- name: Count the rows on both servers
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - -N
+      - -B
+      - -e
+      - "SELECT COUNT(*) FROM `{{ demo_dataset_database }}`.`{{ item }}`"
+  loop: "{{ demo_dataset_tables }}"
+  register: demo_dataset_rows
+  changed_when: false
+
+- name: Require equal row counts on the source and the replica
+  ansible.builtin.assert:
+    that:
+      - >-
+        (demo_dataset_rows.results | map(attribute='stdout') | map('trim') | list)
+        == (hostvars[groups['source'][0]].demo_dataset_rows.results | map(attribute='stdout') | map('trim') | list)
+    fail_msg: >-
+      The replica does not match the source after the drain:
+      replica {{ demo_dataset_rows.results | map(attribute='stdout') | list }},
+      source {{ hostvars[groups['source'][0]].demo_dataset_rows.results | map(attribute='stdout') | list }}.
+      The dataset is not saved.
+    quiet: true
+  when: demo_dataset_part == 'replica'
+
+- name: Read the CDC configuration with the bootstrap position
+  ansible.builtin.slurp:
+    src: "{{ demo_dataset_cdc_config }}"
+  register: demo_dataset_cdc_cnf
+  no_log: true
+  when: demo_dataset_part == 'replica'
+
+- name: Extract the bootstrap position of the CDC stream
+  ansible.builtin.set_fact:
+    demo_dataset_bootstrap_file: >-
+      {{ demo_dataset_cdc_cnf.content | b64decode
+         | regex_search('(?m)^duckdb-cdc-source-file=(\S+)', '\1') | default([''], true) | first }}
+    demo_dataset_bootstrap_position: >-
+      {{ demo_dataset_cdc_cnf.content | b64decode
+         | regex_search('(?m)^duckdb-cdc-source-position=(\S+)', '\1') | default([''], true) | first }}
+  when: demo_dataset_part == 'replica'
+
+- name: Require a bootstrap position
+  ansible.builtin.assert:
+    that:
+      - demo_dataset_bootstrap_file | length > 0
+      - demo_dataset_bootstrap_position | length > 0
+    fail_msg: >-
+      {{ demo_dataset_cdc_config }} has no duckdb-cdc-source-file/position:
+      the stream cannot be resumed on a restored stand. The dataset is not saved.
+    quiet: true
+  when: demo_dataset_part == 'replica'
+
+- name: Copy the data directories with the servers stopped
+  block:
+    - name: Stop CDC
+      ansible.mysql.mysql_variables:
+        variable: duckdb_cdc_enabled
+        value: "OFF"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ demo_dataset_socket }}"
+        config_file: ""
+      when: demo_dataset_part == 'replica'
+
+    - name: Wait for CDC to stop
+      ansible.mysql.mysql_query:
+        query: "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"
+        login_user: root
+        login_unix_socket: "{{ demo_dataset_socket }}"
+        config_file: ""
+      register: demo_dataset_stopped
+      changed_when: false
+      until: >-
+        (demo_dataset_stopped.query_result[0] | default([])
+         | items2dict(key_name='Variable_name', value_name='Value')).Duckdb_cdc_state | default('') == 'STOPPED'
+      retries: 120
+      delay: 2
+      when: demo_dataset_part == 'replica'
+
+    - name: Read the durable CDC checkpoint
+      ansible.mysql.mysql_query:
+        query: >-
+          SELECT CAST(`identity` AS CHAR) AS `identity`, CAST(`source_database` AS CHAR) AS `source_database`,
+          CAST(`file` AS CHAR) AS `file`, `position`
+          FROM `_duckdb_cdc`.`checkpoints` WHERE `stream` = %s
+        positional_args:
+          - "{{ demo_dataset_cdc_stream }}"
+        login_user: root
+        login_unix_socket: "{{ demo_dataset_socket }}"
+        config_file: ""
+      register: demo_dataset_checkpoint_row
+      changed_when: false
+      when: demo_dataset_part == 'replica'
+
+    - name: Keep the checkpoint
+      ansible.builtin.set_fact:
+        demo_dataset_checkpoint: "{{ demo_dataset_checkpoint_row.query_result[0][0] | default({}) }}"
+        demo_dataset_status_stopped: >-
+          {{ demo_dataset_stopped.query_result[0] | items2dict(key_name='Variable_name', value_name='Value') }}
+      when: demo_dataset_part == 'replica'
+
+    - name: Require a checkpoint at the applied position
+      ansible.builtin.assert:
+        that:
+          - demo_dataset_checkpoint_row.query_result[0] | length == 1
+          - demo_dataset_checkpoint.file | default('') | length > 0
+          - demo_dataset_checkpoint.file == demo_dataset_status_stopped.Duckdb_cdc_applied_file
+          - demo_dataset_checkpoint.position | string == demo_dataset_status_stopped.Duckdb_cdc_applied_position | string
+        fail_msg: >-
+          The CDC checkpoint {{ demo_dataset_checkpoint }} does not match the applied position
+          {{ demo_dataset_status_stopped.Duckdb_cdc_applied_file | default('?') }}:{{ demo_dataset_status_stopped.Duckdb_cdc_applied_position | default('?') }}.
+          The dataset is not saved.
+        quiet: true
+      when: demo_dataset_part == 'replica'
+
+    - name: Drop the source binlogs CDC has already applied
+      ansible.mysql.mysql_query:
+        query: "PURGE BINARY LOGS TO '{{ hostvars[groups['replica'][0]].demo_dataset_checkpoint.file }}'"
+        login_user: root
+        login_unix_socket: "{{ demo_dataset_socket }}"
+        config_file: ""
+      when: demo_dataset_part == 'source'
+
+    - name: Stop MariaDB for a consistent copy
+      ansible.builtin.service:
+        name: "{{ demo_dataset_service }}"
+        state: stopped
+
+    - name: Upload the data directory
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          tar -C {{ demo_dataset_datadir | quote }} --sparse --numeric-owner -cf - .
+          | zstd -q -T0 -{{ demo_dataset_zstd_level | int }}
+          | {{ demo_dataset_helper_argv | map('quote') | join(' ') }}
+          put {{ (demo_dataset_base ~ '/' ~ demo_dataset_stamp ~ '/' ~ demo_dataset_part ~ '.tar.zst') | quote }}
+        executable: /bin/bash
+      async: "{{ demo_dataset_transfer_timeout | int }}"
+      poll: 10
+      register: demo_dataset_upload
+      changed_when: true
+
+  always:
+    - name: Start MariaDB again
+      ansible.builtin.service:
+        name: "{{ demo_dataset_service }}"
+        state: started
+
+    - name: Wait for MariaDB
+      ansible.builtin.wait_for:
+        path: "{{ demo_dataset_socket }}"
+        timeout: 600
+
+    - name: Resume CDC
+      ansible.mysql.mysql_variables:
+        variable: duckdb_cdc_enabled
+        value: "ON"
+        mode: global
+        login_user: root
+        login_unix_socket: "{{ demo_dataset_socket }}"
+        config_file: ""
+      when:
+        - demo_dataset_part == 'replica'
+        - not demo_dataset_keep_cdc_stopped | bool
+
+- name: Require a non-empty upload
+  ansible.builtin.assert:
+    that:
+      - demo_dataset_upload.rc | default(1) == 0
+      - demo_dataset_upload.stdout | default('') | trim is match('^[0-9]+$')
+      - demo_dataset_upload.stdout | trim | int > 0
+    fail_msg: "The {{ demo_dataset_part }} upload did not finish: {{ demo_dataset_upload.stderr | default('') }}. The dataset is not saved."
+    quiet: true
+
+- name: Confirm both parts are in S3
+  ansible.builtin.command:
+    argv: "{{ demo_dataset_helper_argv + ['exists', demo_dataset_base ~ '/' ~ demo_dataset_stamp ~ '/' ~ item ~ '.tar.zst'] }}"
+  loop: [source, replica]
+  changed_when: false
+  run_once: true
+
+- name: Build the manifest
+  ansible.builtin.set_fact:
+    demo_dataset_new_manifest:
+      schema: 1
+      name: "{{ demo_dataset_name }}"
+      stamp: "{{ demo_dataset_stamp }}"
+      created_at: "{{ demo_dataset_created_at }}"
+      cluster: "{{ cluster | default('') }}"
+      region: "{{ demo_dataset_region }}"
+      arch: "{{ duckdb_pair_arch }}"
+      mariadb_package_version: "{{ mariadb_package_version }}"
+      duckdb_pair_tag: "{{ duckdb_pair_tag }}"
+      engine_sha256: "{{ duckdb_pair_engine_sha256 }}"
+      cdc_sha256: "{{ duckdb_pair_cdc_sha256 }}"
+      database: "{{ demo_dataset_database }}"
+      tables: "{{ demo_dataset_tables }}"
+      table_size: "{{ demo_dataset_table_size | int }}"
+      rows: >-
+        {{ dict(demo_dataset_tables | zip(hostvars[groups['replica'][0]].demo_dataset_rows.results
+           | map(attribute='stdout') | map('trim') | map('int'))) }}
+      cdc:
+        stream: "{{ demo_dataset_cdc_stream }}"
+        database: "{{ demo_dataset_cdc_database }}"
+        identity: "{{ hostvars[groups['replica'][0]].demo_dataset_checkpoint.identity }}"
+        bootstrap_file: "{{ hostvars[groups['replica'][0]].demo_dataset_bootstrap_file }}"
+        bootstrap_position: "{{ hostvars[groups['replica'][0]].demo_dataset_bootstrap_position }}"
+        applied_file: "{{ hostvars[groups['replica'][0]].demo_dataset_checkpoint.file }}"
+        applied_position: "{{ hostvars[groups['replica'][0]].demo_dataset_checkpoint.position | int }}"
+      parts:
+        source:
+          key: "{{ demo_dataset_base }}/{{ demo_dataset_stamp }}/source.tar.zst"
+          bytes: "{{ hostvars[groups['source'][0]].demo_dataset_upload.stdout | trim | int }}"
+        replica:
+          key: "{{ demo_dataset_base }}/{{ demo_dataset_stamp }}/replica.tar.zst"
+          bytes: "{{ hostvars[groups['replica'][0]].demo_dataset_upload.stdout | trim | int }}"
+  run_once: true
+
+- name: Upload the manifest next to the parts
+  ansible.builtin.command:
+    argv: "{{ demo_dataset_helper_argv + ['put', demo_dataset_base ~ '/' ~ demo_dataset_stamp ~ '/manifest.json'] }}"
+    stdin: "{{ demo_dataset_new_manifest | to_nice_json }}"
+  run_once: true
+  changed_when: true
+
+- name: Make the new dataset the current one
+  ansible.builtin.command:
+    argv: "{{ demo_dataset_helper_argv + ['put', demo_dataset_base ~ '/current.json'] }}"
+    stdin: "{{ demo_dataset_new_manifest | to_nice_json }}"
+  run_once: true
+  changed_when: true
+
+- name: Delete older datasets, keeping the previous one as a spare
+  ansible.builtin.command:
+    argv: >-
+      {{ demo_dataset_helper_argv + ['prune', demo_dataset_base, demo_dataset_stamp]
+         + ([demo_dataset_previous_stamp] if demo_dataset_previous_stamp | length > 0 else []) }}
+  register: demo_dataset_pruned
+  run_once: true
+  changed_when: demo_dataset_pruned.stdout | trim != '0'
+
+- name: Report the saved dataset
+  ansible.builtin.debug:
+    msg:
+      - "dataset {{ demo_dataset_name }} {{ demo_dataset_stamp }} saved to s3://{{ demo_dataset_bucket }}/{{ demo_dataset_base }}/"
+      - "source part {{ (demo_dataset_new_manifest.parts.source.bytes | int / 1073741824) | round(2) }} GiB"
+      - "replica part {{ (demo_dataset_new_manifest.parts.replica.bytes | int / 1073741824) | round(2) }} GiB"
+      - "spare kept: {{ demo_dataset_previous_stamp if demo_dataset_previous_stamp | length > 0 else 'none' }}"
+  run_once: true

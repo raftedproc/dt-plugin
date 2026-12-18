@@ -1,0 +1,54 @@
+---
+- name: Read the dataset this stand was restored from
+  ansible.builtin.slurp:
+    src: "{{ demo_dataset_restored_marker }}"
+  register: demo_dataset_restored_raw
+  when: demo_dataset_part == 'replica'
+
+- name: Wait for CDC to apply new source transactions past the restored checkpoint
+  ansible.mysql.mysql_query:
+    query: "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"
+    login_user: root
+    login_unix_socket: "{{ demo_dataset_socket }}"
+    config_file: ""
+  register: demo_dataset_moving
+  changed_when: false
+  vars:
+    demo_dataset_restored: "{{ demo_dataset_restored_raw.content | b64decode | from_json }}"
+    demo_dataset_now: "{{ demo_dataset_moving.query_result[0] | default([]) | items2dict(key_name='Variable_name', value_name='Value') }}"
+  until:
+    - demo_dataset_now.Duckdb_cdc_state | default('') == 'RUNNING'
+    - demo_dataset_now.Duckdb_cdc_source_connected | default('0') == '1'
+    - >-
+      [demo_dataset_now.Duckdb_cdc_applied_file | default(''), demo_dataset_now.Duckdb_cdc_applied_position | default('0') | int]
+      != [demo_dataset_restored.cdc.applied_file, demo_dataset_restored.cdc.applied_position | int]
+    - demo_dataset_now.Duckdb_cdc_applied_file | default('') | length > 0
+  retries: "{{ (demo_dataset_resume_timeout | int) // 5 }}"
+  delay: 5
+  when: demo_dataset_part == 'replica'
+
+- name: Count the rows on the replica under the live load
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - -N
+      - -B
+      - -e
+      - "SELECT COUNT(*) FROM `{{ demo_dataset_database }}`.`{{ item }}`"
+  loop: "{{ demo_dataset_tables }}"
+  register: demo_dataset_live_rows
+  changed_when: false
+  when: demo_dataset_part == 'replica'
+
+- name: Require the restored row counts under the live load
+  ansible.builtin.assert:
+    that:
+      - item.stdout | trim | int == (demo_dataset_restored_raw.content | b64decode | from_json).rows[item.item] | int
+    fail_msg: >-
+      {{ item.item }} has {{ item.stdout | trim }} rows on the replica while the write load runs,
+      the restored dataset had {{ (demo_dataset_restored_raw.content | b64decode | from_json).rows[item.item] }}.
+    quiet: true
+  loop: "{{ demo_dataset_live_rows.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: demo_dataset_part == 'replica'

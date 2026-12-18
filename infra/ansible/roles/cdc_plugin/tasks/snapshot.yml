@@ -1,0 +1,186 @@
+---
+- name: Check whether the snapshot was already taken
+  ansible.builtin.stat:
+    path: "{{ cdc_plugin_snapshot_done_file }}"
+  register: cdc_plugin_snapshot_marker
+
+- name: Create DuckDB tables and load the source fixture
+  when:
+    - not ansible_check_mode
+    - cdc_plugin_force_snapshot | bool or not cdc_plugin_snapshot_marker.stat.exists
+  block:
+    - name: Require a binlog position for the snapshot
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_effective_file | length > 0
+          - cdc_plugin_effective_position | string | length > 0
+        fail_msg: >-
+          cdc_plugin_bootstrap_snapshot takes a fresh snapshot, so the position
+          left in the previous z90-duckdb-cdc.cnf is deliberately not reused
+          (R14: the tables are reloaded as of T1, and a position T0 < T1 would
+          replay every change between the two). Pass
+          -e cdc_plugin_source_file=... -e cdc_plugin_source_position=..., or
+          -e cdc_plugin_capture_position=true (the source must be idle), or run
+          without cdc_plugin_force_snapshot while the cdc-snapshot.done marker
+          is still in place to keep the old position.
+        quiet: true
+
+    - name: Require a table list and a client
+      ansible.builtin.assert:
+        that:
+          - cdc_plugin_tables | length > 0
+          - cdc_plugin_snapshot_client | length > 0
+        fail_msg: >-
+          cdc_plugin_tables is empty or no client host is in the inventory;
+          neither can take the snapshot.
+        quiet: true
+
+    - name: Read the source DDL for every table
+      ansible.builtin.command:
+        argv:
+          - mariadb
+          - -N
+          - -B
+          - -e
+          - "SHOW CREATE TABLE `{{ cdc_plugin_database }}`.`{{ item }}`"
+      delegate_to: "{{ source_host }}"
+      # R9: no task-level become. Repeating it here overrode
+      # ansible_become=false in the Docker stand, which has no sudo, so the
+      # DDL read failed with "sudo: command not found". The play-level
+      # ansible_become already covers AWS.
+      register: cdc_snapshot_ddl
+      changed_when: false
+      loop: "{{ cdc_plugin_tables }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Install the DuckDB table creator on the replica
+      ansible.builtin.copy:
+        src: snapshot_create.sh
+        dest: "{{ cdc_bench_root }}/snapshot_create.sh"
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Create the DuckDB tables on the replica
+      ansible.builtin.command:
+        argv:
+          - bash
+          - "{{ cdc_bench_root }}/snapshot_create.sh"
+          - "{{ cdc_plugin_database }}"
+          - "{{ item.item }}"
+        stdin: "{{ item.stdout }}"
+      loop: "{{ cdc_snapshot_ddl.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      changed_when: true
+
+    - name: Ensure the snapshot working directory on the client
+      ansible.builtin.file:
+        path: "{{ cdc_bench_root }}/snapshot"
+        state: directory
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0750"
+      delegate_to: "{{ cdc_plugin_snapshot_client }}"
+      become: false
+      when: cdc_plugin_snapshot_client | length > 0
+
+    - name: Write the source client credentials on the client
+      ansible.builtin.copy:
+        dest: "{{ cdc_bench_root }}/snapshot/source.cnf"
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0600"
+        content: |
+          [client]
+          skip-ssl
+          host={{ cdc_source_address }}
+          port={{ cdc_plugin_source_port }}
+          user={{ bench_user }}
+          password={{ bench_password }}
+      no_log: true
+      delegate_to: "{{ cdc_plugin_snapshot_client }}"
+      become: false
+      when: cdc_plugin_snapshot_client | length > 0
+
+    - name: Write the replica loader credentials on the client
+      ansible.builtin.copy:
+        dest: "{{ cdc_bench_root }}/snapshot/replica.cnf"
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0600"
+        content: |
+          [client]
+          skip-ssl
+          host={{ replica_private_ip }}
+          port={{ bench_replica_port | default(3306) }}
+          user={{ loader_user }}
+          password={{ bench_password }}
+      no_log: true
+      delegate_to: "{{ cdc_plugin_snapshot_client }}"
+      become: false
+      when: cdc_plugin_snapshot_client | length > 0
+
+    - name: Copy the snapshot load script to the client
+      ansible.builtin.copy:
+        src: snapshot_load.sh
+        dest: "{{ cdc_bench_root }}/snapshot/load.sh"
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0750"
+      delegate_to: "{{ cdc_plugin_snapshot_client }}"
+      become: false
+      when: cdc_plugin_snapshot_client | length > 0
+
+    - name: Load the source rows into the DuckDB tables
+      ansible.builtin.command:
+        argv: >-
+          {{ ['bash',
+              cdc_bench_root + '/snapshot/load.sh',
+              cdc_bench_root + '/snapshot/source.cnf',
+              cdc_bench_root + '/snapshot/replica.cnf',
+              cdc_plugin_database,
+              cdc_plugin_snapshot_parallel | string] + cdc_plugin_tables }}
+      async: "{{ cdc_plugin_snapshot_timeout }}"
+      poll: 10
+      register: cdc_snapshot_load
+      changed_when: true
+      delegate_to: "{{ cdc_plugin_snapshot_client }}"
+      become: false
+      when: cdc_plugin_snapshot_client | length > 0
+
+    - name: Copy the row-count verifier to the client
+      ansible.builtin.copy:
+        src: verify_counts.sh
+        dest: "{{ cdc_bench_root }}/snapshot/verify_counts.sh"
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0750"
+      delegate_to: "{{ cdc_plugin_snapshot_client }}"
+      become: false
+      when: cdc_plugin_verify_snapshot | bool
+
+    - name: Verify the snapshot row counts
+      ansible.builtin.command:
+        argv: >-
+          {{ ['bash',
+              cdc_bench_root + '/snapshot/verify_counts.sh',
+              cdc_bench_root + '/snapshot/source.cnf',
+              cdc_bench_root + '/snapshot/replica.cnf',
+              cdc_plugin_database] + cdc_plugin_tables }}
+      delegate_to: "{{ cdc_plugin_snapshot_client }}"
+      become: false
+      changed_when: false
+      when:
+        - cdc_plugin_verify_snapshot | bool
+        - cdc_plugin_snapshot_client | length > 0
+
+    - name: Mark the snapshot as done
+      ansible.builtin.file:
+        path: "{{ cdc_plugin_snapshot_done_file }}"
+        state: touch
+        owner: root
+        group: root
+        mode: "0644"
+      changed_when: true
