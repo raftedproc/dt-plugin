@@ -117,7 +117,7 @@ validate:
 
 test:
 	@set -euo pipefail; \
-	for dir in envs/arm-article envs/fast-x86 envs/demo envs/demo-data; do \
+	for dir in modules/bench-cluster $$(find envs -mindepth 1 -maxdepth 1 -type d ! -name archive | sort); do \
 		echo "== $$dir"; \
 		env -u TF_WORKSPACE $(TF) -chdir=$$dir init -backend=false -input=false >/dev/null; \
 		env -u TF_WORKSPACE $(TF) -chdir=$$dir test; \

@@ -11,12 +11,6 @@ mock_provider "aws" {
     }
   }
 
-  mock_data "aws_subnets" {
-    defaults = {
-      ids = ["subnet-0123456789abcdef0"]
-    }
-  }
-
   mock_data "aws_subnet" {
     defaults = {
       id                = "subnet-0123456789abcdef0"
@@ -41,6 +35,11 @@ run "default_shape_has_three_nodes_and_no_proxy" {
   assert {
     condition     = !contains(keys(output.ansible_inventory.all.children), "proxy")
     error_message = "the proxy group must not exist while enable_proxy is false"
+  }
+
+  assert {
+    condition     = can(regex("shutdown -P \\+840 ", module.cluster.backstop_user_data))
+    error_message = "a plan made without stand.sh must still carry the power-off backstop"
   }
 }
 
@@ -72,6 +71,26 @@ run "world_open_ssh_is_rejected" {
   expect_failures = [var.ssh_cidrs]
 }
 
+run "world_open_ssh_split_in_halves_is_rejected" {
+  command = plan
+
+  variables {
+    ssh_cidrs = ["0.0.0.0/1", "128.0.0.0/1"]
+  }
+
+  expect_failures = [var.ssh_cidrs]
+}
+
+run "ssh_block_wider_than_16_is_rejected" {
+  command = plan
+
+  variables {
+    ssh_cidrs = ["203.0.113.10/32", "10.0.0.0/15"]
+  }
+
+  expect_failures = [var.ssh_cidrs]
+}
+
 run "ssh_cidrs_is_required" {
   command = plan
 
@@ -90,9 +109,53 @@ run "instance_type_override_replaces_one_node" {
   }
 
   assert {
-    condition     = output.private_ips_by_role != null
-    error_message = "the override must still plan and apply"
+    condition     = output.nodes["src"].instance_type == "m7i.24xlarge"
+    error_message = "the source node must take the overridden instance type"
   }
+
+  assert {
+    condition     = output.nodes["rep"].instance_type == "r7a.2xlarge"
+    error_message = "nodes without an override keep the shape instance type"
+  }
+}
+
+run "instance_type_override_of_the_other_architecture_is_rejected" {
+  command = plan
+
+  variables {
+    instance_type_overrides = { src = "m7g.16xlarge" }
+  }
+
+  expect_failures = [var.instance_type_overrides]
+}
+
+run "node_of_the_other_architecture_is_rejected" {
+  command = plan
+
+  variables {
+    nodes = {
+      src = {
+        role              = "source"
+        instance_type     = "m7g.16xlarge"
+        volume_size       = 200
+        volume_iops       = 3000
+        volume_throughput = 125
+      }
+    }
+  }
+
+  expect_failures = [var.nodes]
+}
+
+run "proxy_of_the_other_architecture_is_rejected" {
+  command = plan
+
+  variables {
+    enable_proxy        = true
+    proxy_instance_type = "m7g.xlarge"
+  }
+
+  expect_failures = [var.proxy_instance_type]
 }
 
 run "volume_override_replaces_iops_and_throughput" {
@@ -113,6 +176,45 @@ run "volume_override_replaces_iops_and_throughput" {
   }
 }
 
+run "volume_override_throughput_above_a_quarter_of_iops_is_rejected" {
+  command = plan
+
+  variables {
+    volume_overrides = { rep = { volume_iops = 3000, volume_throughput = 1000 } }
+  }
+
+  expect_failures = [var.volume_overrides]
+}
+
+run "volume_override_outside_the_gp3_range_is_rejected" {
+  command = plan
+
+  variables {
+    volume_overrides = { rep = { volume_iops = 20000, volume_throughput = 1000 } }
+  }
+
+  expect_failures = [var.volume_overrides]
+}
+
+run "volume_override_iops_above_500_per_gib_are_rejected" {
+  command = plan
+
+  variables {
+    nodes = {
+      src = {
+        role              = "source"
+        instance_type     = "m7i.8xlarge"
+        volume_size       = 10
+        volume_iops       = 3000
+        volume_throughput = 125
+      }
+    }
+    volume_overrides = { src = { volume_iops = 6000, volume_throughput = 125 } }
+  }
+
+  expect_failures = [var.volume_overrides]
+}
+
 run "volume_override_of_unknown_node_is_rejected" {
   command = plan
 
@@ -131,6 +233,16 @@ run "override_of_unknown_node_is_rejected" {
   }
 
   expect_failures = [var.instance_type_overrides]
+}
+
+run "cluster_tag_in_extra_tags_is_rejected" {
+  command = plan
+
+  variables {
+    tags = { cluster = "another-stand" }
+  }
+
+  expect_failures = [var.tags]
 }
 
 run "lifetime_timer_is_written_to_user_data" {

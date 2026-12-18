@@ -15,7 +15,7 @@ variable "region" {
 }
 
 variable "az" {
-  description = "Availability zone for every node and extra volume. It needs a subnet in the selected VPC."
+  description = "Availability zone for every node and extra volume. Its default subnet in the selected VPC is used unless subnet_id is given."
   type        = string
   default     = "us-east-1a"
 }
@@ -32,7 +32,7 @@ variable "arch" {
 }
 
 variable "ssh_cidrs" {
-  description = "CIDR blocks allowed to reach SSH (tcp/22). Required, no default; 0.0.0.0/0 is rejected. Example: [\"203.0.113.10/32\"]."
+  description = "CIDR blocks allowed to reach SSH (tcp/22). Required, no default; blocks wider than /16 (0.0.0.0/0 included) are rejected. Example: [\"203.0.113.10/32\"]."
   type        = list(string)
 
   validation {
@@ -46,8 +46,8 @@ variable "ssh_cidrs" {
   }
 
   validation {
-    condition     = alltrue([for cidr in var.ssh_cidrs : cidr != "0.0.0.0/0"])
-    error_message = "ssh_cidrs must not contain 0.0.0.0/0: SSH is restricted to the operator addresses."
+    condition     = alltrue([for cidr in var.ssh_cidrs : try(tonumber(split("/", cidr)[1]) >= 16, false)])
+    error_message = "ssh_cidrs must not contain blocks wider than /16 (0.0.0.0/0 or parts of it such as 0.0.0.0/1): SSH is restricted to the operator addresses."
   }
 }
 
@@ -81,6 +81,11 @@ variable "nodes" {
     volume_iops       = number
     volume_throughput = number
   }))
+
+  validation {
+    condition     = alltrue([for node in values(var.nodes) : (var.arch == "arm64") == can(regex("^(a1|[a-z]+[0-9]+g[a-z0-9-]*)[.]", node.instance_type))])
+    error_message = "Every nodes instance_type must match arch: arm64 needs a Graviton family (a 'g' right after the generation digit: m7g, c7gn, r8gd, t4g) and amd64 must not use one."
+  }
 }
 
 variable "extra_volumes" {
@@ -95,13 +100,13 @@ variable "extra_volumes" {
 }
 
 variable "vpc_id" {
-  description = "VPC to launch into. Defaults to the account default VPC."
+  description = "VPC to launch into. Defaults to the account default VPC. Only the default VPC has default subnets, so give subnet_id together with another VPC."
   type        = string
   default     = null
 }
 
 variable "subnet_id" {
-  description = "Subnet to launch into. Defaults to the first subnet of var.az in the selected VPC."
+  description = "Subnet to launch into. Defaults to the default subnet of var.az (default-for-az) in the selected VPC. It is fixed when a node is created: a later change does not move existing nodes."
   type        = string
   default     = null
 }
@@ -113,9 +118,14 @@ variable "associate_public_ip" {
 }
 
 variable "tags" {
-  description = "Extra tags merged into every resource (in addition to project, cluster, workspace and role)."
+  description = "Extra tags merged into every resource (in addition to project, cluster, workspace and role). The fixed tags win over a tag of the same name, and the cluster tag cannot be set here: teardown and the leftovers check find the stand by it."
   type        = map(string)
   default     = {}
+
+  validation {
+    condition     = !contains(keys(var.tags), "cluster")
+    error_message = "tags must not contain the cluster key: the cluster tag always carries var.cluster."
+  }
 }
 
 variable "ansible_user" {
@@ -140,6 +150,11 @@ variable "proxy_instance_type" {
   description = "Instance type of the dedicated ProxySQL node; used only when enable_proxy is true."
   type        = string
   default     = "m7g.xlarge"
+
+  validation {
+    condition     = !var.enable_proxy || (var.arch == "arm64") == can(regex("^(a1|[a-z]+[0-9]+g[a-z0-9-]*)[.]", var.proxy_instance_type))
+    error_message = "proxy_instance_type must match arch: arm64 needs a Graviton family (m7g, c7gn, r8gd, t4g) and amd64 must not use one."
+  }
 }
 
 variable "instance_type_overrides" {
@@ -151,6 +166,42 @@ variable "instance_type_overrides" {
     condition     = alltrue([for key in keys(var.instance_type_overrides) : contains(concat(keys(var.nodes), ["prx"]), key)])
     error_message = "instance_type_overrides may only name nodes of the shape (or prx)."
   }
+
+  validation {
+    condition     = alltrue([for type in values(var.instance_type_overrides) : (var.arch == "arm64") == can(regex("^(a1|[a-z]+[0-9]+g[a-z0-9-]*)[.]", type))])
+    error_message = "Every instance_type_overrides type must match arch: arm64 needs a Graviton family (a 'g' right after the generation digit: m7g, c7gn, r8gd, t4g) and amd64 must not use one. AWS rejects the other architecture only after the node is stopped."
+  }
+}
+
+variable "volume_overrides" {
+  description = "gp3 IOPS and throughput per node key that replace the shape default. Written by stand.sh up --volume."
+  type = map(object({
+    volume_iops       = number
+    volume_throughput = number
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for key in keys(var.volume_overrides) : contains(concat(keys(var.nodes), ["prx"]), key)])
+    error_message = "volume_overrides may only name nodes of the shape (or prx)."
+  }
+
+  validation {
+    condition = alltrue([
+      for volume in values(var.volume_overrides) :
+      volume.volume_iops >= 3000 && volume.volume_iops <= 16000 &&
+      volume.volume_throughput >= 125 && volume.volume_throughput <= 1000
+    ])
+    error_message = "volume_overrides need volume_iops 3000-16000 and volume_throughput 125-1000 MB/s (gp3)."
+  }
+
+  validation {
+    condition = alltrue(concat(
+      [for volume in values(var.volume_overrides) : volume.volume_throughput <= volume.volume_iops / 4],
+      [for key, node in var.nodes : try(var.volume_overrides[key].volume_iops, 3000) <= max(3000, node.volume_size * 500)],
+    ))
+    error_message = "volume_overrides allow at most 0.25 MB/s of volume_throughput per IOPS (3000 IOPS carry up to 750 MB/s, 1000 MB/s needs 4000 IOPS) and at most 500 IOPS per GiB of the node's volume_size."
+  }
 }
 
 variable "allowed_account_ids" {
@@ -160,9 +211,9 @@ variable "allowed_account_ids" {
 }
 
 variable "max_lifetime_minutes" {
-  description = "Each node powers itself off, and so terminates, this many minutes after first boot; 0 disables the timer."
+  description = "Each node powers itself off, and so terminates, this many minutes after first boot; 0 disables the timer. The default covers a plan made without stand.sh; stand.sh up passes its own value (CDC_BENCH_MAX_HOURS plus two hours)."
   type        = number
-  default     = 0
+  default     = 840
 
   validation {
     condition     = var.max_lifetime_minutes >= 0

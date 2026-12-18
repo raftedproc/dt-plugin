@@ -54,6 +54,16 @@ output "security_group_id" {
   value       = aws_security_group.cluster.id
 }
 
+output "security_group_ids" {
+  description = "Security group ids per node name: the shared group plus the extra groups of that node."
+  value       = { for key, instance in aws_instance.node : key => instance.vpc_security_group_ids }
+}
+
+output "vpc_id" {
+  description = "Id of the VPC the stand runs in."
+  value       = local.vpc_id
+}
+
 output "backstop_user_data" {
   description = "User data given to every node (the power-off backstop), null when no lifetime is set."
   value       = local.backstop_user_data

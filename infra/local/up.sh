@@ -64,7 +64,8 @@ The selected mode is written to local/.env as REPLICA_TARGET, which docker
 compose also reads, so later runs keep the mode until it is switched.
 
 local/.env is written atomically, validated on every start (all passwords are
-present, long enough and renderer-safe) and migrated: missing keys are added
+present, not the REPLACE_ME placeholders of .env.example, long enough and
+renderer-safe) and migrated: missing keys are added
 without touching the existing passwords. Both init SQL files run CREATE USER
 IF NOT EXISTS plus ALTER USER, so an existing account follows a changed .env.
 
@@ -349,6 +350,13 @@ env_require_key() {
   fi
   case "$kind" in
     password)
+      case "$value" in
+        *REPLACE_ME*)
+          echo "local/.env: $key still holds the REPLACE_ME placeholder from .env.example;" >&2
+          echo "           delete the line and re-run ./local/up.sh to generate a password" >&2
+          exit 1
+          ;;
+      esac
       if [ "${#value}" -lt 8 ]; then
         echo "local/.env: $key is shorter than 8 characters" >&2
         exit 1

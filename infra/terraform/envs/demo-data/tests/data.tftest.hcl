@@ -47,6 +47,30 @@ run "store_has_a_private_bucket_and_a_node_profile" {
   }
 }
 
+run "overwritten_and_deleted_datasets_stay_recoverable_for_14_days" {
+  command = apply
+
+  assert {
+    condition     = aws_s3_bucket_versioning.data.versioning_configuration[0].status == "Enabled"
+    error_message = "the dataset bucket must keep the previous version of an overwritten or deleted dataset"
+  }
+
+  assert {
+    condition     = one([for rule in aws_s3_bucket_lifecycle_configuration.data.rule : rule.noncurrent_version_expiration[0].noncurrent_days if rule.id == "expire-noncurrent-versions" && rule.status == "Enabled"]) == 14
+    error_message = "previous versions must expire after 14 days"
+  }
+
+  assert {
+    condition     = one([for rule in aws_s3_bucket_lifecycle_configuration.data.rule : rule.abort_incomplete_multipart_upload[0].days_after_initiation if rule.id == "abort-unfinished-uploads" && rule.status == "Enabled"]) == 2
+    error_message = "unfinished multipart uploads must be aborted after 2 days"
+  }
+
+  assert {
+    condition     = !contains(flatten([for s in data.aws_iam_policy_document.dataset.statement : s.actions]), "s3:DeleteObjectVersion")
+    error_message = "the node role must not be able to delete a stored version"
+  }
+}
+
 run "node_policy_is_limited_to_the_dataset_prefix" {
   command = plan
 

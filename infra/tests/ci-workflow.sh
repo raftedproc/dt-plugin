@@ -7,8 +7,11 @@
 #   * every local script a run: step calls exists, and is executable when it is
 #     executed directly;
 #   * the gate really runs the checks it claims to run: the secret scan, the
-#     repository checks, the repo smoke suite, the bench harness smoke and the
-#     bench statistics unit tests;
+#     repository checks, the repo smoke suite, the bench harness smoke, the
+#     bench statistics unit tests, the strict terraform suite and shellcheck
+#     over scripts/, local/ and bench/;
+#   * terraform is pinned to a version the repository accepts and every action
+#     is pinned by commit SHA;
 #   * every job pins runs-on and timeout-minutes.
 #
 # No network, no docker: it only reads the workflow file and the work tree.
@@ -135,6 +138,61 @@ require_invocation '(^|[[:space:]])([.]/)?tests/bench_python[.]sh' 'bench-stats'
   'the bench statistics tests (tests/bench_python.sh)'
 require_invocation '(^|[[:space:]])([.]/)?tests/ci-workflow[.]sh' 'self' \
   'this workflow check (tests/ci-workflow.sh)'
+require_invocation '^[[:space:]]+run:[[:space:]]+bash tests/tf[.]sh[[:space:]]*$' 'terraform' \
+  'terraform validate and the mocked terraform tests (tests/tf.sh)'
+require_invocation 'shellcheck .*"[$][{]every_finding\[@\][}]"' 'shellcheck' \
+  'shellcheck over scripts/*.sh'
+require_invocation 'shellcheck .*--severity=error "[$][{]errors_only\[@\][}]"' 'shellcheck-errors' \
+  'shellcheck for errors over local/*.sh and bench/**/*.sh'
+
+if awk '
+  /^      - name:/ { strict = 0; skip = 0; runs = 0 }
+  /^[[:space:]]+SMOKE_TF_STRICT:[[:space:]]*"1"[[:space:]]*$/ { strict = 1 }
+  /SMOKE_TF_SKIP_INIT/ { skip = 1 }
+  /^[[:space:]]+run:[[:space:]]+bash tests\/tf[.]sh[[:space:]]*$/ { runs = 1 }
+  strict && runs && !skip { found = 1 }
+  END { exit found ? 0 : 1 }
+' "$WORKFLOW"; then
+  report PASS ci-workflow:terraform-strict "tests/tf.sh runs with SMOKE_TF_STRICT=1: a skipped terraform check fails the gate"
+else
+  report FAIL ci-workflow:terraform-strict "no step runs tests/tf.sh with SMOKE_TF_STRICT=1 and without SMOKE_TF_SKIP_INIT"
+fi
+
+if grep -qE 'every_finding=[(]scripts/[*][.]sh[)]' "$WORKFLOW" &&
+   grep -qE 'errors_only=[(]local/[*][.]sh bench/[*][*]/[*][.]sh[)]' "$WORKFLOW"; then
+  report PASS ci-workflow:shellcheck-scope "shellcheck covers scripts/*.sh, local/*.sh and bench/**/*.sh"
+else
+  report FAIL ci-workflow:shellcheck-scope "shellcheck must cover scripts/*.sh, local/*.sh and bench/**/*.sh"
+fi
+
+# --- terraform and the actions are pinned ------------------------------------
+version_ge() {
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "$2" ]
+}
+
+ci_terraform=$(sed -n 's/^[[:space:]]*terraform_version:[[:space:]]*"\{0,1\}\([0-9][0-9]*[.][0-9][0-9]*[.][0-9][0-9]*\)"\{0,1\}[[:space:]]*$/\1/p' "$WORKFLOW" | head -1)
+required_terraform=$(grep -hoE 'required_version[[:space:]]*=[[:space:]]*">= *[0-9]+[.][0-9]+[.][0-9]+"' \
+  "$SMOKE_ROOT"/terraform/modules/*/*.tf "$SMOKE_ROOT"/terraform/envs/*/*.tf 2>/dev/null |
+  grep -oE '[0-9]+[.][0-9]+[.][0-9]+' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+if [ -z "$ci_terraform" ]; then
+  report FAIL ci-workflow:terraform-version "setup-terraform has no exact terraform_version (x.y.z)"
+elif [ -z "$required_terraform" ]; then
+  report FAIL ci-workflow:terraform-version "no required_version = \">= x.y.z\" found under terraform/"
+elif version_ge "$ci_terraform" "$required_terraform"; then
+  report PASS ci-workflow:terraform-version "terraform $ci_terraform is pinned (required_version >= $required_terraform)"
+else
+  report FAIL ci-workflow:terraform-version "terraform $ci_terraform is older than required_version >= $required_terraform"
+fi
+
+uses_total=$(grep -cE '^[[:space:]]*(-[[:space:]]+)?uses:' "$WORKFLOW")
+unpinned=$(grep -E '^[[:space:]]*(-[[:space:]]+)?uses:' "$WORKFLOW" | grep -vE '@[0-9a-f]{40}[[:space:]]*$' | sed 's/^[[:space:]]*//' | tr '\n' ' ')
+if [ "$uses_total" -eq 0 ]; then
+  report FAIL ci-workflow:actions-pinned "the workflow uses no action at all"
+elif [ -n "$unpinned" ]; then
+  report FAIL ci-workflow:actions-pinned "not pinned by commit SHA: $unpinned"
+else
+  report PASS ci-workflow:actions-pinned "$uses_total action reference(s) pinned by commit SHA"
+fi
 
 # --- the file parses, when PyYAML is around ----------------------------------
 pick_yaml_python() {

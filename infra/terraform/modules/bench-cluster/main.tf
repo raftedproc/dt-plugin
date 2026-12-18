@@ -1,10 +1,10 @@
 locals {
   backstop_user_data = var.max_lifetime_minutes > 0 ? "#!/bin/bash\nshutdown -P +${var.max_lifetime_minutes} 'cdc-bench max lifetime'\n" : null
 
-  cluster_tags = merge({ cluster = var.cluster }, var.tags)
+  cluster_tags = merge(var.tags, { cluster = var.cluster })
 
   vpc_id    = var.vpc_id != null ? var.vpc_id : data.aws_vpc.default[0].id
-  subnet_id = var.subnet_id != null ? var.subnet_id : sort(data.aws_subnets.in_az[0].ids)[0]
+  subnet_id = var.subnet_id != null ? var.subnet_id : data.aws_subnet.default_for_az[0].id
 
   # The subnet is the source of truth: var.az only picks the default subnet.
   # Extra volumes must live in the same AZ as the instance.
@@ -16,18 +16,12 @@ data "aws_vpc" "default" {
   default = true
 }
 
-data "aws_subnets" "in_az" {
+data "aws_subnet" "default_for_az" {
   count = var.subnet_id == null ? 1 : 0
 
-  filter {
-    name   = "vpc-id"
-    values = [local.vpc_id]
-  }
-
-  filter {
-    name   = "availability-zone"
-    values = [var.az]
-  }
+  vpc_id            = local.vpc_id
+  availability_zone = var.az
+  default_for_az    = true
 }
 
 data "aws_subnet" "selected" {
@@ -84,7 +78,7 @@ resource "aws_instance" "node" {
   instance_type               = each.value.instance_type
   key_name                    = var.key_name
   subnet_id                   = local.subnet_id
-  vpc_security_group_ids      = [aws_security_group.cluster.id]
+  vpc_security_group_ids      = concat([aws_security_group.cluster.id], lookup(var.extra_security_group_ids, each.key, []))
   associate_public_ip_address = var.associate_public_ip
   iam_instance_profile        = local.node_instance_profile[each.key]
 
@@ -121,7 +115,7 @@ resource "aws_instance" "node" {
     # resolves the newest Ubuntu 24.04 AMI by default, so ignoring AMI drift
     # prevents a replacement on every Canonical rollout. Replace a node
     # explicitly when the image really has to change.
-    ignore_changes = [ami, user_data]
+    ignore_changes = [ami, user_data, subnet_id]
   }
 }
 

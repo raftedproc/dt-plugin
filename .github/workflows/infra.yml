@@ -1,8 +1,10 @@
-# Cheap, offline gate: no AWS credentials, no terraform apply, no network
-# calls except the action downloads themselves.
+# Cheap gate: no AWS credentials, no terraform plan or apply against real
+# state, no network calls except the action downloads and the provider
+# download of the terraform step.
 #
 # jobs:
-#   checks - secret scan, repository checks and the repository smoke suite;
+#   checks - terraform validate and mocked tests, shellcheck, secret scan,
+#            repository checks and the repository smoke suite;
 #   bench  - the bench harness smoke and the bench statistics unit tests.
 #            They need only bash and python3 (standard library), so they run
 #            apart from terraform/ansible and fail on their own.
@@ -41,21 +43,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout (actions/checkout v4.4.0)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v3
+      - name: Set up Terraform (hashicorp/setup-terraform v3.1.2)
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
         with:
+          terraform_version: "1.12.2"
           terraform_wrapper: false
 
       - name: Tool versions
         run: |
           python3 --version
           bash --version | head -1
+          terraform version
 
       - name: Ensure PyYAML
         run: |
@@ -87,20 +91,29 @@ jobs:
       - name: Workflow calls existing scripts
         run: bash tests/ci-workflow.sh
 
+      - name: Terraform fmt, validate and mocked tests
+        env:
+          SMOKE_TF_STRICT: "1"
+        run: bash tests/tf.sh
+
       - name: Shellcheck
         run: |
-          shopt -s nullglob
-          scripts=(scripts/*.sh)
-          if [ ${#scripts[@]} -eq 0 ]; then
-            echo "SKIP shellcheck: no scripts/*.sh"
-            exit 0
+          shopt -s nullglob globstar
+          every_finding=(scripts/*.sh)
+          errors_only=(local/*.sh bench/**/*.sh)
+          if [ ${#every_finding[@]} -eq 0 ] || [ ${#errors_only[@]} -eq 0 ]; then
+            echo "FAIL shellcheck: scripts/*.sh, local/*.sh or bench/**/*.sh matched nothing"
+            exit 1
           fi
           if ! command -v shellcheck >/dev/null 2>&1; then
-            echo "SKIP shellcheck: shellcheck is not installed"
-            exit 0
+            echo "FAIL shellcheck: shellcheck is not installed"
+            exit 1
           fi
           shellcheck --version | head -3
-          shellcheck --shell=bash --external-sources "${scripts[@]}"
+          status=0
+          shellcheck --shell=bash --external-sources "${every_finding[@]}" || status=1
+          shellcheck --shell=bash --external-sources --severity=error "${errors_only[@]}" || status=1
+          exit $status
 
       - name: Secret scan (tree + git index)
         run: ./scripts/check-secrets.sh
@@ -111,8 +124,8 @@ jobs:
       - name: Smoke suite (offline)
         # The smoke suite is the aggregate gate: tf fmt, ansible syntax, yaml,
         # compose, secrets, the bench statistics tests and this workflow check.
-        # terraform init/validate is the only network step and it is skipped
-        # here to keep the gate cheap and offline.
+        # terraform init/validate/test already ran in the strict terraform
+        # step above, so the suite skips them here.
         env:
           SMOKE_TF_SKIP_INIT: "1"
         run: bash tests/smoke.sh
@@ -122,8 +135,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout (actions/checkout v4.4.0)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 1
           persist-credentials: false

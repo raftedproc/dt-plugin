@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.5.0"
+  required_version = ">= 1.9.0"
 
   required_providers {
     aws = {
@@ -19,13 +19,13 @@ provider "aws" {
 
 locals {
   default_tags = merge(
+    var.tags,
     {
       project    = "cdc-bench"
       cluster    = var.cluster
       managed_by = "terraform"
       workspace  = terraform.workspace
     },
-    var.tags,
   )
 
   # Canonical publishes amd64/arm64 in AMI names and x86_64/arm64 in the

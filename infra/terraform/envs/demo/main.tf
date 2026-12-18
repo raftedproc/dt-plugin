@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.5.0"
+  required_version = ">= 1.9.0"
 
   required_providers {
     aws = {
@@ -20,13 +20,13 @@ provider "aws" {
 
 locals {
   default_tags = merge(
+    var.tags,
     {
       project    = "cdc-bench"
       cluster    = var.cluster
       managed_by = "terraform"
       workspace  = terraform.workspace
     },
-    var.tags,
   )
 
   arch_name     = var.arch == "arm64" ? "arm64" : "amd64"
@@ -46,7 +46,7 @@ locals {
 
   nodes = {
     for key, node in merge(var.nodes, local.proxy_nodes) :
-    key => merge(node, { instance_type = lookup(var.instance_type_overrides, key, node.instance_type) })
+    key => merge(node, { instance_type = lookup(var.instance_type_overrides, key, node.instance_type) }, try(var.volume_overrides[key], {}))
   }
 }
 
@@ -102,16 +102,28 @@ module "cluster" {
 
   iam_instance_profile       = var.iam_instance_profile
   iam_instance_profile_roles = ["source", "replica"]
+
+  extra_security_group_ids = { for key in local.grafana_host_keys : key => [aws_security_group.grafana.id] }
 }
 
 locals {
   grafana_host_keys = [for key, node in local.nodes : key if node.role == "client"]
 }
 
+resource "aws_security_group" "grafana" {
+  name        = "${var.cluster}-grafana"
+  description = "${var.cluster}: Grafana on the client node, only from grafana_cidrs"
+  vpc_id      = module.cluster.vpc_id
+
+  tags = {
+    Name = "${var.cluster}-grafana"
+  }
+}
+
 resource "aws_vpc_security_group_ingress_rule" "grafana" {
   for_each = toset(var.grafana_cidrs)
 
-  security_group_id = module.cluster.security_group_id
+  security_group_id = aws_security_group.grafana.id
   description       = "Grafana from ${each.value}"
   cidr_ipv4         = each.value
   from_port         = var.grafana_port

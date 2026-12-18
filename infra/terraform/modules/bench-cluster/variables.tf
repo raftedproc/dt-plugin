@@ -9,7 +9,7 @@ variable "cluster" {
 }
 
 variable "az" {
-  description = "Availability zone for every node and extra volume. Must contain a subnet in the selected VPC."
+  description = "Availability zone for every node and extra volume. Its default subnet in the selected VPC is used unless subnet_id is given."
   type        = string
   default     = "us-east-1a"
 }
@@ -35,7 +35,7 @@ variable "key_name" {
 }
 
 variable "ssh_cidrs" {
-  description = "CIDR blocks allowed to reach SSH (tcp/22). Required and without a default: no rule is created unless the operator names their addresses, and 0.0.0.0/0 is rejected."
+  description = "CIDR blocks allowed to reach SSH (tcp/22). Required and without a default: no rule is created unless the operator names their addresses, and blocks wider than /16 (0.0.0.0/0 included) are rejected."
   type        = list(string)
 
   validation {
@@ -49,8 +49,8 @@ variable "ssh_cidrs" {
   }
 
   validation {
-    condition     = alltrue([for cidr in var.ssh_cidrs : cidr != "0.0.0.0/0"])
-    error_message = "ssh_cidrs must not contain 0.0.0.0/0: SSH is restricted to the operator addresses."
+    condition     = alltrue([for cidr in var.ssh_cidrs : try(tonumber(split("/", cidr)[1]) >= 16, false)])
+    error_message = "ssh_cidrs must not contain blocks wider than /16 (0.0.0.0/0 or parts of it such as 0.0.0.0/1): SSH is restricted to the operator addresses."
   }
 }
 
@@ -93,6 +93,15 @@ variable "nodes" {
     ])
     error_message = "gp3 root volumes need volume_size 1-16384 GiB, volume_iops 3000-16000 and volume_throughput 125-1000 MB/s."
   }
+
+  validation {
+    condition = alltrue([
+      for node in values(var.nodes) :
+      node.volume_throughput <= node.volume_iops / 4 &&
+      node.volume_iops <= max(3000, node.volume_size * 500)
+    ])
+    error_message = "gp3 root volumes allow at most 0.25 MB/s of volume_throughput per IOPS (3000 IOPS carry up to 750 MB/s, 1000 MB/s needs 4000 IOPS) and at most 500 IOPS per GiB of volume_size (3000 IOPS at any size)."
+  }
 }
 
 variable "extra_volumes" {
@@ -121,19 +130,28 @@ variable "extra_volumes" {
   }
 
   validation {
+    condition = alltrue([
+      for volume in values(var.extra_volumes) :
+      volume.throughput <= volume.iops / 4 &&
+      volume.iops <= max(3000, volume.size * 500)
+    ])
+    error_message = "Extra gp3 volumes allow at most 0.25 MB/s of throughput per IOPS (3000 IOPS carry up to 750 MB/s, 1000 MB/s needs 4000 IOPS) and at most 500 IOPS per GiB of size (3000 IOPS at any size)."
+  }
+
+  validation {
     condition     = alltrue([for volume in values(var.extra_volumes) : can(regex("^/dev/[a-z]+$", volume.device_name))])
     error_message = "device_name must look like /dev/sdf."
   }
 }
 
 variable "vpc_id" {
-  description = "VPC to launch into. Defaults to the account default VPC."
+  description = "VPC to launch into. Defaults to the account default VPC. Only the default VPC has default subnets, so give subnet_id together with another VPC."
   type        = string
   default     = null
 }
 
 variable "subnet_id" {
-  description = "Subnet to launch into. Defaults to the first subnet of var.az in the selected VPC."
+  description = "Subnet to launch into. Defaults to the default subnet of var.az (default-for-az) in the selected VPC. It is fixed when a node is created: a later change does not move existing nodes."
   type        = string
   default     = null
 }
@@ -145,9 +163,14 @@ variable "associate_public_ip" {
 }
 
 variable "tags" {
-  description = "Extra tags merged into every resource (in addition to cluster, role and Name)."
+  description = "Extra tags merged into every resource (in addition to cluster, role and Name). The cluster tag cannot be set here: teardown and the leftovers check find the stand by it."
   type        = map(string)
   default     = {}
+
+  validation {
+    condition     = !contains(keys(var.tags), "cluster")
+    error_message = "tags must not contain the cluster key: the cluster tag always carries var.cluster."
+  }
 }
 
 variable "max_lifetime_minutes" {
@@ -166,4 +189,15 @@ variable "iam_instance_profile_roles" {
   description = "Node roles that get iam_instance_profile; null (default) gives it to every node."
   type        = list(string)
   default     = null
+}
+
+variable "extra_security_group_ids" {
+  description = "Additional security group ids per node key, attached next to the shared cluster group. The demo shape uses it to open Grafana on the client node only."
+  type        = map(list(string))
+  default     = {}
+
+  validation {
+    condition     = alltrue([for key in keys(var.extra_security_group_ids) : contains(keys(var.nodes), key)])
+    error_message = "Every extra_security_group_ids key must be an existing key of var.nodes."
+  }
 }

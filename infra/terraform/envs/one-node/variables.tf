@@ -15,7 +15,7 @@ variable "region" {
 }
 
 variable "az" {
-  description = "Availability zone for every node and extra volume. It needs a subnet in the selected VPC."
+  description = "Availability zone for every node and extra volume. Its default subnet in the selected VPC is used unless subnet_id is given."
   type        = string
   default     = "us-east-1a"
 }
@@ -34,7 +34,7 @@ variable "arch" {
 # No default on purpose: the operator names the addresses that may reach SSH.
 # An empty or world-open value must be a deliberate edit, not an inherited default.
 variable "ssh_cidrs" {
-  description = "CIDR blocks allowed to reach SSH (tcp/22). Required, no default; 0.0.0.0/0 is rejected. Example: [\"203.0.113.10/32\"]."
+  description = "CIDR blocks allowed to reach SSH (tcp/22). Required, no default; blocks wider than /16 (0.0.0.0/0 included) are rejected. Example: [\"203.0.113.10/32\"]."
   type        = list(string)
 
   validation {
@@ -48,8 +48,8 @@ variable "ssh_cidrs" {
   }
 
   validation {
-    condition     = alltrue([for cidr in var.ssh_cidrs : cidr != "0.0.0.0/0"])
-    error_message = "ssh_cidrs must not contain 0.0.0.0/0: SSH is restricted to the operator addresses."
+    condition     = alltrue([for cidr in var.ssh_cidrs : try(tonumber(split("/", cidr)[1]) >= 16, false)])
+    error_message = "ssh_cidrs must not contain blocks wider than /16 (0.0.0.0/0 or parts of it such as 0.0.0.0/1): SSH is restricted to the operator addresses."
   }
 }
 
@@ -85,6 +85,11 @@ variable "nodes" {
     volume_iops       = number
     volume_throughput = number
   }))
+
+  validation {
+    condition     = alltrue([for node in values(var.nodes) : (var.arch == "arm64") == can(regex("^(a1|[a-z]+[0-9]+g[a-z0-9-]*)[.]", node.instance_type))])
+    error_message = "Every nodes instance_type must match arch: arm64 needs a Graviton family (a 'g' right after the generation digit: m7g, c7gn, r8gd, t4g) and amd64 must not use one."
+  }
 }
 
 variable "extra_volumes" {
@@ -99,13 +104,13 @@ variable "extra_volumes" {
 }
 
 variable "vpc_id" {
-  description = "VPC to launch into. Defaults to the account default VPC."
+  description = "VPC to launch into. Defaults to the account default VPC. Only the default VPC has default subnets, so give subnet_id together with another VPC."
   type        = string
   default     = null
 }
 
 variable "subnet_id" {
-  description = "Subnet to launch into. Defaults to the first subnet of var.az in the selected VPC."
+  description = "Subnet to launch into. Defaults to the default subnet of var.az (default-for-az) in the selected VPC. It is fixed when a node is created: a later change does not move existing nodes."
   type        = string
   default     = null
 }
@@ -117,9 +122,14 @@ variable "associate_public_ip" {
 }
 
 variable "tags" {
-  description = "Extra tags merged into every resource (in addition to project, cluster, workspace and role)."
+  description = "Extra tags merged into every resource (in addition to project, cluster, workspace and role). The fixed tags win over a tag of the same name, and the cluster tag cannot be set here: teardown and the leftovers check find the stand by it."
   type        = map(string)
   default     = {}
+
+  validation {
+    condition     = !contains(keys(var.tags), "cluster")
+    error_message = "tags must not contain the cluster key: the cluster tag always carries var.cluster."
+  }
 }
 
 variable "ansible_user" {

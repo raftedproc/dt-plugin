@@ -1,18 +1,19 @@
 # dt-plugin/infra — one entry point for every operation.
-# Every target is safe to run repeatedly; nothing here touches AWS without ENV being explicit.
+# Every target is safe to run repeatedly; nothing here touches AWS: stands are created,
+# resized and destroyed only by bench/aws/stand.sh (lifetime timer, watchdog, account pin).
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
-ENV ?= arm-article
-TF_WORKSPACE ?= htap-cdc4
 INVENTORY ?= ansible/inventories/local/hosts.yml
-
-TERRAFORM_DIR := terraform/envs/$(ENV)
 
 .PHONY: help
 help: ## show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+	@echo ''
+	@echo '  AWS stands have no make target here: use bench/aws/stand.sh SHAPE WORKSPACE up|resize|down'
+	@echo '  (lifetime timer, watchdog, account pin); bench/aws/stand.sh SHAPE WORKSPACE inventory'
+	@echo '  rewrites the stand inventory.'
 
 # --- quality gates ---------------------------------------------------------
 
@@ -40,7 +41,7 @@ lint-tf: ## terraform fmt check for every env
 
 .PHONY: lint-md
 lint-md: ## check for unbalanced backticks in markdown
-	@python3 scripts/check-md.py 2>/dev/null || echo 'markdown check: SKIP'
+	@bash scripts/check-repo.sh --only markdown
 
 .PHONY: secrets
 secrets: ## scan the tree for leaked keys and passwords
@@ -51,7 +52,7 @@ repo-check: ## offline repository checks (fmt, ansible, yaml, compose, markdown)
 	@bash scripts/check-repo.sh
 
 .PHONY: ci-check
-ci-check: ## check .github/workflows/ci.yml and every script it calls
+ci-check: ## check .github/workflows/infra.yml and every script it calls
 	@bash tests/ci-workflow.sh
 
 .PHONY: test
@@ -72,25 +73,6 @@ pre-run: ## gate before a measurement campaign (see docs/bench.md, «Гейт п
 
 .PHONY: check
 check: ci-check repo-check secrets lint test bench-test bench-stats-test ## everything a CI run does
-
-# --- AWS -------------------------------------------------------------------
-
-.PHONY: plan
-plan: ## terraform plan for ENV (needs TF_WORKSPACE and SSH CIDR)
-	cd $(TERRAFORM_DIR) && TF_WORKSPACE=$(TF_WORKSPACE) terraform init -input=false && \
-	 TF_WORKSPACE=$(TF_WORKSPACE) terraform plan -var-file=terraform.tfvars -var="ssh_cidrs=[\"$$(curl -4 -s ifconfig.me)/32\"]"
-
-.PHONY: apply
-apply: ## terraform apply for ENV
-	cd $(TERRAFORM_DIR) && TF_WORKSPACE=$(TF_WORKSPACE) terraform apply -var-file=terraform.tfvars -var="ssh_cidrs=[\"$$(curl -4 -s ifconfig.me)/32\"]"
-
-.PHONY: destroy
-destroy: ## terraform destroy for ENV
-	cd $(TERRAFORM_DIR) && TF_WORKSPACE=$(TF_WORKSPACE) terraform destroy -var-file=terraform.tfvars
-
-.PHONY: inventory
-inventory: ## regenerate the AWS inventory from terraform output
-	cd $(TERRAFORM_DIR) && TF_WORKSPACE=$(TF_WORKSPACE) terraform output -json | python3 ../../inventory/from_terraform.py > ../../../ansible/inventories/aws/hosts.yml
 
 # --- local stand -----------------------------------------------------------
 
