@@ -49,7 +49,7 @@ proxysql_enable_report_rules: true
 proxysql_report_pattern: '^SELECT\s+(k\s*%\s*100\s+AS\s+bucket|k\s*%\s*1000\s+AS\s+b,|id,k\s+FROM\s+sbtest[0-9]+\s+ORDER\s+BY\s+k)'
 proxysql_force_apply: false
 proxysql_verify_report_rule: true
-proxysql_verify_query: "SELECT id,k FROM sbtest3 ORDER BY k"
+proxysql_verify_query: "SELECT id,k FROM sbtest3 ORDER BY k LIMIT 1"
 proxysql_verify_digest_like: "SELECT id,k FROM sbtest3 ORDER BY k%"
 proxysql_verify_database: "{{ bench_database | default('cdc_bench') }}"
 proxysql_verify_wait_seconds: 2

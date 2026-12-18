@@ -43,7 +43,7 @@ ProxySQL нет. Узел выбирает `proxysql_placement` в `playbooks/si
 | `proxysql_report_pattern` | regex | `match_pattern` правила 1 |
 | `proxysql_force_apply` | `false` | применить SQL, даже если он уже применён |
 | `proxysql_verify_report_rule` | `true` | проверять маршрут через digest |
-| `proxysql_verify_query` | `SELECT id,k FROM sbtest3 ORDER BY k` | отчётный запрос |
+| `proxysql_verify_query` | `SELECT id,k FROM sbtest3 ORDER BY k LIMIT 1` | отчётный запрос |
 | `proxysql_verify_digest_like` | `SELECT id,k FROM sbtest3 ORDER BY k%` | `LIKE` по `digest_text` этого запроса |
 | `proxysql_verify_wait_seconds` | `2` | пауза перед проверкой digest |
 

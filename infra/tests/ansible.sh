@@ -223,6 +223,30 @@ FAKE
   fi
 fi
 
+px=$A_DIR/roles/proxysql/defaults/main.yml
+if [ ! -f "$px" ] || ! has python3; then
+  report SKIP ansible:proxysql-verify "roles/proxysql/defaults/main.yml or python3 is missing"
+elif python3 -I - "$px" <<'PYEOF'
+import re, sys
+vals = {}
+for line in open(sys.argv[1]):
+    m = re.match(r'^(proxysql_report_pattern|proxysql_verify_query|proxysql_verify_digest_like):\s*(.*)$', line)
+    if m:
+        v = m.group(2).strip()
+        vals[m.group(1)] = v[1:-1] if v[:1] in "'\"" and v[-1:] == v[:1] else v
+query = vals["proxysql_verify_query"]
+assert re.search(vals["proxysql_report_pattern"], query, re.I), "the verify query does not match the report rule"
+assert re.search(r"\bLIMIT\s+\d+\s*$", query, re.I), "the verify query reads the whole table: it needs a LIMIT"
+digest = re.sub(r"LIMIT \d+", "LIMIT ?", query)
+like = vals["proxysql_verify_digest_like"]
+assert like.endswith("%") and digest.startswith(like[:-1]), "the digest pattern does not cover the verify query"
+PYEOF
+then
+  report PASS ansible:proxysql-verify "the route check reads one row and still matches the report rule and the digest pattern"
+else
+  report FAIL ansible:proxysql-verify "the default verify query, the report rule and the digest pattern disagree"
+fi
+
 CDC_FIX=$SMOKE_TESTS_DIR/fixtures/cdc_switch
 if [ ! -d "$CDC_FIX" ] || [ ! -f "$A_DIR/roles/cdc_plugin/tasks/enable.yml" ]; then
   report SKIP ansible:cdc-switch "fixtures/cdc_switch or the cdc_plugin role does not exist"
