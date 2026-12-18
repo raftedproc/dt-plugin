@@ -185,7 +185,10 @@ runs=0
 i=0
 for rate in $RATES; do
   order=$SCENARIOS
-  if [ $((i % 2)) -eq 1 ]; then order=$(printf '%s\n' $SCENARIOS | tac | tr '\n' ' '); fi
+  if [ $((i % 2)) -eq 1 ]; then
+    order=
+    for s in $SCENARIOS; do order="$s $order"; done
+  fi
   i=$((i + 1))
   short=0
   for s in $order; do
