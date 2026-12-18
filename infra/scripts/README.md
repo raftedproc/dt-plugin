@@ -8,7 +8,7 @@
 | --- | --- |
 | `scripts/check-secrets.sh` | поиск секретов в рабочем дереве и в индексе git |
 | `scripts/check-repo.sh` | terraform fmt, ansible syntax-check, разбор YAML, compose config, парность backticks в markdown |
-| `.github/workflows/ci.yml` | те же проверки на push и pull request |
+| `.github/workflows/infra.yml` | те же проверки на push и pull request |
 | `.pre-commit-config.yaml` | те же проверки локально перед коммитом |
 
 ## Быстрый старт
@@ -121,7 +121,7 @@ FAIL: 1 critical finding(s)
 
 ## CI
 
-`.github/workflows/ci.yml` запускается на `push` в любую ветку, на
+`.github/workflows/infra.yml` запускается на `push` в любую ветку, на
 `pull_request` и вручную (`workflow_dispatch`). Один job, шаги:
 
 1. `scripts/*.sh` должны быть исполняемыми — иначе шаг падает;

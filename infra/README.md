@@ -35,10 +35,10 @@ make local-up      # поднимет source, replica с DuckDB, ProxySQL, clien
 make local-down
 make local-reset   # снести вместе с данными
 
-# AWS: сначала план, потом apply (нужен TF_WORKSPACE и свой IP)
-make plan  ENV=arm-article TF_WORKSPACE=htap-cdc4
-make apply ENV=arm-article TF_WORKSPACE=htap-cdc4
-make destroy ENV=arm-article TF_WORKSPACE=htap-cdc4
+# AWS: стенд поднимает и сносит только bench/aws/stand.sh (таймер жизни,
+# watchdog, сверка аккаунта); нужен CDC_BENCH_AWS_ACCOUNT
+bench/aws/stand.sh arm-article htap-cdc4 up
+bench/aws/stand.sh arm-article htap-cdc4 down
 ```
 
 ## Стенд
@@ -73,7 +73,7 @@ make destroy ENV=arm-article TF_WORKSPACE=htap-cdc4
 - **Секретов в репозитории нет.** Пароли генерируются на хосте (`openssl rand`), файлы `secrets.yml`, `client_env.sh`, `*.env`, `*.pem`, `*.tfstate` закрыты в `.gitignore`. Проверка: `make secrets` (в CI тоже).
 - **Идемпотентность обязательна.** Повторный прогон Ansible и повторный `local/up.sh` не должны ничего менять.
 - **Одна версия.** Сервер — MariaDB 13.2.1 везде: локально, на AWS, в документации.
-- **Ничего не висит.** После AWS-прогона `make destroy`; стенд не держим постоянно.
+- **Ничего не висит.** После AWS-прогона `bench/aws/stand.sh ФОРМА WORKSPACE down`; стенд не держим постоянно.
 - **Проверки перед коммитом:** `make check`.
 
 ## CI и локальные проверки
@@ -81,10 +81,10 @@ make destroy ENV=arm-article TF_WORKSPACE=htap-cdc4
 `make check` — это `secrets lint test`: `scripts/check-secrets.sh`, локальные
 линтеры (yaml, shellcheck по всему дереву, `terraform fmt -check`) и
 `tests/smoke.sh`. Markdown проверяется так же, как в CI, —
-`bash scripts/check-repo.sh --only markdown`; цель `make lint-md` — заглушка,
-пока в дереве нет `scripts/check-md.py` (она печатает `SKIP`).
+`bash scripts/check-repo.sh --only markdown`; цель `make lint-md` вызывает
+эту же команду.
 
-`.github/workflows/ci.yml` гоняет свой набор: права и синтаксис
+`.github/workflows/infra.yml` гоняет свой набор: права и синтаксис
 `scripts/*.sh`, shellcheck для `scripts/*.sh`, `check-secrets.sh`,
 `check-repo.sh`, офлайн-смоук `tests/smoke.sh`, смоук харнесса
 `bench/tests/smoke.sh` и юнит-тесты статистики. Наборы с `make check`
