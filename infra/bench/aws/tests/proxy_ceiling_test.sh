@@ -17,11 +17,12 @@ shift
 printf '%s %s\n' "$cmd" "$(printf '%s ' "$@" | tr '\n' ' ')" >> "$FAKE_LOG"
 if [ "$cmd" = ssh ]; then
   [ "$1" = proxy ] || exit 1
-  n=$(cat "$FAKE_TICKS" 2>/dev/null || echo 0)
-  echo $((n + 1)) > "$FAKE_TICKS"
-  printf 'clk 100 now %s.0\n' "$((1000 + n * 10))"
-  printf 'thread 11 proxysql 5\nthread 12 MySQL_Thread %s\n' "$((n * 800))"
-  printf 'ena bw_out_allowance_exceeded 0\n'
+  case $2 in *sampler*) ;; *) exit 1 ;; esac
+  for n in 0 1 2 3; do
+    printf 'sample\nclk 100 now %s.0\n' "$((1000 + n * 5))"
+    printf 'thread 11 Admin %s\nthread 12 MySQLWorker0 %s\nthread 13 MySQLWorker1 %s\n' "$((n * 500))" "$((n * 400))" "$((n * 100))"
+    printf 'ena bw_out_allowance_exceeded %s\n' "$n"
+  done
   exit 0
 fi
 [ "$cmd" = harness ] || exit 0
@@ -78,13 +79,13 @@ rc=$?
 rows=$(rows_of ceil-a1)
 [ "$rows" = "2000:a 2000:b 3000:b 3000:a 4000:a 4000:b " ] && pass "the order alternates and the ramp stops after the first rate a scenario misses" || fail "rows: $rows"
 line=$(awk -F'\t' '$1==4000 && $2=="b"' "$tmp/bench/ceil-a1/summary.tsv")
-[ "$line" = $'4000\tb\t3500.50\t70000.00\t10.25\t-\tfinal\t80\t0' ] && pass "summary carries tx/s, queries/s, p95 and the busiest proxy thread" || fail "summary line: $line"
+[ "$line" = $'4000\tb\t3500.50\t70000.00\t10.25\t-\tfinal\t80\t80\t3\t0' ] && pass "summary carries tx/s, queries/s, p95, the busiest proxy worker and the ENA counters" || fail "summary line: $line"
 line=$(awk -F'\t' '$1==4000 && $2=="a"' "$tmp/bench/ceil-a1/summary.tsv")
 [ "$(cut -f8 <<< "$line")" = - ] && pass "direct runs do not probe the proxy" || fail "direct line: $line"
-[ -s "$tmp/bench/ceil-a1/ceil-a1-r2000-b.proxy-after.txt" ] && grep -q '^ena ' "$tmp/bench/ceil-a1/ceil-a1-r2000-b.proxy-after.txt" \
+[ -s "$tmp/bench/ceil-a1/ceil-a1-r2000-b.proxy-samples.txt" ] && grep -q '^ena ' "$tmp/bench/ceil-a1/ceil-a1-r2000-b.proxy-samples.txt" \
   && pass "proxy thread and ENA counters are kept next to the step" || fail "no proxy probe file"
 order=$(sed -n '/mark ceil-a1-r2000-b start/,/report ceil-a1-r2000-b/p' "$FAKE_LOG" | awk '{print ($1 == "metrics" ? $3 "-" $5 : $1)}' | tr '\n' ' ')
-[ "$order" = "mark-start ssh harness ssh mark-end report- " ] && pass "the metrics window wraps the probes and the harness run" || fail "order: $order"
+[ "$order" = "mark-start ssh harness mark-end report- " ] || [ "$order" = "mark-start harness ssh mark-end report- " ] && pass "the metrics window wraps the probes and the harness run" || fail "order: $order"
 grep -q -- '--threads 256 .*--label ceil-a1-r2000-a' "$FAKE_LOG" && pass "default 256 client threads" || fail "threads: $(grep harness "$FAKE_LOG" | head -1)"
 
 FAKE_CAP_B=9000 FAKE_SLOW_RATE=3000 run_ramp ceil-a2 RATES="2000 3000 4000"
@@ -95,14 +96,14 @@ FAKE_CAP_B=9000 FAKE_RC_RATE=3000 run_ramp ceil-a3 RATES="2000 3000 4000" SCENAR
 rc=$?
 [ "$rc" -eq 0 ] && pass "a ceiling run (rc 3) leaves the step to the validator" || fail "exit code $rc"
 [ "$(rows_of ceil-a3)" = "2000:b 3000:b 4000:b " ] && pass "a ceiling run that held its rate does not stop the ramp" || fail "$(rows_of ceil-a3)"
-[ "$(awk -F'\t' '$1==3000 {print $9}' "$tmp/bench/ceil-a3/summary.tsv")" = 3 ] && pass "the harness exit code is kept in the summary" || fail "rc column: $(cat "$tmp/bench/ceil-a3/summary.tsv")"
+[ "$(awk -F'\t' '$1==3000 {print $11}' "$tmp/bench/ceil-a3/summary.tsv")" = 3 ] && pass "the harness exit code is kept in the summary" || fail "rc column: $(cat "$tmp/bench/ceil-a3/summary.tsv")"
 grep -q 'scenario a' "$FAKE_LOG" && fail "scenario a ran although SCENARIOS=b" || pass "SCENARIOS limits the scenarios"
 
 FAKE_CAP_B=9000 FAKE_RC_RATE=3000 FAKE_RC=1 run_ramp ceil-a7 RATES="2000 3000 4000"
 rc=$?
 [ "$rc" -eq 0 ] && [ "$(rows_of ceil-a7)" = "2000:a 2000:b 3000:b " ] && pass "a hard harness failure ends the ramp and keeps the step alive" || fail "rc $rc rows $(rows_of ceil-a7)"
 line=$(awk -F'\t' '$1==3000' "$tmp/bench/ceil-a7/summary.tsv")
-[ "$line" = $'3000\tb\t2999.00\t100.00\t900.1\t77\tinterval\t80\t1' ] && pass "a run without a final report is read from its per-second lines" || fail "line: $line"
+[ "$line" = $'3000\tb\t2999.00\t100.00\t900.1\t77\tinterval\t80\t80\t3\t1' ] && pass "a run without a final report is read from its per-second lines" || fail "line: $line"
 FAKE_RC_RATE=2000 FAKE_RC_SCEN=a FAKE_RC=1 run_ramp ceil-a8 RATES="2000 3000"
 [ "$?" -eq 1 ] && pass "a failure of the very first run fails the step" || fail "first-run failure not reported"
 

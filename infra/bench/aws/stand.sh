@@ -518,13 +518,18 @@ PY
   resize)
     require_state
     export_ssh_env
+    cp -p "$OVERRIDES" "$OVERRIDES.resize" 2>/dev/null || rm -f "$OVERRIDES.resize"
     if [ "${1:-}" = --reset ]; then
       rm -f "$OVERRIDES"
     else
       [ $# -ge 1 ] || { echo "resize needs NODE=TYPE or --reset" >&2; exit 2; }
       write_overrides "$@"
     fi
-    quota_check 0 || { rm -f "$OVERRIDES"; die "quota check failed, override removed"; }
+    if ! quota_check 0; then
+      if [ -f "$OVERRIDES.resize" ]; then mv "$OVERRIDES.resize" "$OVERRIDES"; else rm -f "$OVERRIDES"; fi
+      die "quota check failed, the previous instance types are kept"
+    fi
+    rm -f "$OVERRIDES.resize"
     tf_make plan
     tf_make apply
     make_inventory

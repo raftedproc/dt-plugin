@@ -10,12 +10,13 @@ SCENARIOS at every rate, one run each; the scenario order alternates from one
 rate to the next. Every scenario run gets its own metrics window
 <LABEL>-r<RATE>-<SCENARIO>, so CPU is reported per rate and scenario. Rate 0
 is an unlimited run and never stops the ramp. Runs through ProxySQL (b, c)
-also record the CPU of every ProxySQL thread and the ENA allowance counters of
-the proxy node.
+also sample the CPU of every ProxySQL thread and the ENA allowance counters of
+the proxy node every SAMPLE_S seconds while the run lasts.
 
 The ramp stops after the first rate at which a scenario delivers less than
-STOP_PCT percent of the requested rate, or its p95 exceeds STOP_P95_X times
-the p95 of that scenario at the first limited rate.
+STOP_PCT percent of the requested rate, or its p95 exceeds both STOP_P95_X
+times and STOP_P95_MIN_MS milliseconds over the p95 of that scenario at the
+first limited rate.
 
 Environment:
   OUT          step artifact directory; the runs go next to it as OUT-r<RATE>-<SCENARIO>
@@ -27,13 +28,16 @@ Environment:
   TABLES, TABLE_SIZE   fixture (default: 8, 10000000)
   STOP_PCT     delivered-rate threshold in percent (default: 95)
   STOP_P95_X   p95 growth threshold (default: 3)
+  STOP_P95_MIN_MS   smallest p95 growth that stops the ramp (default: 20)
+  SAMPLE_S     ProxySQL thread sampling interval in seconds (default: 5)
   STAND_CMD    stand.sh to use (default: the one next to this script)
 
 Writes OUT/summary.tsv: rate, scenario, delivered tx/s, queries/s, p95 ms,
 client queue at the end, whether the numbers come from the final sysbench
 report or from its per-second lines (a run stopped by a full event queue has
-no final report), busiest ProxySQL worker thread in percent of one core and
-the harness exit code. A failed run ends the ramp and keeps what was measured.
+no final report), the median and 90th percentile over the sampling intervals
+of the busiest ProxySQL worker thread in percent of one core, the growth of
+the ENA allowance counters and the harness exit code. A failed run ends the ramp and keeps what was measured.
 Exit code: 0, or the harness exit code when the very first run fails.
 EOF
 }
@@ -55,8 +59,10 @@ TABLES=${TABLES:-8}
 TABLE_SIZE=${TABLE_SIZE:-10000000}
 STOP_PCT=${STOP_PCT:-95}
 STOP_P95_X=${STOP_P95_X:-3}
+STOP_P95_MIN_MS=${STOP_P95_MIN_MS:-20}
+SAMPLE_S=${SAMPLE_S:-5}
 
-for v in $RATES $THREADS $DURATION $WARMUP $TABLES $TABLE_SIZE $STOP_PCT $STOP_P95_X; do
+for v in $RATES $THREADS $DURATION $WARMUP $TABLES $TABLE_SIZE $STOP_PCT $STOP_P95_X $STOP_P95_MIN_MS $SAMPLE_S; do
   case $v in '' | *[!0-9]*) echo "not a number: $v" >&2; exit 2 ;; esac
 done
 for s in $SCENARIOS; do
@@ -65,57 +71,86 @@ done
 
 mkdir -p "$OUT"
 SUMMARY=$OUT/summary.tsv
-printf 'rate\tscenario\ttps\tqps\tp95_ms\tqueue_end\tmeasure\tproxy_thread_max_pct\trc\n' > "$SUMMARY"
+printf 'rate\tscenario\ttps\tqps\tp95_ms\tqueue_end\tmeasure\tproxy_worker_p50_pct\tproxy_worker_p90_pct\tena_allowance_exceeded\trc\n' > "$SUMMARY"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 
-PROXY_PROBE='
-pid=
-best=0
-for p in $(pgrep -x proxysql); do
-  n=$(ls /proc/$p/task 2>/dev/null | wc -l)
-  if [ "$n" -gt "$best" ]; then best=$n; pid=$p; fi
-done
-echo "clk $(getconf CLK_TCK) now $(date +%s.%N)"
-if [ -n "$pid" ]; then
-  for t in /proc/$pid/task/*; do
-    s=$(cat "$t/stat" 2>/dev/null) || continue
-    comm=$(tr " " _ < "$t/comm")
-    s=${s##*) }
-    set -- $s
-    echo "thread ${t##*/} $comm $(( ${12} + ${13} ))"
+PROXY_SAMPLER='
+count=$1
+every=$2
+n=0
+while [ "$n" -lt "$count" ]; do
+  echo "sample"
+  pid=
+  best=0
+  for p in $(pgrep -x proxysql); do
+    k=$(ls /proc/$p/task 2>/dev/null | wc -l)
+    if [ "$k" -gt "$best" ]; then best=$k; pid=$p; fi
   done
-fi
-dev=$(ip route show default | awk "{print \$5; exit}")
-sudo -n ethtool -S "$dev" 2>/dev/null | awk -F: "/allowance_exceeded/ {gsub(/ /, \"\", \$1); gsub(/ /, \"\", \$2); print \"ena \" \$1 \" \" \$2}"
+  echo "clk $(getconf CLK_TCK) now $(date +%s.%N)"
+  if [ -n "$pid" ]; then
+    for t in /proc/$pid/task/*; do
+      s=$(cat "$t/stat" 2>/dev/null) || continue
+      comm=$(tr " " _ < "$t/comm")
+      s=${s##*) }
+      set -- $s
+      echo "thread ${t##*/} $comm $(( ${12} + ${13} ))"
+    done
+  fi
+  dev=$(ip route show default | awk "{print \$5; exit}")
+  sudo -n ethtool -S "$dev" 2>/dev/null | awk -F: "/allowance_exceeded/ {gsub(/ /, \"\", \$1); gsub(/ /, \"\", \$2); print \"ena \" \$1 \" \" \$2}"
+  n=$((n + 1))
+  sleep "$every"
+done
 '
 
-proxy_probe() {
-  "$STAND" "$SHAPE" "$WS" ssh proxy "$PROXY_PROBE" > "$1" 2>/dev/null || : > "$1"
+sampler_start() {
+  local count=$(( (WARMUP + DURATION + 900) / SAMPLE_S ))
+  "$STAND" "$SHAPE" "$WS" ssh proxy "bash -c $(printf '%q' "$PROXY_SAMPLER") sampler $count $SAMPLE_S" > "$1" 2>/dev/null &
+  SAMPLER_PID=$!
 }
 
-busiest_thread_pct() {
-  python3 -I - "$1" "$2" <<'PY'
+sampler_stop() {
+  kill "$SAMPLER_PID" 2>/dev/null || true
+  wait "$SAMPLER_PID" 2>/dev/null || true
+}
+
+proxy_load() {
+  python3 -I - "$1" <<'PY'
 import sys
-names = {}
-def read(path):
-    clk, now, threads = None, None, {}
-    for line in open(path):
-        f = line.split()
-        if f[:1] == ["clk"] and len(f) == 4:
-            clk, now = float(f[1]), float(f[3])
-        elif f[:1] == ["thread"] and len(f) == 4:
-            threads[f[1]] = int(f[3])
-            names[f[1]] = f[2]
-    return clk, now, threads
-c0, t0, a = read(sys.argv[1])
-c1, t1, b = read(sys.argv[2])
-if not c0 or not c1 or t1 <= t0 or not a or not b:
-    print("-")
-    sys.exit(0)
-workers = [k for k in b if k in a and names.get(k, "").startswith("MySQLWorker")]
-keys = workers or [k for k in b if k in a]
-best = max(b[k] - a[k] for k in keys)
-print("%.0f" % (100.0 * best / c1 / (t1 - t0)))
+samples, cur = [], None
+for line in open(sys.argv[1]):
+    f = line.split()
+    if f == ["sample"]:
+        cur = {"clk": None, "now": None, "threads": {}, "names": {}, "ena": {}}
+        samples.append(cur)
+    elif cur is None:
+        continue
+    elif f[:1] == ["clk"] and len(f) == 4:
+        cur["clk"], cur["now"] = float(f[1]), float(f[3])
+    elif f[:1] == ["thread"] and len(f) == 4:
+        cur["threads"][f[1]] = int(f[3])
+        cur["names"][f[1]] = f[2]
+    elif f[:1] == ["ena"] and len(f) == 3:
+        cur["ena"][f[1]] = int(f[2])
+samples = [s for s in samples if s["clk"] and s["threads"]]
+pcts = []
+for a, b in zip(samples, samples[1:]):
+    dt = b["now"] - a["now"]
+    keys = [k for k in b["threads"] if k in a["threads"]]
+    workers = [k for k in keys if b["names"][k].startswith("MySQLWorker")] or keys
+    if dt <= 0 or not workers:
+        continue
+    pcts.append(100.0 * max(b["threads"][k] - a["threads"][k] for k in workers) / b["clk"] / dt)
+def q(v, p):
+    v = sorted(v)
+    return v[min(len(v) - 1, int(round(p * (len(v) - 1))))]
+ena = "-"
+if len(samples) >= 2 and samples[0]["ena"]:
+    ena = str(sum(samples[-1]["ena"].get(k, v) - v for k, v in samples[0]["ena"].items()))
+if pcts:
+    print("%.0f\t%.0f\t%s" % (q(pcts, 0.5), q(pcts, 0.9), ena))
+else:
+    print("-\t-\t%s" % ena)
 PY
 }
 
@@ -155,23 +190,29 @@ for rate in $RATES; do
   for s in $order; do
     sub=$OUT-r$rate-$s
     name=$(basename "$sub")
-    "${METRICS[@]}" mark "$name" start || { log "metrics mark start failed for $sub"; exit 31; }
+    if ! "${METRICS[@]}" mark "$name" start; then
+      if [ "$runs" -eq 0 ]; then log "metrics mark start failed for $sub: no load without a metrics window"; exit 31; fi
+      log "metrics mark start failed for $sub: the ramp stops here and keeps what it measured"
+      short=1
+      break
+    fi
     log "rate $rate scenario $s: $sub"
-    if [ "$s" != a ]; then proxy_probe "$OUT/$name.proxy-before.txt"; fi
+    if [ "$s" != a ]; then sampler_start "$OUT/$name.proxy-samples.txt"; fi
     rc=0
     "$STAND" "$SHAPE" "$WS" harness run_proxysql.sh --scenario "$s" --runs 1 --duration "$DURATION" --warmup "$WARMUP" \
       --rate "$rate" --threads "$THREADS" --tables "$TABLES" --table-size "$TABLE_SIZE" --label "$name" || rc=$?
-    pct=-
+    load=$'-\t-\t-'
     if [ "$s" != a ]; then
-      proxy_probe "$OUT/$name.proxy-after.txt"
-      pct=$(busiest_thread_pct "$OUT/$name.proxy-before.txt" "$OUT/$name.proxy-after.txt")
+      sampler_stop
+      load=$(proxy_load "$OUT/$name.proxy-samples.txt")
     fi
-    "${METRICS[@]}" mark "$name" end || { log "metrics mark end failed for $sub"; exit 31; }
+    "${METRICS[@]}" mark "$name" end || log "metrics mark end failed for $sub"
     "${METRICS[@]}" report "$name" || log "metrics report failed for $sub"
     m=$(measure_of "$(dirname "$OUT")/$name")
     IFS=$'\t' read -r tps qps p95 queue src <<< "$m"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rate" "$s" "$tps" "$qps" "$p95" "$queue" "$src" "$pct" "$rc" >> "$SUMMARY"
-    log "rate $rate scenario $s: tx/s $tps q/s $qps p95 $p95 ms queue $queue ($src) busiest proxy thread $pct% rc $rc"
+    IFS=$'\t' read -r w50 w90 ena <<< "$load"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rate" "$s" "$tps" "$qps" "$p95" "$queue" "$src" "$w50" "$w90" "$ena" "$rc" >> "$SUMMARY"
+    log "rate $rate scenario $s: tx/s $tps q/s $qps p95 $p95 ms queue $queue ($src) busiest proxy worker p50 $w50% p90 $w90% ENA $ena rc $rc"
     runs=$((runs + 1))
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
       if [ "$runs" -eq 1 ]; then log "the first run failed with rc $rc: the stand is not ready"; exit "$rc"; fi
@@ -183,8 +224,8 @@ for rate in $RATES; do
     if [ "$tps" = - ] || [ "$p95" = - ]; then short=1; continue; fi
     base=${BASE_P95[$s]:-}
     if [ -z "$base" ]; then BASE_P95[$s]=$p95; base=$p95; fi
-    if python3 -I -c 'import sys; t, r, pct, p, b, x = map(float, sys.argv[1:]); sys.exit(0 if t < r * pct / 100 or p > b * x else 1)' \
-      "$tps" "$rate" "$STOP_PCT" "$p95" "$base" "$STOP_P95_X"; then
+    if python3 -I -c 'import sys; t, r, pct, p, b, x, m = map(float, sys.argv[1:]); sys.exit(0 if t < r * pct / 100 or p > max(b * x, b + m) else 1)' \
+      "$tps" "$rate" "$STOP_PCT" "$p95" "$base" "$STOP_P95_X" "$STOP_P95_MIN_MS"; then
       short=1
     fi
   done
