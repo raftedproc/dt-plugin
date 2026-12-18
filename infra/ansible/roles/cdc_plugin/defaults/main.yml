@@ -71,6 +71,10 @@ cdc_plugin_bootstrap_snapshot: false
 cdc_plugin_force_snapshot: false
 cdc_plugin_verify_snapshot: true
 cdc_plugin_snapshot_parallel: 1
+# dump: mariadb-dump INSERT statements (the original path). load_data: rows as
+# tab-separated text through LOAD DATA LOCAL INFILE; it needs NOT NULL columns,
+# which the role checks on the source before it touches the replica.
+cdc_plugin_snapshot_method: dump
 cdc_plugin_snapshot_timeout: 14400
 cdc_plugin_snapshot_client: "{{ client_host }}"
 cdc_plugin_snapshot_done_file: "{{ cdc_bench_root | default('/srv/cdc-bench') }}/cdc-snapshot.done"

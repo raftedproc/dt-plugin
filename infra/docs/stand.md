@@ -475,7 +475,10 @@ source; `mariadb` + `duckdb_engine` + `cdc_plugin` (`cdc_plugin_enable: false`)
 3. **Данные.** Клиент (`cdc_plugin_snapshot_client`, по умолчанию `client`)
    гоняет `mariadb-dump --single-transaction --quick --no-create-info` из
    source в replica построчно-потоково (`snapshot_load.sh`), параллельность —
-   `cdc_plugin_snapshot_parallel` (1).
+   `cdc_plugin_snapshot_parallel` (1). Быстрый вариант (`-e @vars/fixture_fast.yml`,
+   в кампаниях включён по умолчанию, `FIXTURE_FAST=0` возвращает старый путь):
+   `cdc_plugin_snapshot_method=load_data` и 8 таблиц параллельно; подробности и
+   замеры в `bench.md` 7.14.
 4. **Сверка.** `verify_counts.sh` сравнивает `COUNT(*)` по каждой таблице и
    падает на расхождении. Это единственный гейт целостности в ролях: sha256
    таблиц из legacy-скриптов сюда не перенесён.

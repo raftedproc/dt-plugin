@@ -221,6 +221,58 @@ FAKE
   else
     report FAIL ansible:snapshot-load "wrong result for:$bad"
   fi
+
+  ld=$work/loader-text
+  mkdir -p "$ld/bin" "$ld/run"
+  cat > "$ld/bin/mariadb" <<'FAKE'
+#!/bin/bash
+args="$*"
+case $args in
+  *source.cnf*)
+    for t in t1 t2 t3 t4; do
+      case $args in *"\`db\`.\`$t\`"*) table=$t ;; esac
+    done
+    echo "SRC $table $args" >> "$FAKE_CALLS"
+    case " ${FAKE_FAIL_SRC:-} " in *" $table "*) echo "read of $table failed" >&2; exit 3 ;; esac
+    printf '1\t2\tabc\n'
+    ;;
+  *)
+    table=
+    for t in t1 t2 t3 t4; do
+      case $args in *"\`db\`.\`$t\`"*) table=$t ;; esac
+    done
+    echo "REP $table $args" >> "$FAKE_CALLS"
+    cat > /dev/null
+    case " ${FAKE_FAIL_REP:-} " in *" $table "*) echo "load of $table refused" >&2; exit 4 ;; esac
+    ;;
+esac
+FAKE
+  cat > "$ld/bin/mariadb-dump" <<'FAKE'
+#!/bin/sh
+echo "dump must not run for load_data" >&2
+exit 9
+FAKE
+  chmod +x "$ld/bin/mariadb" "$ld/bin/mariadb-dump"
+  load_text() {
+    : > "$ld/calls"
+    SNAPSHOT_METHOD=load_data FAKE_CALLS=$ld/calls PATH=$ld/bin:$PATH run_capture "$ld/out.log" 30 bash "$loader" "$ld/run/source.cnf" "$ld/run/replica.cnf" db "$@"
+  }
+  bad=""
+  load_text 3 t1 t2 t3 t4 || bad="$bad text-load-fails"
+  [ "$(grep -c '^SRC .*SELECT \* FROM' "$ld/calls")" -eq 4 ] || bad="$bad one-select-per-table"
+  [ "$(grep -c '^REP .*LOAD DATA LOCAL INFILE' "$ld/calls")" -eq 4 ] || bad="$bad one-load-data-per-table"
+  grep -q '^REP t2 .*--local-infile=1' "$ld/calls" || bad="$bad local-infile-not-enabled"
+  grep -q '^SRC t3 .*START TRANSACTION WITH CONSISTENT SNAPSHOT' "$ld/calls" || bad="$bad no-consistent-snapshot"
+  FAKE_FAIL_SRC=t3 load_text 2 t1 t2 t3 t4 && bad="$bad failed-read-passes"
+  grep -q 'load of t3 failed' "$ld/out.log" || bad="$bad failed-read-not-named"
+  FAKE_FAIL_REP=t2 load_text 2 t1 t2 t3 t4 && bad="$bad failed-load-passes"
+  grep -q 'load of t2 failed' "$ld/out.log" || bad="$bad failed-load-not-named"
+  SNAPSHOT_METHOD=bogus PATH=$ld/bin:$PATH run_capture "$ld/bogus.log" 30 bash "$loader" "$ld/run/source.cnf" "$ld/run/replica.cnf" db 1 t1 && bad="$bad unknown-method-accepted"
+  if [ -z "$bad" ]; then
+    report PASS ansible:snapshot-load-text "load_data reads one consistent snapshot per table, loads it with LOCAL INFILE and fails on a bad read or load"
+  else
+    report FAIL ansible:snapshot-load-text "wrong result for:$bad"
+  fi
 fi
 
 px=$A_DIR/roles/proxysql/defaults/main.yml

@@ -112,10 +112,18 @@ fi
 : > "$LOG"
 PROVISION_ARGS="-e @vars/source_fast_disk.yml" camp local provision --redo
 rc=$?
-if [ "$rc" -eq 0 ] && grep -qx 'provision --placement client -e @vars/source_fast_disk.yml' "$LOG"; then
-  pass "PROVISION_ARGS of the conf reach stand provision as separate arguments"
+if [ "$rc" -eq 0 ] && grep -qx 'provision --placement client -e @vars/fixture_fast.yml -e @vars/source_fast_disk.yml' "$LOG"; then
+  pass "the fast fixture vars come first and PROVISION_ARGS of the conf follow as separate arguments"
 else
   fail "provision with PROVISION_ARGS (rc=$rc): $(calls)"
+fi
+: > "$LOG"
+FIXTURE_FAST=0 PROVISION_ARGS="-e @vars/source_fast_disk.yml" camp local provision --redo
+rc=$?
+if [ "$rc" -eq 0 ] && grep -qx 'provision --placement client -e @vars/source_fast_disk.yml' "$LOG" && ! grep -q fixture_fast "$LOG"; then
+  pass "FIXTURE_FAST=0 keeps the original dump path: no fast fixture vars reach provision"
+else
+  fail "provision with FIXTURE_FAST=0 (rc=$rc): $(calls)"
 fi
 : > "$LOG"
 camp local metrics
