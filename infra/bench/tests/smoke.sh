@@ -7,7 +7,8 @@
 # excluded, partial runs listed with a reason), the SQL digest normalizer, the
 # stand lock (owner token on release, endpoint-based name, EPERM and recycled
 # PIDs), the fixture-size guard, the reserved ProxySQL rule 90 and the
-# label-directory guard, plus two hygiene rules (no hard-coded IPv4 addresses,
+# label-directory guard, plus two hygiene rules (no hard-coded IPv4 addresses other
+# than loopback, the unspecified address and the RFC 5737 documentation ranges,
 # no inline database passwords).
 set -euo pipefail
 
@@ -667,7 +668,8 @@ else
 fi
 
 printf '== hygiene\n'
-if grep -RInE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$BENCH_DIR" --include='*.sh' --include='*.py' --include='*.sql' >/dev/null 2>&1; then
+if grep -RIhoE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$BENCH_DIR" --include='*.sh' --include='*.py' --include='*.sql' 2>/dev/null |
+  grep -vE '^(127\.0\.0\.1|0\.0\.0\.0|10\.0\.0\.0|192\.0\.2\.[0-9]+|198\.51\.100\.[0-9]+|203\.0\.113\.[0-9]+)$' | grep -q .; then
   fail 'hard-coded IPv4 address in bench code'
 else
   pass 'no hard-coded IPv4 addresses'
