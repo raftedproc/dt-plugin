@@ -1,4 +1,4 @@
-# cdc-bench-infra
+# dt-plugin/infra
 
 Инфраструктура и стенды для замеров MariaDB + плагина DuckDB + CDC-плагина: локально на homelab и на AWS.
 

@@ -1,4 +1,4 @@
-# cdc-bench-infra — one entry point for every operation.
+# dt-plugin/infra — one entry point for every operation.
 # Every target is safe to run repeatedly; nothing here touches AWS without ENV being explicit.
 
 SHELL := /bin/bash

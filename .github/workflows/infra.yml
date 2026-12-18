@@ -6,20 +6,30 @@
 #   bench  - the bench harness smoke and the bench statistics unit tests.
 #            They need only bash and python3 (standard library), so they run
 #            apart from terraform/ansible and fail on their own.
-name: ci
+name: infra
 
 on:
   push:
     branches: ["**"]
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
   pull_request:
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: infra-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    working-directory: infra
 
 env:
   NO_COLOR: "1"

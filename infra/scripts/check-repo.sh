@@ -77,10 +77,7 @@ if [ -n "$ONLY" ]; then
   done
 fi
 
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=
-if [ -z "$ROOT" ]; then
-  ROOT=$(cd "$(dirname "$0")/.." && pwd) || exit 2
-fi
+ROOT=$(cd "$(dirname "$0")/.." && pwd) || exit 2
 cd "$ROOT" || exit 2
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/check-repo.XXXXXX") || {

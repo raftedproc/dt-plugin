@@ -83,18 +83,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# Resolve the repository root: --path wins, then the git work tree, then the
-# parent of this script.
+# Resolve the infra root: --path wins, then the parent of this script.
 if [ -n "$ROOT_ARG" ]; then
   if ! ROOT=$(cd "$ROOT_ARG" 2>/dev/null && pwd); then
     echo "$PROG: cannot enter directory: $ROOT_ARG" >&2
     exit 2
   fi
 else
-  ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=
-  if [ -z "$ROOT" ]; then
-    ROOT=$(cd "$(dirname "$0")/.." && pwd) || exit 2
-  fi
+  ROOT=$(cd "$(dirname "$0")/.." && pwd) || exit 2
 fi
 
 HAVE_GIT=0

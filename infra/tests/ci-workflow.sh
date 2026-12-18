@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Structural checks for .github/workflows/ci.yml.
+# Structural checks for the repository's .github/workflows/infra.yml.
 #
 # The workflow is YAML (tests/yaml.sh and scripts/check-repo.sh parse it); this
 # suite covers what a parse cannot see:
@@ -18,12 +18,12 @@ SMOKE_SUITE=ci-workflow
 # shellcheck source=lib/common.sh
 . "$(dirname "$0")/lib/common.sh"
 
-WORKFLOW=$SMOKE_ROOT/.github/workflows/ci.yml
-REL=${WORKFLOW#"$SMOKE_ROOT"/}
+WORKFLOW=$(cd "$SMOKE_ROOT/.." && pwd)/.github/workflows/infra.yml
+REL=.github/workflows/infra.yml
 PATHS_RE='(\./)?(\.github|scripts|tests|bench|local|ansible)/[A-Za-z0-9_./-]+\.(sh|py)'
 EXEC_RE='\./(\.github|scripts|tests|bench|local|ansible)/[A-Za-z0-9_./-]+\.(sh|py)'
 
-banner "ci-workflow: .github/workflows/ci.yml"
+banner "ci-workflow: .github/workflows/infra.yml"
 
 if [ ! -f "$WORKFLOW" ]; then
   report FAIL ci-workflow:file "$REL is missing"
