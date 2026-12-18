@@ -160,6 +160,12 @@ i-twin5 c7i.4xlarge running twin-y-drv
 X
 export FAKE_AWS_DB=$tmp/aws.db FAKE_AWS_LOG=$tmp/aws.log
 : > "$tmp/aws.log"
+out=$(env -u CDC_BENCH_AWS_ACCOUNT PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 sweep --yes 2>&1)
+if [ "$?" -ne 0 ] && grep -q 'CDC_BENCH_AWS_ACCOUNT' <<< "$out" && [ ! -s "$tmp/aws.log" ]; then pass "sweep refuses to run without the account pin and calls nothing"; else fail "sweep without CDC_BENCH_AWS_ACCOUNT: $out"; fi
+out=$(CDC_BENCH_AWS_ACCOUNT=111111111111 PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 sweep --yes 2>&1)
+if [ "$?" -ne 0 ] && ! grep -Eq 'describe|terminate|delete' "$tmp/aws.log"; then pass "sweep touches nothing when the credentials belong to another account than the pin"; else fail "sweep in a foreign account: $out $(cat "$tmp/aws.log")"; fi
+export CDC_BENCH_AWS_ACCOUNT=000000000000
+: > "$tmp/aws.log"
 out=$(PATH="$tmp/fakebin:$PATH" "$AWS_DIR/stand.sh" fast-x86 htap-cdc2 sweep --yes 2>&1)
 if grep -q 'i-twin' "$tmp/aws.log" && grep -E 'terminate-instances' "$tmp/aws.log" | grep -q 'i-twin'; then fail "sweep terminated an instance of another cluster"; else pass "sweep terminates only instances whose cluster tag equals ours"; fi
 if grep -E 'terminate-instances' "$tmp/aws.log" | grep -q 'i-own1'; then pass "sweep does terminate our own instance"; else fail "sweep skipped our own instance: $out"; fi
@@ -259,8 +265,42 @@ echo '{"status": "ok"}' > "$tmp/p-1/meta.json"
 python3 -I "$AWS_DIR/validate_run.py" --label p --dir "$tmp/p-1" --require-metrics 0 --out "$tmp/p.json" > /dev/null
 if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["pauses"] and d["pauses"][0]["stall_count"] == 1 else 1)' "$tmp/p.json"; then pass "validate_run finds stalls in the capitalised sampler columns"; else fail "validate_run misses the stall: $(cat "$tmp/p.json")"; fi
 
+ceil=$(sed -n 's/^ *bench_partial "\(rate \$2 tx\/s .*\)"$/\1/p' "$ROOT/bench/lib/common.sh")
+ceil=${ceil//\$2/8000}
+ceil=${ceil//\$1//srv/bench/x/run-1/sysbench-b.txt}
+grown=$(sed -n "s/^ *bench_partial '\(the backlog grew[^']*\)'$/\1/p" "$ROOT/bench/run_cdc_apply.sh")
+write_meta() {
+  python3 -I -c 'import json, sys; json.dump(dict(a.split("=", 1) for a in sys.argv[2:]), open(sys.argv[1], "w", encoding="utf-8"))' "$@"
+}
+mkdir -p "$tmp/cr-1/run-1"
+write_meta "$tmp/cr-1/run-1/meta.json" status=partial ceiling_hit=1 bench_harness=bench/run_proxysql.sh "partial_reasons=$ceil"
+python3 -I "$AWS_DIR/validate_run.py" --label cr --dir "$tmp/cr-1" --require-metrics 0 --require-runs 1 --out "$tmp/cr.json" > /dev/null
+if [ "$?" -eq 0 ] && [ -n "$ceil" ] && grep -q '"verdict": "ceiling"' "$tmp/cr.json"; then pass "validate_run reads the ceiling reason exactly as bench/lib/common.sh writes it as the ceiling alone"; else fail "the harness ceiling reason '$ceil' is not recognised: $(cat "$tmp/cr.json" 2>&1)"; fi
+write_meta "$tmp/cr-1/run-1/meta.json" status=partial steady_flat=0 bench_harness=bench/run_cdc_apply.sh "partial_reasons=$grown"
+python3 -I "$AWS_DIR/validate_run.py" --label cr --dir "$tmp/cr-1" --require-metrics 0 --require-runs 1 --out "$tmp/cr.json" > /dev/null
+if [ "$?" -eq 0 ] && [ -n "$grown" ] && grep -q '"verdict": "not_flat"' "$tmp/cr.json"; then pass "validate_run reads the backlog-growth reason exactly as bench/run_cdc_apply.sh writes it as not_flat alone"; else fail "the harness backlog-growth reason '$grown' is not recognised: $(cat "$tmp/cr.json" 2>&1)"; fi
+
+mkdir -p "$tmp/pull/bin" "$tmp/pull/st"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$FAKE_RSYNC_ARGS"\n' > "$tmp/pull/bin/rsync"
+chmod +x "$tmp/pull/bin/rsync"
+FAKE_RSYNC_ARGS=$tmp/pull/args PATH="$tmp/pull/bin:$PATH" CDC_BENCH_STATE_ROOT=$tmp/pull/st bash "$AWS_DIR/pull_artifacts.sh" htap-cdc4 > /dev/null 2>&1
+if grep -B1 -x 'bench.env' "$tmp/pull/args" 2> /dev/null | grep -qx -- '--exclude' && [ -d "$tmp/pull/st/htap-cdc4" ]; then pass "pull_artifacts leaves bench.env (the stand's passwords) on the control machine"; else fail "pull_artifacts copies bench.env: $(tr '\n' ' ' < "$tmp/pull/args" 2>&1)"; fi
+
+mkdir -p "$tmp/tfbin"
+printf '#!/usr/bin/env bash\necho "Terraform v$FAKE_TF_VERSION"\n' > "$tmp/tfbin/terraform"
+chmod +x "$tmp/tfbin/terraform"
+out=$(FAKE_TF_VERSION=1.8.5 PATH="$tmp/tfbin:$PATH" bash "$AWS_DIR/preflight.sh" --shape demo 2>&1)
+if grep -q '^FAIL  terraform 1.8.5 is older than 1.9.0' <<< "$out"; then pass "preflight rejects a terraform older than the 1.9.0 the envs require"; else fail "preflight with terraform 1.8.5: $(grep -i terraform <<< "$out" | head -3)"; fi
+out=$(FAKE_TF_VERSION=1.9.0 PATH="$tmp/tfbin:$PATH" bash "$AWS_DIR/preflight.sh" --shape demo 2>&1)
+if grep -q '^PASS  terraform 1.9.0' <<< "$out"; then pass "preflight accepts terraform 1.9.0"; else fail "preflight with terraform 1.9.0: $(grep -i terraform <<< "$out" | head -3)"; fi
+need=$(sed -n 's/.*required_version *= *">= *\([0-9.]*\)".*/\1/p' "$ROOT"/terraform/envs/*/main.tf "$ROOT"/terraform/modules/bench-cluster/versions.tf | sort -u | tr '\n' ' ')
+if [ "$need" = "1.9.0 " ]; then pass "every terraform env requires the version preflight checks for"; else fail "terraform envs require '$need', preflight checks for 1.9.0: change both together"; fi
+
 DRAIN_TIMEOUT=15 bash "$AWS_DIR/tests/drain_node_test.sh" > "$tmp/drain-node.log" 2>&1 && pass "drain_node.py unit checks" || { fail "drain_node.py unit checks"; cat "$tmp/drain-node.log"; }
 bash "$AWS_DIR/tests/proxy_ceiling_test.sh" > "$tmp/proxy-ceiling.log" 2>&1 && pass "proxy_ceiling.sh unit checks" || { fail "proxy_ceiling.sh unit checks"; cat "$tmp/proxy-ceiling.log"; }
+bash "$AWS_DIR/tests/content_check_test.sh" > "$tmp/content-check.log" 2>&1 && pass "content_check.sh unit checks" || { fail "content_check.sh unit checks"; cat "$tmp/content-check.log"; }
+bash "$AWS_DIR/tests/stand_test.sh" > "$tmp/stand.log" 2>&1 && pass "stand.sh checks against fake terraform, aws and ssh (account pin, resize re-arming, watchdog identity, kept terraform variables)" || { fail "stand.sh checks against fake terraform, aws and ssh"; cat "$tmp/stand.log"; }
+bash "$AWS_DIR/tests/campaign_test.sh" > "$tmp/campaign.log" 2>&1 && pass "campaign.sh checks against a fake stand (phase endings, campaign ownership, gate re-probes, time budget order)" || { fail "campaign.sh checks against a fake stand"; cat "$tmp/campaign.log"; }
 line=$(grep '^resize-proxy|' "$AWS_DIR/campaign/s2q.steps")
 case $line in
   *'resize prx=m7g.2xlarge '*'proxysql_threads=8'*'{metrics} install'*) pass "s2q: the proxy resize restarts ProxySQL with one worker per vCPU and re-installs the metrics targets" ;;

@@ -25,9 +25,21 @@ Phases (each is recorded in the state file and skipped when done; use --redo to 
   heal               stop leftover load and restore CDC hold and pacing
   stop               ask a running campaign to end at the next step boundary and keep the stand (grace period)
   reset ID           forget the recorded state of a phase or step so it runs again
+  archive            set the recorded phases and steps of the workspace aside (the stand itself is not touched)
+  adopt              claim a state file written by an older campaign.sh, which does not name its campaign
 
   start PHASE [options]   run a phase detached in tmux or screen (session cdcb-STAND), under caffeinate when present
   attach                  attach to that session
+
+How a phase ends while a stand is up (up, provision, metrics, run, all):
+  run with no step left to do, and all on success: the stand is destroyed and the state archived
+  anything else (a finished up, provision or metrics, a run limited by --to or --only, any failure or stop):
+  the stand lives FAIL_GRACE_MIN more minutes (180), then the watchdog destroys it; the next phase
+  restores the full lifetime, and campaign/attention names the command to continue with
+  --keep: no teardown and no grace period, the stand keeps its full MAX_HOURS lifetime
+
+The state belongs to one campaign: campaigns that share a workspace (s2, s2f, s2q, ...) refuse to continue
+each other's state; finish or 'down' the other one, or 'archive' its state.
 
 On macOS without AWS variables in the environment every aws and terraform call runs under a zsh login shell
 (CDC_BENCH_LOGIN_SHELL=none disables it).
@@ -70,7 +82,8 @@ STEPS_FILE=${CAMPAIGN_STEPS_FILE:-$HERE/campaign/$STAND.steps}
 STAND_CMD=${CAMPAIGN_STAND_CMD:-${STAND_CMD:-$HERE/stand.sh}}
 METRICS_CMD=${CAMPAIGN_METRICS_CMD:-${METRICS_CMD:-$HERE/metrics.sh}}
 
-STATE_DIR=$ROOT/local/artifacts/aws/$WS
+GATE_POLL_S=${GATE_POLL_S:-20}
+STATE_DIR=${CDC_BENCH_STATE_ROOT:-$ROOT/local/artifacts/aws}/$WS
 CDIR=$STATE_DIR/campaign
 STATE=$CDIR/state.tsv
 STATUS=$CDIR/status.txt
@@ -78,7 +91,7 @@ EVENTS=$CDIR/events.log
 LOGS=$CDIR/logs
 VALID=$CDIR/validity
 LOCK=$CDIR/lock
-INVENTORY=$ROOT/ansible/inventories/aws/$WS.yml
+INVENTORY=${CDC_BENCH_INVENTORY_DIR:-$ROOT/ansible/inventories/aws}/$WS.yml
 case $PHASE in
   estimate | steps) ;;
   *)
@@ -98,13 +111,22 @@ KEEP=0
 FORCE_ACCEPT_DRIFT=0
 ARG=
 TO=
-TEARDOWN_ARMED=0
+ENDING=none
+UP_DONE_BEFORE=0
 CHILD_PID=
 
 stand() { "$STAND_CMD" "$SHAPE" "$WS" "$@"; }
 metrics() { CDC_BENCH_INVENTORY=$INVENTORY "$METRICS_CMD" "$SHAPE" "$WS" "$@"; }
 metrics_prefix() { printf '%q ' env "CDC_BENCH_INVENTORY=$INVENTORY" "$METRICS_CMD" "$SHAPE" "$WS"; }
 alive() { [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; }
+watchdog_runs() {
+  local p line
+  p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || return 1
+  case $p in '' | *[!0-9]*) return 1 ;; esac
+  line=$(ps -ww -o command= -p "$p" 2>/dev/null) || return 1
+  case $line in *" $SHAPE $WS watchdog"*) return 0 ;; esac
+  return 1
+}
 log() { printf '%s %s\n' "$(now)" "$*" | tee -a "$EVENTS" >&2; }
 
 state_line() { grep -s -m1 "^$1	" "$STATE" || true; }
@@ -262,6 +284,7 @@ write_status() {
   if [ -n "$up_at" ] && [ "$hourly" != unknown ]; then acc=$(python3 -I -c 'import sys; print("%.2f" % (float(sys.argv[1]) * int(sys.argv[2]) / 60.0))' "$hourly" "$age"); fi
   eta=$(pending_eta_min)
   [ -f "$STATE_DIR/watchdog-alarm" ] && alarm="watchdog: $(cat "$STATE_DIR/watchdog-alarm")"
+  [ -f "$STATE_DIR/unarmed-alarm" ] && alarm="${alarm:+$alarm; }node power-off timers: $(cat "$STATE_DIR/unarmed-alarm")"
   [ -f "$STATE_DIR/destroyed-by-watchdog" ] && alarm="${alarm:+$alarm; }stand was destroyed by the watchdog"
   [ -f "$CDIR/attention" ] && alarm="${alarm:+$alarm; }$(cat "$CDIR/attention")"
   {
@@ -356,24 +379,36 @@ gate() {
   if [ -f "$prefix.replica" ]; then
     waited=0
     n=$(pv "$prefix.replica" status_duckdb_cdc_backlog_records)
+    case $n in *[!0-9]*) echo "GATE FAIL: the replica reports '$n' as its CDC backlog" | tee -a "$out" >&2; return 1 ;; esac
     while [ -n "$n" ] && [ "$n" -gt 1000 ]; do
       if [ "$waited" -ge "$GATE_BACKLOG_WAIT" ]; then echo "GATE FAIL: CDC backlog is still $n after $waited s" | tee -a "$out" >&2; return 1; fi
       echo "waiting for the CDC backlog ($n records)" >> "$out"
-      sleep 20
-      waited=$((waited + 20))
-      stand script replica "$HERE/node_probe.sh" > "$prefix.replica" 2>>"$prefix.err"
+      sleep "$GATE_POLL_S"
+      waited=$((waited + GATE_POLL_S))
+      if ! stand script replica "$HERE/node_probe.sh" > "$prefix.replica" 2>>"$prefix.err"; then
+        echo "GATE FAIL: the replica stopped answering while its CDC backlog ($n records) was draining" | tee -a "$out" >&2
+        return 1
+      fi
       n=$(pv "$prefix.replica" status_duckdb_cdc_backlog_records)
+      case $n in
+        '' | *[!0-9]*) echo "GATE FAIL: the replica no longer reports its CDC backlog (got '$n'): the wait cannot be judged" | tee -a "$out" >&2; return 1 ;;
+      esac
     done
   fi
   waited=0
   for role in source replica; do
+    [ -f "$prefix.$role" ] || continue
     n=$(pv "$prefix.$role" load1)
     while [ -n "$n" ] && ! awk -v v="$n" -v m="${GATE_MAX_LOAD:-1.5}" 'BEGIN{exit !(v < m)}'; do
       if [ "$waited" -ge "$GATE_LOAD_WAIT" ]; then echo "GATE FAIL: load average on $role stays at $n" | tee -a "$out" >&2; return 1; fi
-      sleep 20
-      waited=$((waited + 20))
-      stand script "$role" "$HERE/node_probe.sh" > "$prefix.$role" 2>>"$prefix.err"
+      sleep "$GATE_POLL_S"
+      waited=$((waited + GATE_POLL_S))
+      if ! stand script "$role" "$HERE/node_probe.sh" > "$prefix.$role" 2>>"$prefix.err"; then
+        echo "GATE FAIL: $role stopped answering while the gate waited for its load average ($n) to fall" | tee -a "$out" >&2
+        return 1
+      fi
       n=$(pv "$prefix.$role" load1)
+      if [ -z "$n" ]; then echo "GATE FAIL: $role no longer reports its load average: the wait cannot be judged" | tee -a "$out" >&2; return 1; fi
     done
   done
   if [ "${CAMPAIGN_NO_METRICS:-0}" != 1 ]; then
@@ -400,9 +435,9 @@ check_counts() {
       stand script replica "$HERE/node_counts.sh" > "$pre.replica" 2>>"$pre.err" || { echo "GATE FAIL: counting rows on the replica failed" | tee -a "$out" >&2; return 1; }
       if diff -q "$pre.source" "$pre.replica" >/dev/null; then break; fi
       [ "$wait_backlog" -gt 0 ] && [ "$waited" -lt "$wait_backlog" ] || { echo "GATE FAIL: replica row counts differ from the source" | tee -a "$out" >&2; diff "$pre.source" "$pre.replica" | tee -a "$out" >&2 || true; return 1; }
-      sleep 20
-      waited=$((waited + 20))
-      stand script source "$HERE/node_counts.sh" > "$pre.source" 2>>"$pre.err"
+      sleep "$GATE_POLL_S"
+      waited=$((waited + GATE_POLL_S))
+      stand script source "$HERE/node_counts.sh" > "$pre.source" 2>>"$pre.err" || { echo "GATE FAIL: counting rows on the source failed while the replica caught up" | tee -a "$out" >&2; return 1; }
     done
   fi
 }
@@ -437,10 +472,10 @@ run_one_attempt() {
   real=${cmd//\{label\}/$label}
   real=${real//\{stand\}/$(printf '%q ' "$STAND_CMD" "$SHAPE" "$WS")}
   real=${real//\{metrics\}/$(metrics_prefix)}
-  real=${real//\{stand_cmd\}/$STAND_CMD}
+  real=${real//\{stand_cmd\}/$(printf '%q' "$STAND_CMD")}
   real=${real//\{shape\}/$SHAPE}
   real=${real//\{ws\}/$WS}
-  real=${real//\{out\}/$bdir}
+  real=${real//\{out\}/$(printf '%q' "$bdir")}
   if [ "${CAMPAIGN_FAIL_AT:-}" = "$id" ] && [ -z "${HOOK_FAIL_FIRED:-}" ]; then HOOK_FAIL_FIRED=1; real=false; fi
   log "step $id attempt $attempt: $real"
   if [ -n "$tmo" ]; then run_timeout $((tmo * 60)) bash -c "$real" < /dev/null >> "$logf" 2>&1
@@ -544,21 +579,16 @@ phase_run() {
       return 50
     fi
     if [ -n "$ONLY" ] && [ "$id" != "$ONLY" ]; then continue; fi
-    case $(state_status "step:$id") in
-      done | skipped | invalid) ;;
-      *)
-        if ! budget_allows "$id" "$est" "$gatekind"; then
-          final_export || true
-          return 51
-        fi
-        ;;
-    esac
     if [ -n "$FROM" ] && [ "$id" = "$FROM" ]; then started=1; fi
     [ "$started" -eq 1 ] || continue
     case ",$SKIP," in *",$id,"*) state_put "step:$id" skipped "$(now)" "$(now)" 0 0 "skipped by option"; continue ;; esac
     st=$(state_status "step:$id")
     if [ "$st" = "done" ] || [ "$st" = skipped ]; then log "step $id already $st"; continue; fi
     if [ "$st" = invalid ] && [ "$REDO" -eq 0 ] && [ -z "$ONLY" ]; then log "step $id stays invalid after its retries (reset $id to run it again)"; continue; fi
+    if [ "$st" != invalid ] && ! budget_allows "$id" "$est" "$gatekind"; then
+      final_export || true
+      return 51
+    fi
     sk=0
     run_step "$id" "$est" "$retry" "$gatekind" "$valid" "$cmd" || sk=$?
     if [ "$sk" -ne 0 ]; then
@@ -719,41 +749,126 @@ archive_state() {
   cp "$STATE" "$STATE.destroyed.$stamp"
   : > "$STATE"
   state_put phase:down "done" "$(now)" "$(now)" 0 1 "stand destroyed, previous state in state.tsv.destroyed.$stamp"
+  rm -f "${CDIR:?}/attention"
+}
+
+campaign_owner() { state_field campaign 7; }
+
+check_owner() {
+  local mode=$1 owner
+  owner=$(campaign_owner)
+  if [ -n "$owner" ]; then
+    [ "$owner" = "$STAND" ] || die "workspace $WS holds the state of campaign '$owner', not '$STAND' ($STATE). Both use the same stand, and '$STAND' would skip the phases and steps that '$owner' recorded. Finish '$owner', or destroy its stand: $HERE/campaign.sh $owner down ; to drop a finished state or reuse the stand: $HERE/campaign.sh $owner archive"
+    return 0
+  fi
+  [ "$mode" = write ] || return 0
+  if awk -F'\t' 'NF && $1 != "phase:down" {found = 1} END {exit !found}' "$STATE" 2>/dev/null; then
+    die "the state of workspace $WS ($STATE) does not say which campaign wrote it (it comes from an older campaign.sh). If these phases and steps are the ones of '$STAND': $HERE/campaign.sh $STAND adopt ; otherwise set them aside: $HERE/campaign.sh $STAND archive (or destroy the stand: $HERE/campaign.sh $STAND down)"
+  fi
+}
+
+claim_state() {
+  [ -n "$(campaign_owner)" ] || state_put campaign owner "$(now)" "" "" 0 "$STAND"
+}
+
+next_command() {
+  local ph
+  if [ "$ENDING" = all ]; then echo all; return 0; fi
+  for ph in up provision metrics; do
+    if [ "$(state_status "phase:$ph")" != "done" ]; then echo "$ph"; return 0; fi
+  done
+  echo run
+}
+
+steps_pending() {
+  local n=0 id
+  while IFS='|' read -r id _; do
+    [ -n "$id" ] || continue
+    case $(state_status "step:$id") in
+      done | skipped | invalid) ;;
+      *) n=$((n + 1)) ;;
+    esac
+  done < <(steps_list)
+  echo "$n"
+}
+
+ending_action() {
+  local rc=$1
+  if [ "$ENDING" = all ]; then
+    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && [ "$(state_status phase:up)" = "done" ]; then echo grace; else echo teardown; fi
+    return 0
+  fi
+  if [ ! -f "$STATE_DIR/stand.env" ]; then echo none; return 0; fi
+  if [ "$PHASE" = run ] && [ "$rc" -eq 0 ] && [ "$(steps_pending)" -eq 0 ]; then echo teardown; return 0; fi
+  echo grace
+}
+
+grace_note() {
+  local rc=$1 nxt what pending
+  nxt=$(next_command)
+  if [ "$rc" -eq 0 ]; then
+    what="$PHASE: phase finished at $(now)"
+    pending=$(steps_pending)
+    if [ "$PHASE" = run ]; then what="$what, $pending step(s) still to do"; fi
+  elif [ "$rc" -ge 128 ]; then
+    what="$PHASE: phase interrupted by signal $((rc - 128)) at $(now)"
+  else
+    what="$PHASE: phase ended rc=$rc at $(now) (3 = invalid steps, 50 = stopped on request, 51 = not enough lifetime left)"
+  fi
+  what="$what; the stand stays up for $FAIL_GRACE_MIN min, then the watchdog destroys it. To continue: $HERE/campaign.sh $STAND start $nxt  (in the foreground: $HERE/campaign.sh $STAND $nxt ; with --keep the stand keeps its full $MAX_HOURS h lifetime)."
+  if awk -F'\t' '$1 ~ /^step:/ && $2 == "invalid" {found = 1} END {exit !found}' "$STATE"; then
+    what="$what Steps recorded as invalid are repeated only after: $HERE/campaign.sh $STAND reset ID ; a run with no step left to do destroys the stand."
+  fi
+  echo "$what To destroy it now: $HERE/campaign.sh $STAND down"
 }
 
 teardown_on_exit() {
-  local rc=$?
+  local rc=$? action=none
   trap - EXIT INT TERM HUP
   stop_child
-  if [ "$TEARDOWN_ARMED" -eq 1 ] && [ "$KEEP" -eq 0 ]; then
-    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && [ "$(state_status phase:up)" = "done" ]; then
-      CURRENT=
-      echo "phase ended rc=$rc at $(now) (3 = invalid steps, 50 = stopped on request); the stand stays up for $FAIL_GRACE_MIN min, then the watchdog destroys it. Fix the cause and run: $HERE/campaign.sh $STAND run  (or: $HERE/campaign.sh $STAND down)" > "$CDIR/attention"
+  if [ "$ENDING" != none ]; then
+    if [ "$KEEP" -eq 0 ]; then
+      action=$(ending_action "$rc")
+    elif [ -f "$STATE_DIR/stand.env" ]; then
+      log "--keep: no teardown and no grace period; the stand keeps its full $MAX_HOURS h lifetime. Destroy it with: $HERE/campaign.sh $STAND down"
+    fi
+  fi
+  if [ "$action" = grace ]; then
+    CURRENT=
+    grace_note "$rc" > "$CDIR/attention"
+    log "ATTENTION: $(cat "$CDIR/attention")"
+    if ! stand grace "$FAIL_GRACE_MIN" >> "$LOGS/grace.log" 2>&1; then
+      if [ "$ENDING" = phase ] && [ "$PHASE" = up ] && [ "$rc" -ne 0 ] && [ "$UP_DONE_BEFORE" -eq 0 ]; then
+        log "the grace period could not be armed after the failed up (see $LOGS/grace.log): destroying what was created"
+        action=teardown
+      else
+        log "WARNING: could not shorten the lifetime (see $LOGS/grace.log); the stand lives until the watchdog deadline"
+      fi
+    fi
+  fi
+  if [ "$action" = teardown ]; then
+    log "teardown on exit (rc=$rc)"
+    if [ "$rc" -ge 128 ]; then
+      echo "campaign received signal $((rc - 128)) at $(now) and started the teardown; if it did not finish (the Mac may have been shut down) run: $HERE/campaign.sh $STAND down" > "$CDIR/attention"
       log "ATTENTION: $(cat "$CDIR/attention")"
-      stand grace "$FAIL_GRACE_MIN" >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime (see $LOGS/grace.log); the stand lives until the watchdog deadline"
-    else
-      log "teardown on exit (rc=$rc)"
-      if [ "$rc" -ge 128 ]; then
-        echo "campaign received signal $((rc - 128)) at $(now) and started the teardown; if it did not finish (the Mac may have been shut down) run: $HERE/campaign.sh $STAND down" > "$CDIR/attention"
-        log "ATTENTION: $(cat "$CDIR/attention")"
-      fi
-      CURRENT=teardown
-      REDO=1
-      if [ "$rc" -eq 0 ] && ! final_export; then
-        echo "the campaign finished but the final metrics export failed: the stand is kept for $FAIL_GRACE_MIN min so that the node data can be exported: $METRICS_CMD $SHAPE $WS export ; then $HERE/campaign.sh $STAND down" > "$CDIR/attention"
-        log "ATTENTION: $(cat "$CDIR/attention")"
-        stand grace "$FAIL_GRACE_MIN" >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime"
-        CURRENT=
-        write_status
-        lock_free
-        exit "$rc"
-      fi
-      if [ "$rc" -ne 0 ]; then final_export || true; fi
-      if phase_simple down $((EST_down * 60 * 3)) do_down; then archive_state; else
-        log "TEARDOWN FAILED: instances may still be running. Run: $STAND_CMD $SHAPE $WS down --yes ; then $STAND_CMD $SHAPE $WS leftovers"
-        stand grace 15 >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime after the failed teardown"
-        [ "$rc" -ne 0 ] || rc=1
-      fi
+    fi
+    CURRENT=teardown
+    REDO=1
+    if [ "$rc" -eq 0 ] && ! final_export; then
+      echo "the campaign finished but the final metrics export failed: the stand is kept for $FAIL_GRACE_MIN min so that the node data can be exported: $METRICS_CMD $SHAPE $WS export ; then $HERE/campaign.sh $STAND down" > "$CDIR/attention"
+      log "ATTENTION: $(cat "$CDIR/attention")"
+      stand grace "$FAIL_GRACE_MIN" >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime"
+      CURRENT=
+      write_status
+      lock_free
+      exit "$rc"
+    fi
+    if [ "$rc" -ne 0 ]; then final_export || true; fi
+    if phase_simple down $((EST_down * 60 * 3)) do_down; then archive_state; else
+      echo "TEARDOWN FAILED at $(now): instances may still be running. Run: $STAND_CMD $SHAPE $WS down --yes ; then $STAND_CMD $SHAPE $WS leftovers" > "$CDIR/attention"
+      log "$(cat "$CDIR/attention")"
+      stand grace 15 >> "$LOGS/grace.log" 2>&1 || log "WARNING: could not shorten the lifetime after the failed teardown"
+      [ "$rc" -ne 0 ] || rc=1
     fi
   fi
   CURRENT=
@@ -846,7 +961,7 @@ cmd_doctor() {
     if stand credcheck 30 >/dev/null 2>&1; then say PASS "credentials valid for at least 30 min"; else say FAIL "credentials missing or about to expire: log in again (aws sso login)"; fi
     if timed_stand 40 count > "$CDIR/aws-now.txt" 2>&1; then say PASS "aws sees $(cat "$CDIR/aws-now.txt")"; else say FAIL "cannot query aws: $(cat "$CDIR/aws-now.txt")"; fi
     [ ! -f "$STATE_DIR/watchdog-alarm" ] || say FAIL "watchdog alarm: $(cat "$STATE_DIR/watchdog-alarm")"
-    if [ -f "$STATE_DIR/watchdog.pid" ] && kill -0 "$(cat "$STATE_DIR/watchdog.pid")" 2>/dev/null; then say PASS "watchdog alive"; elif [ -f "$STATE_DIR/stand.env" ]; then say FAIL "stand is up but no watchdog is running: $STAND_CMD $SHAPE $WS watchdog $MAX_HOURS &"; fi
+    if watchdog_runs; then say PASS "watchdog alive"; elif [ -f "$STATE_DIR/stand.env" ]; then say FAIL "stand is up but no watchdog is running: $STAND_CMD $SHAPE $WS ensure $MAX_HOURS"; fi
   fi
   if [ -f "$STATE_DIR/stand.env" ]; then
     echo "== stand"
@@ -894,6 +1009,13 @@ PROXY_FLAG=
 if [ "${PROXY:-false}" = true ]; then PROXY_FLAG=--proxy; fi
 
 case $PHASE in
+  estimate | attach | down) ;;
+  start) [ "${REST[0]:-}" = down ] || check_owner read ;;
+  preflight | up | provision | metrics | run | all | reset) check_owner write ;;
+  *) check_owner read ;;
+esac
+
+case $PHASE in
   start | attach) cmd_session "$PHASE" ${REST[@]+"${REST[@]}"}; exit $? ;;
   status) cmd_status; exit 0 ;;
   steps) cmd_steps; exit 0 ;;
@@ -914,6 +1036,26 @@ case $PHASE in
     echo "state of $key cleared"
     exit 0
     ;;
+  adopt)
+    if alive; then die "a campaign process (pid $(cat "$LOCK/pid")) is running for workspace $WS: wait for it or stop it first"; fi
+    claim_state
+    echo "the recorded phases and steps of workspace $WS now belong to campaign $STAND"
+    exit 0
+    ;;
+  archive)
+    if alive; then die "a campaign process (pid $(cat "$LOCK/pid")) is running for workspace $WS: wait for it or stop it first"; fi
+    if [ ! -s "$STATE" ]; then echo "workspace $WS has no recorded campaign state"; exit 0; fi
+    stamp=$(epoch)
+    cp "$STATE" "$STATE.archived.$stamp"
+    : > "$STATE"
+    rm -f "$CDIR/attention"
+    if [ -f "$STATE_DIR/bench/CONTENT_MISMATCH" ]; then mv "$STATE_DIR/bench/CONTENT_MISMATCH" "$STATE_DIR/bench/CONTENT_MISMATCH.archived.$stamp"; fi
+    echo "the campaign state of workspace $WS was set aside as $STATE.archived.$stamp"
+    if [ -f "$STATE_DIR/stand.env" ]; then echo "the stand of $WS is still recorded as up and keeps its self-destruct deadline; destroy it with: $HERE/campaign.sh $STAND down"; fi
+    exit 0
+    ;;
+  preflight | up | provision | metrics | run | down | heal | all) ;;
+  *) usage >&2; exit 2 ;;
 esac
 
 if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
@@ -928,21 +1070,35 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 case $PHASE in
+  preflight | up | provision | metrics | run | all) claim_state ;;
+esac
+if [ "$(state_status phase:up)" = "done" ]; then UP_DONE_BEFORE=1; fi
+case $PHASE in
+  up | provision | metrics | run) ENDING=phase; rm -f "${CDIR:?}/attention" ;;
+esac
+
+case $PHASE in
   preflight) phase_simple preflight 900 do_preflight ;;
   up) phase_simple up $((EST_up * 60 * 3)) do_up ;;
   provision) phase_simple provision $((EST_provision * 60 * 2)) do_provision ;;
   metrics) phase_simple metrics $((EST_metrics * 60 * 3)) do_metrics ;;
-  run) rm -f "$CDIR/attention"; phase_run ;;
-  down) REDO=1; final_export || true; phase_simple down $((EST_down * 60 * 3)) do_down; archive_state ;;
+  run) phase_run ;;
+  down)
+    owner=$(campaign_owner)
+    if [ -n "$owner" ] && [ "$owner" != "$STAND" ]; then log "down: the state of workspace $WS was recorded by campaign $owner; the stand is the same one and is destroyed"; fi
+    REDO=1
+    final_export || true
+    phase_simple down $((EST_down * 60 * 3)) do_down
+    archive_state
+    ;;
   heal) heal ;;
   all)
     phase_simple preflight 900 do_preflight
-    TEARDOWN_ARMED=1
+    ENDING=all
     phase_simple up $((EST_up * 60 * 3)) do_up
     phase_simple provision $((EST_provision * 60 * 2)) do_provision
     phase_simple metrics $((EST_metrics * 60 * 3)) do_metrics
     rm -f "$CDIR/attention"
     phase_run
     ;;
-  *) usage >&2; exit 2 ;;
 esac

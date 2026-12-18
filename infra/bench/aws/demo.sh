@@ -45,6 +45,9 @@ Commands
   save [--yes]               store the running stand's data as the saved dataset (the demo pauses for a few minutes)
   down [--yes]               destroy the stand and verify; the saved dataset stays
   data-destroy --yes         delete the saved dataset, the bucket and the node role
+
+CDC_BENCH_AWS_ACCOUNT (the 12-digit account id) is required by every command except url, tunnel, status and help:
+terraform is pinned to that account and the dataset bucket must be the one of that account.
 USAGE
 }
 
@@ -96,12 +99,59 @@ DATASET_NAME="sb$(demo_var demo_bench_tables)x$(demo_var demo_bench_table_size)"
 
 aws_cli() { aws --region "$REGION" "$@"; }
 
+need_account() {
+  case ${CDC_BENCH_AWS_ACCOUNT:-} in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+    *) die "set CDC_BENCH_AWS_ACCOUNT to the 12-digit AWS account id the demo may use (got '${CDC_BENCH_AWS_ACCOUNT:-}'): '$CMD' calls AWS and never runs without the account pin" ;;
+  esac
+}
+
 data_make() {
-  if [ -n "${CDC_BENCH_AWS_ACCOUNT:-}" ]; then export TF_VAR_allowed_account_ids="[\"$CDC_BENCH_AWS_ACCOUNT\"]"; fi
+  need_account
+  export TF_VAR_allowed_account_ids="[\"$CDC_BENCH_AWS_ACCOUNT\"]"
   make -s -C "$ROOT/terraform" ENV="$DATA_ENV" TF_WORKSPACE="$DATA_WS" TF="$TF" "$@"
 }
 
 data_ready() { data_make init > /dev/null 2>&1; }
+
+purge_bucket() {
+  local work n total=0 bad
+  work=$(mktemp -d)
+  while :; do
+    if ! aws_cli s3api list-object-versions --bucket "$BUCKET" --max-keys 1000 --no-paginate --output json > "$work/list.json"; then
+      rm -rf "${work:?}"
+      die "cannot list the object versions of s3://$BUCKET: the bucket is kept, run data-destroy again"
+    fi
+    n=$(python3 -I -c '
+import json, sys
+raw = open(sys.argv[1], encoding="utf-8").read().strip()
+data = json.loads(raw) if raw else {}
+objects = [{"Key": o["Key"], "VersionId": o["VersionId"]} for kind in ("Versions", "DeleteMarkers") for o in (data.get(kind) or [])][:1000]
+json.dump({"Objects": objects, "Quiet": True}, open(sys.argv[2], "w", encoding="utf-8"))
+print(len(objects))
+' "$work/list.json" "$work/batch.json") || { rm -rf "${work:?}"; die "cannot read the version list of s3://$BUCKET: the bucket is kept"; }
+    [ "$n" -gt 0 ] || break
+    if ! aws_cli s3api delete-objects --bucket "$BUCKET" --delete "file://$work/batch.json" --output json > "$work/result.json"; then
+      rm -rf "${work:?}"
+      die "deleting $n object versions of s3://$BUCKET failed: the bucket is kept, run data-destroy again"
+    fi
+    bad=$(python3 -I -c '
+import json, sys
+raw = open(sys.argv[1], encoding="utf-8").read().strip()
+errors = (json.loads(raw) if raw else {}).get("Errors") or []
+if errors:
+    first = errors[0]
+    print("%d not deleted, first: %s (%s)" % (len(errors), first.get("Key"), first.get("Code")))
+' "$work/result.json") || bad="the answer of delete-objects is not readable"
+    if [ -n "$bad" ]; then
+      rm -rf "${work:?}"
+      die "s3://$BUCKET: $bad: the bucket is kept, run data-destroy again"
+    fi
+    total=$((total + n))
+  done
+  rm -rf "${work:?}"
+  echo "s3://$BUCKET: $total object versions and delete markers removed"
+}
 
 data_out() {
   local json
@@ -116,6 +166,7 @@ require_data() {
   PROFILE=$(data_out instance_profile) || PROFILE=
   [ -n "$BUCKET" ] && [ -n "$PREFIX" ] && [ -n "$PROFILE" ] || die "the dataset store does not exist yet: run '$SELF data-init' once (bucket and node role, no running cost)"
   case $BUCKET in "$DATA_WS"-[0-9]*) ;; *) die "bucket '$BUCKET' does not belong to $DATA_WS" ;; esac
+  [ "$BUCKET" = "$DATA_WS-$CDC_BENCH_AWS_ACCOUNT" ] || die "bucket '$BUCKET' is not the dataset bucket of account CDC_BENCH_AWS_ACCOUNT=$CDC_BENCH_AWS_ACCOUNT ($DATA_WS-$CDC_BENCH_AWS_ACCOUNT): nothing was read or changed"
   case $PREFIX in '' | */* | *[!a-z0-9-]*) die "unexpected dataset prefix '$PREFIX'" ;; esac
   CURRENT_KEY=$PREFIX/$DATASET_NAME/current.json
 }
@@ -224,17 +275,25 @@ whole_hours() {
   echo $(( 10#$1 ))
 }
 
+is_watchdog() {
+  local line
+  case $1 in '' | *[!0-9]*) return 1 ;; esac
+  line=$(ps -ww -o command= -p "$1" 2>/dev/null) || return 1
+  case $line in *" $SHAPE $WS watchdog"*) return 0 ;; esac
+  return 1
+}
+
 watchdog_text() {
   local p
   p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || p=
-  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "alive (pid $p)"; else echo "NOT RUNNING on this machine: only the node backstop will stop the stand"; fi
+  if is_watchdog "$p"; then echo "alive (pid $p)"; else echo "NOT RUNNING on this machine: only the node backstop will stop the stand"; fi
 }
 
 stop_stale_watchdog() {
   [ -f "$STATE_FILE" ] && return 0
   local p
   p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || return 0
-  if [ -n "$p" ] && grep -q " $SHAPE $WS watchdog" <<< "$(ps -o command= -p "$p" 2>/dev/null)"; then kill "$p" 2>/dev/null || true; fi
+  if is_watchdog "$p"; then kill "$p" 2>/dev/null || true; fi
   rm -f "$STATE_DIR/watchdog.pid"
 }
 
@@ -256,6 +315,10 @@ run_demo_playbook() {
       -e "demo_dataset_restore=$restore" -e "demo_dataset_bucket=$BUCKET" -e "demo_dataset_prefix=$PREFIX" \
       -e "demo_dataset_region=$REGION" -e "duckdb_pair_dir=$PAIR_DIR" -e proxysql_placement=client "$@" )
 }
+
+case $CMD in
+  data-init | data-status | up | provision | extend | save | down | data-destroy) need_account ;;
+esac
 
 case $CMD in
   data-init)
@@ -406,7 +469,9 @@ for part, p in sorted(m["parts"].items()):
 
   status)
     stand status
-    if count=$(stand count 2>/dev/null); then echo "AWS: $count tagged cluster=$WS"; else echo "AWS: cannot be asked (credentials?)"; fi
+    if [ -z "${CDC_BENCH_AWS_ACCOUNT:-}" ]; then echo "AWS: not asked (set CDC_BENCH_AWS_ACCOUNT to compare the local state with AWS)"
+    elif count=$(stand count 2>/dev/null); then echo "AWS: $count tagged cluster=$WS"
+    else echo "AWS: cannot be asked (credentials, or they belong to another account than CDC_BENCH_AWS_ACCOUNT)"; fi
     if [ -f "$STATE_FILE" ]; then
       echo "WATCHDOG=$(watchdog_text)"
       echo "DATA_MODE=$(demo_get MODE)"
@@ -475,7 +540,7 @@ for part, p in sorted(m["parts"].items()):
     owner=$(aws_cli s3api get-bucket-tagging --bucket "$BUCKET" --query "TagSet[?Key=='cluster'].Value | [0]" --output text) \
       || die "cannot read the tags of s3://$BUCKET: nothing deleted"
     [ "$owner" = "$DATA_WS" ] || die "s3://$BUCKET carries cluster=$owner, not $DATA_WS: nothing deleted"
-    aws_cli s3 rm "s3://$BUCKET/" --recursive
+    purge_bucket
     uploads=$(aws_cli s3api list-multipart-uploads --bucket "$BUCKET" --query 'Uploads[].[Key,UploadId]' --output text) \
       || die "cannot list unfinished uploads in s3://$BUCKET: the bucket is kept, run data-destroy again"
     printf '%s\n' "$uploads" | while read -r key id; do

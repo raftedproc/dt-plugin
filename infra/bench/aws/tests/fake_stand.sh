@@ -9,7 +9,7 @@ CMD=$3
 shift 3
 
 PROJECT=${FAKE_PROJECT:-orch}
-STATE_DIR=$ROOT/local/artifacts/aws/$WS
+STATE_DIR=${CDC_BENCH_STATE_ROOT:-$ROOT/local/artifacts/aws}/$WS
 STATE_FILE=$STATE_DIR/stand.env
 mkdir -p "$STATE_DIR"
 

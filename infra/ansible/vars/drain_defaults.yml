@@ -1,0 +1,18 @@
+---
+bench_drain_variants:
+  - name: stand
+    cnf: >-
+      duckdb-cdc-inject-workers=4;duckdb-cdc-batch-bytes=33554432;duckdb-cdc-batch-timeout-ms=200;
+      duckdb-cdc-spool-group-bytes=33554432;duckdb-cdc-spool-bytes=8589934592;
+      duckdb-cdc-checkpoint-wal-bytes=268435456;
+      duckdb-cdc-vacuum-swap=ON;duckdb-cdc-vacuum-every=4;duckdb-cdc-vacuum-online=ON;
+      duckdb-checkpoint-threshold=17179869184;duckdb-memory-limit=17179869184;
+      duckdb-disabled-compression-methods=dict_fsst,fsst;innodb-buffer-pool-size=1073741824;
+  - name: defaults
+    cnf: >-
+      duckdb-cdc-inject-workers=1;duckdb-cdc-batch-bytes=4194304;duckdb-cdc-batch-timeout-ms=100;
+      duckdb-cdc-spool-group-bytes=4194304;duckdb-cdc-spool-bytes=1073741824;
+      duckdb-cdc-checkpoint-wal-bytes=0;
+      duckdb-cdc-vacuum-swap=OFF;duckdb-cdc-vacuum-every=0;duckdb-cdc-vacuum-online=OFF;
+      duckdb-checkpoint-threshold=268435456;duckdb-memory-limit=0;
+      duckdb-disabled-compression-methods=;innodb-buffer-pool-size=134217728;

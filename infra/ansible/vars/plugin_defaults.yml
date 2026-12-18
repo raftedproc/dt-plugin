@@ -1,0 +1,14 @@
+---
+cdc_plugin_inject_workers: 1
+cdc_plugin_batch_bytes: 4194304
+cdc_plugin_batch_timeout_ms: 100
+cdc_plugin_spool_group_bytes: 4194304
+cdc_plugin_spool_bytes: 1073741824
+cdc_plugin_checkpoint_wal_bytes: 0
+cdc_plugin_vacuum_swap: false
+cdc_plugin_vacuum_every: 0
+cdc_plugin_vacuum_online: false
+duckdb_engine_checkpoint_threshold: 0
+duckdb_engine_memory_limit: 0
+duckdb_engine_disabled_compression_methods: ""
+mariadb_replica_buffer_pool_size: 128M

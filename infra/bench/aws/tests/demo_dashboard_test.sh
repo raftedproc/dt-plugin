@@ -57,7 +57,7 @@ def load(path):
 grafana = load("ansible/roles/grafana/defaults/main.yml")
 proxysql = load("ansible/roles/proxysql/defaults/main.yml")
 demo_load = load("ansible/roles/demo_load/defaults/main.yml")
-demo_vars = load("ansible/vars/demo_aws.yml")
+demo_vars = {**load("ansible/vars/demo_proxysql.yml"), **load("ansible/vars/demo_aws.yml")}
 
 env = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
 env.filters["to_json"] = json.dumps

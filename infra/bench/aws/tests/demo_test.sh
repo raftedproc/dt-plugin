@@ -87,6 +87,41 @@ J
     ;;
   *" list-objects-v2 "*) echo 17179869184 ;;
   *" list-multipart-uploads "*) [ -z "${FAKE_MULTIPART_FAIL:-}" ] || exit 255; echo None ;;
+  *" list-object-versions "*)
+    [ -z "${FAKE_VERSIONS_FAIL:-}" ] || exit 255
+    python3 -I -c '
+import json, os, sys
+path, page, args = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+if "--max-keys" in args:
+    page = min(page, int(args[args.index("--max-keys") + 1]))
+rows = [line.split() for line in open(path)] if os.path.exists(path) else []
+rows = rows[:page]
+if rows:
+    out = {"Versions": [], "DeleteMarkers": []}
+    for kind, key, version in rows:
+        out["Versions" if kind == "V" else "DeleteMarkers"].append({"Key": key, "VersionId": version})
+    print(json.dumps({k: v for k, v in out.items() if v}))
+' "$FAKE_DATA/versions" "${FAKE_PAGE:-100000}" "$@"
+    ;;
+  *" delete-objects "*)
+    python3 -I -c '
+import json, os, sys
+path, batches, fail, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+spec = args[args.index("--delete") + 1]
+assert spec.startswith("file://"), spec
+objects = json.load(open(spec[len("file://"):]))["Objects"]
+open(batches, "a").write("%d\n" % len(objects))
+if fail:
+    print(json.dumps({"Errors": [{"Key": o["Key"], "VersionId": o["VersionId"], "Code": "AccessDenied"} for o in objects]}))
+    sys.exit(0)
+gone = {(o["Key"], o["VersionId"]) for o in objects}
+rows = [line.split() for line in open(path)] if os.path.exists(path) else []
+with open(path, "w") as handle:
+    for kind, key, version in rows:
+        if (key, version) not in gone:
+            handle.write("%s %s %s\n" % (kind, key, version))
+' "$FAKE_DATA/versions" "$FAKE_DATA/batches" "${FAKE_DELETE_ERRORS:-}" "$@"
+    ;;
 esac
 exit 0
 X
@@ -123,6 +158,24 @@ export CDC_BENCH_PAIR_DIR=$tmp/pair
 unset CDC_BENCH_LOGIN_DONE DEMO_HOURS DEMO_MAX_HOURS CDC_BENCH_MAX_HOURS
 SF=$tmp/state/htap-demo/stand.env
 reset() { : > "$LOG"; rm -f "$SF" "$tmp/state/htap-demo/demo.env"; }
+
+reset
+unset CDC_BENCH_AWS_ACCOUNT
+refused=0
+for c in "data-init --yes" data-status "up --yes" provision "extend 2" "save --yes" "down --yes" "data-destroy --yes"; do
+  # shellcheck disable=SC2086
+  out=$("$DEMO" $c 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ] && grep -q 'CDC_BENCH_AWS_ACCOUNT' <<< "$out" && [ ! -s "$LOG" ]; then refused=$((refused + 1)); else fail "'$c' without CDC_BENCH_AWS_ACCOUNT (rc=$rc): $out $(cat "$LOG")"; : > "$LOG"; fi
+done
+if [ "$refused" -eq 8 ]; then pass "without CDC_BENCH_AWS_ACCOUNT no demo command reaches terraform, aws or the stand"; fi
+out=$(CDC_BENCH_AWS_ACCOUNT=1234 "$DEMO" data-status 2>&1)
+if [ "$?" -ne 0 ] && [ ! -s "$LOG" ]; then pass "an account id that is not 12 digits is refused"; else fail "malformed account id: $out"; fi
+out=$("$DEMO" status 2>&1)
+if [ "$?" -eq 0 ] && grep -q '^AWS: not asked' <<< "$out" && ! grep -q '^stand demo htap-demo count' "$LOG"; then pass "status still shows the local state without the account and says AWS was not asked"; else fail "status without the account: $out $(cat "$LOG")"; fi
+out=$("$DEMO" help 2>&1)
+if [ "$?" -eq 0 ] && grep -q 'CDC_BENCH_AWS_ACCOUNT' <<< "$out"; then pass "help works without the account and names it"; else fail "help without the account: $out"; fi
+export CDC_BENCH_AWS_ACCOUNT=123456789012
 
 reset
 out=$("$DEMO" up --yes 2>&1)
@@ -292,7 +345,7 @@ case $(grep '^playbook ' "$LOG") in *playbooks/demo_dataset.yml*demo_dataset_buc
 
 : > "$LOG"
 out=$("$DEMO" data-destroy --yes 2>&1)
-if [ "$?" -ne 0 ] && ! grep -q 's3 rm' "$LOG"; then pass "data-destroy refuses while a demo stand is recorded"; else fail "data-destroy with a stand: $out"; fi
+if [ "$?" -ne 0 ] && ! grep -Eq 'list-object-versions|delete-objects' "$LOG"; then pass "data-destroy refuses while a demo stand is recorded"; else fail "data-destroy with a stand: $out"; fi
 
 : > "$LOG"
 "$DEMO" down --yes > "$tmp/o.txt" 2>&1
@@ -310,17 +363,68 @@ out=$(FAKE_BUCKET=twin-y-bucket "$DEMO" data-status 2>&1)
 if [ "$?" -ne 0 ] && ! grep -q '^aws ' "$LOG"; then pass "a bucket outside htap-demo-data-<account> is never queried"; else fail "foreign bucket: $out"; fi
 
 : > "$LOG"
+out=$(FAKE_BUCKET=htap-demo-data-999999999999 "$DEMO" data-status 2>&1)
+if [ "$?" -ne 0 ] && ! grep -q '^aws ' "$LOG"; then pass "the dataset bucket of another account than CDC_BENCH_AWS_ACCOUNT is never queried"; else fail "bucket of another account: $out"; fi
+
+versions() {
+  rm -f "${tmp:?}/data/batches"
+  python3 -I -c '
+import sys
+n_versions, n_markers = int(sys.argv[2]), int(sys.argv[3])
+with open(sys.argv[1], "w") as handle:
+    for i in range(n_versions):
+        handle.write("V datasets/sb8/part-%05d v%d\n" % (i // 2, i))
+    for i in range(n_markers):
+        handle.write("D datasets/sb8/part-%05d m%d\n" % (i, i))
+' "$tmp/data/versions" "$1" "$2"
+}
+batches() { tr '\n' ' ' < "$tmp/data/batches" 2> /dev/null; }
+destroyed() { grep -q '^terraform demo-data ws=htap-demo-data destroy' "$LOG"; }
+
+: > "$LOG"
+versions 3 2
 out=$("$DEMO" data-destroy 2>&1)
-if [ "$?" -ne 0 ] && ! grep -q 's3 rm' "$LOG"; then pass "data-destroy needs --yes"; else fail "data-destroy without --yes: $out"; fi
+if [ "$?" -ne 0 ] && ! grep -Eq 'list-object-versions|delete-objects' "$LOG"; then pass "data-destroy needs --yes"; else fail "data-destroy without --yes: $out"; fi
 : > "$LOG"
 out=$(FAKE_BUCKET_TAG=twin-y "$DEMO" data-destroy --yes 2>&1)
-if [ "$?" -ne 0 ] && ! grep -q 's3 rm' "$LOG"; then pass "data-destroy refuses a bucket whose cluster tag is not htap-demo-data"; else fail "foreign bucket tag: $out"; fi
+if [ "$?" -ne 0 ] && ! grep -Eq 'list-object-versions|delete-objects' "$LOG" && [ "$(grep -c . "$tmp/data/versions")" -eq 5 ]; then pass "data-destroy refuses a bucket whose cluster tag is not htap-demo-data before it lists or deletes anything"; else fail "foreign bucket tag: $out"; fi
 : > "$LOG"
 out=$(FAKE_MULTIPART_FAIL=1 "$DEMO" data-destroy --yes 2>&1)
-if [ "$?" -ne 0 ] && ! grep -q '^terraform demo-data ws=htap-demo-data destroy' "$LOG"; then pass "data-destroy stops when unfinished uploads cannot be listed"; else fail "multipart failure: $out"; fi
+if [ "$?" -ne 0 ] && ! destroyed; then pass "data-destroy stops when unfinished uploads cannot be listed"; else fail "multipart failure: $out"; fi
 : > "$LOG"
+versions 3 2
+out=$(FAKE_VERSIONS_FAIL=1 "$DEMO" data-destroy --yes 2>&1)
+if [ "$?" -ne 0 ] && ! destroyed && ! grep -q 'delete-objects' "$LOG"; then pass "data-destroy stops when the object versions cannot be listed"; else fail "version listing failure: $out"; fi
+: > "$LOG"
+out=$(FAKE_DELETE_ERRORS=1 "$DEMO" data-destroy --yes 2>&1)
+if [ "$?" -ne 0 ] && ! destroyed && [ "$(batches)" = "5 " ] && grep -q '5 not deleted' <<< "$out"; then pass "data-destroy stops, without looping, when S3 refuses to delete versions"; else fail "refused deletes (batches $(batches)): $out"; fi
+: > "$LOG"
+versions 1500 1000
 "$DEMO" data-destroy --yes > "$tmp/o.txt" 2>&1
-if grep -q '^aws --region us-east-1 s3 rm s3://htap-demo-data-123456789012/ --recursive' "$LOG" && grep -q '^terraform demo-data ws=htap-demo-data destroy' "$LOG"; then pass "data-destroy empties exactly our bucket and destroys envs/demo-data"; else fail "data-destroy: $(cat "$LOG")"; fi
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(batches)" = "1000 1000 500 " ] && [ ! -s "$tmp/data/versions" ] && destroyed && grep -q '2500 object versions and delete markers removed' "$tmp/o.txt"; then
+  pass "data-destroy removes 2500 versions and delete markers in batches of at most 1000 before the bucket is destroyed"
+else
+  fail "data-destroy with 2500 versions (rc=$rc, batches $(batches)): $(tail -3 "$tmp/o.txt")"
+fi
+touch "$tmp/data/applied"
+: > "$LOG"
+versions 0 0
+"$DEMO" data-destroy --yes > "$tmp/o.txt" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ] && ! grep -q 'delete-objects' "$LOG" && destroyed; then pass "data-destroy succeeds on a bucket that holds no versions at all"; else fail "data-destroy on an empty bucket (rc=$rc): $(tail -3 "$tmp/o.txt")"; fi
+touch "$tmp/data/applied"
+: > "$LOG"
+versions 3 2
+FAKE_PAGE=2 "$DEMO" data-destroy --yes > "$tmp/o.txt" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(batches)" = "2 2 1 " ] && [ ! -s "$tmp/data/versions" ] && ! grep -q ' s3 rm ' "$LOG" \
+  && awk '/get-bucket-tagging/ && !tag {tag = NR} /list-object-versions/ && !list {list = NR} /delete-objects/ {del = NR} /terraform demo-data .* destroy/ {tf = NR} END {exit !(tag && tag < list && del && del < tf)}' "$LOG" \
+  && ! grep -E 'list-object-versions|delete-objects' "$LOG" | grep -qv -- '--bucket htap-demo-data-123456789012 '; then
+  pass "data-destroy checks the cluster tag first, then removes every version and delete marker of exactly our bucket page by page, then destroys envs/demo-data"
+else
+  fail "data-destroy (rc=$rc, batches $(batches)): $(cat "$LOG")"
+fi
 out=$("$DEMO" data-status 2>&1)
 if [ "$?" -ne 0 ] && grep -q "run '.*data-init' once" <<< "$out" && ! grep -q 'does not belong' <<< "$out"; then pass "after data-destroy the commands ask for data-init"; else fail "after data-destroy: $out"; fi
 
@@ -420,6 +524,7 @@ python3 - "$ROOT" <<'PYEOF' && pass "demo reports reach the DuckDB replica throu
 import re, sys, yaml
 root = sys.argv[1]
 d = yaml.safe_load(open(root + "/ansible/vars/demo_aws.yml"))
+d.update(yaml.safe_load(open(root + "/ansible/vars/demo_proxysql.yml")))
 assert any(u["username"] == d["demo_report_user"] and int(u["default_hostgroup"]) == 30 for u in d["proxysql_extra_users"])
 assert re.search(d["proxysql_report_pattern"], "SELECT id,k FROM sbtest1 ORDER BY k LIMIT 20") is None
 assert d["mariadb_source_binlog_space_limit"] == "100G"

@@ -10,6 +10,7 @@ fail() { printf 'FAIL  %s\n' "$*"; FAILED=$((FAILED + 1)); }
 expect() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (got $2, want $3)"; fi; }
 
 export CAMPAIGN_NO_AWS=1
+unset CDC_BENCH_STATE_ROOT CDC_BENCH_INVENTORY_DIR
 WS=orch
 CDIR=$ROOT/local/artifacts/aws/$WS/campaign
 
@@ -29,7 +30,7 @@ expect "failed step is recorded" "$st" "failed"
 st=$(awk -F'\t' '$1=="step:live-300-a"{print $2}' "$CDIR/state.tsv")
 expect "the step before it stays done" "$st" "done"
 
-CAMPAIGN_FORCE_INVALID=live-600-a "$CAMP" local run > "$CDIR/run2.log" 2>&1
+CAMPAIGN_FORCE_INVALID=live-600-a "$CAMP" local run --keep > "$CDIR/run2.log" 2>&1
 expect "resume finishes the remaining steps" "$?" 0
 grep -q 'step live-300-a already done' "$CDIR/run2.log" && pass "resume skips the step that is done" || fail "resume did not skip live-300-a"
 att=$(awk -F'\t' '$1=="step:live-600-a"{print $6}' "$CDIR/state.tsv")
@@ -72,7 +73,7 @@ expect "all: the second run resumes and finishes" "$?" 0
 rm -rf "$CDIR" "$ROOT/local/artifacts/aws/$WS/bench"
 mkdir -p "$CDIR"
 for ph in preflight up provision metrics; do "$CAMP" local "$ph" > /dev/null 2>&1 || fail "phase $ph (ceiling scenario)"; done
-CAMPAIGN_STEPS_FILE=$ROOT/bench/aws/campaign/local-ceiling.steps "$CAMP" local run > "$CDIR/ceil.log" 2>&1
+CAMPAIGN_STEPS_FILE=$ROOT/bench/aws/campaign/local-ceiling.steps "$CAMP" local run --keep > "$CDIR/ceil.log" 2>&1
 expect "a rate above the source ceiling ends the step with a verdict, not a failure (rc 0)" "$?" 0
 grep -q 'ceiling' "$CDIR/state.tsv" && pass "the ceiling is recorded as the verdict of the step" || fail "no ceiling verdict: $(tail -3 "$CDIR/ceil.log")"
 "$CAMP" local stop > /dev/null 2>&1

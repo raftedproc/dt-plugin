@@ -5,6 +5,7 @@ import fnmatch
 import glob
 import json
 import os
+import re
 import sys
 
 
@@ -200,6 +201,19 @@ WINDOW_FIELDS = ("start_ts", "end_ts", "cpu_steal_pct", "cpu_busy_pct", "disk_ut
 
 CANARY_WAL_BYTES = 1 << 20
 
+CEILING_REASON = re.compile(r"rate \d+ tx/s is above what the source delivers: sysbench stopped with "
+                            r"'The event queue is full' \(ceiling\), see [^;]*")
+NOT_FLAT_REASON = "the backlog grew during the steady window"
+
+
+def other_failures(meta, ceiling_hit, not_flat):
+    text = str(meta.get("partial_reasons") or "")
+    if ceiling_hit:
+        text = CEILING_REASON.sub("", text)
+    if not_flat:
+        text = text.replace(NOT_FLAT_REASON, "")
+    return [part.strip() for part in text.split(";") if part.strip()]
+
 
 def check_run_json(path, name, threshold, reasons, canary=False):
     try:
@@ -288,14 +302,22 @@ def main():
     for run_dir in runs:
         meta = json.load(open(os.path.join(run_dir, "meta.json"), encoding="utf-8"))
         name = os.path.relpath(run_dir, os.path.dirname(args.dir))
-        if str(meta.get("ceiling_hit", "")) == "1":
+        ceiling_hit = str(meta.get("ceiling_hit", "")) == "1"
+        flat_lost = str(meta.get("steady_flat", "")) == "0"
+        if ceiling_hit:
             ceiling = True
             notes.append("%s: the requested rate is above what the source delivers (sysbench stopped, ceiling)" % name)
-        elif str(meta.get("steady_flat", "")) == "0":
+        elif flat_lost:
             not_flat = True
             notes.append("%s: the backlog did not stay flat at the set rate: the rate does not hold" % name)
-        elif meta.get("status") != "ok":
-            reasons.append("harness status of %s is %s" % (name, meta.get("status")))
+        status = meta.get("status")
+        if status == "partial" and (ceiling_hit or flat_lost):
+            others = other_failures(meta, ceiling_hit, flat_lost)
+            if others:
+                reasons.append("harness status of %s is partial for more than the %s: %s"
+                               % (name, "ceiling" if ceiling_hit else "backlog growth", "; ".join(others)))
+        elif status != "ok":
+            reasons.append("harness status of %s is %s" % (name, status))
     if args.require_runs and len(runs) < args.require_runs:
         reasons.append("%d harness run(s) found in %s, %d expected: the step left no result" % (len(runs), args.dir, args.require_runs))
     if args.require_files and not has_files(args.dir, args.require_files):
@@ -348,6 +370,10 @@ def main():
             for node, stats in metrics.get("cpu_busy_pct", {}).items():
                 if stats["samples"] < args.min_coverage * args.window_sec:
                     reasons.append("metrics gap on %s: %d samples for a %.0f s window" % (roles.get(node, node), stats["samples"], args.window_sec))
+        if args.require_metrics:
+            for node, role in sorted(roles.items()):
+                if node not in metrics.get("cpu_busy_pct", {}):
+                    reasons.append("no metrics for %s (%s): the report has no cpu_busy_pct row for this node, so it was not sampled in the window" % (role, node))
         for metric in ("cdc_spool_gib", "duckdb_db_gib", "duckdb_wal_gib", "mariadbd_rss_gib"):
             for role, stats in per_role(metric).items():
                 notes.append("%s %s max %.2f" % (role, metric, stats["max"]))

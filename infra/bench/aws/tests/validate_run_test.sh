@@ -192,4 +192,45 @@ echo '{"status": "partial", "ceiling_hit": "1", "bench_harness": "bench/run_cdc_
 validate "$h" --require-metrics 0 --require-runs 1
 if [ "$?" -eq 0 ] && [ "$(verdict)" = ceiling ] && grep -q 'no readable samples.csv' "$tmp/v.txt"; then pass "a ceiling verdict keeps the missing sampler data as a note"; else fail "ceiling without samples: $(cat "$tmp/v.txt")"; fi
 
+meta() {
+  python3 -I -c 'import json, sys; json.dump(dict(a.split("=", 1) for a in sys.argv[2:]), open(sys.argv[1], "w", encoding="utf-8"))' "$@"
+}
+ceil="rate 8000 tx/s is above what the source delivers: sysbench stopped with 'The event queue is full' (ceiling), see /srv/bench/x/run-1/sysbench-b.txt"
+x=$(step mixed)
+mkdir -p "$x/run-1"
+meta "$x/run-1/meta.json" status=partial ceiling_hit=1 bench_harness=bench/run_proxysql.sh "partial_reasons=$ceil"
+validate "$x" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 0 ] && [ "$(verdict)" = ceiling ]; then pass "a run that is partial only because of the ceiling keeps the ceiling verdict"; else fail "ceiling with its own reason: $(cat "$tmp/v.txt")"; fi
+meta "$x/run-1/meta.json" status=partial ceiling_hit=1 bench_harness=bench/run_proxysql.sh "partial_reasons=$ceil; $ceil"
+validate "$x" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 0 ] && [ "$(verdict)" = ceiling ]; then pass "a ceiling reached in two scenarios of one run is still only the ceiling"; else fail "two ceiling reasons: $(cat "$tmp/v.txt")"; fi
+meta "$x/run-1/meta.json" status=partial ceiling_hit=1 bench_harness=bench/run_proxysql.sh "partial_reasons=$ceil; scenario B: the ProxySQL query rules were not restored (see proxy_rules_restored in meta)"
+validate "$x" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 10 ] && [ "$(verdict)" = invalid ] && grep -q 'query rules were not restored' "$tmp/v.txt"; then pass "a failure next to the ceiling (rules not restored) makes the run invalid instead of hiding behind the ceiling"; else fail "ceiling plus another failure: $(cat "$tmp/v.txt")"; fi
+meta "$x/run-1/meta.json" status=partial ceiling_hit=1 bench_harness=bench/run_proxysql.sh "partial_reasons=scenario D: 3 SELECT digest(s) outside hostgroup 30; $ceil"
+validate "$x" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 10 ] && grep -q 'outside hostgroup 30' "$tmp/v.txt"; then pass "a failure recorded before the ceiling is found as well"; else fail "failure before the ceiling: $(cat "$tmp/v.txt")"; fi
+meta "$x/run-1/meta.json" status=failed ceiling_hit=1 bench_harness=bench/run_proxysql.sh "partial_reasons=$ceil"
+validate "$x" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 10 ] && grep -q 'harness status of mixed/run-1 is failed' "$tmp/v.txt"; then pass "a run that failed after hitting the ceiling is invalid"; else fail "failed run with ceiling_hit: $(cat "$tmp/v.txt")"; fi
+meta "$x/run-1/meta.json" status=partial steady_flat=0 bench_harness=bench/run_proxysql.sh "partial_reasons=the backlog grew during the steady window"
+validate "$x" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 0 ] && [ "$(verdict)" = not_flat ]; then pass "a steady run that is partial only because the backlog grew keeps the not_flat verdict"; else fail "not_flat with its own reason: $(cat "$tmp/v.txt")"; fi
+meta "$x/run-1/meta.json" status=partial steady_flat=0 bench_harness=bench/run_proxysql.sh "partial_reasons=the backlog grew during the steady window; summarize.py failed for this run"
+validate "$x" --require-metrics 0 --require-runs 1
+if [ "$?" -eq 10 ] && grep -q 'summarize.py failed' "$tmp/v.txt"; then pass "a failure next to the backlog growth makes the steady run invalid"; else fail "not_flat plus another failure: $(cat "$tmp/v.txt")"; fi
+
+d=$(step coverage)
+drain_run "$d/run_1.json"
+printf 'metric,unit,node,samples,p50,p95,p99,max\ncpu_busy_pct,%%,cli,600,10,20,30,40\ncpu_busy_pct,%%,rep,600,30,60,70,80\ncpu_steal_pct,%%,src,600,0.1,0.2,0.3,0.4\n' > "$tmp/cov.csv"
+validate "$d" --require-files 'run_*.json' --metrics-csv "$tmp/cov.csv" --roles src=source,rep=replica,cli=client --window-sec 600
+if [ "$?" -eq 10 ] && grep -q 'no metrics for source (src)' "$tmp/v.txt"; then pass "a node that has no CPU samples at all in the report invalidates the run"; else fail "node without samples: $(cat "$tmp/v.txt")"; fi
+validate "$d" --require-files 'run_*.json' --metrics-csv "$tmp/cov.csv" --roles src=source,rep=replica,cli=client
+if [ "$?" -eq 10 ] && grep -q 'no metrics for source (src)' "$tmp/v.txt"; then pass "the missing node is found without a window length too"; else fail "node without samples, no window: $(cat "$tmp/v.txt")"; fi
+validate "$d" --require-files 'run_*.json' --metrics-csv "$tmp/cov.csv" --roles src=source,rep=replica,cli=client --window-sec 600 --require-metrics 0
+if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "a step that does not require metrics is not asked for every node"; else fail "coverage with metrics=0: $(cat "$tmp/v.txt")"; fi
+printf 'cpu_busy_pct,%%,src,600,20,30,40,50\n' >> "$tmp/cov.csv"
+validate "$d" --require-files 'run_*.json' --metrics-csv "$tmp/cov.csv" --roles src=source,rep=replica,cli=client --window-sec 600
+if [ "$?" -eq 0 ] && [ "$(verdict)" = valid ]; then pass "with a CPU row for every role the run is valid"; else fail "full coverage: $(cat "$tmp/v.txt")"; fi
+
 if [ "$FAILED" -eq 0 ]; then echo "== OK: validate_run checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

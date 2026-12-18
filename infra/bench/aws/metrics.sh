@@ -38,7 +38,7 @@ INVENTORY=${CDC_BENCH_INVENTORY:-$PLAYBOOK_DIR/inventories/aws/$WORKSPACE.yml}
 if [ -z "${BENCH_SSH_KEY:-}" ] && [ -n "${ANSIBLE_PRIVATE_KEY_FILE:-}" ]; then export BENCH_SSH_KEY=$ANSIBLE_PRIVATE_KEY_FILE; fi
 if [ -n "${BENCH_SSH_KEY:-}" ]; then export ANSIBLE_PRIVATE_KEY_FILE=$BENCH_SSH_KEY; fi
 export ANSIBLE_HOST_KEY_CHECKING=False
-STATE_ENV=$ROOT/local/artifacts/aws/$WORKSPACE/stand.env
+STATE_ENV=${CDC_BENCH_STATE_ROOT:-$ROOT/local/artifacts/aws}/$WORKSPACE/stand.env
 PLACEMENT=${CDC_BENCH_PROXYSQL_PLACEMENT:-}
 if [ -z "$PLACEMENT" ] && [ -f "$STATE_ENV" ]; then PLACEMENT=$(sed -n 's/^PLACEMENT=//p' "$STATE_ENV" | head -1); fi
 PLACEMENT_ARGS=()

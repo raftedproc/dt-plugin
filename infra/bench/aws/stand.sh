@@ -41,9 +41,15 @@ Commands
   arm HOURS                       schedule a power-off on every node (instances terminate on shutdown); re-arms an earlier timer
   ensure HOURS                    watchdog and node power-off timers for HOURS since up (restarts both when missing or different)
   grace MINUTES                   shorten the lifetime to MINUTES from now (a stand kept after a failure)
+  rearm                           put the node power-off timers back for the current watchdog deadline (after instances were
+                                  stopped and started); starts the watchdog for CDC_BENCH_MAX_HOURS when none is running
   watchdog HOURS | --until EPOCH  destroy the stand at the deadline under a fresh login shell; exits when the stand is gone
   sweep --yes                     last resort: terminate instances and delete available volumes tagged with the cluster
   down [--yes]                    destroy, then verify through terraform state and the AWS instance list
+
+CDC_BENCH_AWS_ACCOUNT (the 12-digit account id) is required by every command that calls AWS or terraform or starts
+the watchdog: up, inventory, resize, instances, leftovers, quota, awscheck, count, credcheck, ensure, grace, rearm,
+watchdog, sweep, down. Terraform is pinned to that account and the aws cli identity is compared with it.
 USAGE
 }
 
@@ -94,16 +100,48 @@ require_state() {
   [ -f "$INVENTORY" ] || die "no inventory $INVENTORY: run '$SELF $SHAPE $WORKSPACE inventory'"
 }
 
+need_account() {
+  case ${CDC_BENCH_AWS_ACCOUNT:-} in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+    *) die "set CDC_BENCH_AWS_ACCOUNT to the 12-digit AWS account id this stand may use (got '${CDC_BENCH_AWS_ACCOUNT:-}'): '$CMD' calls AWS or starts the watchdog and never runs without the account pin" ;;
+  esac
+}
+
+KEPT_TF_VARS="grafana_cidrs iam_instance_profile"
+keep_tf_vars() {
+  local v name saved
+  for v in $KEPT_TF_VARS; do
+    name=TF_VAR_$v
+    if [ -n "${!name:-}" ]; then
+      [ "$(state_get "$name")" = "${!name}" ] || state_set "$name" "${!name}"
+    else
+      saved=$(state_get "$name")
+      if [ -n "$saved" ]; then export "$name=$saved"; fi
+    fi
+  done
+}
+
 TF_MAKE=(make -C "$ROOT/terraform" ENV="$SHAPE" TF_WORKSPACE="$WORKSPACE")
 tf_make() {
+  need_account
   [ -f "$OVERRIDES" ] && TF_MAKE_EXTRA=(VAR_FILE="$OVERRIDES") || TF_MAKE_EXTRA=()
   if [ "$(state_get PROXY)" = true ]; then export TF_VAR_enable_proxy=true; fi
-  if [ -n "${CDC_BENCH_AWS_ACCOUNT:-}" ]; then export TF_VAR_allowed_account_ids="[\"$CDC_BENCH_AWS_ACCOUNT\"]"; fi
+  export TF_VAR_allowed_account_ids="[\"$CDC_BENCH_AWS_ACCOUNT\"]"
   if [ -n "${CDC_BENCH_BACKSTOP_HOURS:-}" ]; then export TF_VAR_max_lifetime_minutes=$(( CDC_BENCH_BACKSTOP_HOURS * 60 )); fi
+  if [ -f "$STATE_FILE" ]; then keep_tf_vars; fi
   "${TF_MAKE[@]}" ${TF_MAKE_EXTRA[@]+"${TF_MAKE_EXTRA[@]}"} "$@"
 }
 
 aws_cli() { aws --region "$REGION" "$@"; }
+
+account_ok() {
+  local acct
+  acct=$(aws_cli sts get-caller-identity --query Account --output text) || { echo "stand.sh: AWS credentials are missing or expired" >&2; return 1; }
+  if [ "$acct" != "$CDC_BENCH_AWS_ACCOUNT" ]; then
+    echo "stand.sh: the credentials belong to account $acct, not to CDC_BENCH_AWS_ACCOUNT=$CDC_BENCH_AWS_ACCOUNT: nothing was queried or changed" >&2
+    return 1
+  fi
+}
 
 write_overrides() {
   python3 - "$OVERRIDES" "$@" <<'PY'
@@ -211,6 +249,7 @@ account_vcpus() {
 quota_check() {
   local extra=${1:-0} need have used own
   command -v aws >/dev/null || { echo "WARN  aws cli missing: vCPU quota not checked" >&2; return 0; }
+  account_ok || return 1
   need=$(( $(needed_vcpus) + extra ))
   have=$(aws_cli service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query 'Quota.Value' --output text 2>/dev/null) || {
     echo "WARN  cannot read the on-demand vCPU quota (permission or credentials); need $need vCPU" >&2; return 0; }
@@ -316,6 +355,7 @@ wait_nodes() {
 leftovers() {
   command -v aws >/dev/null || { echo "aws cli is not installed: cannot verify" >&2; return 3; }
   local inst vols sgs
+  account_ok || return 3
   inst=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped \
     --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime]' --output text) || return 3
   vols=$(aws_cli ec2 describe-volumes --filters "Name=tag:cluster,Values=$CLUSTER" Name=status,Values=creating,available,in-use,error --query 'Volumes[].[VolumeId,Size,State]' --output text) || return 3
@@ -325,16 +365,19 @@ leftovers() {
   return 0
 }
 
-watchdog_alive() {
-  local p
+watchdog_pid() {
+  local p line
   p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || return 1
-  [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+  case $p in '' | *[!0-9]*) return 1 ;; esac
+  line=$(ps -ww -o command= -p "$p" 2>/dev/null) || return 1
+  case $line in *" $SHAPE $WORKSPACE watchdog"*) echo "$p" ;; *) return 1 ;; esac
 }
+
+watchdog_alive() { watchdog_pid > /dev/null; }
 
 watchdog_stop() {
   local p
-  p=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null) || return 0
-  if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi
+  if p=$(watchdog_pid); then kill "$p" 2>/dev/null || true; fi
   rm -f "$STATE_DIR/watchdog.pid"
 }
 
@@ -351,7 +394,12 @@ arm_until() {
     node_ssh "$role" "sudo -n shutdown -c >/dev/null 2>&1; sudo -n shutdown -P +$minutes 'cdc-bench max lifetime' >/dev/null 2>&1 && echo armed $role"
   done
   state_set ARMED_UNTIL "$until"
+  rm -f "${STATE_DIR:?}/unarmed-alarm"
 }
+
+case $CMD in
+  up | inventory | resize | instances | leftovers | quota | awscheck | count | credcheck | ensure | grace | rearm | watchdog | sweep | down) need_account ;;
+esac
 
 case $CMD in
   preflight)
@@ -378,6 +426,7 @@ case $CMD in
       state_set UP_AT "$(epoch)"
       state_set WATCHDOG_DEADLINE ""
       state_set ARMED_UNTIL ""
+      for v in $KEPT_TF_VARS; do [ -z "$(state_get "TF_VAR_$v")" ] || state_set "TF_VAR_$v" ""; done
     fi
     state_set AWS_PROFILE_USED "${AWS_PROFILE:-}"
     if [ "$proxy" = true ]; then state_set PROXY true; fi
@@ -531,11 +580,22 @@ PY
     fi
     rm -f "$OVERRIDES.resize"
     tf_make plan
-    tf_make apply
-    make_inventory
-    wait_nodes
     state_set ARMED_UNTIL ""
-    "$SELF" "$SHAPE" "$WORKSPACE" ensure "${CDC_BENCH_MAX_HOURS:-12}"
+    set +e
+    ( set -e; tf_make apply; make_inventory; wait_nodes )
+    resize_rc=$?
+    if [ "$resize_rc" -ne 0 ]; then
+      echo "stand.sh: resize failed (rc=$resize_rc): refreshing the inventory and arming the node power-off timers again" >&2
+      ( set -e; make_inventory ) >&2
+      [ "$?" -eq 0 ] || echo "stand.sh: the inventory could not be refreshed; arming by the previous one" >&2
+    fi
+    set -e
+    if ! "$SELF" "$SHAPE" "$WORKSPACE" rearm; then
+      printf '%s resize rc=%s: a stopped and started node has lost its power-off timer and arming it again failed\n' "$(date -u +%FT%TZ)" "$resize_rc" > "$STATE_DIR/unarmed-alarm"
+      echo "stand.sh: NODES OF $WORKSPACE MAY HAVE NO POWER-OFF TIMER: the resize stops and starts instances, which drops the timer, and arming them again failed. Only the watchdog on this machine destroys the stand now. Run '$SELF $SHAPE $WORKSPACE rearm' as soon as the nodes answer, or '$SELF $SHAPE $WORKSPACE down'" >&2
+      exit 1
+    fi
+    if [ "$resize_rc" -ne 0 ]; then die "resize failed (rc=$resize_rc); the watchdog and the node power-off timers are in place again. Some nodes may already have the new type: fix the cause and run resize again"; fi
     "$SELF" "$SHAPE" "$WORKSPACE" provision --tags mariadb,engine
     ;;
 
@@ -546,6 +606,7 @@ PY
       cat "$STATE_FILE"
       echo "AGE_HOURS=$hours"
       [ -f "$OVERRIDES" ] && echo "OVERRIDES=$(cat "$OVERRIDES")"
+      [ -f "$STATE_DIR/unarmed-alarm" ] && echo "WARNING: $(cat "$STATE_DIR/unarmed-alarm"): run '$SELF $SHAPE $WORKSPACE rearm' or down"
       if [ "$hours" -ge "$WARN_HOURS" ]; then echo "WARNING: running for ${hours} h, destroy it if the measurements are done"; fi
     else
       echo "no state file for $SHAPE/$WORKSPACE on this machine"
@@ -564,8 +625,8 @@ PY
     command -v aws >/dev/null || die "aws cli is not installed"
     fails=0
     acct=$(aws_cli sts get-caller-identity --query Account --output text) || die "AWS credentials are missing or expired"
+    [ "$CDC_BENCH_AWS_ACCOUNT" = "$acct" ] || die "account $acct differs from CDC_BENCH_AWS_ACCOUNT=$CDC_BENCH_AWS_ACCOUNT"
     echo "PASS  account $acct, region $REGION"
-    if [ -n "${CDC_BENCH_AWS_ACCOUNT:-}" ] && [ "$CDC_BENCH_AWS_ACCOUNT" != "$acct" ]; then die "account $acct differs from CDC_BENCH_AWS_ACCOUNT=$CDC_BENCH_AWS_ACCOUNT"; fi
     key=${TF_VAR_key_name:-$(cat "$ENVDIR"/terraform.tfvars "$ENVDIR"/*.auto.tfvars 2>/dev/null | sed -n 's/^ *key_name *= *"\(.*\)"/\1/p' | head -1)}
     if [ -n "$key" ] && aws_cli ec2 describe-key-pairs --key-names "$key" >/dev/null 2>&1; then echo "PASS  key pair $key"; else echo "FAIL  key pair '$key' not found in $REGION"; fails=$((fails + 1)); fi
     az=$(tfvar az)
@@ -581,7 +642,7 @@ PY
 
   credcheck)
     minutes=${1:-90}
-    aws_cli sts get-caller-identity --query Account --output text >/dev/null || die "AWS credentials are missing or expired"
+    account_ok || exit 1
     ctype=$(aws configure list 2>/dev/null | awk '$1 == "access_key" {print $3}')
     if [ -n "${AWS_CREDENTIAL_EXPIRATION:-}" ]; then
       exp=$AWS_CREDENTIAL_EXPIRATION
@@ -630,6 +691,18 @@ PY
     if [ -z "$armed" ] || [ $(( armed > node_want ? armed - node_want : node_want - armed )) -gt 900 ]; then arm_until "$node_want"; fi
     ;;
 
+  rearm)
+    require_state
+    export_ssh_env
+    deadline=$(state_get WATCHDOG_DEADLINE)
+    if watchdog_alive && [ -n "$deadline" ] && [ "$deadline" -gt $(( $(epoch) + 300 )) ]; then
+      arm_until $(( deadline + 7200 ))
+    else
+      state_set ARMED_UNTIL ""
+      exec "$SELF" "$SHAPE" "$WORKSPACE" ensure "${CDC_BENCH_MAX_HOURS:-12}"
+    fi
+    ;;
+
   grace)
     require_state
     export_ssh_env
@@ -646,6 +719,7 @@ PY
 
   sweep)
     [ "${1:-}" = --yes ] || die "sweep terminates every instance and deletes every available volume tagged cluster=$CLUSTER: pass --yes"
+    account_ok || exit 3
     ids=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped \
       --query "Reservations[].Instances[].[InstanceId,Tags[?Key=='cluster']|[0].Value]" --output text | awk -v c="$CLUSTER" '$2 == c {print $1}') || exit 3
     if [ -n "$ids" ]; then
@@ -658,6 +732,7 @@ PY
     ;;
 
   count)
+    account_ok || exit 3
     inst=$(aws_cli ec2 describe-instances --filters "Name=tag:cluster,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped \
       --query 'length(Reservations[].Instances[])' --output text) || exit 3
     vols=$(aws_cli ec2 describe-volumes --filters "Name=tag:cluster,Values=$CLUSTER" Name=status,Values=creating,available,in-use,error \

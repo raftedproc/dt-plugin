@@ -61,7 +61,7 @@ esac
 echo "== control machine"
 if have terraform; then
   tfv=$(terraform version 2>/dev/null | sed -n '1s/^Terraform v//p')
-  if version_ge "${tfv:-0}" 1.5.0; then pass "terraform $tfv"; else fail "terraform $tfv is older than 1.5.0"; fi
+  if version_ge "${tfv:-0}" 1.9.0; then pass "terraform $tfv"; else fail "terraform $tfv is older than 1.9.0 (every env declares required_version >= 1.9.0)"; fi
   if version_ge "${tfv:-0}" 1.7.0; then pass "terraform can run mock-provider tests (make test)"; else warn "terraform older than 1.7: make test is unavailable"; fi
 else
   fail "terraform is not installed"
