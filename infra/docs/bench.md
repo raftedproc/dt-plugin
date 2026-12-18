@@ -82,8 +82,8 @@
 Всё, что ниже, опирается на реальный код ролей: `ansible/roles/bench`,
 `ansible/roles/collect`, `ansible/roles/cdc_plugin`, `ansible/roles/proxysql`,
 `ansible/playbooks/bench.yml` и `local/` (compose и скрипты). Legacy-скрипты
-`deploy/` и `measure/` не запускаются, но остаются источником методов
-расчёта — ссылки на них даны явно.
+`deploy/` и `measure/` удалены из дерева (остались в истории Git), но остаются
+источником методов расчёта — ссылки на них даны явно.
 
 ### 1.1 Три вопроса и три сценария
 

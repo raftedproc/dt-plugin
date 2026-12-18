@@ -771,7 +771,7 @@ docker compose -f local/compose.yaml exec -T replica mariadb -N -e \
 
 ### 1.9 AWS: запуск стенда одной последовательностью
 
-Текущий путь на AWS не использует `deploy/` и `measure/`; полный порядок, длительности
+Текущий путь на AWS не использует legacy-скрипты `deploy/` и `measure/` (удалены из дерева, см. §2); полный порядок, длительности
 и матрица экспериментов — [bench.md](bench.md) §7. Коротко:
 
 ```bash
@@ -786,7 +786,7 @@ bench/aws/stand.sh SHAPE WS down        # destroy и проверка пусто
   (sha256 и строка версии проверяются; `DUCKDB` и `DUCKDB_CDC` должны стать ACTIVE).
 - ProxySQL: `-e proxysql_placement=client|source|dedicated`; `dedicated` требует `up --proxy`.
 - `ssh_cidrs` и `key_name` обязательны и значений по умолчанию не имеют; прежний адрес
-  `18.185.171.246/32` и ключ `orthus-bench-20260728T1639Z` относятся к legacy-конфигу (§2.5).
+  `<личный адрес>/32` и ключ `orthus-bench-20260728T1639Z` относятся к legacy-конфигу (§2.5).
 - Состояние terraform лежит на управляющей машине (local backend) либо в S3 —
   [terraform/README.md](../terraform/README.md).
 - Локально то же самое с docker: `local/up.sh --name NAME`, затем
@@ -1068,6 +1068,8 @@ bootstrap из манифеста (она входит в «паспорт» п�
 
 ## 2. Ревизия legacy-инфраструктуры
 
+> Каталоги `deploy/` и `measure/`, которые разбирает этот раздел, удалены из дерева: в скриптах были зашиты адреса удалённых машин, ssh без проверки ключа хоста и очистка каталога данных. Раздел оставлен как карта того, откуда взята логика ролей; сами файлы — в истории Git (последний коммит с ними — `7713b3e`).
+
 > **Рамка.** Часть 2 — отчёт от 2026-12-13 по коммиту `28cbcee` (ветка `infra/rework`). Всё, что ниже, — историческое состояние на ту дату: с тех пор репозиторий перестроен (`terraform/modules` + `envs`, роли `ansible/roles`, каталог `local/`). Актуальное устройство стенда — часть 1; ссылки внутри части 2 — на её же разделы (§2.N).
 
 **Ревизия:** ветка `infra/rework`, коммит `28cbcee` (initial import), 135 файлов в git.
@@ -1136,7 +1138,7 @@ bootstrap из манифеста (она входит в «паспорт» п�
 
 | Файл | Что делает | Статус | Связи, дубли | Захардкожено | Внешние зависимости |
 |---|---|---|---|---|---|
-| `cdc2_lib.sh` | Переменные стенда, ssh/scp-хелперы, `ssql`/`rsql`, путь лока | устаревший | база для всех `cdc2_*` | 3 public IP (54.167.74.151, 54.80.35.36, 44.201.142.29), 3 private (172.31.x), `A=/home/ubuntu/bench-artifacts/cdc-limits/c2`, `PKG_DIR=/tmp/claude-1000/.../cdcpkg/114`, `cluster2.lock` | ssh, scp |
+| `cdc2_lib.sh` | Переменные стенда, ssh/scp-хелперы, `ssql`/`rsql`, путь лока | устаревший | база для всех `cdc2_*` | 3 public IP (адреса убраны), 3 private (172.31.x), `A=/home/ubuntu/bench-artifacts/cdc-limits/c2`, `PKG_DIR=/tmp/claude-1000/.../cdcpkg/114`, `cluster2.lock` | ssh, scp |
 | `cdc2_01_setup.sh` | Базовый setup трёх хостов: пакеты, репозиторий MariaDB, sysctl, `/srv/cdc` | устаревший | частично `cdcas_s1_base.sh` | репозиторий `11.4.14`, `/srv/cdc`, hostname `cdc-src`, private IP | ssh, apt |
 | `cdc2_02_db.sh` | TLS на 30 дней, `source.cnf`, пользователи, установка `mariadb-server` на src и `.deb` плагина на rep | устаревший | `cdcas_deploy.sh` (stages TLS/replica), `cdcart_deploy.sh` | server-id 101, BP 64G, redo 8G, io 8000/16000, max_connections 1000, `/etc/mysql/tls`, `/srv/cdc` | openssl, scp, ssh, apt |
 | `cdc2_03_prepare.sh` | Генерит `workload.lua` и `client_env.sh`, запускает sysbench prepare 8×10M | устаревший | `cdcas_deploy.sh` stage prepare, `cdcart_deploy.sh` | 8 таблиц, 10M строк, threads 8, **seed 42299** (строка 25), `/srv/cdc`, БД `cdc_bench` | sysbench |
@@ -1238,7 +1240,7 @@ bootstrap из манифеста (она входит в «паспорт» п�
 | Проблема | Строка | Следствие |
 |---|---|---|
 | `backend local { workspace_dir = /home/ubuntu/aurora-gg-orthus-tidb-perftest/perf_comparsion_scrpts/infra/cdc-limits/terraform.tfstate.d }` | 11 | `init` на другой машине пишет в несуществующий или чужой путь; state привязан к старому хосту и старой раскладке репозитория |
-| `ssh_cidrs` по умолчанию `18.185.171.246/32` | 33–34 | стенд открыт только с одного личного IP; значение устаревает |
+| `ssh_cidrs` по умолчанию `<личный адрес>/32` | 33–34 | стенд открыт только с одного личного IP; значение устаревает |
 | `key_name` по умолчанию `orthus-bench-20260728T1639Z` | 38–39 | ключ должен существовать в аккаунте и регионе; имя личного ключа зашито |
 | `ami_id` обязателен, значения — в tfvars (два разных AMI) | 43, 127 | AMI привязаны к `us-east-1`; нет lookup и версионирования |
 | `subnet_id = sort(data.aws_subnets.az.ids)[0]` | 72 | произвольная подсеть default VPC; нет выбора подсети или AZ |
