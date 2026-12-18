@@ -261,7 +261,7 @@ if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if
 
 DRAIN_TIMEOUT=15 bash "$AWS_DIR/tests/drain_node_test.sh" > "$tmp/drain-node.log" 2>&1 && pass "drain_node.py unit checks" || { fail "drain_node.py unit checks"; cat "$tmp/drain-node.log"; }
 bash "$AWS_DIR/tests/validate_run_test.sh" > "$tmp/validate-run.log" 2>&1 && pass "validate_run.py unit checks" || { fail "validate_run.py unit checks"; cat "$tmp/validate-run.log"; }
-python3 -m pytest -q "$AWS_DIR/../../tests/summarize_test.py" > "$tmp/summarize.log" 2>&1 && pass "summarize.py unit checks" || { fail "summarize.py unit checks"; cat "$tmp/summarize.log"; }
+(cd "$AWS_DIR/../../tests" && python3 -m unittest -q summarize_test) > "$tmp/summarize.log" 2>&1 && pass "summarize.py unit checks" || { fail "summarize.py unit checks"; cat "$tmp/summarize.log"; }
 if ! python3 -c 'import yaml' 2> /dev/null; then
   fail "demo stand checks need PyYAML for python3 (pip install pyyaml, or run with the python3 that ansible uses)"
 elif bash "$AWS_DIR/tests/demo_test.sh" > "$tmp/demo.log" 2>&1; then
