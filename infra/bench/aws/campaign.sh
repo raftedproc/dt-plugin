@@ -73,6 +73,7 @@ GATE_BACKLOG_WAIT=${GATE_BACKLOG_WAIT:-3600}
 PEAK_WITH=${PEAK_WITH:-}
 UP_TYPES=${UP_TYPES:-}
 UP_VOLUMES=${UP_VOLUMES:-}
+PROVISION_ARGS=${PROVISION_ARGS:-}
 PLAN_WITH=${PLAN_WITH:-$UP_TYPES}
 for v in $UP_VOLUMES; do PLAN_WITH="$PLAN_WITH volume:$v"; done
 export PLAN_WITH
@@ -718,7 +719,9 @@ do_up() {
 
 do_provision() {
   ensure_safety || return $?
-  stand provision --placement "${FIRST_PLACEMENT:-client}" || return $?
+  local args=() a
+  for a in $PROVISION_ARGS; do args+=("$a"); done
+  stand provision --placement "${FIRST_PLACEMENT:-client}" ${args[@]+"${args[@]}"} || return $?
 }
 
 do_metrics() {

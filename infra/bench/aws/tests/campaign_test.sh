@@ -110,6 +110,14 @@ else
   fail "provision alone (rc=$rc): $(calls) note: $(note orch)"
 fi
 : > "$LOG"
+PROVISION_ARGS="-e @vars/source_fast_disk.yml" camp local provision --redo
+rc=$?
+if [ "$rc" -eq 0 ] && grep -qx 'provision --placement client -e @vars/source_fast_disk.yml' "$LOG"; then
+  pass "PROVISION_ARGS of the conf reach stand provision as separate arguments"
+else
+  fail "provision with PROVISION_ARGS (rc=$rc): $(calls)"
+fi
+: > "$LOG"
 camp local metrics
 rc=$?
 if [ "$rc" -eq 0 ] && [ "$(tail -1 "$LOG")" = "grace 180" ] && grep -q 'campaign.sh local start run' <<< "$(note orch)"; then

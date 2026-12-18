@@ -4,7 +4,10 @@
     query: >-
       SELECT @@version AS version, @@log_bin AS log_bin,
       @@binlog_format AS binlog_format, @@binlog_row_image AS binlog_row_image,
-      @@binlog_checksum AS binlog_checksum, @@have_ssl AS have_ssl
+      @@binlog_checksum AS binlog_checksum, @@have_ssl AS have_ssl,
+      @@innodb_log_file_size AS innodb_log_file_size,
+      @@innodb_io_capacity AS innodb_io_capacity,
+      @@innodb_io_capacity_max AS innodb_io_capacity_max
     login_user: root
     login_unix_socket: "{{ mariadb_socket }}"
     config_file: ""
@@ -23,9 +26,13 @@
       - mariadb_source_variables.query_result[0][0].binlog_row_image == 'FULL'
       - mariadb_source_variables.query_result[0][0].binlog_checksum == 'CRC32'
       - mariadb_source_variables.query_result[0][0].have_ssl == 'YES'
+      - mariadb_source_variables.query_result[0][0].innodb_log_file_size | int == mariadb_source_tuning.innodb_log_file_size | human_to_bytes
+      - mariadb_source_variables.query_result[0][0].innodb_io_capacity | int == mariadb_source_tuning.innodb_io_capacity | int
+      - mariadb_source_variables.query_result[0][0].innodb_io_capacity_max | int == mariadb_source_tuning.innodb_io_capacity_max | int
     fail_msg: >-
       Source is not ready for CDC: {{ mariadb_source_variables.query_result[0][0] }}
-      (need 13.2.1, log_bin=1, ROW, FULL, CRC32, have_ssl=YES).
+      (need 13.2.1, log_bin=1, ROW, FULL, CRC32, have_ssl=YES and the redo size and io capacity of
+      mariadb_source_tuning {{ mariadb_source_tuning }}).
     quiet: true
   when:
     - not ansible_check_mode
