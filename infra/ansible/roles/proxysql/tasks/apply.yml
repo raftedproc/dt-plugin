@@ -8,36 +8,207 @@
     mode: "0600"
   no_log: true
 
-- name: Render the idempotent admin SQL
-  ansible.builtin.template:
-    src: apply.sql.j2
-    dest: /var/lib/cdc-bench-proxysql-apply.sql
-    owner: root
-    group: root
-    mode: "0600"
-  register: proxysql_apply_sql
-  no_log: true
-
-- name: Read the rendered SQL from the target
-  ansible.builtin.slurp:
-    src: /var/lib/cdc-bench-proxysql-apply.sql
-  register: proxysql_apply_sql_content
-  no_log: true
-  when:
-    - not ansible_check_mode
-    - proxysql_apply_sql.changed or proxysql_force_apply | bool
-
-- name: Apply servers, users and query rules
+- name: Log in to the ProxySQL admin interface with the configured password
   ansible.builtin.command:
     argv:
       - mariadb
       - --defaults-extra-file=/root/.cdc-bench-proxysql.cnf
-    stdin: "{{ proxysql_apply_sql_content.content | b64decode }}"
-  no_log: true
-  changed_when: true
+      - -N
+      - -B
+      - -e
+      - "SELECT 1"
+  register: proxysql_admin_login
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Require an answer from the ProxySQL admin interface
+  ansible.builtin.assert:
+    that:
+      - proxysql_admin_login.rc == 0 or proxysql_admin_login.stderr is search('Access denied')
+    fail_msg: >-
+      The ProxySQL admin interface on 127.0.0.1:{{ proxysql_admin_port }} did not
+      answer: {{ proxysql_admin_login.stderr | default('no output') | trim }}.
+      Check `systemctl status {{ proxysql_service_name }}` and
+      {{ proxysql_datadir }}/proxysql.log.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Apply the admin SQL with the password ProxySQL accepts
+  block:
+    - name: Render the admin credentials ProxySQL still has
+      ansible.builtin.template:
+        src: admin.cnf.j2
+        dest: /root/.cdc-bench-proxysql-previous.cnf
+        owner: root
+        group: root
+        mode: "0600"
+      vars:
+        proxysql_admin_client_password: "{{ proxysql_admin_password_previous }}"
+      no_log: true
+      when:
+        - not ansible_check_mode
+        - proxysql_admin_login.rc != 0
+        - proxysql_admin_password_previous | length > 0
+
+    - name: Log in to the ProxySQL admin interface with the previous password
+      ansible.builtin.command:
+        argv:
+          - mariadb
+          - --defaults-extra-file=/root/.cdc-bench-proxysql-previous.cnf
+          - -N
+          - -B
+          - -e
+          - "SELECT 1"
+      register: proxysql_admin_login_previous
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - proxysql_admin_login.rc != 0
+        - proxysql_admin_password_previous | length > 0
+
+    - name: Stop when ProxySQL does not accept the admin password
+      ansible.builtin.assert:
+        that:
+          - proxysql_admin_login.rc == 0 or proxysql_admin_login_previous.rc | default(1) | int == 0
+        fail_msg: >-
+          ProxySQL refuses the admin login '{{ proxysql_admin_user }}' with the configured
+          proxy_admin_password{{ ' and with proxysql_admin_password_previous' if proxysql_admin_password_previous | length > 0 else '' }}.
+          What happened: ProxySQL reads admin_credentials from {{ proxysql_config_file }} only
+          when {{ proxysql_datadir }}/proxysql.db does not exist; after the first start the
+          password lives in that database and can only be changed through the admin
+          interface, which needs the password ProxySQL has now. So proxy_admin_password
+          was changed after this ProxySQL was first started, or the database was seeded
+          with another password. Nothing was applied in this run.
+          How to recover: rerun once with the password ProxySQL still has in
+          proxysql_admin_password_previous (in the secrets file, not on the command
+          line); the role logs in with it and switches ProxySQL to proxy_admin_password.
+          If the old password is lost and this ProxySQL holds no state worth keeping:
+          stop {{ proxysql_service_name }}, remove {{ proxysql_datadir }}/proxysql.db and rerun;
+          ProxySQL then starts from {{ proxysql_config_file }}.
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Render the idempotent admin SQL
+      ansible.builtin.template:
+        src: apply.sql.j2
+        dest: /var/lib/cdc-bench-proxysql-apply.sql
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Read the checksum of the rendered SQL
+      ansible.builtin.stat:
+        path: /var/lib/cdc-bench-proxysql-apply.sql
+        checksum_algorithm: sha256
+      register: proxysql_apply_sql
+      when: not ansible_check_mode
+
+    - name: Read the checksum of the SQL that was applied last
+      ansible.builtin.slurp:
+        src: /var/lib/cdc-bench-proxysql-apply.applied
+      register: proxysql_apply_marker
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Decide whether the admin SQL has to be applied
+      ansible.builtin.set_fact:
+        proxysql_apply_needed: >-
+          {{ proxysql_force_apply | bool
+             or proxysql_admin_login.rc != 0
+             or (proxysql_apply_marker.content | default('') | b64decode | trim) != proxysql_apply_sql.stat.checksum }}
+        proxysql_apply_cnf: >-
+          {{ '/root/.cdc-bench-proxysql.cnf' if proxysql_admin_login.rc == 0
+             else '/root/.cdc-bench-proxysql-previous.cnf' }}
+      when: not ansible_check_mode
+
+    - name: Read the rendered SQL from the target
+      ansible.builtin.slurp:
+        src: /var/lib/cdc-bench-proxysql-apply.sql
+      register: proxysql_apply_sql_content
+      no_log: true
+      when:
+        - not ansible_check_mode
+        - proxysql_apply_needed | bool
+
+    - name: Apply servers, users, query rules and the admin credentials
+      ansible.builtin.command:
+        argv:
+          - mariadb
+          - "--defaults-extra-file={{ proxysql_apply_cnf }}"
+        stdin: "{{ proxysql_apply_sql_content.content | b64decode }}"
+      register: proxysql_apply_result
+      no_log: true
+      changed_when: true
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - proxysql_apply_needed | bool
+
+    - name: Require the admin SQL to have been applied in full
+      ansible.builtin.assert:
+        that:
+          - proxysql_apply_result.rc == 0
+        fail_msg: >-
+          ProxySQL stopped the admin SQL with
+          {{ proxysql_apply_result.stderr | default('') | regex_search('ERROR \d+ \(\w+\) at line \d+') | default('exit code ' ~ proxysql_apply_result.rc, true) }}.
+          The statements are in /var/lib/cdc-bench-proxysql-apply.sql on this host
+          (root only, it holds passwords); the full error text is not printed
+          here because it can quote them. Nothing is recorded as applied, so the
+          next run applies the file again.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - proxysql_apply_needed | bool
+  always:
+    - name: Remove the previous admin credentials
+      ansible.builtin.file:
+        path: /root/.cdc-bench-proxysql-previous.cnf
+        state: absent
+
+- name: Log in with the configured admin password after the apply
+  ansible.builtin.command:
+    argv:
+      - mariadb
+      - --defaults-extra-file=/root/.cdc-bench-proxysql.cnf
+      - -N
+      - -B
+      - -e
+      - "SELECT 1"
+  register: proxysql_admin_login_after
+  changed_when: false
+  failed_when: false
   when:
     - not ansible_check_mode
-    - proxysql_apply_sql.changed or proxysql_force_apply | bool
+    - proxysql_apply_needed | bool
+
+- name: Require ProxySQL to accept the configured admin password after the apply
+  ansible.builtin.assert:
+    that:
+      - proxysql_admin_login_after.rc == 0
+    fail_msg: >-
+      The admin SQL was sent, but ProxySQL does not accept the configured
+      proxy_admin_password on 127.0.0.1:{{ proxysql_admin_port }} afterwards:
+      {{ proxysql_admin_login_after.stderr | default('no output') | trim }}.
+      The apply is not recorded as done and runs again next time.
+      Check {{ proxysql_datadir }}/proxysql.log.
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - proxysql_apply_needed | bool
+
+- name: Record the checksum of the applied SQL
+  ansible.builtin.copy:
+    dest: /var/lib/cdc-bench-proxysql-apply.applied
+    content: "{{ proxysql_apply_sql.stat.checksum }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+  when:
+    - not ansible_check_mode
+    - proxysql_apply_needed | bool
 
 # R10: mysql-threads cannot be loaded at runtime (LOAD would reset it), so a
 # changed value only takes effect on the next start. Read what is running and

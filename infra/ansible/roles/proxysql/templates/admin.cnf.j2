@@ -4,4 +4,4 @@ skip-ssl
 host=127.0.0.1
 port={{ proxysql_admin_port }}
 user={{ proxysql_admin_user }}
-password={{ proxy_admin_password }}
+password={{ proxysql_admin_client_password | default(proxy_admin_password) }}

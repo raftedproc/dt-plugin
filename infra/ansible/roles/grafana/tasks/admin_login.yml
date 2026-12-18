@@ -1,0 +1,31 @@
+---
+- name: Try the configured Grafana admin login
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ grafana_http_port }}/api/org"
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    status_code: [200, 401]
+  register: grafana_admin_login
+  changed_when: false
+  no_log: true
+  when: not ansible_check_mode
+
+- name: Require Grafana to accept the configured admin password
+  ansible.builtin.assert:
+    that:
+      - grafana_admin_login.status == 200
+    fail_msg: >-
+      Grafana answers 401 to the admin login '{{ grafana_admin_user }}' with the configured
+      grafana_admin_password. What happened: the password is only read when the data
+      volume {{ grafana_volume_name }} is created (GF_SECURITY_ADMIN_PASSWORD seeds a new
+      database), so a password changed afterwards never reaches the running Grafana,
+      which still has the old one. How to recover: run once more with the old
+      password, or set the new one inside Grafana on this host with
+      `docker exec -it {{ grafana_container_name }} grafana cli admin reset-admin-password <new password>`
+      and rerun, or, when the users and preferences stored in Grafana can be dropped
+      (dashboards and the datasource are provisioned from files and come back),
+      remove the container and the volume: `docker rm -f {{ grafana_container_name }}`,
+      `docker volume rm {{ grafana_volume_name }}`, then rerun.
+    quiet: true
+  when: not ansible_check_mode

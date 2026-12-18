@@ -1,0 +1,15 @@
+---
+- name: Find the files of a previous attempt with this label
+  ansible.builtin.find:
+    paths: "{{ bench_reset_dir }}"
+    patterns: "{{ bench_run_file_patterns }}"
+    file_type: file
+  register: bench_reset_files
+
+- name: Remove the files of a previous attempt with this label
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ bench_reset_files.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"

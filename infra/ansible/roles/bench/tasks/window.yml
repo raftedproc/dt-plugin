@@ -1,0 +1,10 @@
+---
+- name: Read the clock at the {{ bench_window_edge }} of the measured phase
+  ansible.builtin.command:
+    argv: [date, +%s%3N]
+  register: bench_window_clock
+  changed_when: false
+
+- name: Remember the {{ bench_window_edge }} of the measured phase
+  ansible.builtin.set_fact:
+    bench_window_ms: "{{ bench_window_ms | default({}) | combine({bench_window_edge: bench_window_clock.stdout | trim | int}) }}"

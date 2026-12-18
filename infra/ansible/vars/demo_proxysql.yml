@@ -1,0 +1,9 @@
+---
+demo_report_user: report
+proxysql_extra_users:
+  - username: report
+    password: "{{ bench_password }}"
+    default_hostgroup: 30
+proxysql_report_pattern: '^SELECT\s+(k\s*%\s*100\s+AS\s+bucket|k\s*%\s*1000\s+AS\s+b,)'
+proxysql_verify_query: "SELECT k % 100 AS bucket,COUNT(*) FROM sbtest3 WHERE id <= 1000 GROUP BY bucket"
+proxysql_verify_digest_like: "SELECT k %AS bucket,COUNT(*) FROM sbtest3 WHERE%"

@@ -10,9 +10,14 @@
 #   ansible-playbook ... -e bench_action=paced -e bench_run_label=paced60k -e bench_paced_tps=60000
 #   ansible-playbook ... -e bench_action=drain -e bench_drain_label=drain3m -e bench_drain_tx=3000000
 #
-# Every action opens a metrics window labelled after the run (collect role),
-# closes it in an always block and then fetches the percentile report from the
-# metrics server. Collection itself is always on (roles/metrics).
+# Every action records a metrics window labelled after the run (collect role)
+# and then fetches the percentile report from the metrics server. The window
+# covers the measured phase only: the sysbench run of run and live, the paced
+# replay with its sampler, the drain runs. The bench role reports the two
+# edges, and the always block writes them as marks after the fact, so package
+# installation, the fill, restarts and catch-up waits stay outside the
+# percentiles. setup and prepare have no measured phase and keep the window
+# of the whole role. Collection itself is always on (roles/metrics).
 - import_playbook: _secrets.yml  # noqa: name[play]
 
 - name: Bench driver on the client inside a metrics window
@@ -24,14 +29,21 @@
          else (bench_action | default('setup') ~ '-' ~ bench_run_label | default('manual') if bench_action | default('setup') in ['setup', 'prepare']
          else bench_run_label | default('manual')) }}
   tasks:
-    - name: Run the bench and always close the window
+    - name: Require a healthy collection before the bench starts
+      ansible.builtin.include_role:
+        name: collect
+      vars:
+        collect_action: gate
+      tags: [collect]
+
+    - name: Run the bench and always record its metrics window
       block:
-        - name: Open the metrics window
-          ansible.builtin.include_role:
-            name: collect
-          vars:
-            collect_action: start
-            collect_run_label: "{{ bench_window_label }}"
+        - name: Read the clock before the bench role
+          ansible.builtin.command:
+            argv: [date, +%s%3N]
+          register: bench_role_started
+          changed_when: false
+          when: not ansible_check_mode
           tags: [collect]
 
         - name: Bench driver
@@ -41,12 +53,26 @@
               tags: [bench]
           tags: [bench]
       always:
-        - name: Close the metrics window
+        - name: Read the clock after the bench role
+          ansible.builtin.command:
+            argv: [date, +%s%3N]
+          register: bench_role_finished
+          changed_when: false
+          when: not ansible_check_mode
+          tags: [collect]
+
+        - name: Record the metrics window of the measured phase
           ansible.builtin.include_role:
             name: collect
           vars:
-            collect_action: stop
+            collect_action: window
             collect_run_label: "{{ bench_window_label }}"
+            collect_start_ms: "{{ bench_window_ms.start | default(bench_role_started.stdout) | int }}"
+            collect_end_ms: "{{ bench_window_ms.end | default(bench_role_finished.stdout) | int }}"
+          when:
+            - not ansible_check_mode
+            - bench_role_started.stdout is defined
+            - bench_window_ms.start is defined or bench_action | default('setup') in ['setup', 'prepare']
           tags: [collect]
 
     - name: Fetch the percentile report

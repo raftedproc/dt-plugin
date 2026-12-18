@@ -15,6 +15,11 @@
         group: "{{ cdc_bench_group }}"
         mode: "0755"
 
+    - name: Drop the results of a previous attempt with this label
+      ansible.builtin.include_tasks: reset_run.yml
+      vars:
+        bench_reset_dir: "{{ bench_results_root }}/{{ bench_run_label }}"
+
     - name: Start the analytical query streams
       ansible.builtin.command:
         argv:
@@ -32,6 +37,15 @@
       changed_when: true
       when: bench_queries | int > 0
 
+    - name: Mark the start of the measured phase
+      ansible.builtin.include_tasks:
+        file: window.yml
+        apply:
+          tags: [collect]
+      vars:
+        bench_window_edge: start
+      tags: [collect]
+
     - name: Record the load start
       ansible.builtin.command:
         argv: [date, +%s]
@@ -46,7 +60,7 @@
           sysbench {{ bench_workdir }}/{{ bench_lua }} \
             --db-driver=mysql \
             --mysql-host={{ bench_target_host }} --mysql-port={{ bench_target_port }} \
-            --mysql-user={{ bench_target_user }} --mysql-password={{ bench_password }} \
+            --mysql-user={{ bench_target_user }} --config-file={{ bench_workdir }}/password.sysbench \
             --mysql-db={{ bench_db }} --mysql-ssl=off --mysql-ignore-errors=1213,1020,1205,1062 \
             --tables={{ bench_tables }} --table-size={{ bench_table_size }} --auto-inc=off \
             --point-selects=0 --simple-ranges=0 --sum-ranges=0 --order-ranges=0 --distinct-ranges=0 \
@@ -64,9 +78,21 @@
       register: bench_live_end
       changed_when: false
 
-    - name: Wait for the CDC backlog to reach zero
+    - name: Mark the end of the measured phase
+      ansible.builtin.include_tasks:
+        file: window.yml
+        apply:
+          tags: [collect]
+      vars:
+        bench_window_edge: end
+      tags: [collect]
+
+    - name: Wait until the replica has applied everything it received
       ansible.mysql.mysql_query:
-        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_PENDING_RECORDS'"
+        query:
+          - "{{ bench_cdc_progress_query }}"
+          - "DO SLEEP(2)"
+          - "{{ bench_cdc_progress_query }}"
         login_host: "{{ bench_replica_host }}"
         login_port: "{{ bench_replica_port }}"
         login_user: "{{ bench_replica_user }}"
@@ -74,11 +100,28 @@
         login_db: "{{ bench_db }}"
         config_file: ""
       register: bench_live_pending
-      until: bench_live_pending.query_result[0][0].value | int == 0
-      retries: "{{ (bench_catchup_timeout | int / 5) | int }}"
+      until:
+        - bench_live_first.DUCKDB_CDC_STATE | default('') == 'RUNNING'
+        - bench_live_second.DUCKDB_CDC_STATE | default('') == 'RUNNING'
+        - "'DUCKDB_CDC_BACKLOG_RECORDS' in bench_live_first or 'DUCKDB_CDC_PENDING_RECORDS' in bench_live_first"
+        - bench_live_first.DUCKDB_CDC_BACKLOG_RECORDS | default(0) | int == 0
+        - bench_live_second.DUCKDB_CDC_BACKLOG_RECORDS | default(0) | int == 0
+        - bench_live_first.DUCKDB_CDC_PENDING_RECORDS | default(0) | int == 0
+        - bench_live_second.DUCKDB_CDC_PENDING_RECORDS | default(0) | int == 0
+        - bench_live_first.DUCKDB_CDC_BUFFERED_RECORDS | default(0) | int == 0
+        - bench_live_second.DUCKDB_CDC_BUFFERED_RECORDS | default(0) | int == 0
+        - bench_live_first.DUCKDB_CDC_APPLIED | default('first') == bench_live_second.DUCKDB_CDC_APPLIED | default('second')
+      retries: "{{ (bench_catchup_timeout | int / 7) | int }}"
       delay: 5
       changed_when: false
       no_log: true
+      vars:
+        bench_cdc_progress_query: >-
+          SELECT UPPER(VARIABLE_NAME) AS name, VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS
+          WHERE UPPER(VARIABLE_NAME) IN ('DUCKDB_CDC_STATE', 'DUCKDB_CDC_APPLIED',
+          'DUCKDB_CDC_BACKLOG_RECORDS', 'DUCKDB_CDC_PENDING_RECORDS', 'DUCKDB_CDC_BUFFERED_RECORDS')
+        bench_live_first: "{{ (bench_live_pending.query_result | default([[], [], []]))[0] | items2dict(key_name='name', value_name='value') }}"
+        bench_live_second: "{{ (bench_live_pending.query_result | default([[], [], []]))[2] | items2dict(key_name='name', value_name='value') }}"
 
     - name: Record the catch-up end
       ansible.builtin.command:

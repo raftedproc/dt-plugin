@@ -4,6 +4,8 @@
 set -u
 OUT=$1; SECS=$2; CNF=$3; SQL=$4; ID=$5
 mkdir -p "$OUT"
+: > "$OUT/q.$ID"
+: > "$OUT/qerr.$ID"
 end=$(( $(date +%s) + SECS ))
 while [ "$(date +%s)" -lt "$end" ]; do
   t0=$(date +%s%N)

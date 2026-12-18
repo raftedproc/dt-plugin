@@ -4,5 +4,7 @@ collect_run_label: manual
 collect_metrics_host: "{{ groups['metrics'][0] if groups.get('metrics', []) | length > 0 else groups['client'][0] }}"
 collect_cli: /usr/local/bin/cdc-metrics
 collect_gate: true
+collect_start_ms: 0
+collect_end_ms: 0
 collect_report_dir: /var/lib/cdc-metrics/reports
 collect_controller_results: "{{ repo_root }}/local/artifacts/aws/{{ cluster | default('stand') }}/results"

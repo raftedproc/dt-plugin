@@ -62,15 +62,20 @@
     quiet: true
   when: not ansible_check_mode
 
+- name: Render the application client credentials for the route checks
+  ansible.builtin.template:
+    src: app.cnf.j2
+    dest: /root/.cdc-bench-proxysql-app.cnf
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
 - name: Query through ProxySQL as the application user
   ansible.builtin.command:
     argv:
       - mariadb
-      - --skip-ssl
-      - -h127.0.0.1
-      - "-P{{ proxysql_mysql_port }}"
-      - "-u{{ proxysql_app_user }}"
-      - "-p{{ proxysql_app_password }}"
+      - --defaults-extra-file=/root/.cdc-bench-proxysql-app.cnf
       - -N
       - -B
       - -e
@@ -95,11 +100,7 @@
   ansible.builtin.command:
     argv:
       - mariadb
-      - --skip-ssl
-      - -h127.0.0.1
-      - "-P{{ proxysql_mysql_port }}"
-      - "-u{{ proxysql_app_user }}"
-      - "-p{{ proxysql_app_password }}"
+      - --defaults-extra-file=/root/.cdc-bench-proxysql-app.cnf
       - "-D{{ proxysql_verify_database }}"
       - -N
       - -B

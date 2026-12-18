@@ -433,7 +433,9 @@ def report_totals(digests):
     return totals
 
 
-def report_records(totals, previous, sample_ts):
+def report_records(totals, previous, sample_ts, previous_ts=None):
+    if previous_ts is not None and elapsed_seconds(previous_ts, sample_ts) is None:
+        previous = {}
     records = []
     for (query_id, hostgroup, username), (calls, time_us) in sorted(totals.items()):
         old = previous.get((query_id, hostgroup, username))
@@ -458,15 +460,18 @@ def report_records(totals, previous, sample_ts):
 
 def previous_reports(args, connection):
     query = (
-        "SELECT query_id, hostgroup, username, calls, sum_time_us FROM `%s`.`%s` "
+        "SELECT query_id, hostgroup, username, calls, sum_time_us, sample_ts FROM `%s`.`%s` "
         "WHERE sample_ts = (SELECT MAX(sample_ts) FROM `%s`.`%s`)"
         % (args.database, args.report_table, args.database, args.report_table)
     )
     previous = {}
+    previous_ts = None
     for row in rows(try_query(query=query, database=args.database, **connection)):
         if len(row) >= 5:
             previous[(row[0], as_int(row[1]), row[2])] = (as_int(row[3]), as_int(row[4]))
-    return previous
+        if len(row) >= 6:
+            previous_ts = parse_timestamp(row[5])
+    return previous, previous_ts
 
 
 def collect_client(args):
@@ -507,7 +512,7 @@ def collect_client(args):
         "proxy_hg30_time_us",
     ]
     previous = previous_sample(args, "client", counters, writer_connection)
-    add_rates(
+    seconds = add_rates(
         values,
         previous,
         sample_ts,
@@ -519,14 +524,17 @@ def collect_client(args):
         ],
     )
     for prefix in ("proxy_hg10", "proxy_hg30"):
-        old = previous["values"] if previous else {}
+        old = previous["values"] if previous and seconds is not None else {}
         values[prefix + "_avg_ms"] = average_ms(
             delta(values.get(prefix + "_time_us"), old.get(prefix + "_time_us")),
             delta(values.get(prefix + "_queries"), old.get(prefix + "_queries")),
         )
     insert_sample(args, values, writer_connection)
     if args.proxy_defaults:
-        records = report_records(report_totals(digests), previous_reports(args, writer_connection), sample_ts)
+        previous_totals, previous_ts = previous_reports(args, writer_connection)
+        if previous_ts is None:
+            previous_totals = {}
+        records = report_records(report_totals(digests), previous_totals, sample_ts, previous_ts)
         insert_rows(
             args,
             args.report_table,

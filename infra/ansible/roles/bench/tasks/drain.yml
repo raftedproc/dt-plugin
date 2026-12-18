@@ -109,7 +109,7 @@
           ulimit -n 1048576
           sysbench {{ bench_workdir }}/{{ bench_lua }} \
             --db-driver=mysql --mysql-host={{ bench_source_host }} --mysql-port={{ bench_source_port }} \
-            --mysql-user={{ bench_user }} --mysql-password={{ bench_password }} \
+            --mysql-user={{ bench_user }} --config-file={{ bench_workdir }}/password.sysbench \
             --mysql-db={{ bench_db }} --mysql-ssl=off --mysql-ignore-errors=1213,1020,1205,1062 \
             --tables={{ bench_tables }} --table-size={{ bench_table_size }} --auto-inc=off \
             --point-selects=0 --simple-ranges=0 --sum-ranges=0 --order-ranges=0 --distinct-ranges=0 \
@@ -259,6 +259,15 @@
           {%- endfor -%}
           {{ plan }}
 
+    - name: Mark the start of the measured phase
+      ansible.builtin.include_tasks:
+        file: window.yml
+        apply:
+          tags: [collect]
+      vars:
+        bench_window_edge: start
+      tags: [collect]
+
     - name: Run the drain measurements
       ansible.builtin.command:
         argv:
@@ -297,6 +306,15 @@
       changed_when: true
       failed_when: false
       delegate_to: "{{ replica_host }}"
+
+    - name: Mark the end of the measured phase
+      ansible.builtin.include_tasks:
+        file: window.yml
+        apply:
+          tags: [collect]
+      vars:
+        bench_window_edge: end
+      tags: [collect]
 
     - name: List the profile reports on the replica
       ansible.builtin.find:

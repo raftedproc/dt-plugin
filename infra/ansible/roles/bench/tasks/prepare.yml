@@ -45,7 +45,7 @@
       - "--mysql-host={{ bench_source_host }}"
       - "--mysql-port={{ bench_source_port }}"
       - "--mysql-user={{ bench_user }}"
-      - "--mysql-password={{ bench_password }}"
+      - "--config-file={{ bench_workdir }}/password.sysbench"
       - "--mysql-db={{ bench_db }}"
       - --mysql-ssl=off
       - "--tables={{ bench_tables }}"
@@ -69,7 +69,7 @@
       - "--mysql-host={{ bench_source_host }}"
       - "--mysql-port={{ bench_source_port }}"
       - "--mysql-user={{ bench_user }}"
-      - "--mysql-password={{ bench_password }}"
+      - "--config-file={{ bench_workdir }}/password.sysbench"
       - "--mysql-db={{ bench_db }}"
       - --mysql-storage-engine=innodb
       - --mysql-ssl=off

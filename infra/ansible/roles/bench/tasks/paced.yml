@@ -94,6 +94,21 @@
         group: "{{ cdc_bench_group }}"
         mode: "0755"
 
+    - name: Drop the results of a previous attempt with this label
+      ansible.builtin.include_tasks: reset_run.yml
+      vars:
+        bench_reset_dir: "{{ bench_results_root }}/{{ bench_run_label }}"
+
+    - name: Drop the published results of a previous attempt with this label
+      ansible.builtin.include_tasks:
+        file: reset_run.yml
+        apply:
+          delegate_to: localhost
+          vars:
+            ansible_become: false
+      vars:
+        bench_reset_dir: "{{ bench_controller_results }}/{{ bench_run_label }}"
+
     - name: Fill the CDC backlog with write-only load
       ansible.builtin.shell:
         cmd: |
@@ -101,7 +116,7 @@
           ulimit -n 1048576
           CDC_N=10 sysbench {{ bench_workdir }}/rowupd.lua \
             --db-driver=mysql --mysql-host={{ bench_source_host }} --mysql-port={{ bench_source_port }} \
-            --mysql-user={{ bench_user }} --mysql-password={{ bench_password }} \
+            --mysql-user={{ bench_user }} --config-file={{ bench_workdir }}/password.sysbench \
             --mysql-db={{ bench_db }} --mysql-ssl=off --mysql-ignore-errors=1213,1020,1205,1062 \
             --tables={{ bench_tables }} --table-size={{ bench_table_size }} --auto-inc=off \
             --threads={{ bench_drain_threads }} --rate=0 --time={{ bench_paced_fill_seconds }} \
@@ -123,6 +138,15 @@
       delegate_to: "{{ replica_host }}"
       register: bench_paced_backlog
       changed_when: false
+
+    - name: Mark the start of the measured phase
+      ansible.builtin.include_tasks:
+        file: window.yml
+        apply:
+          tags: [collect]
+      vars:
+        bench_window_edge: start
+      tags: [collect]
 
     - name: Start the CDC sampler on the replica
       ansible.builtin.command:
@@ -185,6 +209,15 @@
       retries: "{{ ((bench_paced_measure_seconds | int + 300) / 10) | int }}"
       delay: 10
       when: bench_paced_queries | int > 0
+
+    - name: Mark the end of the measured phase
+      ansible.builtin.include_tasks:
+        file: window.yml
+        apply:
+          tags: [collect]
+      vars:
+        bench_window_edge: end
+      tags: [collect]
 
     - name: Write the paced run metadata
       ansible.builtin.copy:

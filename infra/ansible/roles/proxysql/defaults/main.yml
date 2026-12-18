@@ -10,6 +10,7 @@ proxysql_deb_sha256: ""
 proxysql_config_file: /etc/proxysql.cnf
 proxysql_datadir: /var/lib/proxysql
 proxysql_admin_user: admin
+proxysql_admin_password_previous: ""
 proxysql_admin_port: 6032
 proxysql_mysql_port: 6033
 proxysql_threads: 4
@@ -40,8 +41,11 @@ proxysql_app_password: "{{ bench_password | default('') }}"
 proxysql_extra_users: []
 
 proxysql_enable_report_rules: true
-# ProxySQL matches digest_text, where spaces after commas are removed.
-# Keep the patterns in the normalized form; sbtest3 is the report table.
+# Rule 1 uses match_pattern, which ProxySQL matches against the raw query text
+# as the client sent it, not against digest_text. The pattern has no space
+# after the comma ("id,k") because the report queries are written that way;
+# a query sent as "id, k" would miss the rule. digest_text (literals replaced,
+# spaces collapsed) is only what verify.yml reads back from the statistics.
 proxysql_report_pattern: '^SELECT\s+(k\s*%\s*100\s+AS\s+bucket|k\s*%\s*1000\s+AS\s+b,|id,k\s+FROM\s+sbtest[0-9]+\s+ORDER\s+BY\s+k)'
 proxysql_force_apply: false
 proxysql_verify_report_rule: true

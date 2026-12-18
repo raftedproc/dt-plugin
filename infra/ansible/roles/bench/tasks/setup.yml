@@ -59,6 +59,26 @@
     mode: "0600"
   no_log: true
 
+- name: Require a bench password that sysbench reads whole from its option file
+  ansible.builtin.assert:
+    that:
+      - bench_password is not search('[ \t\r\n]')
+      - bench_password is not match('#')
+    fail_msg: >-
+      bench_password contains whitespace or starts with '#'. sysbench takes the
+      password from an option file, ends the value at the first space and reads
+      a leading '#' as an empty value, so its login would fail.
+    quiet: true
+
+- name: Write the sysbench password option file
+  ansible.builtin.template:
+    src: password.sysbench.j2
+    dest: "{{ bench_workdir }}/password.sysbench"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
 - name: Read the sysbench version
   ansible.builtin.command:
     argv: [sysbench, --version]

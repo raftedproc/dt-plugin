@@ -23,6 +23,35 @@
 отдельным плейбуком и не являются частью обычного `site.yml` без
 `site_run_bench=true`.
 
+Пароль sysbench получает из файла `{{ bench_workdir }}/password.sysbench`
+(`0600`, пишет `setup`) через `--config-file`, в командной строке его нет.
+sysbench обрезает значение в таком файле по пробелу и считает `#` началом
+комментария, поэтому `setup` отказывается от `bench_password` с пробельными
+символами или с `#` в начале.
+
+`run`, `live` и `paced` перед стартом удаляют результаты прошлой попытки с
+той же меткой (`q.*`, `qerr.*`, `cdc.raw`, `fill.txt`, `sysbench.txt`,
+`meta.txt`, `summary.*` — список в `bench_run_file_patterns`), а поток
+запросов начинает `q.N` и `qerr.N` с пустого файла. Повторный прогон с той же
+меткой не смешивает свои числа со старыми.
+
+`summary.json`: в `queries` поля `runs` (все запросы), `ok` и `errors`;
+`mean_ms`, `p95_ms`, `max_ms` считаются только по успешным и отсутствуют,
+если успешных не было. `cdc.states` — состояния CDC, встреченные за прогон.
+
+Окно метрик (`playbooks/bench.yml`, роль `collect`) покрывает только
+измеряемую фазу: в `run` и `live` — работу sysbench, в `paced` — от старта
+сэмплера до конца замера, в `drain` — серию прогонов `drain_node.py`.
+Роль записывает края в факт `bench_window_ms` (`start`, `end`, мс).
+
+`live` после нагрузки ждёт, пока реплика применит всё полученное: два
+снимка статуса с интервалом 2 с должны показать `Duckdb_cdc_state=RUNNING`,
+нулевые `backlog_records`/`pending_records` и `buffered_records` и
+неизменный `applied` (то же условие, что в `bench/lib/common.sh`,
+`bench_cdc_wait_caught_up`). Один ноль `pending_records` этого не
+доказывает: в него не входят записи, которые читатель принял, но ещё не
+положил в очередь. `catchup_s` в `meta.txt` включает эти 2 с.
+
 `bench_use_proxysql=true` направляет клиента в `bench_proxysql_host:bench_proxysql_port`
 (на AWS адрес задаётся `proxysql_node_private_ip` в группе `client` и зависит от `proxysql_placement`: клиент, источник или узел `prx`).
 На homelab-стенде ProxySQL — отдельный контейнер, и

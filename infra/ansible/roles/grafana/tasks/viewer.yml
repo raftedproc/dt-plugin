@@ -20,6 +20,9 @@
   delay: "{{ grafana_health_delay | int }}"
   changed_when: false
 
+- name: Check the Grafana admin login before managing the viewer
+  ansible.builtin.import_tasks: admin_login.yml
+
 - name: Look up the viewer account
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ grafana_http_port }}/api/users/lookup?loginOrEmail={{ grafana_viewer_user | urlencode }}"

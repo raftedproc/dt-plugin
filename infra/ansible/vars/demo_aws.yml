@@ -3,7 +3,6 @@ demo_mode: proxied
 demo_bench_tables: 8
 demo_bench_table_size: 10000000
 demo_bench_threads: 16
-bench_tables: 8
 bench_table_size: 10000000
 demo_snapshot_enabled: false
 demo_live_load: true
@@ -16,14 +15,6 @@ mariadb_source_binlog_expire_seconds: 0
 mariadb_source_binlog_space_limit: 100G
 grafana_viewer_user: demo
 grafana_anonymous_enabled: false
-demo_report_user: report
-proxysql_extra_users:
-  - username: report
-    password: "{{ bench_password }}"
-    default_hostgroup: 30
-proxysql_report_pattern: '^SELECT\s+(k\s*%\s*100\s+AS\s+bucket|k\s*%\s*1000\s+AS\s+b,)'
-proxysql_verify_query: "SELECT k % 100 AS bucket,COUNT(*) FROM sbtest3 WHERE id <= 1000 GROUP BY bucket"
-proxysql_verify_digest_like: "SELECT k %AS bucket,COUNT(*) FROM sbtest3 WHERE%"
 grafana_demo_subtitle: >-
   MariaDB primary (InnoDB) -> CDC -> MariaDB replica with DuckDB engine.
   ProxySQL routes reports to the replica. Data: 8 tables x 10M rows.

@@ -21,7 +21,9 @@
 | `demo_mode` | `proxied` | `direct` или `proxied`; в `direct` панели прокси пустые |
 | `demo_oltp_host` / `demo_analytics_host` / `demo_proxysql_host` | из инвентаря | контрактные адреса (см. `docs/demo-contract.md`) |
 | `demo_password` | `""` | пароль аккаунтов `grafana` и `cdc_demo_writer` (из `playbooks/_demo_secrets.yml`) |
-| `grafana_admin_password` | `""` | пароль администратора Grafana |
+| `grafana_admin_password` | `""` | пароль администратора Grafana; действует только при создании volume (см. «Ограничения») |
+| `grafana_reference_table_size` | `10000000` | строк в таблице, на которой снят эталон InnoDB (`grafana_report_reference`) |
+| `grafana_stand_table_size` | `demo_bench_table_size` или `1000000` | строк в таблице на этом стенде |
 | `grafana_version` | `13.3.3` | тег образа `grafana/grafana` |
 | `grafana_http_port` | `3000` | порт UI |
 | `grafana_image` | `grafana/grafana:<version>` | образ |
@@ -86,6 +88,20 @@ mariadb --defaults-file=/etc/cdc-demo/writer.cnf -N -B \
 
 ## Ограничения
 
+* Ускорение на дашборде `cdc-demo-story` — это фиксированная медиана InnoDB
+  (без пишущей нагрузки, таблицы по `grafana_reference_table_size` строк)
+  делённая на живое среднее DuckDB под нагрузкой. Колонки и описания так и
+  подписаны. Когда `grafana_stand_table_size` не равен размеру эталона,
+  ускорение и эталон в заголовке не показываются: в колонке стоит `n/a` с
+  размером эталона, в описании — оба размера.
+* `grafana_admin_password` Grafana читает только при создании volume
+  `grafana_volume_name`. Если пароль сменили позже, роль получает 401 и
+  останавливается с объяснением и способами восстановления (старый пароль,
+  `grafana cli admin reset-admin-password` в контейнере или удаление
+  volume).
+* Сборщик считает дельты и скорости только от сэмпла не старше 600 с; после
+  более долгого перерыва первые значения (включая среднее время запросов
+  ProxySQL и интервалы отчётов) остаются пустыми.
 * Grafana 13 в официальном образе; тег фиксирован в `grafana_version`.
 * Docker ставится из Ubuntu (`docker.io`); если на хосте уже Docker CE,
   поставьте `grafana_install_docker=false` (SDK `python3-docker` роль всё равно

@@ -25,6 +25,15 @@ bench_query_sql: >-
   SELECT k % 1000 AS b, COUNT(*), SUM(id), MAX(LENGTH(c))
   FROM sbtest1 GROUP BY b ORDER BY 2 DESC LIMIT 5
 bench_catchup_timeout: 900
+bench_run_file_patterns:
+  - "q.*"
+  - "qerr.*"
+  - cdc.raw
+  - fill.txt
+  - sysbench.txt
+  - meta.txt
+  - summary.json
+  - summary.md
 bench_prepare_timeout: 21600
 
 bench_source_host: "{{ source_private_ip }}"

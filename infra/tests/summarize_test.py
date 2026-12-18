@@ -1,4 +1,10 @@
 import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,6 +99,89 @@ class RoleSummarizeTest(unittest.TestCase):
             self.assertEqual(entry["per_sec"], 100.0)
             self.assertEqual(entry["active_s"], 10)
             self.assertEqual(entry["window_s"], 99)
+
+    def test_failed_queries_are_counted_apart_from_latencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = ["Q ok %d 1700000000" % value for value in (100, 200, 300)]
+            lines += ["Q error 1 1700000001", "Q error 2 1700000002"]
+            Path(tmp, "q.1").write_text("\n".join(lines) + "\n")
+            queries = role.parse_queries(Path(tmp))
+            self.assertEqual(queries["runs"], 5)
+            self.assertEqual(queries["ok"], 3)
+            self.assertEqual(queries["errors"], 2)
+            self.assertEqual(queries["mean_ms"], 200.0)
+            self.assertEqual(queries["p95_ms"], 300)
+            self.assertEqual(queries["max_ms"], 300)
+
+    def test_a_stream_of_failures_only_is_still_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "q.1").write_text("Q error 3 1700000000\nQ error 4 1700000001\n")
+            queries = role.parse_queries(Path(tmp))
+            self.assertEqual(queries, {"runs": 2, "ok": 0, "errors": 2})
+
+    def test_no_query_files_give_no_query_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(role.parse_queries(Path(tmp)), {})
+
+    def test_failed_queries_are_visible_in_both_summaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "q.1").write_text("Q ok 50 1700000000\nQ error 1 1700000001\n")
+            argv = sys.argv
+            sys.argv = ["summarize.py", tmp]
+            try:
+                with open(os.devnull, "w") as sink:
+                    stdout, sys.stdout = sys.stdout, sink
+                    try:
+                        self.assertEqual(role.main(), 0)
+                    finally:
+                        sys.stdout = stdout
+            finally:
+                sys.argv = argv
+            summary = json.loads(Path(tmp, "summary.json").read_text())
+            self.assertEqual(summary["queries"], {"runs": 2, "ok": 1, "errors": 1, "mean_ms": 50.0, "p95_ms": 50, "max_ms": 50})
+            self.assertIn("errors=1", Path(tmp, "summary.md").read_text())
+
+    def test_cdc_states_are_collected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = ["1000|Duckdb_cdc_state|RUNNING", "1000|Duckdb_cdc_applied|10",
+                   "1001|Duckdb_cdc_state|BACKPRESSURE", "1001|Duckdb_cdc_applied|20",
+                   "1002|Duckdb_cdc_state|RUNNING", "1002|Duckdb_cdc_applied|30",
+                   "1002|Duckdb_cdc_error|"]
+            Path(tmp, "cdc.raw").write_text("\n".join(raw) + "\n")
+            cdc = role.parse_cdc(Path(tmp))
+            self.assertEqual(cdc["states"], ["BACKPRESSURE", "RUNNING"])
+            self.assertEqual(cdc["counters"]["Duckdb_cdc_applied"]["last"], 30)
+            self.assertNotIn("Duckdb_cdc_state", cdc["counters"])
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+class QueryStreamTest(unittest.TestCase):
+    script = ROOT / "ansible/roles/bench/files/query_stream.sh"
+
+    def run_stream(self, tmp, out):
+        fake = Path(tmp, "bin")
+        fake.mkdir(exist_ok=True)
+        client = fake / "mariadb"
+        client.write_text("#!/usr/bin/env bash\necho refused >&2\nexit 1\n")
+        client.chmod(client.stat().st_mode | stat.S_IXUSR)
+        env = dict(os.environ, PATH="%s%s%s" % (fake, os.pathsep, os.environ["PATH"]))
+        subprocess.run(["bash", str(self.script), str(out), "1", "unused.cnf", "SELECT 1", "1"],
+                       env=env, check=True, timeout=30)
+
+    def test_a_repeated_run_does_not_append_to_the_previous_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp, "run")
+            out.mkdir()
+            marker = "Q ok 999999 1\n"
+            Path(out, "q.1").write_text(marker)
+            Path(out, "qerr.1").write_text("old error\n")
+            self.run_stream(tmp, out)
+            lines = Path(out, "q.1").read_text().splitlines()
+            self.assertTrue(lines)
+            self.assertNotIn(marker.strip(), lines)
+            self.assertTrue(all(line.startswith("Q error ") for line in lines))
+            self.assertNotIn("old error", Path(out, "qerr.1").read_text())
+            self.assertEqual(role.parse_queries(out)["ok"], 0)
 
 
 if __name__ == "__main__":

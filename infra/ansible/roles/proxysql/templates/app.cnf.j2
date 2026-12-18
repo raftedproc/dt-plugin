@@ -1,0 +1,6 @@
+[client]
+skip-ssl
+host=127.0.0.1
+port={{ proxysql_mysql_port }}
+user={{ proxysql_app_user }}
+password="{{ proxysql_app_password | replace('"', '\\"') }}"

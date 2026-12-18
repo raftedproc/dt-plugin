@@ -23,6 +23,11 @@
         group: "{{ cdc_bench_group }}"
         mode: "0755"
 
+    - name: Drop the results of a previous attempt with this label
+      ansible.builtin.include_tasks: reset_run.yml
+      vars:
+        bench_reset_dir: "{{ bench_results_root }}/{{ bench_run_label }}"
+
     - name: Write the run metadata
       ansible.builtin.copy:
         dest: "{{ bench_results_root }}/{{ bench_run_label }}/meta.txt"
@@ -38,6 +43,15 @@
           target={{ bench_target_host }}:{{ bench_target_port }}
           started={{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}
 
+    - name: Mark the start of the measured phase
+      ansible.builtin.include_tasks:
+        file: window.yml
+        apply:
+          tags: [collect]
+      vars:
+        bench_window_edge: start
+      tags: [collect]
+
     - name: Run sysbench
       ansible.builtin.shell:
         cmd: |
@@ -46,7 +60,7 @@
           sysbench {{ bench_workdir }}/{{ bench_lua }} \
             --db-driver=mysql \
             --mysql-host={{ bench_target_host }} --mysql-port={{ bench_target_port }} \
-            --mysql-user={{ bench_target_user }} --mysql-password={{ bench_password }} \
+            --mysql-user={{ bench_target_user }} --config-file={{ bench_workdir }}/password.sysbench \
             --mysql-db={{ bench_db }} --mysql-ssl=off --mysql-ignore-errors=1213,1020,1205,1062 \
             --tables={{ bench_tables }} --table-size={{ bench_table_size }} --auto-inc=off \
             --threads={{ bench_threads }} --rate={{ bench_rate }} --time={{ bench_seconds }} \
@@ -56,6 +70,15 @@
         chdir: "{{ bench_workdir }}"
       no_log: true
       changed_when: true
+
+    - name: Mark the end of the measured phase
+      ansible.builtin.include_tasks:
+        file: window.yml
+        apply:
+          tags: [collect]
+      vars:
+        bench_window_edge: end
+      tags: [collect]
 
     - name: Summarize the run on the client
       ansible.builtin.command:

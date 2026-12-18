@@ -122,6 +122,8 @@ grafana_replica_cost_note: Set grafana_replica_cost_usd_hour to show the price o
 grafana_reference_note: >-
   measured 16.12 on AWS m7g.2xlarge (primary and replica), 8 tables x 10M rows,
   2 parallel report streams without write load, median through ProxySQL
+grafana_reference_table_size: 10000000
+grafana_stand_table_size: "{{ demo_bench_table_size | default(1000000) | int }}"
 grafana_headline_report: Q1
 grafana_report_reference:
   - {query_id: Q1, label: "Q1 GROUP BY 100 buckets", innodb_ms: 3505, route: report}

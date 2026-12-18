@@ -1,3 +1,9 @@
+{% set grafana_story_reference_size = grafana_reference_table_size | int %}
+{% set grafana_story_stand_size = grafana_stand_table_size | int %}
+{% set grafana_story_comparable = grafana_story_reference_size == grafana_story_stand_size %}
+{% set grafana_story_reference_rows = ((grafana_story_reference_size // 1000000) ~ 'M') if grafana_story_reference_size % 1000000 == 0 else grafana_story_reference_size %}
+{% set grafana_story_stand_rows = ((grafana_story_stand_size // 1000000) ~ 'M') if grafana_story_stand_size % 1000000 == 0 else grafana_story_stand_size %}
+{% set grafana_story_headline_ms = (grafana_report_reference | selectattr('query_id', 'equalto', grafana_headline_report) | first).innodb_ms %}
 {
   "annotations": {
     "list": []
@@ -25,7 +31,7 @@
     {
       "type": "stat",
       "title": "Report time on DuckDB replica, ms",
-      "description": "Q1: GROUP BY over a 10M-row table (bench/queries/01_group_by_bucket.sql). DuckDB replica: live average backend time from ProxySQL over the last 5 minutes. Same report on the InnoDB primary: {{ (grafana_report_reference | selectattr('query_id', 'equalto', grafana_headline_report) | first).innodb_ms }} ms, {{ (grafana_reference_note | to_json)[1:-1] }}.",
+      "description": "Q1: GROUP BY over a {{ grafana_story_stand_rows }}-row table (bench/queries/01_group_by_bucket.sql). DuckDB replica: mean backend time from ProxySQL over the last 5 minutes, live under the demo write load.{% if grafana_story_comparable %} InnoDB primary: {{ grafana_story_headline_ms }} ms, a fixed median, {{ (grafana_reference_note | to_json)[1:-1] }}. The two numbers are different statistics taken under different load.{% else %} The InnoDB reference ({{ grafana_story_headline_ms }} ms, {{ (grafana_reference_note | to_json)[1:-1] }}) is not shown next to it: it was taken on {{ grafana_story_reference_rows }}-row tables and this stand has {{ grafana_story_stand_rows }}-row tables.{% endif %}",
       "datasource": {
         "type": "mysql",
         "uid": "{{ grafana_datasource_uid }}"
@@ -39,7 +45,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "SELECT ROUND(SUM(interval_time_us) / NULLIF(SUM(interval_calls), 0) / 1000) AS \"DuckDB replica, live\", {{ (grafana_report_reference | selectattr('query_id', 'equalto', grafana_headline_report) | first).innodb_ms }} AS \"InnoDB primary, measured 16.12\" FROM `{{ grafana_metrics_database }}`.`{{ grafana_report_table }}` WHERE query_id = '{{ grafana_headline_report }}' AND hostgroup = {{ grafana_report_hostgroup | int }} AND interval_calls > 0 AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE",
+          "rawSql": "SELECT ROUND(SUM(interval_time_us) / NULLIF(SUM(interval_calls), 0) / 1000) AS \"DuckDB replica, live mean under load\"{% if grafana_story_comparable %}, {{ grafana_story_headline_ms }} AS \"InnoDB primary, median without load, measured 16.12\"{% endif %} FROM `{{ grafana_metrics_database }}`.`{{ grafana_report_table }}` WHERE query_id = '{{ grafana_headline_report }}' AND hostgroup = {{ grafana_report_hostgroup | int }} AND interval_calls > 0 AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE",
           "format": "table",
           "instant": true,
           "range": false
@@ -309,8 +315,8 @@
     },
     {
       "type": "table",
-      "title": "Benchmark reports: InnoDB primary vs DuckDB replica",
-      "description": "The same report queries as the benchmark (bench/queries, Q1, Q2, Q4-Q8) run in 2 streams through ProxySQL as the report user. InnoDB primary: {{ (grafana_reference_note | to_json)[1:-1] }}. DuckDB replica: live average backend time from ProxySQL over the last 5 minutes. Q4 joins a 16-row derived table and is a synthetic case. Speedups hold for 10M-row tables.",
+      "title": "Benchmark reports: InnoDB reference median vs DuckDB replica live mean",
+      "description": "The same report queries as the benchmark (bench/queries, Q1, Q2, Q4-Q8) run in 2 streams through ProxySQL as the report user. InnoDB primary: a fixed median, {{ (grafana_reference_note | to_json)[1:-1] }}. DuckDB replica: mean backend time from ProxySQL over the last 5 minutes, live under the demo write load. Q4 joins a 16-row derived table and is a synthetic case.{% if grafana_story_comparable %} Speedup divides the fixed InnoDB median by the live DuckDB mean: two different statistics under different load on tables of the same size ({{ grafana_story_reference_rows }} rows), so read it as an order of magnitude.{% else %} No speedup is shown: the InnoDB reference was taken on {{ grafana_story_reference_rows }}-row tables and this stand has {{ grafana_story_stand_rows }}-row tables, so the ratio would be off by the size difference.{% endif %}",
       "datasource": {
         "type": "mysql",
         "uid": "{{ grafana_datasource_uid }}"
@@ -324,7 +330,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "SELECT r.label AS \"Report\", r.innodb_ms AS \"InnoDB primary, ms (measured 16.12)\", ROUND(d.ms, 1) AS \"DuckDB replica, ms (live)\", ROUND(r.innodb_ms / d.ms, 1) AS \"Speedup, x\" FROM (SELECT query_id, position, label, route, innodb_ms, duckdb_ms FROM ({% for r in grafana_report_reference %}SELECT '{{ r.query_id }}' AS query_id, {{ loop.index }} AS position, '{{ r.label }}' AS label, '{{ r.route }}' AS route, {{ r.innodb_ms | float }} AS innodb_ms, {{ r.duckdb_ms | default('NULL') }} AS duckdb_ms{{ '' if loop.last else ' UNION ALL ' }}{% endfor %}) AS reference_rows) AS r LEFT JOIN (SELECT query_id, SUM(interval_time_us) / NULLIF(SUM(interval_calls), 0) / 1000 AS ms FROM `{{ grafana_metrics_database }}`.`{{ grafana_report_table }}` WHERE hostgroup = {{ grafana_report_hostgroup | int }} AND interval_calls > 0 AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE GROUP BY query_id) AS d ON d.query_id = r.query_id WHERE r.route = 'report' ORDER BY r.position",
+          "rawSql": "SELECT r.label AS \"Report\", r.innodb_ms AS \"InnoDB primary, ms (median, no load, {{ grafana_story_reference_rows }} rows, measured 16.12)\", ROUND(d.ms, 1) AS \"DuckDB replica, ms (live mean under load)\", {{ 'ROUND(r.innodb_ms / d.ms, 1)' if grafana_story_comparable else 'NULL' }} AS \"Speedup, x\" FROM (SELECT query_id, position, label, route, innodb_ms, duckdb_ms FROM ({% for r in grafana_report_reference %}SELECT '{{ r.query_id }}' AS query_id, {{ loop.index }} AS position, '{{ r.label }}' AS label, '{{ r.route }}' AS route, {{ r.innodb_ms | float }} AS innodb_ms, {{ r.duckdb_ms | default('NULL') }} AS duckdb_ms{{ '' if loop.last else ' UNION ALL ' }}{% endfor %}) AS reference_rows) AS r LEFT JOIN (SELECT query_id, SUM(interval_time_us) / NULLIF(SUM(interval_calls), 0) / 1000 AS ms FROM `{{ grafana_metrics_database }}`.`{{ grafana_report_table }}` WHERE hostgroup = {{ grafana_report_hostgroup | int }} AND interval_calls > 0 AND sample_ts >= UTC_TIMESTAMP(6) - INTERVAL 5 MINUTE GROUP BY query_id) AS d ON d.query_id = r.query_id WHERE r.route = 'report' ORDER BY r.position",
           "format": "table",
           "instant": true,
           "range": false
@@ -351,6 +357,12 @@
                 "id": "unit",
                 "value": "x"
               },
+{% if not grafana_story_comparable %}
+              {
+                "id": "noValue",
+                "value": "n/a: reference is for {{ grafana_story_reference_rows }}-row tables"
+              },
+{% endif %}
               {
                 "id": "decimals",
                 "value": 1
@@ -373,7 +385,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "InnoDB primary, ms (measured 16.12)"
+              "options": "InnoDB primary, ms (median, no load, {{ grafana_story_reference_rows }} rows, measured 16.12)"
             },
             "properties": [
               {
@@ -385,7 +397,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "DuckDB replica, ms (live)"
+              "options": "DuckDB replica, ms (live mean under load)"
             },
             "properties": [
               {
@@ -419,7 +431,7 @@
     {
       "type": "table",
       "title": "Index lookup stays on InnoDB",
-      "description": "Q3 (ORDER BY k LIMIT 20) uses the k index and is faster on InnoDB, so the report rule does not route it: it runs as the application user and stays on the primary. Measured 16.12 directly on each server: InnoDB 0.4 ms, DuckDB 15 ms. Live: average backend time from ProxySQL over the last 5 minutes.",
+      "description": "Q3 (ORDER BY k LIMIT 20) uses the k index and is faster on InnoDB, so the report rule does not route it: it runs as the application user and stays on the primary. Measured 16.12 directly on each server on {{ grafana_story_reference_rows }}-row tables: InnoDB 0.4 ms, DuckDB 15 ms. Live: average backend time from ProxySQL over the last 5 minutes.",
       "datasource": {
         "type": "mysql",
         "uid": "{{ grafana_datasource_uid }}"

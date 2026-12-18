@@ -41,6 +41,11 @@ ansible -i inventories/magento-alexander/hosts.yml all -m ansible.builtin.ping
 `group_vars/all.yml` задаёт `demo_mode`, `oltp_host`, `analytics_host`,
 `proxysql_host` и размер демо-фикстуры. Подробности — `docs/demo-contract.md`.
 
+Маршрутизация отчётов в ProxySQL (пользователь `report`, паттерн правила и
+проверочный запрос) здесь не задаётся: `playbooks/demo.yml` берёт её из
+`vars/demo_proxysql.yml`, того же файла, что и AWS-стенд. Переопределить
+значение на один запуск можно через `-e`.
+
 ## Проверка без запуска
 
 ```

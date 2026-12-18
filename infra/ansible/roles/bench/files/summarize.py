@@ -34,27 +34,30 @@ def parse_sysbench(text: str) -> dict:
 
 def parse_queries(directory: Path) -> dict:
     latencies: list[int] = []
+    runs = 0
     errors = 0
     for path in sorted(directory.glob("q.*")):
         for line in path.read_text(errors="replace").splitlines():
             parts = line.split()
-            if len(parts) >= 4 and parts[0] == "Q":
-                if parts[1] == "error":
-                    errors += 1
-                try:
-                    latencies.append(int(parts[2]))
-                except ValueError:
-                    pass
-    if not latencies:
+            if len(parts) < 4 or parts[0] != "Q":
+                continue
+            runs += 1
+            if parts[1] != "ok":
+                errors += 1
+                continue
+            try:
+                latencies.append(int(parts[2]))
+            except ValueError:
+                errors += 1
+    if not runs:
         return {}
     latencies.sort()
-    return {
-        "runs": len(latencies),
-        "errors": errors,
-        "mean_ms": round(sum(latencies) / len(latencies), 3),
-        "p95_ms": latencies[max(math.ceil(len(latencies) * 0.95), 1) - 1],
-        "max_ms": latencies[-1],
-    }
+    summary: dict = {"runs": runs, "ok": len(latencies), "errors": errors}
+    if latencies:
+        summary["mean_ms"] = round(sum(latencies) / len(latencies), 3)
+        summary["p95_ms"] = latencies[max(math.ceil(len(latencies) * 0.95), 1) - 1]
+        summary["max_ms"] = latencies[-1]
+    return summary
 
 
 def parse_cdc(directory: Path) -> dict:
@@ -62,12 +65,21 @@ def parse_cdc(directory: Path) -> dict:
     if not path.exists():
         return {}
     by_second: dict[int, dict[str, int]] = {}
+    states: set[str] = set()
     for line in path.read_text(errors="replace").splitlines():
         parts = line.split("|")
         if len(parts) != 3:
             continue
         try:
-            second, value = int(parts[0]), int(parts[2])
+            second = int(parts[0])
+        except ValueError:
+            continue
+        if parts[1] == "Duckdb_cdc_state":
+            if parts[2]:
+                states.add(parts[2])
+            continue
+        try:
+            value = int(parts[2])
         except ValueError:
             continue
         by_second.setdefault(second, {})[parts[1]] = value
@@ -88,9 +100,7 @@ def parse_cdc(directory: Path) -> dict:
                 entry["active_s"] = 0
             entry["window_s"] = max(last[0] - first[0], 1)
             series[name] = entry
-    states = sorted({values["Duckdb_cdc_state"] for values in by_second.values()
-                     if "Duckdb_cdc_state" in values})
-    return {"counters": series, "states": states}
+    return {"counters": series, "states": sorted(states)}
 
 
 def main() -> int:

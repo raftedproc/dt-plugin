@@ -20,7 +20,7 @@
   changed_when: false
   when:
     - collect_tool.stat.exists
-    - collect_action == 'start'
+    - collect_action in ['start', 'gate']
     - collect_gate | bool
     - not ansible_check_mode
 
@@ -44,6 +44,38 @@
   when:
     - collect_tool.stat.exists
     - collect_action == 'stop'
+    - not ansible_check_mode
+
+- name: Require both edges of a window that is recorded after the fact
+  ansible.builtin.assert:
+    that:
+      - collect_start_ms | int > 0
+      - collect_end_ms | int > collect_start_ms | int
+    fail_msg: >-
+      collect_action=window needs collect_start_ms and collect_end_ms in epoch
+      milliseconds with the end after the start, got
+      {{ collect_start_ms }} and {{ collect_end_ms }}.
+    quiet: true
+  run_once: true
+  when:
+    - collect_tool.stat.exists
+    - collect_action == 'window'
+    - not ansible_check_mode
+
+- name: Record the run window with its measured edges
+  ansible.builtin.command:
+    argv: ["{{ collect_cli }}", mark, "{{ collect_run_label }}", "{{ item.event }}", --at-ms, "{{ item.ms | int }}"]
+  delegate_to: "{{ collect_metrics_host }}"
+  run_once: true
+  changed_when: true
+  loop:
+    - {event: start, ms: "{{ collect_start_ms }}"}
+    - {event: end, ms: "{{ collect_end_ms }}"}
+  loop_control:
+    label: "{{ item.event }} {{ item.ms }}"
+  when:
+    - collect_tool.stat.exists
+    - collect_action == 'window'
     - not ansible_check_mode
 
 - name: Build the percentile report of the window
