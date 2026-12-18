@@ -1,0 +1,3 @@
+ceil-prx4|35|0|plain|metrics=1,siblings=1,client=100,steal=3,timeout=90|OUT={out} RATES="2000 3000 4000 5000 6000 7000 8000" STAND_CMD={stand_cmd} bench/aws/proxy_ceiling.sh {shape} {ws} -- {metrics}
+resize-proxy|20|0|none|-|{stand} resize prx=m7g.2xlarge && {stand} provision --placement dedicated --tags proxysql -e proxysql_threads=8 && {metrics} install && {metrics} check
+ceil-prx8|55|0|plain|metrics=1,siblings=1,client=100,steal=3,timeout=120|OUT={out} RATES="2000 3000 4000 5000 6000 7000 8000" STAND_CMD={stand_cmd} bench/aws/proxy_ceiling.sh {shape} {ws} -- {metrics}

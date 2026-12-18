@@ -19,7 +19,8 @@ WORKSPACE  terraform workspace; must equal the cluster name of the shape (htap-c
 
 Commands
   preflight [--placement P]       checks on the control machine, no AWS calls
-  up [--proxy] [--yes]            state file, quota check, plan, apply, inventory, ssh and cloud-init wait
+  up [--proxy] [--yes] [--type NODE=TYPE]...   state file, quota check, plan, apply, inventory, ssh and cloud-init wait;
+                                  --type starts NODE as TYPE instead of the shape default
   inventory                       rewrite the per-stand inventory from terraform output
   provision [--placement P] [ansible args]   site.yml; records the ProxySQL placement
   placement P                     switch ProxySQL placement (tag proxysql only)
@@ -102,6 +103,20 @@ tf_make() {
 }
 
 aws_cli() { aws --region "$REGION" "$@"; }
+
+write_overrides() {
+  python3 - "$OVERRIDES" "$@" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+cur = json.load(open(path))["instance_type_overrides"] if os.path.exists(path) else {}
+for a in sys.argv[2:]:
+    k, _, v = a.partition("=")
+    if not k or not v:
+        sys.exit("bad argument " + a)
+    cur[k] = v
+json.dump({"instance_type_overrides": cur}, open(path, "w"))
+PY
+}
 
 vcpus_of() {
   local size=${1#*.} n
@@ -327,11 +342,13 @@ case $CMD in
   up)
     proxy=false
     yes=0
-    for a in "$@"; do
-      case $a in
-        --proxy) proxy=true ;;
-        --yes) yes=1 ;;
-        *) echo "unknown option $a" >&2; exit 2 ;;
+    types=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --proxy) proxy=true; shift ;;
+        --yes) yes=1; shift ;;
+        --type) [ -n "${2:-}" ] || { echo "--type needs NODE=TYPE" >&2; exit 2; }; types+=("$2"); shift 2 ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
       esac
     done
     if [ "$proxy" = true ] && [ "$SHAPE" != arm-article ] && [ "$SHAPE" != fast-x86 ]; then die "--proxy is only available for arm-article and fast-x86"; fi
@@ -344,6 +361,19 @@ case $CMD in
     fi
     state_set AWS_PROFILE_USED "${AWS_PROFILE:-}"
     if [ "$proxy" = true ]; then state_set PROXY true; fi
+    if [ "$("$SELF" "$SHAPE" "$WORKSPACE" count 2>/dev/null)" = "instances=0 volumes=0" ]; then
+      rm -f "$OVERRIDES"
+      [ ${#types[@]} -eq 0 ] || write_overrides "${types[@]}"
+    elif [ ${#types[@]} -gt 0 ]; then
+      before=$(cat "$OVERRIDES" 2>/dev/null || true)
+      cp -p "$OVERRIDES" "$OVERRIDES.up" 2>/dev/null || rm -f "$OVERRIDES.up"
+      write_overrides "${types[@]}"
+      if [ "$(cat "$OVERRIDES")" != "$before" ]; then
+        if [ -f "$OVERRIDES.up" ]; then mv "$OVERRIDES.up" "$OVERRIDES"; else rm -f "$OVERRIDES"; fi
+        die "the stand is already up with other instance types (${before:-shape defaults}): change running nodes with resize"
+      fi
+      rm -f "$OVERRIDES.up"
+    fi
     export_ssh_env
     "$SELF" "$SHAPE" "$WORKSPACE" awscheck
     max_hours=${CDC_BENCH_MAX_HOURS:-12}
@@ -472,17 +502,7 @@ PY
       rm -f "$OVERRIDES"
     else
       [ $# -ge 1 ] || { echo "resize needs NODE=TYPE or --reset" >&2; exit 2; }
-      python3 - "$OVERRIDES" "$@" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-cur = json.load(open(path))["instance_type_overrides"] if os.path.exists(path) else {}
-for a in sys.argv[2:]:
-    k, _, v = a.partition("=")
-    if not k or not v:
-        sys.exit("bad argument " + a)
-    cur[k] = v
-json.dump({"instance_type_overrides": cur}, open(path, "w"))
-PY
+      write_overrides "$@"
     fi
     quota_check 0 || { rm -f "$OVERRIDES"; die "quota check failed, override removed"; }
     tf_make plan

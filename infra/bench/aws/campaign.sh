@@ -59,6 +59,8 @@ STEP_OVERHEAD_MIN=${STEP_OVERHEAD_MIN:-6}
 GATE_LOAD_WAIT=${GATE_LOAD_WAIT:-1200}
 GATE_BACKLOG_WAIT=${GATE_BACKLOG_WAIT:-3600}
 PEAK_WITH=${PEAK_WITH:-}
+UP_TYPES=${UP_TYPES:-}
+export PLAN_WITH=${PLAN_WITH:-$UP_TYPES}
 PROXY=${PROXY:-false}
 export CDC_BENCH_MAX_HOURS=$MAX_HOURS CDC_BENCH_PLAN_PROXY=$PROXY
 STEPS_FILE=${CAMPAIGN_STEPS_FILE:-$HERE/campaign/$STAND.steps}
@@ -202,7 +204,10 @@ for line in open(sys.argv[1]):
 total = 0.0
 for line in sys.stdin:
     node, typ, size, iops, tp = line.split()
-    total += prices.get(typ, 0.0)
+    if typ not in prices:
+        print("unknown")
+        sys.exit(0)
+    total += prices[typ]
     total += (int(size) * 0.08 + max(int(iops) - 3000, 0) * 0.005 + max(int(tp) - 125, 0) * 0.04) / 730.0
 print("%.2f" % total)
 ' "$HERE/prices.tsv" 2>/dev/null || echo unknown
@@ -657,7 +662,9 @@ do_preflight() {
   stand preflight ${PROXY_FLAG:+--placement dedicated} || return $?
   if [ "${CAMPAIGN_NO_AWS:-0}" != 1 ]; then
     stand awscheck || return $?
-    stand quota || return $?
+    local up_with=()
+    for w in $UP_TYPES; do up_with+=(--with "$w"); done
+    stand quota ${up_with[@]+"${up_with[@]}"} || return $?
     if [ -n "$PEAK_WITH" ]; then
       for w in $PEAK_WITH; do with+=(--with "$w"); done
       stand quota "${with[@]}" || return $?
@@ -670,7 +677,9 @@ do_preflight() {
 }
 
 do_up() {
-  stand up --yes ${PROXY_FLAG:-} || return $?
+  local types=() t
+  for t in $UP_TYPES; do types+=(--type "$t"); done
+  stand up --yes ${PROXY_FLAG:-} ${types[@]+"${types[@]}"} || return $?
 }
 
 do_provision() {

@@ -260,6 +260,14 @@ python3 -I "$AWS_DIR/validate_run.py" --label p --dir "$tmp/p-1" --require-metri
 if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["pauses"] and d["pauses"][0]["stall_count"] == 1 else 1)' "$tmp/p.json"; then pass "validate_run finds stalls in the capitalised sampler columns"; else fail "validate_run misses the stall: $(cat "$tmp/p.json")"; fi
 
 DRAIN_TIMEOUT=15 bash "$AWS_DIR/tests/drain_node_test.sh" > "$tmp/drain-node.log" 2>&1 && pass "drain_node.py unit checks" || { fail "drain_node.py unit checks"; cat "$tmp/drain-node.log"; }
+bash "$AWS_DIR/tests/proxy_ceiling_test.sh" > "$tmp/proxy-ceiling.log" 2>&1 && pass "proxy_ceiling.sh unit checks" || { fail "proxy_ceiling.sh unit checks"; cat "$tmp/proxy-ceiling.log"; }
+line=$(grep '^resize-proxy|' "$AWS_DIR/campaign/s2q.steps")
+case $line in
+  *'resize prx=m7g.2xlarge '*'proxysql_threads=8'*'{metrics} install'*) pass "s2q: the proxy resize restarts ProxySQL with one worker per vCPU and re-installs the metrics targets" ;;
+  *) fail "s2q resize step: $line" ;;
+esac
+est=$("$AWS_DIR/campaign.sh" s2q estimate 2>&1)
+case $est in *'hourly cost of the planned stand: '[0-9]*) pass "s2q: every planned instance type has a price" ;; *) fail "s2q estimate has no price: $est" ;; esac
 bash "$AWS_DIR/tests/validate_run_test.sh" > "$tmp/validate-run.log" 2>&1 && pass "validate_run.py unit checks" || { fail "validate_run.py unit checks"; cat "$tmp/validate-run.log"; }
 (cd "$AWS_DIR/../../tests" && python3 -m unittest -q summarize_test) > "$tmp/summarize.log" 2>&1 && pass "summarize.py unit checks" || { fail "summarize.py unit checks"; cat "$tmp/summarize.log"; }
 if ! python3 -c 'import yaml' 2> /dev/null; then

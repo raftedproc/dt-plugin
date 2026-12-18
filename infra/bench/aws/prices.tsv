@@ -1,5 +1,7 @@
 m7g.xlarge	0.1632
 m7g.2xlarge	0.3264
+m7g.4xlarge	0.6528
+m7g.8xlarge	1.3056
 m7i.xlarge	0.2016
 m7i.2xlarge	0.4032
 m7i.4xlarge	0.8064
