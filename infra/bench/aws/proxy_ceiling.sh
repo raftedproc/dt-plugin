@@ -138,7 +138,7 @@ pcts = []
 for a, b in zip(samples, samples[1:]):
     dt = b["now"] - a["now"]
     keys = [k for k in b["threads"] if k in a["threads"]]
-    workers = [k for k in keys if b["names"][k].startswith("MySQLWorker")] or keys
+    workers = [k for k in keys if b["names"][k].startswith("MySQLWorker")] or [k for k in keys if b["names"][k] == "proxysql"] or keys
     if dt <= 0 or not workers:
         continue
     pcts.append(100.0 * max(b["threads"][k] - a["threads"][k] for k in workers) / b["clk"] / dt)

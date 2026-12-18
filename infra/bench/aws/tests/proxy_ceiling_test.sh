@@ -20,7 +20,11 @@ if [ "$cmd" = ssh ]; then
   case $2 in *sampler*) ;; *) exit 1 ;; esac
   for n in 0 1 2 3; do
     printf 'sample\nclk 100 now %s.0\n' "$((1000 + n * 5))"
-    printf 'thread 11 Admin %s\nthread 12 MySQLWorker0 %s\nthread 13 MySQLWorker1 %s\n' "$((n * 500))" "$((n * 400))" "$((n * 100))"
+    if [ -n "${FAKE_THREAD_NAMES_3:-}" ]; then
+      printf 'thread 11 PgSQLWorker0 %s\nthread 12 proxysql %s\nthread 13 proxysql %s\n' "$((n * 500))" "$((n * 400))" "$((n * 100))"
+    else
+      printf 'thread 11 Admin %s\nthread 12 MySQLWorker0 %s\nthread 13 MySQLWorker1 %s\n' "$((n * 500))" "$((n * 400))" "$((n * 100))"
+    fi
     printf 'ena bw_out_allowance_exceeded %s\n' "$n"
   done
   if [ -n "${FAKE_CHILD_PIDS:-}" ]; then
@@ -121,6 +125,9 @@ FAKE_CHILD_PIDS=$tmp/children run_ramp ceil-a9 RATES="2000" SCENARIOS=b
 left=0
 while read -r pid; do kill -0 "$pid" 2>/dev/null && { left=$((left + 1)); kill "$pid"; }; done < "$tmp/children"
 [ "$left" -eq 0 ] && pass "stopping the sampler also stops the process the stand command started" || fail "$left sampler child process(es) left running"
+
+FAKE_THREAD_NAMES_3=1 run_ramp ceil-a10 RATES="2000" SCENARIOS=b
+[ "$(awk -F'\t' '$1==2000 {print $8}' "$tmp/bench/ceil-a10/summary.tsv")" = 80 ] && pass "ProxySQL 3 workers named proxysql are measured, the PgSQL workers are not" || fail "ProxySQL 3 thread names: $(cat "$tmp/bench/ceil-a10/summary.tsv")"
 
 run_ramp ceil-a5 RATES="2000 x"
 [ "$?" -eq 2 ] && pass "a bad rate is a usage error" || fail "bad rate accepted"
