@@ -9,8 +9,10 @@ case it also writes a rollup with the spread across runs.
 
 Statistical conventions: percentiles use linear interpolation between the two
 neighbouring order statistics; stdev is the sample standard deviation; CV is
-stdev / mean * 100. Per-interval rates come from consecutive 1 Hz samples and
-carry a +/- one sample tolerance at the window edges.
+stdev / mean * 100. Counter rates use the exact window: the counter is
+interpolated at the window start and end, and the mean is the counter delta
+divided by the window length. The drain window ends where the applied counter
+reaches its final value, not where the polling gate logged "cleared".
 '''
 
 from __future__ import annotations
@@ -95,6 +97,7 @@ SCENARIO_TITLES = {
     'a': 'A: sysbench -> MariaDB напрямую (baseline)',
     'b': 'B: sysbench -> ProxySQL, все правила выключены',
     'c': 'C: sysbench -> ProxySQL, правило отчётов активно (hostgroup 30)',
+    'f': 'F: sysbench -> ProxySQL, правила выключены, отчёты идут в InnoDB source (hostgroup 10)',
     'd': 'D: аналитические запросы -> DuckDB, напрямую и через ProxySQL',
     'e': 'E: аналитические запросы -> обычная InnoDB MariaDB (source)',
 }
@@ -118,6 +121,8 @@ ROLLUP_KEYS = [
     ('cdc.timing.catchup_upper_s', 'value', 'догон после нагрузки, верхняя граница, с'),
     ('cdc.timing.gate_wait_s', 'value', 'ожидание гейта опроса (не время догона), с'),
     ('cdc.timing.drain_s', 'value', 'время разбора бэклога, с'),
+    ('cdc.timing.drain_upper_s', 'value', 'время разбора бэклога, верхняя граница, с'),
+    ('cdc.timing.drain_gate_s', 'value', 'release..cleared по гейту опроса (не время разбора), с'),
     ('sysbench.measure.tps', 'value', 'sysbench TPS'),
     ('sysbench.measure.latency_p95_ms', 'value', 'sysbench latency p95, ms'),
 ]
@@ -255,18 +260,56 @@ def gauge_metrics(samples: list[dict[str, str]], key: str, start: float, end: fl
     return describe([value for _, value in rows_in_window(samples, key, start, end, tolerance=0.0)])
 
 
-def counter_metrics(samples: list[dict[str, str]], key: str, start: float, end: float) -> dict[str, float]:
-    points = rows_in_window(samples, key, start, end)
-    if len(points) < 2:
+def counter_points(samples: list[dict[str, str]], key: str) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    for row in samples:
+        epoch = as_float(row.get('epoch'))
+        value = as_float(row.get(key))
+        if epoch is None or value is None:
+            continue
+        points.append((epoch, value))
+    points.sort()
+    return points
+
+
+def counter_at(points: list[tuple[float, float]], moment: float, edge: str = 'linear') -> float | None:
+    before = after = None
+    for point in points:
+        if point[0] <= moment:
+            before = point
+        if point[0] >= moment:
+            after = point
+            break
+    if before is not None and before[0] == moment:
+        return before[1]
+    if edge == 'previous':
+        return before[1] if before is not None else None
+    if edge == 'next':
+        return after[1] if after is not None else None
+    if before is None or after is None:
+        return None
+    return before[1] + (after[1] - before[1]) * (moment - before[0]) / (after[0] - before[0])
+
+
+def counter_metrics(samples: list[dict[str, str]], key: str, start: float, end: float,
+                    start_edge: str = 'linear', end_edge: str = 'linear') -> dict[str, float]:
+    points = counter_points(samples, key)
+    first_value = counter_at(points, start, start_edge)
+    last_value = counter_at(points, end, end_edge)
+    series: list[tuple[float, float]] = []
+    if first_value is not None:
+        series.append((start, first_value))
+    series.extend(point for point in points if start < point[0] < end)
+    if last_value is not None:
+        series.append((end, last_value))
+    if len(series) < 2:
         return {}
-    first_epoch, first_value = points[0]
-    last_epoch, last_value = points[-1]
-    seconds = last_epoch - first_epoch
-    delta = last_value - first_value
+    seconds = series[-1][0] - series[0][0]
+    delta = series[-1][1] - series[0][1]
     if seconds <= 0 or delta < 0:
         return {}
     rates: list[float] = []
-    for (left_epoch, left_value), (right_epoch, right_value) in zip(points, points[1:]):
+    for (left_epoch, left_value), (right_epoch, right_value) in zip(series, series[1:]):
         step = right_epoch - left_epoch
         if step > 0 and right_value >= left_value:
             rates.append((right_value - left_value) / step)
@@ -277,7 +320,36 @@ def counter_metrics(samples: list[dict[str, str]], key: str, start: float, end: 
     result['mean'] = delta / seconds
     result['delta'] = delta
     result['window_s'] = seconds
+    result['window_edges'] = float((first_value is not None) + (last_value is not None))
     return result
+
+
+def drain_completion(samples: list[dict[str, str]], key: str | None, release: float,
+                     gate_end: float | None) -> dict[str, float]:
+    if key is None or gate_end is None or gate_end <= release:
+        return {}
+    points = [point for point in counter_points(samples, key) if point[0] <= gate_end + 1.5]
+    before = [point for point in points if point[0] <= release]
+    track = [point for point in points if point[0] > release]
+    if not track:
+        return {}
+    target = track[-1][1]
+    if before:
+        track.insert(0, (release, before[-1][1]))
+    index = next(i for i, point in enumerate(track) if point[1] >= target)
+    if index == 0:
+        return {'end': track[0][0], 'lower': release, 'upper': track[0][0]}
+    left_epoch, left_value = track[index - 1]
+    right_epoch, right_value = track[index]
+    end = right_epoch
+    if right_value > target:
+        end = left_epoch + (right_epoch - left_epoch) * (target - left_value) / (right_value - left_value)
+    elif index >= 2:
+        earlier_epoch, earlier_value = track[index - 2]
+        if left_epoch > earlier_epoch and left_value > earlier_value:
+            rate = (left_value - earlier_value) / (left_epoch - earlier_epoch)
+            end = min(max(left_epoch + (target - left_value) / rate, left_epoch), right_epoch)
+    return {'end': end, 'lower': left_epoch, 'upper': right_epoch}
 
 
 def ratio_metrics(samples: list[dict[str, str]], numerators: str | list[str],
@@ -384,7 +456,8 @@ def catchup_from_samples(samples: list[dict[str, str]], load_end: float, gate_en
             'catchup_upper_s': upper, 'catchup_resolution_s': resolution}
 
 
-def build_windows(events: list[dict], samples: list[dict[str, str]]) -> dict[str, tuple[float, float]]:
+def build_windows(events: list[dict], samples: list[dict[str, str]],
+                  drain_end: float | None = None) -> dict[str, tuple[float, float]]:
     windows: dict[str, tuple[float, float]] = {}
     last_epoch = as_float(samples[-1].get('epoch')) if samples else None
     measure_start = find_event(events, 'measure_start')
@@ -402,6 +475,8 @@ def build_windows(events: list[dict], samples: list[dict[str, str]]) -> dict[str
     if release is not None:
         cleared = find_event(events, 'cleared')
         end = cleared if cleared is not None and cleared > release else last_epoch
+        if drain_end is not None:
+            end = drain_end
         if end is not None and end > release:
             windows['drain'] = (release, end)
     return windows
@@ -457,7 +532,6 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
     warnings: list[str] = []
     metrics: dict[str, dict[str, dict[str, float]]] = {}
     states: dict[str, list[str]] = {}
-    windows = build_windows(events, samples)
     if not samples:
         return {'windows': {}, 'metrics': {}, 'states': {}, 'timings': {}, 'warnings': warnings}
     columns = set(samples[0].keys())
@@ -466,6 +540,10 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
     # reported instead of vanishing from the report.
     applied, note = choose_metric_column(samples, columns, (APPLIED,), 'applied_per_s')
     warnings.extend(note)
+    release = find_event(events, 'release')
+    completion = (drain_completion(samples, applied, release, find_event(events, 'cleared'))
+                  if release is not None else {})
+    windows = build_windows(events, samples, completion.get('end'))
     source, note = choose_metric_column(samples, columns, (SRC_TX, SRC_TX_FALLBACK), 'source_per_s')
     warnings.extend(note)
     lag, note = choose_metric_column(samples, columns, (LAG,), 'apply_lag_s')
@@ -511,8 +589,18 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
                            ('batches_per_s', batches)):
             if key is None:
                 continue
-            stats = counter_metrics(samples, key, start, end)
+            start_edge = end_edge = 'linear'
+            if window_name == 'drain':
+                if label != 'source_per_s':
+                    start_edge = 'previous'
+                if completion:
+                    end_edge = 'next'
+            stats = counter_metrics(samples, key, start, end, start_edge, end_edge)
             if stats:
+                if stats['window_edges'] < 2:
+                    warnings.append(window_name + ': ' + label + ' has no sample on one side of the'
+                                    + ' window; the rate covers ' + fmt(stats['window_s']) + ' s of '
+                                    + fmt(end - start) + ' s')
                 window_metrics[label] = stats
         for label, key in (('apply_lag_s', lag), ('backlog_records', backlog),
                            ('buffered_records', buffered)):
@@ -572,7 +660,8 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
         if window_states:
             states[window_name] = window_states
     timings: dict[str, float] = {}
-    for name in ('measure_start', 'load_end', 'caught_up', 'fill_start', 'fill_end', 'release', 'cleared'):
+    for name in ('measure_start', 'load_end', 'caught_up', 'fill_start', 'fill_end',
+                 'release_sent', 'release', 'cleared'):
         value = find_event(events, name)
         if value is not None:
             timings[name] = value
@@ -587,8 +676,20 @@ def collect_cdc(samples: list[dict[str, str]], events: list[dict]) -> dict:
             warnings.append('catchup_s cannot be computed from samples.csv (no settled sample with'
                             + ' backlog=0, buffered=0 and a constant applied counter); only the'
                             + ' polling gate gate_wait_s is available')
+    if 'release_sent' in timings:
+        sent = timings.pop('release_sent')
+        if 'release' in timings and timings['release'] >= sent:
+            timings['release_set_s'] = timings['release'] - sent
     if 'release' in timings and 'cleared' in timings:
-        timings['drain_s'] = timings['cleared'] - timings['release']
+        timings['drain_gate_s'] = timings['cleared'] - timings['release']
+        timings['drain_s'] = timings['drain_gate_s']
+        if completion:
+            timings['drain_s'] = completion['end'] - timings['release']
+            timings['drain_lower_s'] = max(completion['lower'] - timings['release'], 0.0)
+            timings['drain_upper_s'] = completion['upper'] - timings['release']
+        else:
+            warnings.append('drain_s is the polling gate release..cleared: samples.csv has no applied'
+                            + ' counter after the release to place the end of the drain')
         timings['cleared'] = 1.0
     elif 'release' in timings:
         timings['cleared'] = 0.0
@@ -793,7 +894,7 @@ def flatten(summary: dict) -> list[dict[str, object]]:
     for window, metrics in summary.get('cdc', {}).get('metrics', {}).items():
         for metric, stats in metrics.items():
             for stat, value in stats.items():
-                if stat in ('delta', 'window_s', 'interval_mean'):
+                if stat in ('delta', 'window_s', 'interval_mean', 'window_edges'):
                     continue
                 add('cdc', window, metric, stat, value,
                     '' if stat == 'n' else UNITS.get(metric, ''))
@@ -942,7 +1043,7 @@ def render_run_markdown(summary: dict) -> str:
                 lines.append('Состояние CDC: ' + ', '.join(states))
                 lines.append('')
     timings = cdc.get('timings', {})
-    timing_keys = [key for key in ('catchup_s', 'catchup_lower_s', 'catchup_upper_s', 'catchup_resolution_s', 'gate_wait_s', 'drain_s', 'fill_s', 'backlog_at_release', 'cleared') if key in timings]
+    timing_keys = [key for key in ('catchup_s', 'catchup_lower_s', 'catchup_upper_s', 'catchup_resolution_s', 'gate_wait_s', 'drain_s', 'drain_lower_s', 'drain_upper_s', 'drain_gate_s', 'release_set_s', 'fill_s', 'backlog_at_release', 'cleared') if key in timings]
     if timing_keys:
         lines.append('## Тайминги')
         lines.append('')

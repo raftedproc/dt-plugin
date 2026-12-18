@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Unit tests for the bench statistics helpers: bench/analyze_stages.py and
 # bench/paired_ab.py (samples.csv parsing, bootstrap confidence interval, paired
-# permutation test, effect summaries). Standard library Python only: no stand,
-# no docker, no network, no load.
+# permutation test, effect summaries), the window arithmetic of
+# bench/summarize.py (exact window edges, end of a drain) and the commit-age
+# percentiles of mysql-test/duckdb/speed-bench/drain.py. Standard library
+# Python only: no stand, no docker, no network, no load.
 #
 #   ./tests/bench_python.sh
 #   SMOKE_PYTHON=python3.12 ./tests/bench_python.sh
@@ -21,9 +23,10 @@ TEST_FILE=$SMOKE_TESTS_DIR/bench_stats_test.py
 MODULES=(
   "$SMOKE_ROOT/bench/analyze_stages.py"
   "$SMOKE_ROOT/bench/paired_ab.py"
+  "$SMOKE_ROOT/bench/summarize.py"
 )
 
-banner "bench_python: analyze_stages.py and paired_ab.py unit tests"
+banner "bench_python: analyze_stages.py, paired_ab.py and summarize.py unit tests"
 
 # The modules are part of the scope: without them the tests cannot say anything,
 # so this is a SKIP in a trimmed work tree and a FAIL when the file is gone from

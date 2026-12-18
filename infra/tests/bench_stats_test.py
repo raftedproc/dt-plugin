@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Unit tests for bench/analyze_stages.py and bench/paired_ab.py.
+"""Unit tests for bench/analyze_stages.py, bench/paired_ab.py, the window
+arithmetic of bench/summarize.py and the commit-age statistics of
+mysql-test/duckdb/speed-bench/drain.py.
 
 Standard library only: the cases are plain functions and the runner prints one
 machine-readable line per case, so tests/bench_python.sh can turn each line into
@@ -9,21 +11,30 @@ Output:
     PASS <case>
     FAIL <case> :: <detail>
 
-Exit status: 0 every case passed, 1 at least one case failed, 2 the two bench
+Exit status: 0 every case passed, 1 at least one case failed, 2 the bench
 modules could not be imported.
+
+`python3 -m unittest tests/bench_stats_test.py` runs the same cases through
+load_tests.
 """
+import argparse
+import ast
 import csv
 import importlib.util
 import json
+import statistics
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / 'bench'
 A = None  # bench/analyze_stages.py
 P = None  # bench/paired_ab.py
+S = None
+DRAIN = ROOT.parent / 'mysql-test' / 'duckdb' / 'speed-bench' / 'drain.py'
 CASES = []
 
 
@@ -89,20 +100,27 @@ def write_samples(path, rows, columns):
             writer.writerow(row)
 
 
-def make_run(root, label, rows, columns=None, events=True):
-    """Create <root>/<label>/run-1/{samples.csv,events.jsonl} and return the run dir."""
+def make_run(root, label, rows, columns=None, events=True, release=0, cleared=100000):
+    """Create <root>/<label>/run-1/{samples.csv,events.jsonl} and return the run dir.
+
+    A row without an epoch gets its 1-based position, one sample a second, so
+    with the default events every row is inside the release..cleared window.
+    """
     run_dir = Path(root) / label / 'run-1'
-    write_samples(run_dir / 'samples.csv', rows, columns or SAMPLES)
+    columns = list(columns or SAMPLES)
+    if 'epoch' not in columns:
+        columns.insert(0, 'epoch')
+    rows = [dict(row, epoch=row.get('epoch', index)) for index, row in enumerate(rows, start=1)]
+    write_samples(run_dir / 'samples.csv', rows, columns)
     if events:
-        # every sample row gets an epoch inside the release..cleared window
         payload = ''
-        payload += '{"event": "release", "epoch": 0}\n'
-        payload += '{"event": "cleared", "epoch": 100000}\n'
+        payload += '{"event": "release", "epoch": %s}\n' % release
+        payload += '{"event": "cleared", "epoch": %s}\n' % cleared
         (run_dir / 'events.jsonl').write_text(payload, encoding='utf-8')
     return run_dir
 
 
-# --- bench/analyze_stages.py (samples.csv -> per-stage CPU per transaction) --
+# --- bench/analyze_stages.py (samples.csv -> per-stage time per transaction) --
 
 
 @case('analyze_stages:import')
@@ -155,11 +173,68 @@ def test_as_profile_per_tx_us():
         profile = A.profile(str(make_run(tmp, 'label', rows)))
         true(profile is not None, 'a valid run has a profile')
         eq(profile['applied'], 200.0, 'applied transactions are the counter delta')
-        eq(profile['seconds'], 3, 'seconds is the sampler row count')
+        eq(profile['seconds'], 2.0, 'seconds is the time between the first and the last sample')
         eq(profile['apply_us_per_tx_us'], 200.0, 'apply microseconds per transaction')
         eq(profile['commit_us_per_tx_us'], 50.0, 'commit microseconds per transaction')
         eq(profile['cpu_per_tx_us'], profile['apply_us_per_tx_us'],
            'cpu_per_tx_us still aliases apply_us_per_tx_us')
+        eq(profile['apply_wall_per_tx_us'], 200.0,
+           'the wall-clock apply time has a name that does not say CPU')
+        false('apply_thread_cpu_per_tx_us' in profile,
+              'no CPU figure is reported without the CPU counter')
+
+
+@case('analyze_stages:profile_thread_cpu')
+def test_as_profile_thread_cpu():
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = [
+            {'Duckdb_cdc_applied': 0, 'Duckdb_cdc_apply_us': 0,
+             'Duckdb_cdc_apply_thread_cpu_us': 1000},
+            {'Duckdb_cdc_applied': 100, 'Duckdb_cdc_apply_us': 20000,
+             'Duckdb_cdc_apply_thread_cpu_us': 6000},
+            {'Duckdb_cdc_applied': 200, 'Duckdb_cdc_apply_us': 40000,
+             'Duckdb_cdc_apply_thread_cpu_us': 11000},
+        ]
+        columns = ['Duckdb_cdc_applied', 'Duckdb_cdc_apply_us', 'Duckdb_cdc_apply_thread_cpu_us']
+        profile = A.profile(str(make_run(tmp, 'label', rows, columns)))
+        eq(profile['apply_wall_per_tx_us'], 200.0, 'wall-clock apply time per transaction')
+        eq(profile['apply_thread_cpu_per_tx_us'], 50.0, 'apply thread CPU time per transaction')
+
+
+@case('analyze_stages:profile_window_excludes_fill')
+def test_as_profile_window_excludes_fill():
+    with tempfile.TemporaryDirectory() as tmp:
+        columns = ['Duckdb_cdc_applied', 'Duckdb_cdc_apply_us', 'Duckdb_cdc_spool_read_us']
+        rows = [
+            {'epoch': 1, 'Duckdb_cdc_applied': 0, 'Duckdb_cdc_apply_us': 0,
+             'Duckdb_cdc_spool_read_us': 0},
+            {'epoch': 5, 'Duckdb_cdc_applied': 0, 'Duckdb_cdc_apply_us': 0,
+             'Duckdb_cdc_spool_read_us': 900000},
+            {'epoch': 10, 'Duckdb_cdc_applied': 0, 'Duckdb_cdc_apply_us': 0,
+             'Duckdb_cdc_spool_read_us': 1000000},
+            {'epoch': 11, 'Duckdb_cdc_applied': 100, 'Duckdb_cdc_apply_us': 1000,
+             'Duckdb_cdc_spool_read_us': 1000100},
+            {'epoch': 12, 'Duckdb_cdc_applied': 200, 'Duckdb_cdc_apply_us': 2000,
+             'Duckdb_cdc_spool_read_us': 1000200},
+            {'epoch': 20, 'Duckdb_cdc_applied': 900, 'Duckdb_cdc_apply_us': 99000,
+             'Duckdb_cdc_spool_read_us': 5000000},
+        ]
+        run_dir = make_run(tmp, 'label', rows, columns, release=10, cleared=12)
+        profile = A.profile(str(run_dir))
+        eq(profile['applied'], 200.0, 'only the transactions applied between release and cleared')
+        eq(profile['spool_read_us_per_tx_us'], 1.0, 'the fill is not charged to the reader stage')
+        eq(profile['apply_us_per_tx_us'], 10.0, 'samples after cleared are left out')
+        eq(profile['seconds'], 2.0, 'the window is release..cleared')
+
+
+@case('analyze_stages:profile_needs_window')
+def test_as_profile_needs_window():
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = [sample(0), sample(100, apply_us=1000), sample(200, apply_us=2000)]
+        run_dir = make_run(tmp, 'label', rows, events=False)
+        found, reason = A.examine(str(run_dir))
+        eq(found, None, 'a run without release and cleared has no profile')
+        true('release..cleared' in reason, 'the reason names the missing window: ' + reason)
 
 
 @case('analyze_stages:profile_rounding')
@@ -184,9 +259,26 @@ def test_as_profile_counter_reset():
             {'Duckdb_cdc_applied': 200, 'Duckdb_cdc_apply_us': 490000},
         ]
         columns = ['Duckdb_cdc_applied', 'Duckdb_cdc_apply_us']
-        profile = A.profile(str(make_run(tmp, 'label', rows, columns)))
-        eq(profile['apply_us_per_tx_us'], 2450.0,
-           'a reset counter falls back to its last value instead of a negative delta')
+        run_dir = make_run(tmp, 'label', rows, columns)
+        found, reason = A.examine(str(run_dir))
+        eq(found, None, 'a run with a counter that went backwards is dropped')
+        true('counter reset' in reason and 'Duckdb_cdc_apply_us' in reason,
+             'the reason names the counter: ' + reason)
+        eq(A.profile(str(run_dir)), None, 'profile() agrees with examine()')
+
+
+@case('analyze_stages:profile_counter_reset_mid_window')
+def test_as_profile_counter_reset_mid_window():
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = [
+            {'Duckdb_cdc_applied': 0, 'Duckdb_cdc_apply_us': 500000},
+            {'Duckdb_cdc_applied': 100, 'Duckdb_cdc_apply_us': 10},
+            {'Duckdb_cdc_applied': 200, 'Duckdb_cdc_apply_us': 900000},
+        ]
+        columns = ['Duckdb_cdc_applied', 'Duckdb_cdc_apply_us']
+        found, reason = A.examine(str(make_run(tmp, 'label', rows, columns)))
+        eq(found, None, 'a reset hidden between the first and the last sample is still a reset')
+        true('counter reset' in reason, 'the reason says so: ' + reason)
 
 
 @case('analyze_stages:profile_skips_bad_stage')
@@ -226,12 +318,14 @@ def test_as_csv_quoted_crlf():
         run_dir = Path(tmp) / 'label' / 'run-1'
         run_dir.mkdir(parents=True)
         text = (
-            '"Duckdb_cdc_applied","Duckdb_cdc_apply_us","note"\r\n'
-            '"0","0","a"\r\n'
-            '"100","1000","b"\r\n'
-            '"200","2000","c"\r\n'
+            '"epoch","Duckdb_cdc_applied","Duckdb_cdc_apply_us","note"\r\n'
+            '"1.5","0","0","a"\r\n'
+            '"2.5","100","1000","b"\r\n'
+            '"3.5","200","2000","c"\r\n'
         )
         (run_dir / 'samples.csv').write_bytes(text.encode('utf-8'))
+        (run_dir / 'events.jsonl').write_text(
+            '{"event": "release", "epoch": 1}\n{"event": "cleared", "epoch": 4}\n', encoding='utf-8')
         profile = A.profile(str(run_dir))
         eq(profile['apply_us_per_tx_us'], 10.0, 'quoted fields and CRLF line ends are parsed')
 
@@ -255,6 +349,9 @@ def test_as_series():
              'the baseline entries are profiles')
         true(all(isinstance(item.get('applied'), float) for item in picks['on']),
              'the ON entry is a profile')
+        eq([item['run'] for item in picks['dropped']], [str(Path('tg-base-broken') / 'run-1')],
+           'the run that was left out is named')
+        true(picks['dropped'][0]['reason'], 'and it carries a reason')
 
 
 @case('analyze_stages:main_report')
@@ -280,7 +377,32 @@ def test_as_main_report():
         eq(row['apply_us_per_tx_us']['ratio'], 2.0, 'ON/base ratio')
         eq(row['apply_us_per_tx_us']['base_runs'], [200.0], 'per-run values are kept')
         true('cpu_per_tx_us' in row, 'the cpu_per_tx_us alias is reported')
+        eq(row['apply_wall_per_tx_us'], row['cpu_per_tx_us'],
+           'the correctly named field carries the same numbers')
         false('applied' in row, 'raw counts do not leak into the per-transaction rows')
+        false('_dropped' in report, 'nothing is reported as dropped when every run is usable')
+
+
+@case('analyze_stages:main_reports_dropped_runs')
+def test_as_main_reports_dropped_runs():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = [sample(0, apply_us=0), sample(100, apply_us=20000),
+                sample(200, apply_us=40000)]
+        reset = [sample(0, apply_us=50000), sample(100, apply_us=20000),
+                 sample(200, apply_us=40000)]
+        make_run(tmp, 'tg-base-1', base)
+        make_run(tmp, 'tg-base-2', reset)
+        make_run(tmp, 'tg-on-1', base)
+        command = [sys.executable, str(BENCH / 'analyze_stages.py'), tmp, 'tg']
+        proc = subprocess.run(command, capture_output=True, text=True, check=False)
+        eq(proc.returncode, 0, 'analyze_stages.py exits 0: ' + proc.stderr.strip()[-200:])
+        report = json.loads(proc.stdout)
+        eq(report['tg']['apply_us_per_tx_us']['base_runs'], [200.0],
+           'the run with the reset is not in the median')
+        eq(len(report['_dropped']), 1, 'the dropped run is in the report')
+        true('counter reset' in report['_dropped'][0]['reason'], 'with its reason')
+        true('tg-base-2' in proc.stderr and 'counter reset' in proc.stderr,
+             'and on stderr: ' + proc.stderr.strip()[-200:])
 
 
 @case('analyze_stages:cli_usage')
@@ -302,6 +424,36 @@ def test_pa_import():
          'REPO points at the repository root')
     missing = [stage for stage in P.STAGES if stage not in A.STAGES]
     eq(missing, [], 'paired_ab stage names stay a subset of analyze_stages stages')
+
+
+@case('paired_ab:arms_set_the_toggle_explicitly')
+def test_pa_arms_set_the_toggle():
+    args = argparse.Namespace(fill_seconds=30, table_size=1000001, artifacts='local/artifacts/bench')
+    base = P.arm_command('lbl-base-1', 'duckdb_cdc_exp_key_arena', False, args)
+    armed = P.arm_command('lbl-on-1', 'duckdb_cdc_exp_key_arena', True, args)
+    eq(base[base.index('--set') + 1], 'duckdb_cdc_exp_key_arena=OFF',
+       'the baseline arm turns the toggle OFF instead of relying on the plugin default')
+    eq(armed[armed.index('--set') + 1], 'duckdb_cdc_exp_key_arena=ON', 'the ON arm turns it ON')
+    eq(base.count('--set'), 1, 'one --set per arm')
+    eq([item for item in base if item != 'duckdb_cdc_exp_key_arena=OFF' and item != 'lbl-base-1'],
+       [item for item in armed if item != 'duckdb_cdc_exp_key_arena=ON' and item != 'lbl-on-1'],
+       'the arms differ only in the label and the toggle value')
+
+
+@case('paired_ab:usable_checks_the_arm_value')
+def test_pa_usable_checks_the_arm_value():
+    with tempfile.TemporaryDirectory() as tmp:
+        run_dir = Path(tmp) / 'label'
+        (run_dir / 'run-1').mkdir(parents=True)
+        (run_dir / 'run-1' / 'meta.json').write_text('{"status": "ok", "hold_effective": "1"}',
+                                                     encoding='utf-8')
+        settings = run_dir / 'run-1' / 'settings-replica.txt'
+        settings.write_text('duckdb_cdc_exp_key_arena\tON\n', encoding='utf-8')
+        eq(P.usable(run_dir, 0, 'duckdb_cdc_exp_key_arena', True)[0], True, 'ON arm with ON')
+        eq(P.usable(run_dir, 0, 'duckdb_cdc_exp_key_arena', False)[0], False,
+           'a baseline arm that ran with the toggle ON is not a baseline')
+        settings.write_text('duckdb_cdc_exp_key_arena\tOFF\n', encoding='utf-8')
+        eq(P.usable(run_dir, 0, 'duckdb_cdc_exp_key_arena', False)[0], True, 'baseline arm with OFF')
 
 
 @case('paired_ab:read_tps')
@@ -497,6 +649,149 @@ def test_pa_cli_bad_option():
     eq(proc.returncode, 2, 'an unknown option is a usage error')
 
 
+def counter_rows(points, key='duckdb_cdc_applied'):
+    return [{'epoch': str(epoch), key: str(value)} for epoch, value in points]
+
+
+@case('summarize:counter_rate_uses_the_exact_window')
+def test_su_counter_exact_window():
+    steady = counter_rows([(t, 1000 * t + 5000) for t in range(-2, 307)])
+    stats = S.counter_metrics(steady, 'duckdb_cdc_applied', 0.5, 302.0)
+    approx(stats['mean'], 1000.0, 'a steady 1000 tx/s reads as 1000 tx/s')
+    approx(stats['window_s'], 301.5, 'the divisor is the window measure_start..load_end')
+    approx(stats['delta'], 301500.0, 'the delta is taken at the window edges')
+    eq(stats['window_edges'], 2.0, 'both edges are interpolated between samples')
+    approx(stats['p50'], 1000.0, 'per-interval rates are unchanged')
+
+
+@case('summarize:counter_rate_ignores_samples_outside_the_window')
+def test_su_counter_outside_samples():
+    points = [(t, 1000.0 * min(max(t - 1, 0), 300)) for t in range(-1, 305)]
+    stats = S.counter_metrics(counter_rows(points), 'duckdb_cdc_applied', 0.5, 302.0)
+    approx(stats['window_s'], 301.5, 'not first-to-last sample around the window (304 s)')
+    approx(stats['mean'], 300000 / 301.5, '300 s of load inside a 301.5 s window', 1e-6)
+    true(abs(stats['mean'] - 986.8) > 5, 'the old 986.8 tx/s over 304 s is gone')
+
+
+@case('summarize:counter_rate_without_a_sample_before_the_window')
+def test_su_counter_uncovered_edge():
+    points = [(t, 1000.0 * t) for t in range(10, 21)]
+    stats = S.counter_metrics(counter_rows(points), 'duckdb_cdc_applied', 5.0, 15.5)
+    eq(stats['window_edges'], 1.0, 'the start has no sample on its left')
+    approx(stats['window_s'], 5.5, 'the rate covers the sampled part only')
+    approx(stats['mean'], 1000.0, 'and is not diluted by the uncovered part')
+
+
+@case('summarize:counter_at_edges')
+def test_su_counter_at():
+    points = [(10.0, 100.0), (11.0, 200.0)]
+    approx(S.counter_at(points, 10.25), 125.0, 'linear between two samples')
+    approx(S.counter_at(points, 10.25, 'previous'), 100.0, 'a held counter keeps the last sample')
+    approx(S.counter_at(points, 10.25, 'next'), 200.0, 'a finished counter has the next sample')
+    approx(S.counter_at(points, 11.0, 'previous'), 200.0, 'a sample at the moment wins')
+    eq(S.counter_at(points, 9.0), None, 'no extrapolation before the first sample')
+    eq(S.counter_at(points, 12.0), None, 'no extrapolation after the last sample')
+
+
+def drain_fixture(cleared=108.0):
+    points = []
+    for step in range(0, 12):
+        epoch = 98.3 + step
+        points.append((epoch, 5000 + 25000 * min(max(epoch - 100.0, 0.0), 4.0)))
+    samples = counter_rows(points)
+    for row in samples:
+        row['duckdb_cdc_backlog_records'] = '0'
+    events = [{'event': 'fill_start', 'epoch': 90.0}, {'event': 'fill_end', 'epoch': 98.0},
+              {'event': 'release_sent', 'epoch': 99.8}, {'event': 'release', 'epoch': 100.0}]
+    if cleared is not None:
+        events.append({'event': 'cleared', 'epoch': cleared})
+    return samples, events
+
+
+@case('summarize:drain_rate_ends_where_the_counter_stops')
+def test_su_drain_window():
+    samples, events = drain_fixture()
+    cdc = S.collect_cdc(samples, events)
+    timings = cdc['timings']
+    approx(timings['drain_s'], 4.0, 'the drain took 4 s', 1e-6)
+    approx(timings['drain_gate_s'], 8.0, 'the polling gate saw release..cleared = 8 s')
+    approx(timings['drain_lower_s'], 3.3, 'the last sample still below the final value', 1e-6)
+    approx(timings['drain_upper_s'], 4.3, 'the first sample at the final value', 1e-6)
+    approx(timings['release_set_s'], 0.2, 'the SET round trip is kept', 1e-6)
+    eq(timings['cleared'], 1.0, 'cleared stays a flag')
+    applied = cdc['metrics']['drain']['applied_per_s']
+    approx(applied['mean'], 25000.0, '100000 records in 4 s is 25000/s, not 12500/s', 1e-3)
+    approx(applied['delta'], 100000.0, 'the whole backlog is inside the window')
+    approx(cdc['windows']['drain']['duration_s'], 4.0, 'the drain window ends at the completion', 1e-6)
+
+
+@case('summarize:drain_completion_bounds')
+def test_su_drain_completion():
+    rows = counter_rows([(99.5, 10.0), (100.5, 60.0), (101.5, 110.0), (102.5, 110.0)])
+    found = S.drain_completion(rows, 'duckdb_cdc_applied', 100.0, 103.0)
+    approx(found['lower'], 100.5, 'lower bound: the last sample below the final value')
+    approx(found['upper'], 101.5, 'upper bound: the first sample at the final value')
+    true(found['lower'] < found['end'] <= found['upper'], 'the estimate stays between them')
+    one_step = counter_rows([(99.5, 10.0), (100.5, 110.0), (101.5, 110.0)])
+    found = S.drain_completion(one_step, 'duckdb_cdc_applied', 100.0, 102.0)
+    approx(found['end'], 100.5, 'a drain inside one sample interval is reported at its upper bound')
+    approx(found['lower'], 100.0, 'and cannot have ended before the release')
+    eq(S.drain_completion(rows, 'duckdb_cdc_applied', 100.0, None), {},
+       'no completion without a cleared event')
+    overshoot = counter_rows([(99.5, 0.0), (100.5, 50.0), (101.5, 150.0), (102.5, 100.0)])
+    found = S.drain_completion(overshoot, 'duckdb_cdc_applied', 100.0, 103.0)
+    approx(found['end'], 101.0, 'a sample above the final value is crossed on a straight line')
+
+
+@case('summarize:drain_not_cleared_keeps_the_sampled_window')
+def test_su_drain_not_cleared():
+    samples, events = drain_fixture(cleared=None)
+    cdc = S.collect_cdc(samples, events)
+    false('drain_s' in cdc['timings'], 'no drain time without cleared')
+    eq(cdc['timings']['cleared'], 0.0, 'cleared is 0')
+    approx(cdc['windows']['drain']['end'], 109.3, 'the window runs to the last sample')
+    approx(cdc['metrics']['drain']['applied_per_s']['delta'], 100000.0, 'the delta is still exact')
+
+
+def drain_functions(*names):
+    tree = ast.parse(DRAIN.read_text(encoding='utf-8'))
+    picked = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    eq(sorted(node.name for node in picked), sorted(names), 'drain.py defines the helpers')
+    scope = {'st': statistics}
+    exec(compile(ast.Module(body=picked, type_ignores=[]), str(DRAIN), 'exec'), scope)
+    return [scope[name] for name in names]
+
+
+def drain_case(name):
+    return case(name) if DRAIN.is_file() else (lambda function: function)
+
+
+@drain_case('drain:age_percentile_is_interpolated')
+def test_dr_percentile():
+    percentile, = drain_functions('percentile')
+    approx(percentile(list(range(1, 51)), 99), 49.51, '50 samples: p99 is not the maximum')
+    approx(percentile(list(range(1, 101)), 99), 99.01, '100 samples: p99 is not the maximum')
+    approx(percentile([7], 99), 7.0, 'one sample')
+    eq(percentile([], 99), None, 'no samples')
+    values = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0]
+    for percent in (50, 95, 99):
+        approx(percentile(values, percent), S.percentile(sorted(values), percent),
+               'same method as summarize.py at p%d' % percent)
+
+
+@drain_case('drain:age_stats_count_dropped_samples')
+def test_dr_age_stats():
+    age_stats, = drain_functions('percentile', 'age_stats')[1:]
+    stats = age_stats([1, 2, 3, 4, 500, 900], 120)
+    eq(stats['age_samples'], 4, 'samples inside the limit')
+    eq(stats['age_dropped'], 2, 'samples above the limit are counted, not lost')
+    eq(stats['age_dropped_max'], 900, 'and the largest one is kept')
+    approx(stats['age_p50'], 2.5, 'median of the kept samples')
+    approx(stats['age_p99'], 3.97, 'p99 of the kept samples')
+    empty = age_stats([], 120)
+    eq((empty['age_p50'], empty['age_p99'], empty['age_dropped']), (None, None, 0), 'no samples')
+
+
 # --- runner -----------------------------------------------------------------
 
 
@@ -508,11 +803,24 @@ def emit(status, name, detail=''):
         print('%s %s' % (status, name))
 
 
+def load_modules():
+    global A, P, S
+    A = load_module('bench_analyze_stages', BENCH / 'analyze_stages.py')
+    P = load_module('bench_paired_ab', BENCH / 'paired_ab.py')
+    S = load_module('bench_summarize', BENCH / 'summarize.py')
+
+
+def load_tests(loader, tests, pattern):
+    load_modules()
+    suite = unittest.TestSuite()
+    for name, function in CASES:
+        suite.addTest(unittest.FunctionTestCase(function, description=name))
+    return suite
+
+
 def main():
-    global A, P
     try:
-        A = load_module('bench_analyze_stages', BENCH / 'analyze_stages.py')
-        P = load_module('bench_paired_ab', BENCH / 'paired_ab.py')
+        load_modules()
     except Exception as exc:  # the module under test is gone or broken
         emit('FAIL', 'setup:import', '%s: %s' % (type(exc).__name__, exc))
         print('setup failed: %s' % exc, file=sys.stderr)

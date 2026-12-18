@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ProxySQL scenarios A-E against the local docker stand.
+# ProxySQL scenarios A-F against the local docker stand.
 #
 #   A  sysbench -> MariaDB source directly (baseline)
 #   B  sysbench -> ProxySQL -> source with every query rule disabled
@@ -8,6 +8,10 @@
 #   D  the analytical query set -> DuckDB replica, directly and through
 #      ProxySQL with a temporary catch-all report rule (hostgroup 30)
 #   E  the same query set -> plain InnoDB MariaDB (source), directly
+#   F  scenario C with every query rule disabled: sysbench -> ProxySQL ->
+#      source while the same report queries run concurrently and are verified
+#      to reach hostgroup 10 (the InnoDB source). Paired with C it shows what
+#      the reports cost the OLTP stream, and how long they take, on InnoDB.
 #
 # All traffic stays inside the cdc-bench compose network; the controller uses
 # docker exec only. ProxySQL rule changes are snapshotted and restored.
@@ -60,15 +64,17 @@ directory with the raw sysbench output, query CSV, ProxySQL digest and a
 summary produced by summarize.py.
 
 Scenarios:
-  --scenario NAME     a | b | c | d | e | all (repeatable, default: a)
-  --runs N            repetitions (default: 1)
+  --scenario NAME     a | b | c | d | e | f | all (repeatable, default: a);
+                      all = a b c d e, f runs only when it is named
+  --runs N            repetitions (default: 1); every second repetition runs
+                      the scenarios in reverse order
   --label NAME        artifact label, letters/digits/._- only
                       (default: proxysql-<timestamp>); with several scenarios
                       each gets <label>/<scenario>. An existing non-empty label
                       directory is refused unless --force-label is given.
   --force-label       replace an existing artifact directory with this label
 
-OLTP scenarios (a, b, c):
+OLTP scenarios (a, b, c, f):
   --duration SEC      sysbench measurement window (default: 60)
   --warmup SEC        excluded sysbench warmup (default: 10)
   --rate N            sysbench rate, 0 = max (default: 0)
@@ -77,13 +83,13 @@ OLTP scenarios (a, b, c):
   --table-size N      rows per table requested from sysbench (default: 100000)
   --seed N            sysbench rand seed (default: timestamp + run number)
 
-Report scenarios (c, d, e):
+Report scenarios (c, d, e, f):
   --repeats N         measurement passes over the query set (default: 20; p95 is
                       reported only from 20 samples)
   --query-warmup N    untimed warm-up executions per query and connection (default: 1)
   --query-concurrency N  parallel report workers (default: 1; the direct/proxy and
                       other paired comparisons always run with 1)
-  --c-queries LIST    query stems routed in scenario C
+  --c-queries LIST    query stems of the concurrent report stream in scenarios C and F
                       (default: 01_group_by_bucket,03_order_by_k,06_group_by_k1000,07_top_n_by_sum)
   --e-via-proxy       also run the E query set through ProxySQL with rules
                       disabled (rules are restored afterwards)
@@ -111,6 +117,7 @@ Examples:
   bench/run_proxysql.sh --scenario b --scenario c --duration 120
   bench/run_proxysql.sh --scenario d --repeats 5
   bench/run_proxysql.sh --scenario e --e-via-proxy
+  bench/run_proxysql.sh --scenario c --scenario f --rate 2000 --duration 180 --runs 3
   bench/run_proxysql.sh --scenario all --dry-run
 EOF
 }
@@ -164,8 +171,8 @@ if [ -n "$SEED" ]; then bench_require_uint "$SEED" --seed; fi
 add_scenario() {
   local candidate=$1 existing
   case $candidate in
-    a|b|c|d|e) ;;
-    *) bench_usage_error "unknown scenario: $candidate (expected a, b, c, d, e or all)" ;;
+    a|b|c|d|e|f) ;;
+    *) bench_usage_error "unknown scenario: $candidate (expected a, b, c, d, e, f or all)" ;;
   esac
   for existing in ${SCENARIOS[@]+"${SCENARIOS[@]}"}; do
     if [ "$existing" = "$candidate" ]; then return 0; fi
@@ -196,7 +203,19 @@ scenario_title() {
     c) echo 'C: sysbench -> ProxySQL, правило отчётов активно (hostgroup 30)' ;;
     d) echo 'D: аналитические запросы -> DuckDB, напрямую и через ProxySQL' ;;
     e) echo 'E: аналитические запросы -> обычная InnoDB MariaDB (source)' ;;
+    f) echo 'F: sysbench -> ProxySQL, правила выключены, отчёты идут в InnoDB source (hostgroup 10)' ;;
   esac
+}
+
+scenario_order() {
+  local index
+  if [ $(( $1 % 2 )) -eq 1 ]; then
+    printf '%s\n' "${SCENARIOS[@]}"
+  else
+    for (( index = ${#SCENARIOS[@]} - 1; index >= 0; index-- )); do
+      printf '%s\n' "${SCENARIOS[$index]}"
+    done
+  fi
 }
 
 print_plan() {
@@ -205,6 +224,7 @@ print_plan() {
 DRY-RUN: no container is touched.
 scenarios:   $(printf '%s ' "${SCENARIOS[@]}")
 runs:        $RUNS
+order:       odd repeats: $(scenario_order 1 | tr '\n' ' '); even repeats: $(scenario_order 2 | tr '\n' ' ')
 label:       $LABEL
 artifacts:   $BASE_DIR
 env file:    $BENCH_ENV_FILE
@@ -218,6 +238,7 @@ EOF
       c) echo "  c: prepare (rule 1 active, route verified) -> sysbench warmup -> concurrent reports + ${DURATION}s sysbench -> collect" ;;
       d) echo "  d: prepare -> DuckDB reports direct and via ProxySQL (temporary rule 90, hostgroup 30), interleaved ABBA, ${REPEATS} rounds, concurrency 1 -> collect" ;;
       e) echo "  e: prepare -> InnoDB reports direct (interleaved ABBA with ProxySQL, rules disabled, when --e-via-proxy), ${REPEATS} rounds -> collect" ;;
+      f) echo "  f: prepare (snapshot and disable rules, route verified to hostgroup 10) -> sysbench warmup -> concurrent reports + ${DURATION}s sysbench -> restore rules -> collect" ;;
     esac
   done
   if [ ${#SCENARIOS[@]} -eq 1 ]; then
@@ -259,6 +280,7 @@ run_checks() {
       c) need_source=1; need_replica=1; need_proxy=1 ;;
       d) need_replica=1; need_proxy=1 ;;
       e) need_source=1 ;;
+      f) need_source=1; need_proxy=1 ;;
     esac
   done
   if [ "$E_VIA_PROXY" -eq 1 ]; then need_proxy=1; fi
@@ -302,7 +324,7 @@ run_checks() {
   # hostgroup, D only the replica hostgroup, C needs both.
   for scenario in "${SCENARIOS[@]}"; do
     case $scenario in
-      b) check_backend_online 10 'source' ;;
+      b|f) check_backend_online 10 'source' ;;
       c) check_backend_online 10 'source'; check_backend_online 30 'replica' ;;
       d) check_backend_online 30 'replica' ;;
       e) if [ "$E_VIA_PROXY" -eq 1 ]; then check_backend_online 10 'source'; fi ;;
@@ -451,44 +473,44 @@ proxy_route_check() { # expected_hostgroup
   return 1
 }
 
-# Verify that every report query of scenario C reached hostgroup 30. The
-# comparison uses the canonical form of the query file (whitespace removed,
-# literals replaced by ?), which is exactly what ProxySQL stores as
-# digest_text, so it works for 01/03/06/07 alike.
+# Verify that every report query of scenario C reached hostgroup 30 (scenario
+# F: hostgroup 10). The comparison uses the canonical form of the query file
+# (whitespace removed, literals replaced by ?), which is exactly what ProxySQL
+# stores as digest_text, so it works for 01/03/06/07 alike.
 proxy_verify_report_digests() {
-  local stem file rows failures=0 checked=0 hostgroups
+  local name=$1 expected=$2 stem file rows failures=0 checked=0 hostgroups
   for stem in $(printf '%s' "$C_QUERIES" | tr ',' ' '); do
     file="$BENCH_DIR/queries/$stem.sql"
     if [ ! -r "$file" ]; then
-      bench_warn "scenario C: no query file for '$stem' under bench/queries"
+      bench_warn "scenario $name: no query file for '$stem' under bench/queries"
       failures=$((failures + 1))
       continue
     fi
     checked=$((checked + 1))
     rows=$(bench_proxy_route_matches_file "$file" || true)
     if [ -z "$rows" ]; then
-      bench_warn "scenario C: no digest row for $stem"
+      bench_warn "scenario $name: no digest row for $stem"
       failures=$((failures + 1))
       continue
     fi
     hostgroups=$(printf '%s\n' "$rows" | cut -f1 | sort -u | tr '\n' ',' | sed 's/,$//')
-    if [ "$hostgroups" != '30' ]; then
-      bench_warn "scenario C: $stem reached hostgroup(s) $hostgroups instead of 30"
+    if [ "$hostgroups" != "$expected" ]; then
+      bench_warn "scenario $name: $stem reached hostgroup(s) $hostgroups instead of $expected"
       failures=$((failures + 1))
     fi
   done
   if [ "$checked" -eq 0 ]; then
     bench_meta_set route_ok 0
     bench_meta_set route_detail 'no report queries were checked'
-    bench_warn 'scenario C: no report query files to verify; routing was not checked'
+    bench_warn "scenario $name: no report query files to verify; routing was not checked"
     return 1
   fi
   if [ "$failures" -eq 0 ]; then
     bench_meta_set route_ok 1
-    bench_meta_set route_detail "all $checked report queries -> hostgroup 30"
+    bench_meta_set route_detail "all $checked report queries -> hostgroup $expected"
   else
     bench_meta_set route_ok 0
-    bench_meta_set route_detail "$failures of $checked report queries did not reach hostgroup 30"
+    bench_meta_set route_detail "$failures of $checked report queries did not reach hostgroup $expected"
   fi
   return "$failures"
 }
@@ -562,7 +584,7 @@ scenario_b() {
 }
 
 scenario_c() {
-  local seed=$1 reports_rc args state
+  local seed=$1 state
   bench_require_no_sysbench
   bench_require_stand proxysql
   proxy_require_rule
@@ -577,6 +599,11 @@ scenario_c() {
   if ! proxy_route_check 30; then
     bench_die 'scenario C: the report query was not routed to hostgroup 30'
   fi
+  oltp_with_reports C c 30 "$seed"
+}
+
+oltp_with_reports() {
+  local name=$1 suffix=$2 expected=$3 seed=$4 reports_rc args
   bench_sysbench_target proxysql "$BENCH_PROXY_PORT" app
   if [ "$WARMUP" -gt 0 ]; then
     bench_event warmup_start
@@ -600,12 +627,29 @@ scenario_c() {
   REPORTS_PID=
   case $reports_rc in
     0) ;;
-    3) bench_partial 'scenario C: the concurrent report stream reported query errors' ;;
-    *) bench_warn "scenario C: the concurrent report stream failed, see $RUN_DIR/queries-proxy-reports.log"; bench_partial 'scenario C: the concurrent report stream failed' ;;
+    3) bench_partial "scenario $name: the concurrent report stream reported query errors" ;;
+    *) bench_warn "scenario $name: the concurrent report stream failed, see $RUN_DIR/queries-proxy-reports.log"; bench_partial "scenario $name: the concurrent report stream failed" ;;
   esac
-  bench_proxy_digest_dump "$RUN_DIR/proxysql-digest-c.tsv"
-  if ! proxy_verify_report_digests; then
-    bench_partial 'scenario C: some report queries did not reach hostgroup 30'
+  bench_proxy_digest_dump "$RUN_DIR/proxysql-digest-$suffix.tsv"
+  if ! proxy_verify_report_digests "$name" "$expected"; then
+    bench_partial "scenario $name: some report queries did not reach hostgroup $expected"
+  fi
+}
+
+scenario_f() {
+  local seed=$1
+  bench_require_no_sysbench
+  bench_require_stand proxysql
+  proxy_snapshot_rules
+  bench_proxy_rules_disable
+  bench_log 'ProxySQL query rules disabled for scenario F'
+  bench_event prepare_done 'proxy-no-rules-reports'
+  if ! proxy_route_check 10; then
+    bench_die 'scenario F: with every query rule disabled the report query did not reach hostgroup 10'
+  fi
+  oltp_with_reports F f 10 "$seed"
+  if ! proxy_restore_rules; then
+    bench_partial 'scenario F: the ProxySQL query rules were not restored (see proxy_rules_restored in meta)'
   fi
 }
 
@@ -711,8 +755,9 @@ run_one() { # scenario run_index label_dir
   # Only the scenarios that drive sysbench against the source depend on
   # --table-size; D only reads the replica.
   case $scenario in
-    a|b|c|e) bench_check_fixture_size "$TABLE_SIZE" ;;
+    a|b|c|e|f) bench_check_fixture_size "$TABLE_SIZE" ;;
   esac
+  bench_meta_set scenario_order "$(scenario_order "$run_index" | tr '\n' ' ' | sed 's/ $//')"
   bench_meta_set repeats "$REPEATS"
   bench_meta_set query_warmup "$QUERY_WARMUP"
   bench_meta_set query_concurrency "$QUERY_CONCURRENCY"
@@ -729,6 +774,7 @@ run_one() { # scenario run_index label_dir
     c) scenario_c "$SEED_VALUE" ;;
     d) scenario_d ;;
     e) scenario_e ;;
+    f) scenario_f "$SEED_VALUE" ;;
   esac
   bench_event collect_start
   bench_event collect_done
@@ -776,24 +822,25 @@ preflight() {
       c) bench_require_stand source replica client proxysql ;;
       d) bench_require_stand replica client proxysql ;;
       e) bench_require_stand source client ;;
+      f) bench_require_stand source client proxysql ;;
     esac
   done
   if [ "$E_VIA_PROXY" -eq 1 ]; then bench_require_stand proxysql; fi
   for scenario in "${SCENARIOS[@]}"; do
     case $scenario in
-      b|c|d) need_proxy=1 ;;
+      b|c|d|f) need_proxy=1 ;;
     esac
   done
   if [ "$E_VIA_PROXY" -eq 1 ]; then need_proxy=1; fi
   for scenario in "${SCENARIOS[@]}"; do
     case $scenario in
-      a|b|c|e) bench_require_source_fixture "$TABLES" ;;
+      a|b|c|e|f) bench_require_source_fixture "$TABLES" ;;
     esac
     case $scenario in
       c|d) bench_require_replica_fixture "$TABLES" ;;
     esac
     case $scenario in
-      a|b|c) bench_require_no_sysbench ;;
+      a|b|c|f) bench_require_no_sysbench ;;
     esac
   done
   # Scenario D needs no source container; only measure the fixture when the
@@ -824,13 +871,14 @@ label_dir_of() { # scenario
   fi
 }
 
-# The scenarios alternate inside every repeat (A B C D E, A B C D E) so a drift
-# of the host or the disk lands on every scenario, not on the last one.
+# Every repeat runs all scenarios, and every second repeat runs them in reverse
+# (A B C D E, then E D C B A), so a drift of the host or the disk does not
+# always land on the same scenario and a B-vs-C comparison sees both orders.
 for scenario in "${SCENARIOS[@]}"; do
   mkdir -p "$(label_dir_of "$scenario")"
 done
 for RUN_INDEX in $(seq 1 "$RUNS"); do
-  for scenario in "${SCENARIOS[@]}"; do
+  for scenario in $(scenario_order "$RUN_INDEX"); do
     run_one "$scenario" "$RUN_INDEX" "$(label_dir_of "$scenario")"
   done
 done

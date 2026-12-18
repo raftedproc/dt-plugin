@@ -12,6 +12,27 @@ ok()   { printf 'PASS  %s\n' "$*"; }
 bad()  { printf 'FAIL  %s\n' "$*"; fail=$((fail + 1)); }
 note() { printf '      %s\n' "$*"; }
 
+field() {
+  awk -F '\t' -v n="$2" 'tolower($1) == tolower(n) && !found { print $2; found = 1 }' <<<"$1"
+}
+
+stand_gate() {
+  local state backlog buffered hold pace
+  state=$(field "$1" Duckdb_cdc_state)
+  backlog=$(field "$1" Duckdb_cdc_backlog_records)
+  if [ -z "$backlog" ]; then backlog=$(field "$1" Duckdb_cdc_pending_records); fi
+  buffered=$(field "$1" Duckdb_cdc_buffered_records)
+  hold=$(field "$2" duckdb_cdc_apply_hold)
+  pace=$(field "$2" duckdb_cdc_reader_max_tps)
+  if [ "$state" = RUNNING ]; then ok 'CDC state is RUNNING'; else bad "CDC state is ${state:-unknown}$([ "$state" = ERROR ] && printf ': %s' "$(field "$1" Duckdb_cdc_error)")"; fi
+  if [ "$backlog" = 0 ]; then ok 'backlog is 0'; else bad "backlog is ${backlog:-unknown}"; fi
+  if [ "$buffered" = 0 ]; then ok 'reader buffer is 0'; else bad "reader buffer is ${buffered:-unknown} records"; fi
+  if [ "$hold" = OFF ]; then ok 'apply_hold is OFF'; else bad "apply_hold is ${hold:-unknown}"; fi
+  if [ "$pace" = 0 ]; then ok 'reader_max_tps is 0 (no throttle)'; else bad "reader_max_tps is ${pace:-unknown}"; fi
+}
+
+if [ "${PRERUN_GATE_LIB:-0}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
+
 echo '== static checks'
 if bash bench/tests/smoke.sh >/tmp/prerun-smoke.log 2>&1; then ok 'bench smoke'; else bad 'bench smoke (see /tmp/prerun-smoke.log)'; fi
 if bash scripts/check-secrets.sh --quiet >/tmp/prerun-secrets.log 2>&1; then ok 'no leaked secrets'; else bad 'secret scan (see /tmp/prerun-secrets.log)'; fi
@@ -29,14 +50,12 @@ fi
 echo '== stand'
 running=$(docker inspect -f '{{.State.Running}}' cdc-bench-replica 2>/dev/null || true)
 if [ "$running" = true ]; then
-  state=$(docker exec cdc-bench-replica mariadb -uroot -N -e "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_state'" 2>/dev/null | awk '{print $2}')
-  backlog=$(docker exec cdc-bench-replica mariadb -uroot -N -e "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_backlog_records'" 2>/dev/null | awk '{print $2}')
-  hold=$(docker exec cdc-bench-replica mariadb -uroot -N -e "SHOW GLOBAL VARIABLES LIKE 'duckdb_cdc_apply_hold'" 2>/dev/null | awk '{print $2}')
-  if [ -z "$state" ] && [ -z "$backlog" ] && [ -z "$hold" ]; then
+  stand_status=$(docker exec cdc-bench-replica mariadb -uroot -N -B -e "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc%'" 2>/dev/null || true)
+  stand_settings=$(docker exec cdc-bench-replica mariadb -uroot -N -B -e "SHOW GLOBAL VARIABLES LIKE 'duckdb_cdc%'" 2>/dev/null || true)
+  if [ -z "$stand_status" ] && [ -z "$stand_settings" ]; then
     note 'the replica answers nothing over its socket; the gate cannot check the stand here'
   else
-  [ "${backlog:-x}" = 0 ] && ok "backlog is 0" || bad "backlog is ${backlog:-unknown}"
-  [ "$hold" = OFF ] && ok "apply_hold is OFF" || bad "apply_hold is ${hold:-unknown}"
+    stand_gate "$stand_status" "$stand_settings"
   fi
 else
   note 'the stand replica is not running on this host; run the gate on the stand host'

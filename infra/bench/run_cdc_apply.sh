@@ -89,7 +89,8 @@ Timeouts and safety:
   --prepare-timeout SEC   max wait for an idle CDC before a run (default: 300)
   --catchup-timeout SEC   max wait for the post-load catch-up (default: 900)
   --drain-timeout SEC     max wait for a backlog to clear (default: 1800)
-  --settle-timeout SEC    max wait for the receiver to stop growing the backlog after the fill (default: 30)
+  --settle-timeout SEC    max wait for the reader to reach the source binlog head after the
+                          fill (default: 30); a drain released before that is partial
   --create-fixture        run sysbench prepare when the source fixture is missing
   --force-fixture         drop a partial sbtest fixture with sysbench cleanup
                           and prepare it again (destructive)
@@ -116,7 +117,9 @@ Exit codes:
   1   a run failed (status "failed", see run.log and meta.json)
   2   usage error
   3   a run is usable but partial (status "partial": query errors, a timed-out
-      catch-up or drain, an ineffective hold, summarize.py failure)
+      catch-up or drain, an ineffective hold, a drain released before the reader
+      had the whole fill, a reader left behind the source binlog head,
+      summarize.py failure)
   75  another harness process holds the stand lock
 
 Examples:
@@ -419,19 +422,27 @@ preflight() {
 }
 
 prepare_run() {
+  local gate_rc=0
   bench_require_no_sysbench
   bench_meta_set pacing_before_hold "${BENCH_PACING_BEFORE_HOLD:-unknown}"
   bench_meta_set pacing_before_pace "${BENCH_PACING_BEFORE_PACE:-unknown}"
   bench_cdc_reset_pacing
-  if ! bench_cdc_wait_caught_up "$PREPARE_TIMEOUT"; then
-    bench_die 'CDC did not become idle before the run; check Duckdb_cdc_state and the backlog metric'
+  bench_cdc_wait_caught_up "$PREPARE_TIMEOUT" || gate_rc=$?
+  bench_meta_set prepare_gate "$BENCH_CDC_GATE"
+  case $gate_rc in
+    0) ;;
+    2) bench_partial "the reader was behind the source binlog head before the run and did not move ($BENCH_CDC_GATE_DETAIL)" ;;
+    *) bench_die 'CDC did not become idle before the run; check Duckdb_cdc_state and the backlog metric' ;;
+  esac
+  if [ "$BENCH_CDC_GATE" = unverified ]; then
+    bench_warn 'the reader position could not be compared with the source binlog head; the idle check used the backlog counters only'
   fi
   record_status "$RUN_DIR/status-prepare.txt"
   record_settings "$RUN_DIR/settings-replica.txt"
 }
 
 run_live() {
-  local sampler_seconds seed backlog buffered state
+  local sampler_seconds seed gate_rc=0
   sampler_seconds=$((WARMUP + DURATION + CATCHUP_TIMEOUT + 120))
   seed=${SEED:-$(( $(date +%s) + RUN_INDEX ))}
   bench_meta_set seed "$seed"
@@ -446,40 +457,31 @@ run_live() {
   bench_sysbench_run "$RUN_DIR/sysbench-measure.txt" "$DURATION" "$RATE" "$THREADS" "$LIVE_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
   bench_event load_end
   bench_cdc_check_state
-  state=$(bench_cdc_state)
-  backlog=$(bench_cdc_backlog)
-  buffered=$(bench_cdc_buffered_optional)
-  if [ "$state" = RUNNING ] && [ "$backlog" -eq 0 ] && [ "$buffered" -eq 0 ]; then
-    bench_event caught_up
-  elif bench_cdc_wait_caught_up "$CATCHUP_TIMEOUT"; then
-    bench_event caught_up
-  else
-    bench_partial 'CDC did not catch up before --catchup-timeout'
-    bench_meta_set catchup_timeout 1
-  fi
+  bench_cdc_wait_caught_up "$CATCHUP_TIMEOUT" || gate_rc=$?
+  bench_meta_set catchup_gate "$BENCH_CDC_GATE"
+  case $gate_rc in
+    0)
+      bench_event caught_up
+      if [ "$BENCH_CDC_GATE" = unverified ]; then
+        bench_warn 'the reader position could not be compared with the source binlog head; caught_up rests on the backlog counters only'
+      fi
+      ;;
+    2)
+      bench_partial "the reader stopped behind the source binlog head after the load ($BENCH_CDC_GATE_DETAIL)"
+      ;;
+    *)
+      bench_partial 'CDC did not catch up before --catchup-timeout'
+      bench_meta_set catchup_timeout 1
+      ;;
+  esac
   bench_stop_sampler
 }
 
 settle_backlog() { # timeout_seconds
-  local timeout=${1:-30} deadline current previous stable
-  deadline=$(( $(bench_now_int) + timeout ))
-  previous=
-  stable=0
-  while :; do
-    current=$(bench_cdc_backlog)
-    if [ "$current" = "$previous" ]; then
-      stable=$((stable + 1))
-    else
-      stable=0
-    fi
-    if [ "$stable" -ge 1 ]; then return 0; fi
-    previous=$current
-    if [ "$(bench_now_int)" -ge "$deadline" ]; then
-      bench_warn "backlog did not settle within ${timeout}s"
-      return 1
-    fi
-    sleep 1
-  done
+  local rc=0
+  bench_cdc_wait_caught_up "${1:-30}" received || rc=$?
+  bench_meta_set settle_gate "$BENCH_CDC_GATE"
+  return "$rc"
 }
 
 fill_backlog() {
@@ -492,8 +494,15 @@ fill_backlog() {
   bench_event fill_start
   bench_sysbench_run "$RUN_DIR/sysbench-fill.txt" "$FILL_SECONDS" "$FILL_RATE" "$THREADS" "$FILL_WORKLOAD" "$TABLES" "$TABLE_SIZE" "$seed"
   bench_event fill_end
-  if ! settle_backlog "$SETTLE_TIMEOUT"; then
-    bench_warn 'the backlog kept growing after the fill; releasing anyway'
+  if settle_backlog "$SETTLE_TIMEOUT"; then
+    bench_meta_set backlog_settled 1
+  else
+    bench_meta_set backlog_settled 0
+    if [ "$reader_limit" -gt 0 ]; then
+      bench_warn 'the paced reader is still behind the source after the fill; the rest is read during the replay'
+    else
+      bench_partial 'the reader had not received the whole fill before the release (--settle-timeout); the drain window also contains reading from the source'
+    fi
   fi
 }
 
@@ -519,8 +528,7 @@ run_drain() {
     bench_warn 'no backlog was accumulated during the fill; the drain window will be empty'
     bench_partial 'no backlog was accumulated during the fill'
   fi
-  bench_event release
-  bench_cdc_set duckdb_cdc_apply_hold OFF
+  bench_cdc_release_hold
   if bench_wait_backlog_zero "$DRAIN_TIMEOUT"; then
     bench_event cleared
     bench_meta_set cleared 1
@@ -636,13 +644,12 @@ run_paced() {
     bench_warn 'no backlog was accumulated during the fill; the paced window will be empty'
     bench_partial 'no backlog was accumulated during the fill'
   fi
-  bench_event release
   # The reader is paced before the hold is released, and the pace is also set
   # before the fill: with apply_hold=ON the reader keeps draining the binlog
   # into the spool, so a pace applied only at release time has nothing left to
   # throttle and the window measures a plain drain.
   bench_cdc_set duckdb_cdc_reader_max_tps "$PACE"
-  bench_cdc_set duckdb_cdc_apply_hold OFF
+  bench_cdc_release_hold
   if bench_wait_backlog_zero "$DRAIN_TIMEOUT"; then
     bench_event cleared
     bench_meta_set cleared 1

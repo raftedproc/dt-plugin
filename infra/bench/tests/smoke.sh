@@ -4,7 +4,9 @@
 # Covers: bash -n, Python syntax, --help/exit codes, --dry-run argument
 # handling, the summarizer on deterministic fixtures (current and legacy plugin
 # variable names, empty preferred/empty-only columns, failed executions
-# excluded, partial runs listed with a reason), the SQL digest normalizer, the
+# excluded, partial runs listed with a reason), the scenario order of
+# run_proxysql.sh, the CDC gates against the source binlog head, the release
+# event, the pre-run stand gate, the SQL digest normalizer, the
 # stand lock (owner token on release, endpoint-based name, EPERM and recycled
 # PIDs), the fixture-size guard, the reserved ProxySQL rule 90 and the
 # label-directory guard, plus two hygiene rules (no hard-coded IPv4 addresses other
@@ -131,6 +133,39 @@ case $dry_output in
   *)
   fail 'run_proxysql.sh --scenario all --dry-run'
     ;;
+esac
+case $dry_output in
+  *'scenarios:   a b c d e '$'\n'*) pass 'run_proxysql.sh --scenario all is a b c d e (f only when named)' ;;
+  *) fail 'run_proxysql.sh --scenario all does not expand to a b c d e' ;;
+esac
+case $dry_output in
+  *'odd repeats: a b c d e ; even repeats: e d c b a '*) pass 'run_proxysql.sh reverses the scenario order on every second repeat' ;;
+  *) fail 'run_proxysql.sh does not alternate the scenario order' ;;
+esac
+dry_output=$(bash "$BENCH_DIR/run_proxysql.sh" --scenario c --scenario f --runs 3 --dry-run)
+case $dry_output in
+  *'scenarios:   c f '*'odd repeats: c f ; even repeats: f c '*'hostgroup 10'*) pass 'run_proxysql.sh --scenario c --scenario f --dry-run' ;;
+  *) fail 'run_proxysql.sh --scenario c --scenario f --dry-run' ;;
+esac
+order_lines=$(bash -c '
+set -uo pipefail
+SCENARIOS=(a b c)
+eval "$(sed -n "/^scenario_order() {/,/^}/p" "$1/run_proxysql.sh")"
+for run in 1 2 3 4; do scenario_order "$run" | tr "\n" " "; printf "|"; done
+' bash "$BENCH_DIR")
+if [ "$order_lines" = 'a b c |c b a |a b c |c b a |' ]; then
+  pass 'scenario_order alternates forward and reverse'
+else
+  fail "scenario_order: $order_lines"
+fi
+set +e
+bash "$BENCH_DIR/run_proxysql.sh" --scenario g --dry-run >/dev/null 2>&1
+rc=$?
+set -e
+expect_rc 2 "$rc" 'run_proxysql.sh rejects an unknown scenario'
+case $(bash "$BENCH_DIR/run_proxysql.sh" --help) in
+  *'a | b | c | d | e | f | all'*) pass 'run_proxysql.sh documents scenario f' ;;
+  *) fail 'run_proxysql.sh --help does not document scenario f' ;;
 esac
 dry_output=$(bash "$BENCH_DIR/run_queries.sh" --target replica --repeats 2 --dry-run)
 case $dry_output in
@@ -403,6 +438,108 @@ bench_cdc_status() { printf "Duckdb_cdc_state\tRUNNING\n"; }
 bench_cdc_backlog >/dev/null
 ' bash "$BENCH_DIR" 2>/dev/null; echo $?)
 expect_rc 1 "$missing_rc" 'a missing backlog variable fails instead of reading as zero'
+
+printf '== cdc gates against the source binlog head\n'
+gate_case() {
+  STATUS_ROWS=$1 MASTER_ROW=$2 TAIL_ROWS=$3 bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_CDC_BACKLOG_NAME=Duckdb_cdc_backlog_records
+BENCH_HEAD_STALL_SECONDS=0
+bench_cdc_status() { printf "%b" "$STATUS_ROWS"; }
+bench_source_sql() {
+  case $1 in
+    "SHOW MASTER STATUS") [ -n "$MASTER_ROW" ] || return 1; printf "%b" "$MASTER_ROW" ;;
+    *) printf "%b" "$TAIL_ROWS" ;;
+  esac
+}
+sleep() { :; }
+rc=0
+bench_cdc_wait_caught_up "$3" "$2" >/dev/null 2>&1 || rc=$?
+printf "%s %s\n" "$rc" "$BENCH_CDC_GATE"
+' bash "$BENCH_DIR" "$4" "$5"
+}
+gate_expect() {
+  local got
+  got=$(gate_case "$3" "$4" "$5" "$6" "$7")
+  if [ "$got" = "$1" ]; then pass "$2"; else fail "$2 (got '$got', expected '$1')"; fi
+}
+cdc_rows() {
+  printf 'Duckdb_cdc_state\\t%s\\nDuckdb_cdc_backlog_records\\t%s\\nDuckdb_cdc_buffered_records\\t%s\\nDuckdb_cdc_applied\\t%s\\nDuckdb_cdc_received\\t%s\\nDuckdb_cdc_received_file\\t%s\\nDuckdb_cdc_received_position\\t%s\\n' "$@"
+}
+head_row='bin.000002\t500\t\t\n'
+busy_tail='bin.000002\t400\tGtid\t1\t442\tBEGIN GTID 0-1-7\nbin.000002\t442\tXid\t1\t500\tCOMMIT\n'
+idle_tail='bin.000002\t400\tBinlog_checkpoint\t1\t500\tbin.000002\n'
+gate_expect '0 head' 'caught up: reader at the source head and applied == received' \
+  "$(cdc_rows RUNNING 0 0 10 10 bin.000002 500)" "$head_row" '' applied 5
+gate_expect '1 timeout' 'backlog 0 is not caught up while the reader is behind the source head' \
+  "$(cdc_rows RUNNING 0 0 10 10 bin.000002 400)" "$head_row" "$busy_tail" applied 0
+gate_expect '2 stalled' 'a reader that stays behind the head with nothing moving is reported as stalled' \
+  "$(cdc_rows RUNNING 0 0 10 10 bin.000002 400)" "$head_row" "$busy_tail" applied 5
+gate_expect '0 tail' 'a head that is ahead only by events without a transaction counts as reached' \
+  "$(cdc_rows RUNNING 0 0 10 10 bin.000002 400)" "$head_row" "$idle_tail" applied 5
+gate_expect '1 timeout' 'a reader in an older binlog file is behind' \
+  "$(cdc_rows RUNNING 0 0 10 10 bin.000001 900)" "$head_row" "$idle_tail" applied 0
+gate_expect '1 timeout' 'reader at the head with records still to apply is not caught up' \
+  "$(cdc_rows RUNNING 3 0 7 10 bin.000002 500)" "$head_row" '' applied 0
+gate_expect '1 timeout' 'reader at the head with a non-empty buffer is not caught up' \
+  "$(cdc_rows RUNNING 0 4 10 10 bin.000002 500)" "$head_row" '' applied 0
+gate_expect '0 head' 'settle under hold: reader at the head, backlog waiting in the spool' \
+  "$(cdc_rows RUNNING 900 0 10 910 bin.000002 500)" "$head_row" '' received 5
+gate_expect '1 timeout' 'settle under hold: two equal backlog readings are not enough while the reader is behind' \
+  "$(cdc_rows RUNNING 900 0 10 910 bin.000002 400)" "$head_row" "$busy_tail" received 0
+gate_expect '0 unverified' 'without position variables the gate falls back to quiet counters and says so' \
+  'Duckdb_cdc_state\tRUNNING\nDuckdb_cdc_backlog_records\t0\nDuckdb_cdc_applied\t10\n' "$head_row" '' applied 5
+gate_expect '0 unverified' 'without a readable source head the gate falls back to quiet counters and says so' \
+  "$(cdc_rows RUNNING 0 0 10 10 bin.000002 500)" '' '' applied 5
+
+printf '== release event\n'
+release_case() {
+  bash -c '
+set -uo pipefail
+. "$1/lib/common.sh"
+BENCH_RUN_DIR=$2
+mkdir -p "$BENCH_RUN_DIR"
+: >"$BENCH_RUN_DIR/events.jsonl"
+: >"$BENCH_RUN_DIR/clock"
+bench_event_time() {
+  if [ -s "$BENCH_RUN_DIR/clock" ]; then echo 100.400000; else echo tick >"$BENCH_RUN_DIR/clock"; echo 100.000000; fi
+}
+bench_replica_sql() { printf "%s\n" "$SERVER_CLOCK"; }
+bench_cdc_setting() { echo OFF; }
+bench_cdc_release_hold >/dev/null 2>&1 || echo failed
+python3 - "$BENCH_RUN_DIR/events.jsonl" <<PY
+import json, sys
+events = [json.loads(line) for line in open(sys.argv[1])]
+print(" ".join("%s=%.2f" % (e["event"], e["epoch"]) for e in events))
+PY
+' bash "$BENCH_DIR" "$2"
+}
+released=$(SERVER_CLOCK=100.250000 release_case x "$TMP/release-1")
+if [ "$released" = 'release_sent=100.00 release=100.25' ]; then
+  pass 'release is logged at the moment the SET took effect, after release_sent'
+else
+  fail "release events: $released"
+fi
+released=$(SERVER_CLOCK=250.000000 release_case x "$TMP/release-2")
+if [ "$released" = 'release_sent=100.00 release=100.40' ]; then
+  pass 'a replica clock outside the call is clamped to the moment the SET returned'
+else
+  fail "release events with a skewed replica clock: $released"
+fi
+
+printf '== pre-run stand gate\n'
+stand_gate_fail() {
+  PRERUN_GATE_LIB=1 bash -c '. "$1/prerun_gate.sh"; stand_gate "$(printf "%b" "$2")" "$(printf "%b" "$3")" >/dev/null; echo "$fail"' bash "$BENCH_DIR" "$1" "$2"
+}
+healthy_vars='duckdb_cdc_apply_hold\tOFF\nduckdb_cdc_reader_max_tps\t0\n'
+gate_status() { printf 'Duckdb_cdc_state\\t%s\\nDuckdb_cdc_backlog_records\\t%s\\nDuckdb_cdc_buffered_records\\t%s\\n' "$@"; }
+expect_rc 0 "$(stand_gate_fail "$(gate_status RUNNING 0 0)" "$healthy_vars")" 'pre-run gate passes a running, drained, unthrottled replica'
+expect_rc 1 "$(stand_gate_fail "$(gate_status STOPPED 0 0)" "$healthy_vars")" 'pre-run gate fails a STOPPED replica with backlog 0'
+expect_rc 1 "$(stand_gate_fail "$(gate_status ERROR 0 0)" "$healthy_vars")" 'pre-run gate fails a replica in ERROR'
+expect_rc 1 "$(stand_gate_fail "$(gate_status RUNNING 0 7)" "$healthy_vars")" 'pre-run gate fails on buffered records'
+expect_rc 1 "$(stand_gate_fail "$(gate_status RUNNING 0 0)" 'duckdb_cdc_apply_hold\tOFF\nduckdb_cdc_reader_max_tps\t500\n')" 'pre-run gate fails on a reader throttle'
+expect_rc 1 "$(stand_gate_fail "$(gate_status RUNNING 0 0)" 'duckdb_cdc_apply_hold\tON\nduckdb_cdc_reader_max_tps\t0\n')" 'pre-run gate fails on apply_hold'
 
 printf '== fixture size guard\n'
 verdict_ok=$(bash -c '. "$1/lib/common.sh"; bench_fixture_size_verdict 100000 100000' bash "$BENCH_DIR")

@@ -37,15 +37,16 @@ STAGES = [
 ]
 
 
-def run_once(label, toggle, args):
-    cmd = ['bash', str(HERE / 'run_cdc_apply.sh'), '--scenario', 'drain',
-           '--runs', '1', '--fill-seconds', str(args.fill_seconds),
-           '--table-size', str(args.table_size), '--artifacts', args.artifacts,
-           '--label', label]
-    if toggle:
-        cmd += ['--set', toggle + '=ON']
-    rc = subprocess.run(cmd, cwd=REPO, check=False, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.STDOUT).returncode
+def arm_command(label, toggle, want_on, args):
+    return ['bash', str(HERE / 'run_cdc_apply.sh'), '--scenario', 'drain',
+            '--runs', '1', '--fill-seconds', str(args.fill_seconds),
+            '--table-size', str(args.table_size), '--artifacts', args.artifacts,
+            '--label', label, '--set', toggle + ('=ON' if want_on else '=OFF')]
+
+
+def run_once(label, toggle, want_on, args):
+    rc = subprocess.run(arm_command(label, toggle, want_on, args), cwd=REPO, check=False,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT).returncode
     return REPO / args.artifacts / label, rc
 
 
@@ -271,7 +272,7 @@ def main():
             arms, failure = {}, None
             for arm in order:
                 label = '%s-%s-%s-%d' % (a.label, toggle, arm, pair)
-                run_dir, rc = run_once(label, None if arm == 'base' else toggle, a)
+                run_dir, rc = run_once(label, toggle, arm == 'on', a)
                 ok, why = usable(run_dir, rc, toggle, arm == 'on')
                 if not ok:
                     failure = {'toggle': toggle, 'pair': pair, 'arm': arm, 'reason': why}

@@ -13,6 +13,7 @@ TABLE_SIZE=${TABLE_SIZE:-1000001}
 TABLES=${TABLES:-8}
 THREADS=${THREADS:-8}
 ONLY=${ONLY:-}
+SETTLE=${SETTLE:-}
 ARTIFACTS=${ARTIFACTS:-${BENCH_ARTIFACTS_ROOT:-local/artifacts/bench}}
 
 NAMES=(
@@ -50,10 +51,11 @@ printf "toggle\tbody\ttoggle\tbody_median\ttoggle_median\tratio\n" > "$out/serie
 
 rm -f "$out/failed"
 run_arm() { # label [--set NAME=ON]
-  local label=$1
+  local label=$1 settle=()
   shift
+  if [ -n "$SETTLE" ]; then settle=(--settle-timeout "$SETTLE"); fi
   if ! bash bench/run_cdc_apply.sh --scenario drain --runs 1 --fill-seconds "$FILL" --fill-rate "$FILL_RATE" \
-    --table-size "$TABLE_SIZE" --tables "$TABLES" --threads "$THREADS" "$@" --label "$label" \
+    --table-size "$TABLE_SIZE" --tables "$TABLES" --threads "$THREADS" ${settle[@]+"${settle[@]}"} "$@" --label "$label" \
     > "${TMPDIR:-/tmp}/$label.log" 2>&1; then
     echo "[$(date +%H:%M:%S)] FAILED run $label (log ${TMPDIR:-/tmp}/$label.log)" >&2
     echo "$label" >> "$out/failed"

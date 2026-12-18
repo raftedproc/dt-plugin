@@ -304,10 +304,10 @@ PY
 
 # --------------------------------------------------------------- events
 
-bench_event() {
-  local name=$1 detail=${2:-} epoch safe
+bench_event() { # name [detail] [epoch]
+  local name=$1 detail=${2:-} epoch=${3:-} safe
   if [ -z "${BENCH_RUN_DIR:-}" ] || [ ! -d "$BENCH_RUN_DIR" ]; then return 0; fi
-  epoch=$(bench_event_time)
+  if [ -z "$epoch" ]; then epoch=$(bench_event_time); fi
   safe=$(printf '%s' "$detail" | tr -d '"\\' | tr '\n' ' ')
   if [ -n "$safe" ]; then
     printf '{"event":"%s","epoch":%s,"detail":"%s"}\n' "$name" "$epoch" "$safe" >>"$BENCH_RUN_DIR/events.jsonl"
@@ -907,39 +907,141 @@ bench_require_cdc() {
   fi
 }
 
-bench_cdc_wait_caught_up() { # timeout_seconds
-  local timeout=${1:-300} deadline state backlog buffered applied prev stable
+bench_status_get() {
+  awk -F '\t' -v n="$2" 'tolower($1) == tolower(n) && !found { print $2; found = 1 }' <<<"$1"
+}
+
+bench_cdc_release_hold() {
+  local sent returned server released now
+  sent=$(bench_event_time)
+  BENCH_CDC_TOUCHED=1
+  if ! server=$(bench_replica_sql 'SET GLOBAL duckdb_cdc_apply_hold=OFF; SELECT UNIX_TIMESTAMP(NOW(6))'); then
+    bench_warn 'replica refused SET GLOBAL duckdb_cdc_apply_hold=OFF'
+    return 1
+  fi
+  returned=$(bench_event_time)
+  released=$(python3 - "$sent" "$returned" "$server" <<'PY'
+import sys
+sent, returned = float(sys.argv[1]), float(sys.argv[2])
+try:
+    server = float(sys.argv[3].split()[-1])
+except (IndexError, ValueError):
+    server = returned
+print('%.6f' % min(max(server, sent), max(sent, returned)))
+PY
+  )
+  bench_event release_sent '' "$sent"
+  bench_event release '' "$released"
+  now=$(bench_cdc_setting duckdb_cdc_apply_hold 2>/dev/null || true)
+  if [ "$(bench_flag_value "$now")" != OFF ]; then
+    bench_warn "replica reports duckdb_cdc_apply_hold=$now after SET GLOBAL duckdb_cdc_apply_hold=OFF"
+    return 1
+  fi
+  bench_log 'replica: SET GLOBAL duckdb_cdc_apply_hold=OFF'
+}
+
+bench_source_head() {
+  local row
+  row=$(bench_source_sql 'SHOW MASTER STATUS' 2>/dev/null) || return 1
+  row=$(awk -F '\t' 'NR == 1 && $1 ~ /^[A-Za-z0-9._-]+$/ && $2 ~ /^[0-9]+$/ { print $1 "\t" $2 }' <<<"$row")
+  [ -n "$row" ] || return 1
+  printf '%s\n' "$row"
+}
+
+bench_source_tail_idle() {
+  local file=$1 position=$2 rows
+  case $file in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  case $position in ''|*[!0-9]*) return 1 ;; esac
+  rows=$(bench_source_sql "SHOW BINLOG EVENTS IN '$file' FROM $position LIMIT 200" 2>/dev/null) || return 1
+  awk -F '\t' '$3 == "Gtid" { busy = 1 } END { exit((busy || NR >= 200) ? 1 : 0) }' <<<"$rows"
+}
+
+BENCH_CDC_GATE=
+BENCH_CDC_GATE_DETAIL=
+BENCH_HEAD_STALL_SECONDS=${BENCH_HEAD_STALL_SECONDS:-30}
+
+bench_cdc_wait_caught_up() { # timeout_seconds [applied|received]
+  local timeout=${1:-300} mode=${2:-applied} deadline snapshot state backlog buffered applied received
+  local rfile rpos head hfile hpos at_head done signature previous quiet_since now stable
   deadline=$(( $(bench_now_int) + timeout ))
-  prev=
+  previous=
+  quiet_since=
   stable=0
+  BENCH_CDC_GATE=timeout
+  BENCH_CDC_GATE_DETAIL=
   while :; do
-    state=$(bench_cdc_state)
+    snapshot=$(bench_cdc_status 2>/dev/null || true)
+    state=$(bench_status_get "$snapshot" Duckdb_cdc_state)
     if [ "$state" = "ERROR" ]; then
-      bench_die "CDC is in ERROR state: $(bench_cdc_value Duckdb_cdc_error 2>/dev/null || true)"
+      bench_die "CDC is in ERROR state: $(bench_status_get "$snapshot" Duckdb_cdc_error)"
     fi
     if [ "$state" = "STOPPED" ]; then
       bench_die 'CDC stopped during the run; the measurement is invalid'
     fi
-    backlog=$(bench_cdc_backlog)
-    buffered=$(bench_cdc_buffered_optional)
-    applied=$(bench_cdc_applied)
-    if [ "$state" = "RUNNING" ] && [ "$backlog" -eq 0 ] && [ "$buffered" -eq 0 ]; then
-      if [ -n "$prev" ] && [ "$applied" = "$prev" ]; then
+    backlog=$(bench_status_get "$snapshot" "$(bench_cdc_backlog_name)")
+    case $backlog in
+      ''|*[!0-9]*) bench_die "the replica returned an unusable backlog value ('$backlog'); refusing to treat a missing backlog as zero" ;;
+    esac
+    buffered=$(bench_status_get "$snapshot" Duckdb_cdc_buffered_records)
+    case $buffered in ''|*[!0-9]*) buffered=0 ;; esac
+    applied=$(bench_status_get "$snapshot" Duckdb_cdc_applied)
+    received=$(bench_status_get "$snapshot" Duckdb_cdc_received)
+    rfile=$(bench_status_get "$snapshot" Duckdb_cdc_received_file)
+    rpos=$(bench_status_get "$snapshot" Duckdb_cdc_received_position)
+    head=$(bench_source_head || true)
+    hfile=${head%%$'\t'*}
+    hpos=${head##*$'\t'}
+    done=0
+    if [ "$mode" = received ]; then
+      if [ "$buffered" -eq 0 ]; then done=1; fi
+    elif [ "$state" = "RUNNING" ] && [ "$backlog" -eq 0 ] && [ "$buffered" -eq 0 ]; then
+      case "$applied|$received" in
+        *[!0-9\|]*|'|'*|*'|') done=1 ;;
+        *) if [ "$applied" -ge "$received" ]; then done=1; fi ;;
+      esac
+    fi
+    signature="$state|$backlog|$buffered|$applied|$received|$rfile|$rpos|$head"
+    BENCH_CDC_GATE_DETAIL="state=${state:-?} backlog=$backlog buffered=$buffered reader=${rfile:-?}:${rpos:-?} source=${hfile:-?}:${hpos:-?}"
+    case $rpos in ''|*[!0-9]*) rfile= ;; esac
+    if [ -n "$rfile" ] && [ -n "$head" ]; then
+      at_head=
+      if [ "$rfile" = "$hfile" ] && [ "$rpos" -eq "$hpos" ]; then
+        at_head=head
+      elif [ "$rfile" = "$hfile" ] && [ "$rpos" -lt "$hpos" ] && [ "$done" -eq 1 ] && bench_source_tail_idle "$rfile" "$rpos"; then
+        at_head=tail
+      fi
+      if [ -n "$at_head" ] && [ "$done" -eq 1 ]; then
+        BENCH_CDC_GATE=$at_head
+        return 0
+      fi
+      now=$(bench_now_int)
+      if [ "$mode" = applied ] && [ "$done" -eq 1 ] && [ "$signature" = "$previous" ]; then
+        if [ -z "$quiet_since" ]; then quiet_since=$now; fi
+        if [ $((now - quiet_since)) -ge "$BENCH_HEAD_STALL_SECONDS" ]; then
+          BENCH_CDC_GATE=stalled
+          bench_warn "the reader stays behind the source binlog head and nothing moves ($BENCH_CDC_GATE_DETAIL)"
+          return 2
+        fi
+      else
+        quiet_since=
+      fi
+    else
+      if [ "$done" -eq 1 ] && [ "$signature" = "$previous" ]; then
         stable=$((stable + 1))
       else
         stable=0
       fi
-      if [ "$stable" -ge 1 ]; then return 0; fi
-      prev=$applied
-    else
-      stable=0
-      prev=
+      if [ "$stable" -ge 2 ]; then
+        BENCH_CDC_GATE=unverified
+        return 0
+      fi
     fi
+    previous=$signature
     if [ "$(bench_now_int)" -ge "$deadline" ]; then
-      bench_warn "CDC did not become idle within ${timeout}s (state=${state:-?} backlog=${backlog:-?} buffered=${buffered:-?})"
+      bench_warn "CDC did not reach the source binlog head within ${timeout}s ($BENCH_CDC_GATE_DETAIL)"
       return 1
     fi
-    sleep 2
+    sleep 1
   done
 }
 
