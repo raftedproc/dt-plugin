@@ -1,8 +1,3 @@
-drain-canary|12|0|plain|canary=1,metrics=0,files=run_*.json,timeout=40|{stand} bench drain -e bench_drain_label={label} -e bench_drain_threads=32 -e bench_drain_tx=100000 -e bench_drain_runs=1 -e @vars/drain_canary.yml -e bench_drain_profile=true --skip-tags collect
-drain-defaults|30|0|plain|metrics=1,files=run_*.json,timeout=75|{stand} bench drain -e bench_drain_label={label} -e bench_drain_threads=32 -e bench_drain_tx=400000 -e bench_drain_runs=3 -e @vars/drain_defaults.yml --skip-tags collect
-content-drain|10|0|none|timeout=60|OUT={out} MISMATCH_FILE={out}/../CONTENT_MISMATCH STAND_CMD={stand_cmd} bench/aws/content_check.sh {shape} {ws} || [ $? -eq 1 ]
-live-5500-stand|12|1|run|rate=5500,minpct=97,timeout=60|{stand} harness run_cdc_apply.sh --workload oltp_write_only --scenario live --rate 5500 --duration 300 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
-content-live-stand|10|0|none|timeout=60|OUT={out} MISMATCH_FILE={out}/../CONTENT_MISMATCH STAND_CMD={stand_cmd} bench/aws/content_check.sh {shape} {ws} || [ $? -eq 1 ]
 live-5500-stand-long|25|1|run|rate=5500,minpct=97,timeout=90|{stand} harness run_cdc_apply.sh --workload oltp_write_only --scenario live --rate 5500 --duration 900 --warmup 30 --threads 32 --tables 8 --table-size 10000000 --catchup-timeout 1800 --label {label}
 content-live-stand-long|10|0|none|timeout=60|OUT={out} MISMATCH_FILE={out}/../CONTENT_MISMATCH STAND_CMD={stand_cmd} bench/aws/content_check.sh {shape} {ws} || [ $? -eq 1 ]
 defaults-provision|15|0|none|-|{stand} provision --tags mariadb,engine,cdc -e @vars/source_fast_disk.yml -e @vars/plugin_defaults.yml && {metrics} check
