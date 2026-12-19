@@ -22,6 +22,11 @@ COMMANDS = {}
 HANDLES = []
 PORT_BASE = int(os.environ.get('CDC_TEST_PORT_BASE', '24491'))
 SUMMARY = {'artifacts': str(ROOT), 'status': 'running', 'checks': [], 'commands': [], 'states': []}
+APPLY_PATH = os.environ.get('CDC_IT_APPLY_PATH', 'legacy')
+if APPLY_PATH not in ('legacy', 'defaults'):
+    raise SystemExit('CDC_IT_APPLY_PATH must be legacy or defaults, not ' + repr(APPLY_PATH))
+LEGACY_APPLY = ['--duckdb-cdc-apply-pipeline=OFF', '--duckdb-cdc-apply-accumulate=OFF',
+                '--duckdb-cdc-native-decode=OFF'] if APPLY_PATH == 'legacy' else []
 
 
 def run(command):
@@ -217,13 +222,15 @@ def setup():
                      '--duckdb-cdc-source-position=' + position,
                      '--duckdb-cdc-database=cdc_test',
                      '--duckdb-cdc-spool-directory=' + str(ROOT / 'spool'),
-                     '--duckdb-cdc-batch-bytes=65536', '--duckdb-cdc-batch-timeout-ms=100',
-                     '--duckdb-cdc-apply-pipeline=OFF', '--duckdb-cdc-apply-accumulate=OFF',
-                     '--duckdb-cdc-native-decode=OFF', '--max-allowed-packet=16384'])
+                     '--duckdb-cdc-batch-bytes=65536', '--duckdb-cdc-batch-timeout-ms=100']
+          + LEGACY_APPLY + ['--max-allowed-packet=16384'])
     for node in ('source', 'target'):
         version = sql(node, 'SELECT VERSION()')[0]
         SUMMARY.setdefault('versions', {})[node] = version
         check(node + ' is MariaDB', 'MariaDB' in version)
+    SUMMARY['apply_path'] = APPLY_PATH
+    SUMMARY['apply_switches'] = sql('target', 'SELECT @@global.duckdb_cdc_apply_pipeline, '
+                                    '@@global.duckdb_cdc_apply_accumulate, @@global.duckdb_cdc_native_decode')[0]
     check('source TLS available', sql('source', "SHOW VARIABLES LIKE 'have_ssl'")[0], 'have_ssl\tYES')
     check('CDC default disabled', sql('target', 'SELECT @@global.duckdb_cdc_enabled'), ['0'])
     check('CDC initial state', status()['duckdb_cdc_state'], 'STOPPED')
