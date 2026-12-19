@@ -348,5 +348,38 @@ else
   fail "fixture_fast.yml or the cdc_plugin snapshot defaults"
 fi
 
+if python3 -I - "$AWS_DIR/../../ansible" <<'PYEOF'
+import pathlib, sys, yaml
+local_only = {"ansible.builtin.assert", "assert", "ansible.builtin.debug", "debug", "ansible.builtin.set_fact", "set_fact", "ansible.builtin.fail", "fail", "ansible.builtin.meta", "meta"}
+bad = []
+def walk(node, path):
+    if isinstance(node, list):
+        for item in node:
+            walk(item, path)
+        return
+    if not isinstance(node, dict):
+        return
+    for key in ("block", "rescue", "always", "tasks", "pre_tasks", "post_tasks", "handlers"):
+        if key in node:
+            walk(node[key], path)
+    if node.get("delegate_to") not in ("localhost", "127.0.0.1"):
+        return
+    if any(k in node for k in local_only):
+        return
+    if (node.get("vars") or {}).get("ansible_become") is not False:
+        bad.append(f"{path}: {node.get('name')}")
+root = pathlib.Path(sys.argv[1])
+for f in sorted(list(root.glob("roles/*/tasks/*.yml")) + list(root.glob("roles/*/handlers/*.yml")) + list(root.glob("playbooks/*.yml"))):
+    walk(yaml.safe_load(f.read_text()), f.relative_to(root))
+if bad:
+    print("\n".join(bad))
+    sys.exit(1)
+PYEOF
+then
+  pass "controller-side tasks set ansible_become false, which the become keyword cannot override against group_vars"
+else
+  fail "a task delegated to localhost would try sudo on the controller"
+fi
+
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: aws orchestration static checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

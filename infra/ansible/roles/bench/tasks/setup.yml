@@ -34,7 +34,8 @@
     state: file
     suffix: .bench-files.tgz
   delegate_to: localhost
-  become: false
+  vars:
+    ansible_become: false
   run_once: true
   changed_when: false
   check_mode: false
@@ -46,7 +47,8 @@
   environment:
     COPYFILE_DISABLE: "1"
   delegate_to: localhost
-  become: false
+  vars:
+    ansible_become: false
   run_once: true
   changed_when: false
   check_mode: false
@@ -150,7 +152,8 @@
     path: "{{ bench_files_archive.path }}"
     state: absent
   delegate_to: localhost
-  become: false
+  vars:
+    ansible_become: false
   run_once: true
   changed_when: false
   check_mode: false
