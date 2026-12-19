@@ -2,8 +2,8 @@
 - name: Require a known bench action
   ansible.builtin.assert:
     that:
-      - bench_action in ['setup', 'prepare', 'prepare_start', 'prepare_wait', 'settle', 'run', 'live', 'paced', 'drain']
-    fail_msg: "bench_action must be one of setup, prepare, prepare_start, prepare_wait, settle, run, live, paced, drain."
+      - bench_action in ['setup', 'prepare', 'prepare_start', 'prepare_wait', 'settle', 'run', 'live', 'paced', 'drain', 'tpcc_tools']
+    fail_msg: "bench_action must be one of setup, prepare, prepare_start, prepare_wait, settle, run, live, paced, drain, tpcc_tools."
     quiet: true
 
 - name: Prepare the client tools and helper scripts

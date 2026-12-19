@@ -1,0 +1,11 @@
+{
+ "title": "Дополнение к сводному отчёту: открытые вопросы, закрытые на AWS",
+ "pdf": "cdc-project-report-update-open.pdf",
+ "sections": [
+  "provision",
+  "itest",
+  "spill",
+  "ceiling"
+ ],
+ "toc": false
+}
