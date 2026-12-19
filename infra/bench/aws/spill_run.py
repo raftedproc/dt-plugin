@@ -211,12 +211,23 @@ def main():
     window = [r for r in rows if start <= r.get("t", 0) <= end]
     statuses = [r for r in window if isinstance(r.get("s"), dict)]
     writers_end = min(driver_end, start + float(ctx.get("measure_s") or 0)) if has_window else start
-    sampled = [(r["t"], still_value(r["s"], start <= r["t"] <= writers_end)) for r in statuses if r["s"].get("Duckdb_cdc_applied") not in (None, "")]
+    ch = parse_driver(find(args.dir, "ch.out"))
+    new_order = ch["new_order_intervals"]
+    writer_signal = "new_order" if new_order else "window"
+
+    def writing(t):
+        if not (start <= t <= writers_end):
+            return False
+        if not new_order:
+            return True
+        return any(n > 0 and tl - interval < t <= tl for tl, n in new_order)
+
+    sampled = [(r["t"], still_value(r["s"], writing(r["t"]))) for r in statuses if r["s"].get("Duckdb_cdc_applied") not in (None, "")]
     applied = [(t, v) for t, v in sampled if first_error is None or t < first_error]
     if applied:
         tail_value = applied[-1][1]
         for r in statuses_all:
-            t, v = r["t"], still_value(r["s"], start <= r["t"] <= writers_end)
+            t, v = r["t"], still_value(r["s"], writing(r["t"]))
             if t <= end or r["s"].get("Duckdb_cdc_applied") in (None, "") or (first_error is not None and t >= first_error):
                 continue
             applied.append((t, v))
@@ -227,6 +238,10 @@ def main():
     corrected = [(a, b, (b - a) - overlap(a, b, pauses)) for a, b in runs]
     longest_raw = max(raw, key=lambda x: x[2], default=(None, None, 0.0))
     longest = max(corrected, key=lambda x: x[2], default=(None, None, 0.0))
+    if longest[0] is None:
+        new_order_in_longest = None
+    else:
+        new_order_in_longest = sum(n for tl, n in new_order if tl > longest[0] and tl - interval < longest[1])
     over = [{"start": a, "seconds": round(d, 1), "raw_seconds": round(b - a, 1)} for a, b, d in corrected if d >= stall_s]
 
     gaps = [b["t"] - a["t"] for a, b in zip(window, window[1:])]
@@ -256,7 +271,6 @@ def main():
     cdc_errors = sorted({r["s"].get("Duckdb_cdc_error", "") for r in statuses_all} - {""})
     status_failures = sum(1 for r in window if "err" in r)
 
-    ch = parse_driver(find(args.dir, "ch.out"))
     counts = ch["summary"] or ch["current"]
     measured_ok, measured_err, per_query = query_ops(counts)
     ap_messages = [(t, msg) for t, msg in ch["errors"] if QUERY_ERROR.search(msg)]
@@ -289,7 +303,8 @@ def main():
     if catchup_timeout and catchup_phase == "after_window":
         post = [r for r in statuses_all if r["t"] > writers_end and (first_error is None or r["t"] < first_error)
                 and r["s"].get("Duckdb_cdc_applied") not in (None, "")]
-        counters = [(number(r["s"].get("Duckdb_cdc_received")), number(r["s"].get("Duckdb_cdc_applied"))) for r in post]
+        tail = [r for r in post if r["t"] >= post[-1]["t"] - stall_s] if post else []
+        counters = [(number(r["s"].get("Duckdb_cdc_received")), number(r["s"].get("Duckdb_cdc_applied"))) for r in tail]
         advanced = len(counters) > 1 and (counters[-1][0] > counters[0][0] or counters[-1][1] > counters[0][1])
         post_runs = stretches([(r["t"], still_value(r["s"], False)) for r in post])
         catchup_longest = max([(b - a) - overlap(a, b, pauses) for a, b in post_runs], default=0.0)
@@ -335,6 +350,10 @@ def main():
         "catchup_timeout_phase": catchup_phase,
         "catchup_outcome": catchup_outcome,
         "catchup_longest_still_s": round(catchup_longest, 1),
+        "final_binlog_at": ctx.get("final_binlog_at"),
+        "final_received_at": ctx.get("final_received_at"),
+        "writer_signal": writer_signal,
+        "new_order_during_longest_still": new_order_in_longest,
         "leftover_queries": ctx.get("leftover_queries"),
         "driver_problem": driver_problem,
         "data_age_mean_s": round(sum(ages) / len(ages), 1) if ages else None,

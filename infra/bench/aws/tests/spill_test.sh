@@ -58,7 +58,10 @@ with open(os.path.join(d, "replica/x/gdb_1.txt"), "w") as f:
     f.write("Thread 2 (LWP 1):\n#0 EvictBlocks\nThread 1 (LWP 2):\n#0 poll\n")
 if window:
     with open(os.path.join(d, "client/x/ch.out"), "w") as f:
-        f.write("1030 [Current] NEW_ORDER - Takes(s): 30.0, Count: 3000, TPM: 6000.0\n")
+        quiet = spec.get("no_writes", [0, 0])
+        for tl in range(start + 5, end + 1, 5):
+            n = 0 if quiet[0] < tl - start <= quiet[1] else 250
+            f.write("%d [Current] NEW_ORDER - Takes(s): 5.0, Count: %d, TPM: %.1f\n" % (tl, n, n * 12.0))
         f.write("1100 [2026-12-19 08:29:56] execute run failed, err execute query q5 failed Error 1296 (HY000): Got error 122 'Out of Memory Error: failed to offload data block of size 256.0 KiB (99.9 MiB/100.0 MiB used).\n")
         f.write("1100 This limit was set by the 'max_temp_directory_size' setting.\n")
         f.write("1100 By default, this setting utilizes the availa' from DuckDB\n")
@@ -115,6 +118,14 @@ j=$tmp/out/spill_A_b1_r4.json
 analyse a4 "$j" || true
 check "a stuck receiver (received equal to applied, both flat) while the writers run is a stall" is "$j" True stall
 check "the stuck receiver stretch lasts 80 s" is "$j" 80.0 longest_still_s
+check "writing is judged from the go-tpc NEW_ORDER intervals" is "$j" new_order writer_signal
+check "NEW_ORDER during the longest still stretch is reported" is "$j" 4250 new_order_during_longest_still
+
+mkdir -p "$tmp/extra"
+make_run "$tmp/a5" '{"variant": "A", "block": 1, "run": 5, "freeze": [150, 230], "no_writes": [150, 230]}'
+j=$tmp/extra/a5.json
+analyse a5 "$j" || true
+check "flat counters inside the window while go-tpc commits no NEW_ORDER are not a stall" is "$j" False stall
 
 make_run "$tmp/b1" '{"variant": "B", "block": 2, "run": 1, "error_at": 120}'
 j=$tmp/out/spill_B_b2_r1.json
@@ -142,6 +153,11 @@ j=$tmp/out/spill_B_b3_r3.json
 analyse b6 "$j" || true
 check "a catch-up timeout while the counters advance is slow" is "$j" slow catchup_outcome
 check "a slow catch-up does not stop the run" is "$j" False stopped
+
+make_run "$tmp/b7" '{"variant": "B", "block": 3, "run": 4, "catchup_timeout": "after_window", "idle_from": 330}'
+j=$tmp/extra/b7.json
+analyse b7 "$j" || true
+check "a catch-up timeout whose counters stopped for the last stall_s seconds is stalled" is "$j" stalled catchup_outcome
 
 make_run "$tmp/b4" '{"variant": "B", "block": 3, "run": 2, "error_at": -20, "window": false}'
 j=$tmp/out/spill_B_b3_r2.json
@@ -194,5 +210,32 @@ steps_fit() {
   return "$ok"
 }
 check "every s2s step timeout covers the worst case of its load or block" steps_fit
+
+refused() { ! "$@"; }
+series_fn() { sed -n "/^$1() {/,/^}\$/p" "$here/spill_series.sh"; }
+lifetime() {
+  local up=$1 hours=$2
+  mkdir -p "$tmp/life/bench/x"
+  rm -f "$tmp/life/stand.env"
+  [ "$up" = none ] || printf 'SHAPE=s2s\nUP_AT=%s\nPLACEMENT=client\n' "$up" > "$tmp/life/stand.env"
+  (
+    eval "log() { :; }; $(series_fn lifetime_allows)"
+    export OUT=$tmp/life/bench/x RUN_WORST_S=8220 LIFETIME_MARGIN_S=1500 CDC_BENCH_MAX_HOURS=$hours
+    lifetime_allows
+  )
+}
+now=$(date +%s)
+check "the lifetime gate lets a run start on a fresh stand" lifetime "$now" 10
+check "the lifetime gate refuses a run that would end after the stand's lifetime minus the margin" refused lifetime $(( now - 8 * 3600 )) 10
+check "the lifetime gate does not block without stand.env" lifetime none 10
+check "the lifetime gate does not block without a whole number of hours" lifetime "$now" ""
+recover() { ( eval "$(series_fn recover_needed)"; recover_needed "$@" ); }
+check "leftover queries after the quiet wait trigger a replica restart" recover "" "" "" 3
+check "an unknown leftover count (-1) triggers a replica restart" recover "" "" "" -1
+check "a clean run with no leftover queries needs no restart" refused recover "" "" "" 0
+in_run_one() { grep -qF "$1" <<< "$(series_fn run_one)"; }
+check "run_one checks the lifetime before each run" in_run_one 'if ! lifetime_allows; then'
+check "run_one restarts the replica on leftover queries" in_run_one "if recover_needed \"\$cdc_phase\" \"\$catchup_timeout\" \"\$driver_problem\" \"\$leftover\"; then"
+check "the restart command runs without a controller-side timeout" sh -c "! grep -q 'timeout .*REPLICA_RESTART_CMD' '$here/spill_series.sh'"
 
 if [ "$FAILED" -eq 0 ]; then echo "== OK: spill series checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

@@ -227,6 +227,7 @@ EOF_BINLOG
 
 CATCHUP_S=0
 CDC_ERROR_MSG=""
+LAST_RECEIVED_AT=""
 wait_caught_up() {
   local limit=$1 t0 st s b p a r rf rp ok prev=""
   t0=$(date +%s)
@@ -239,6 +240,7 @@ wait_caught_up() {
     r=$(field "$st" Duckdb_cdc_received)
     rf=$(field "$st" Duckdb_cdc_received_file)
     rp=$(field "$st" Duckdb_cdc_received_position)
+    LAST_RECEIVED_AT=${rf:-?}:${rp:-?}
     if [ "$s" = ERROR ]; then
       CDC_ERROR_MSG=$(field "$st" Duckdb_cdc_error)
       log "CDC state ERROR on the replica: $CDC_ERROR_MSG"
@@ -357,7 +359,7 @@ restart_replica() {
   replica_sql "SET GLOBAL duckdb_cdc_enabled=OFF" > /dev/null || { log "FAIL: could not switch CDC off on the replica"; return 1; }
   wait_state STOPPED "$STOP_TIMEOUT_S" || { log "FAIL: CDC did not stop before the restart"; return 1; }
   if [ -n "$REPLICA_RESTART_CMD" ]; then
-    timeout "$RESTART_TIMEOUT_S" bash -c "$REPLICA_RESTART_CMD" || { log "FAIL: the restart command failed or took over ${RESTART_TIMEOUT_S}s"; return 1; }
+    bash -c "$REPLICA_RESTART_CMD" || { log "FAIL: the restart command failed"; return 1; }
   else
     node replica "sudo -n timeout $RESTART_TIMEOUT_S systemctl restart mariadb" || { log "FAIL: systemctl restart mariadb failed on the replica or took over ${RESTART_TIMEOUT_S}s"; return 1; }
   fi
@@ -439,13 +441,17 @@ run_one() {
   out_l=$OUT/$label
   json=$OUT/${PREFIX}_${VARIANT}_b${BLOCK}_r${run}.json
   order=$(( (BLOCK - 1) * RUNS + run ))
+  if ! lifetime_allows; then
+    log "run $label needs up to $(( (RUN_WORST_S + LIFETIME_MARGIN_S) / 60 )) min including the teardown margin, more than the stand's lifetime has left: the block ends here"
+    return 3
+  fi
   rm -rf "$out_l" "$json"
   mkdir -p "$out_l"
   w=0
   wait_caught_up "$CATCHUP_TIMEOUT_S" || w=$?
   if [ "$w" -ne 0 ]; then
     log "WARNING: the replica is not caught up before run $label; restarting it"
-    restart_replica "$CAP" || return 1
+    restart_replica "$CAP" || { log "the replica did not recover before run $label: the block ends here"; return 3; }
   fi
   pre=$CATCHUP_S
   stop_driver
@@ -511,6 +517,7 @@ json.dump({
     "catchup_ok": $( [ -z "$cdc_phase$catchup_timeout" ] && echo True || echo False ),
     "catchup_timeout": $( [ -n "$catchup_timeout" ] && echo True || echo False ), "catchup_timeout_phase": "$catchup_timeout",
     "driver_problem": "$driver_problem",
+    "final_binlog_at": "$BINLOG_AT", "final_received_at": "$LAST_RECEIVED_AT",
     "killed_queries": int("${killed:-0}" or 0), "leftover_queries": $leftover, "tmp_after_kb": int("${tmp_after:-0}" or 0),
     "cdc_error": $( [ -n "$cdc_phase" ] && echo True || echo False ), "cdc_error_detected": "$cdc_phase",
     "cdc_error_message": sys.argv[2],
@@ -521,14 +528,35 @@ PY
   [ "$w" -eq 0 ] || RUN_RC=3
   if [ "$STRICT" = 1 ] && [ -n "$cdc_phase$catchup_timeout$driver_problem" ]; then RUN_RC=3; fi
   log "run $label done: $(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join("%s=%s" % (k, d.get(k)) for k in ("stopped","stall","longest_still_s","longest_still_raw_s","cdc_error","cdc_error_phase","catchup_timeout","driver_problem","data_age_mean_s","peak_tmp_gib","applied_tps","tpmc","queries","query_errors","query_errors_max_temp","error")))' "$json" 2>/dev/null || echo 'no result')"
-  if [ -n "$cdc_phase$catchup_timeout$driver_problem" ]; then
-    log "WARNING: run $label: ${cdc_phase:+CDC error ($cdc_phase) }${catchup_timeout:+catch-up timeout ($catchup_timeout) }${driver_problem:+driver $driver_problem}; recorded, restarting the replica to recover"
-    restart_replica "$CAP" || return 1
+  if recover_needed "$cdc_phase" "$catchup_timeout" "$driver_problem" "$leftover"; then
+    log "WARNING: run $label: ${cdc_phase:+CDC error ($cdc_phase) }${catchup_timeout:+catch-up timeout ($catchup_timeout) }${driver_problem:+driver $driver_problem }leftover queries $leftover; recorded, restarting the replica to recover"
+    restart_replica "$CAP" || { log "the replica did not recover after run $label, whose result is recorded: the block ends here"; return 3; }
   fi
 }
 
+recover_needed() {
+  [ -n "$1$2$3" ] || [ "$4" != 0 ]
+}
+
+LIFETIME_MARGIN_S=1500
+lifetime_allows() {
+  local env_file=$OUT/../../stand.env up
+  if [ ! -f "$env_file" ]; then
+    log "no stand.env above OUT: the lifetime of the stand is not checked"
+    return 0
+  fi
+  up=$(sed -n 's/^UP_AT=//p' "$env_file" | head -1)
+  case $up in
+    '' | *[!0-9]*) log "stand.env has no usable UP_AT: the lifetime of the stand is not checked"; return 0 ;;
+  esac
+  case ${CDC_BENCH_MAX_HOURS:-} in
+    '' | *[!0-9]*) log "CDC_BENCH_MAX_HOURS is not a whole number of hours: the lifetime of the stand is not checked"; return 0 ;;
+  esac
+  [ $(( $(date +%s) + RUN_WORST_S + LIFETIME_MARGIN_S )) -le $(( up + CDC_BENCH_MAX_HOURS * 3600 )) ]
+}
+
 do_block() {
-  local cap counts r
+  local cap counts r w
   case $VARIANT in A) cap=0 ;; B) cap=$CAP_BYTES ;; *) echo "variant must be A or B" >&2; exit 2 ;; esac
   case $BLOCK in '' | *[!0-9]* | 0) echo "block must be a positive number" >&2; exit 2 ;; esac
   log "block $BLOCK variant $VARIANT: worst case $(worst_minutes block) min with this environment"
@@ -541,7 +569,13 @@ do_block() {
   counts=$(driver counts)
   load_complete "$counts" || { log "FAIL: TPC-C is not loaded on both sides (run the load action): $(printf '%s' "$counts" | tr '\n' ' ')"; return 1; }
   for r in $(seq 1 "$RUNS"); do
-    run_one "$r" || return 1
+    w=0
+    run_one "$r" || w=$?
+    if [ "$w" -eq 3 ]; then
+      disk_use after
+      return 3
+    fi
+    [ "$w" -eq 0 ] || return 1
   done
   purge_binlogs
   disk_use after
