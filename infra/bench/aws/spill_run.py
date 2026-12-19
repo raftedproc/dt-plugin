@@ -53,20 +53,38 @@ def read_samples(path):
     return rows
 
 
-def still_stretches(samples, threshold):
-    longest, longest_start, stalls = 0.0, None, []
+def stretches(samples):
+    out = []
     start_t, value, last_t = None, None, None
     for t, applied in samples:
         if value is None or applied != value:
-            if value is not None and last_t - start_t >= threshold:
-                stalls.append({"start": start_t, "seconds": round(last_t - start_t, 1)})
+            if value is not None:
+                out.append((start_t, last_t))
             start_t, value = t, applied
         last_t = t
-        if last_t - start_t > longest:
-            longest, longest_start = last_t - start_t, start_t
-    if value is not None and last_t - start_t >= threshold:
-        stalls.append({"start": start_t, "seconds": round(last_t - start_t, 1)})
-    return longest, longest_start, stalls
+    if value is not None:
+        out.append((start_t, last_t))
+    return out
+
+
+def still_value(s):
+    applied = s.get("Duckdb_cdc_applied")
+    waiting = (s.get("Duckdb_cdc_backlog_records", "0") not in ("0", "")
+               or s.get("Duckdb_cdc_pending_records", "0") not in ("0", "")
+               or s.get("Duckdb_cdc_received", applied) != applied)
+    return applied if waiting else ("idle", applied, id(s))
+
+
+def overlap(a, b, intervals):
+    return sum(max(0.0, min(b, e) - max(a, s)) for s, e in intervals)
+
+
+SIZE = re.compile(r"\(([\d.]+) (bytes|KiB|MiB|GiB|TiB)/([\d.]+) (bytes|KiB|MiB|GiB|TiB) used\)")
+UNIT = {"bytes": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+
+
+def cap_limits(messages):
+    return [float(m.group(3)) * UNIT[m.group(4)] for msg in messages for m in SIZE.finditer(msg)]
 
 
 def parse_driver(path):
@@ -136,43 +154,18 @@ def main():
 
     ctx = json.load(open(os.path.join(args.dir, "context.json"), encoding="utf-8"))
     problems = []
+    window_ran = ctx.get("window_ran", True)
     times = read_times(find(args.dir, "ch.times"))
     start, end = times.get("start"), times.get("end")
-    if start is None or end is None:
-        problems.append("the measured window has no start or end (ch.times)")
+    has_window = start is not None and end is not None
+    if not has_window:
         start = start or 0
         end = end or start
+    driver_end = end
+    if ctx.get("measure_s"):
+        end = min(end, start + float(ctx["measure_s"]) + float(ctx.get("interval_s", 5)))
     interval = float(ctx.get("interval_s", 5))
     stall_s = float(ctx.get("stall_s", 60))
-
-    rows = read_samples(find(args.dir, "cdc.jsonl"))
-    window = [r for r in rows if start <= r.get("t", 0) <= end]
-    statuses = [r for r in window if isinstance(r.get("s"), dict)]
-    sampled = [(r["t"], r["s"].get("Duckdb_cdc_applied")) for r in statuses if r["s"].get("Duckdb_cdc_applied") not in (None, "")]
-    erred = [r["t"] for r in rows if isinstance(r.get("s"), dict) and r["s"].get("Duckdb_cdc_state") == "ERROR"]
-    first_error = min(erred) if erred else None
-    applied = [(t, v) for t, v in sampled if first_error is None or t < first_error]
-    gaps = [b["t"] - a["t"] for a, b in zip(window, window[1:])]
-    status_gaps = [b - a for (a, _), (b, _) in zip(sampled, sampled[1:])]
-    expected = max(1, int((end - start) / interval))
-    if len(sampled) < 0.5 * expected:
-        problems.append("%d counter samples in the window, %d expected" % (len(sampled), expected))
-
-    longest, longest_start, stalls = still_stretches(applied, stall_s)
-    ages = []
-    for r in statuses:
-        ts = number(r["s"].get("Duckdb_cdc_applied_commit_timestamp"))
-        if ts and ts > 0:
-            ages.append(max(0.0, r["t"] - ts))
-    first = number(applied[0][1]) if applied else None
-    last = number(applied[-1][1]) if applied else None
-    span = applied[-1][0] - applied[0][0] if len(applied) > 1 else 0
-    tmp = [r.get("tmp_kb", 0) for r in window]
-    db = [r.get("db_bytes", 0) for r in window]
-    states = sorted({r["s"].get("Duckdb_cdc_state", "") for r in statuses} - {""})
-    cdc_errors = sorted({r["s"].get("Duckdb_cdc_error", "") for r in rows if isinstance(r.get("s"), dict)} - {""})
-    status_failures = sum(1 for r in window if "err" in r)
-    cdc_error = bool(ctx.get("cdc_error")) or first_error is not None
 
     gdb = {}
     log_path = find(args.dir, "sampler.log")
@@ -196,7 +189,69 @@ def main():
         snap["threads"] = len(re.findall(r"^Thread \d+ ", text, re.M))
         snap["evict_frames"] = len(re.findall(r"EvictBlocks|WriteTemporaryBuffer", text))
         snap["in_window"] = start <= snap.get("start", 0) <= end
+    pauses = [(float(g["start"]), float(g.get("end", g["start"] + 120))) for g in snapshots if "start" in g]
     in_window = [s for s in snapshots if s["in_window"]]
+
+    rows = read_samples(find(args.dir, "cdc.jsonl"))
+    statuses_all = [r for r in rows if isinstance(r.get("s"), dict)]
+    erred = [r["t"] for r in statuses_all if r["s"].get("Duckdb_cdc_state") == "ERROR"]
+    first_error = min(erred) if erred else None
+    if first_error is None:
+        cdc_phase = ctx.get("cdc_error_detected") or ""
+    elif not has_window or first_error < start:
+        cdc_phase = "warmup"
+    elif first_error <= end:
+        cdc_phase = "window"
+    else:
+        cdc_phase = "after_window"
+    cdc_error = bool(ctx.get("cdc_error")) or first_error is not None
+
+    window = [r for r in rows if start <= r.get("t", 0) <= end]
+    statuses = [r for r in window if isinstance(r.get("s"), dict)]
+    sampled = [(r["t"], still_value(r["s"])) for r in statuses if r["s"].get("Duckdb_cdc_applied") not in (None, "")]
+    applied = [(t, v) for t, v in sampled if first_error is None or t < first_error]
+    if applied:
+        tail_value = applied[-1][1]
+        for r in statuses_all:
+            t, v = r["t"], still_value(r["s"])
+            if t <= end or r["s"].get("Duckdb_cdc_applied") in (None, "") or (first_error is not None and t >= first_error):
+                continue
+            applied.append((t, v))
+            if v != tail_value:
+                break
+    runs = stretches(applied)
+    raw = [(a, b, b - a) for a, b in runs]
+    corrected = [(a, b, (b - a) - overlap(a, b, pauses)) for a, b in runs]
+    longest_raw = max(raw, key=lambda x: x[2], default=(None, None, 0.0))
+    longest = max(corrected, key=lambda x: x[2], default=(None, None, 0.0))
+    over = [{"start": a, "seconds": round(d, 1), "raw_seconds": round(b - a, 1)} for a, b, d in corrected if d >= stall_s]
+
+    gaps = [b["t"] - a["t"] for a, b in zip(window, window[1:])]
+    status_gaps = [b - a for (a, _), (b, _) in zip(sampled, sampled[1:])]
+    paused = overlap(start, end, pauses)
+    expected = max(1, int((end - start - paused) / interval))
+    if window_ran and has_window and len(sampled) < 0.5 * expected:
+        problems.append("%d counter samples in the window, %d expected outside gdb pauses" % (len(sampled), expected))
+    if window_ran and not has_window:
+        problems.append("the measured window has no start or end (ch.times)")
+
+    ages = []
+    for r in statuses:
+        ts = number(r["s"].get("Duckdb_cdc_applied_commit_timestamp"))
+        if ts and ts > 0:
+            ages.append(max(0.0, r["t"] - ts))
+    in_win = [(r["t"], r["s"].get("Duckdb_cdc_applied")) for r in statuses
+              if r["s"].get("Duckdb_cdc_applied") not in (None, "") and (first_error is None or r["t"] < first_error)]
+    first = number(in_win[0][1]) if in_win else None
+    last = number(in_win[-1][1]) if in_win else None
+    span = in_win[-1][0] - in_win[0][0] if len(in_win) > 1 else 0
+    tmp = [r.get("tmp_kb", 0) for r in window]
+    db = [r.get("db_bytes", 0) for r in window]
+    before = [r for r in rows if r.get("t", 0) <= start]
+    at_start = before[-1] if before else (window[0] if window else None)
+    states = sorted({r["s"].get("Duckdb_cdc_state", "") for r in statuses} - {""})
+    cdc_errors = sorted({r["s"].get("Duckdb_cdc_error", "") for r in statuses_all} - {""})
+    status_failures = sum(1 for r in window if "err" in r)
 
     ch = parse_driver(find(args.dir, "ch.out"))
     counts = ch["summary"] or ch["current"]
@@ -211,14 +266,26 @@ def main():
     queries = measured_ok + measured_err
     query_errors = len(ap_messages)
     max_temp = sum(1 for _t, msg in ap_messages if "max_temp_directory_size" in msg or "failed to offload data block" in msg)
-    cancelled = sum(1 for t, msg in ap_messages if "context canceled" in msg or ("invalid connection" in msg and t >= end - 2))
+    cancelled = sum(1 for t, msg in ap_messages if "context canceled" in msg or ("invalid connection" in msg and t >= driver_end - 2))
     kinds = {}
     for _t, msg in ap_messages:
         key = re.sub(r"\d+", "N", QUERY_ERROR.sub("", msg.split("\n")[0]))[:120].strip()
         kinds[key] = kinds.get(key, 0) + 1
-    if ch["tpmc"] is None:
+    if window_ran and ch["tpmc"] is None:
         problems.append("go-tpc left no tpmC summary (ch.out)")
     intervals = [n * 60.0 / interval for _t, n in ch["new_order_intervals"]]
+    limits = cap_limits([msg for _t, msg in ap_messages] + cdc_errors + [ctx.get("cdc_error_message") or ""])
+
+    catchup_timeout = bool(ctx.get("catchup_timeout"))
+    catchup_phase = ctx.get("catchup_timeout_phase") or ""
+    driver_problem = ctx.get("driver_problem") or ""
+    stall = longest[2] >= stall_s
+    measured = bool(window_ran and has_window)
+    stopped = measured and (stall or cdc_phase == "window" or (catchup_timeout and catchup_phase == "after_window"))
+    if not window_ran and not (cdc_error or catchup_timeout or driver_problem):
+        problems.append("the measured window did not run")
+    if driver_problem.startswith("window"):
+        problems.append("the go-tpc driver of the window ended with %s" % driver_problem)
 
     result = {
         "label": args.label,
@@ -226,23 +293,37 @@ def main():
         "block": ctx["block"],
         "run": ctx["run"],
         "order": ctx["order"],
+        "stand_id": ctx.get("stand_id", ""),
+        "prefix": ctx.get("prefix", "spill"),
         "cap_bytes": ctx["cap_bytes"],
+        "cap_effective_bytes": max(limits) if limits else None,
         "settings": ctx.get("settings", {}),
-        "window": {"start": start, "end": end, "seconds": end - start},
+        "window": {"start": start, "end": end, "seconds": end - start, "driver_end": driver_end},
+        "measured": measured,
         "samples": len(sampled),
-        "cdc_error": cdc_error,
-        "cdc_error_phase": ctx.get("cdc_error_phase") or ("window" if first_error is not None and first_error <= end else ("after" if first_error is not None else "")),
-        "cdc_error_at_s": round(first_error - start, 1) if first_error is not None and start else None,
-        "cdc_error_message": ctx.get("cdc_error_message") or (cdc_errors[0] if cdc_errors else ""),
+        "samples_expected": expected,
         "status_failures": status_failures,
         "max_sample_gap_s": round(max(gaps + status_gaps, default=0.0), 1),
         "stall_threshold_s": stall_s,
-        "longest_still_s": round(longest, 1),
-        "longest_still_start": longest_start,
-        "still_stretches_over_threshold": stalls,
-        "stall": longest >= stall_s,
+        "stopped": stopped,
+        "stall": stall,
+        "longest_still_s": round(longest[2], 1),
+        "longest_still_start": longest[0],
+        "stall_raw": longest_raw[2] >= stall_s,
+        "longest_still_raw_s": round(longest_raw[2], 1),
+        "gdb_pause_s_in_window": round(paused, 1),
+        "still_stretches_over_threshold": over,
+        "cdc_error": cdc_error,
+        "cdc_error_phase": cdc_phase if cdc_error else "",
+        "cdc_error_in_window": cdc_phase == "window",
+        "cdc_error_at_s": round(first_error - start, 1) if first_error is not None and has_window else None,
+        "cdc_error_message": ctx.get("cdc_error_message") or (cdc_errors[0] if cdc_errors else ""),
+        "catchup_timeout": catchup_timeout,
+        "catchup_timeout_phase": catchup_phase,
+        "driver_problem": driver_problem,
         "data_age_mean_s": round(sum(ages) / len(ages), 1) if ages else None,
         "data_age_max_s": round(max(ages), 1) if ages else None,
+        "tmp_kb_at_window_start": at_start.get("tmp_kb") if at_start else None,
         "peak_tmp_gib": round(max(tmp, default=0) / 1048576.0, 2),
         "duckdb_file_gib_end": round(db[-1] / 1073741824.0, 2) if db else None,
         "applied_tps": round((last - first) / span, 1) if span and first is not None and last is not None else None,
@@ -263,19 +344,15 @@ def main():
         "cdc_errors": cdc_errors,
         "gdb_snapshots": snapshots,
         "gdb_in_window": len(in_window),
-        "gdb_seconds_in_window": sum(max(0, s.get("end", s.get("start", 0)) - s.get("start", 0)) for s in in_window),
+        "gdb_seconds_in_window": round(paused, 1),
         "pre_catchup_s": ctx.get("pre_catchup_s"),
         "warm_catchup_s": ctx.get("warm_catchup_s"),
         "catchup_s": ctx.get("catchup_s"),
         "catchup_ok": ctx.get("catchup_ok"),
         "killed_queries": ctx.get("killed_queries"),
         "tmp_after_kb": ctx.get("tmp_after_kb"),
-        "params": {k: ctx.get(k) for k in ("warehouses", "tp_threads", "ap_threads", "warmup_s", "measure_s", "interval_s", "snapshot_still_s")},
+        "params": {k: ctx.get(k) for k in ("warehouses", "tp_threads", "ap_threads", "warmup_s", "measure_s", "interval_s", "snapshot_still_s", "catchup_timeout_s", "q15_view", "ch_queries")},
     }
-    if not cdc_error and not ctx.get("catchup_ok", True):
-        problems.append("the replica did not catch up after the run")
-    if cdc_error and ctx.get("cdc_error_phase") == "warmup":
-        problems = []
     if problems:
         result["error"] = "; ".join(problems)
     with open(args.out, "w", encoding="utf-8") as handle:
