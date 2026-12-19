@@ -824,8 +824,9 @@ struct Applier::Impl : Link
   {
     if (inject_pending && !InjectBusy()) JoinInject();
     if (inject_pending) return;
-    if (!open_batches || (commit_pending && committer->Busy())) return;
+    if (commit_pending && committer->Busy()) return;
     Collect();
+    if (!open_batches) return;
     Launch();
     if (!pipeline) Collect();
   }
