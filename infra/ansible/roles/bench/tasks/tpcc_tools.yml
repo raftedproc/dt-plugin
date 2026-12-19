@@ -1,0 +1,65 @@
+---
+- name: Require a pinned go-tpc build for this architecture
+  ansible.builtin.assert:
+    that:
+      - bench_gotpc_arch in bench_gotpc_sha256
+    fail_msg: "No pinned go-tpc {{ bench_gotpc_version }} build for {{ ansible_architecture | default('unknown') }}."
+    quiet: true
+
+- name: Create the go-tpc directory
+  ansible.builtin.file:
+    path: "{{ bench_gotpc_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Download the pinned go-tpc release
+  ansible.builtin.get_url:
+    url: "{{ bench_gotpc_url }}"
+    dest: "{{ bench_gotpc_dir }}/{{ bench_gotpc_archive }}"
+    checksum: "sha256:{{ bench_gotpc_sha256[bench_gotpc_arch] }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Unpack go-tpc
+  ansible.builtin.unarchive:
+    src: "{{ bench_gotpc_dir }}/{{ bench_gotpc_archive }}"
+    dest: "{{ bench_gotpc_dir }}"
+    remote_src: true
+    include: [go-tpc]
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Link go-tpc into the path
+  ansible.builtin.file:
+    src: "{{ bench_gotpc_dir }}/go-tpc"
+    dest: /usr/local/bin/go-tpc
+    state: link
+    force: true
+
+- name: Read the installed go-tpc version
+  ansible.builtin.command:
+    argv: [/usr/local/bin/go-tpc, version]
+  register: bench_gotpc_installed
+  changed_when: false
+
+- name: Require the pinned go-tpc version
+  ansible.builtin.assert:
+    that:
+      - "('Release version: ' ~ bench_gotpc_version) in bench_gotpc_installed.stdout_lines"
+    fail_msg: "go-tpc {{ bench_gotpc_version }} expected, found: {{ bench_gotpc_installed.stdout }}"
+    quiet: true
+
+- name: Install the stack snapshot tools on the replica
+  ansible.builtin.apt:
+    lock_timeout: 600
+    name: "{{ bench_replica_debug_packages }}"
+    state: present
+    update_cache: true
+  delegate_to: "{{ replica_host }}"
+  when:
+    - replica_host | length > 0
+    - bench_install_packages | bool

@@ -98,3 +98,14 @@ bench_paced_measure_seconds: 300
 bench_paced_queries: 0
 bench_paced_spool_bytes: 34359738368
 bench_socket: /run/mysqld/mysqld.sock
+
+bench_gotpc_version: "1.0.12"
+bench_gotpc_arch: "{{ 'arm64' if ansible_architecture | default('x86_64') in ['aarch64', 'arm64'] else 'amd64' }}"
+bench_gotpc_archive: "go-tpc_{{ bench_gotpc_version }}_linux_{{ bench_gotpc_arch }}.tar.gz"
+bench_gotpc_url: "https://github.com/pingcap/go-tpc/releases/download/v{{ bench_gotpc_version }}/{{ bench_gotpc_archive }}"
+bench_gotpc_sha256:
+  arm64: 15d10cdcf27a60dc93899714dadfb3e7edf63f84611c710cf59e3d118abf6bf5
+  amd64: 481f53dfc25bd97c4983f2ec7277fc907803739e3804cced22991c01d546fe6a
+bench_gotpc_dir: "/opt/go-tpc-{{ bench_gotpc_version }}"
+bench_replica_debug_packages:
+  - gdb
