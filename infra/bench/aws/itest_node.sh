@@ -132,9 +132,12 @@ PIN
 
 unpack_one() {
   local tarball=$1 dest=$2 want have
+  UNPACKED=0
   want=$(sha256sum "$tarball" | cut -d' ' -f1)
   have=$(cat "$dest.sha256" 2> /dev/null || true)
   if [ "$want" = "$have" ] && [ -d "$dest" ]; then echo "$dest already holds $tarball ($want)"; return 0; fi
+  echo "unpacking $tarball: the build trees made from the previous sources are removed (archive mtimes cannot drive an incremental build)"
+  UNPACKED=1
   rm -rf "$dest" "$dest.tmp"
   mkdir -p "$dest.tmp"
   tar -xzf "$tarball" -C "$dest.tmp"
@@ -146,8 +149,10 @@ unpack_one() {
 
 unpack() {
   mkdir -p "$WORK/src"
-  unpack_one "$IN/engine.tar.gz" "$WORK/src/engine"
-  unpack_one "$IN/plugin.tar.gz" "$WORK/src/plugin"
+  if ! unpack_one "$IN/engine.tar.gz" "$WORK/src/engine"; then return 1; fi
+  if [ "$UNPACKED" -eq 1 ]; then rm -rf "$WORK/engine" "$WORK/engine-hooks" "$WORK/sdk" "$WORK/sdk-hooks" "$WORK/cdc" "$WORK/cdc-hooks"; fi
+  if ! unpack_one "$IN/plugin.tar.gz" "$WORK/src/plugin"; then return 1; fi
+  if [ "$UNPACKED" -eq 1 ]; then rm -rf "$WORK/cdc" "$WORK/cdc-hooks"; fi
   [ -f "$WORK/src/engine/build.sh" ] && [ -d "$WORK/src/engine/third_parties/duckdb/src" ] || { echo "engine tarball has no build.sh or no DuckDB sources"; return 1; }
   [ -f "$WORK/src/plugin/build.sh" ] && [ -d "$WORK/src/plugin/mysql-test/duckdb" ] || { echo "plugin tarball has no build.sh or tests"; return 1; }
   local ev pv
