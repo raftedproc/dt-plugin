@@ -4,3 +4,6 @@
 
 - name: Wait for the sysbench prepare
   ansible.builtin.import_tasks: prepare_wait.yml
+
+- name: Let the source settle
+  ansible.builtin.import_tasks: settle.yml

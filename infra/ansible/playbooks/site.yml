@@ -199,6 +199,16 @@
         proxysql_phase: verify
         proxysql_verify_report_rule: "{{ site_prepare_data | bool }}"
 
+- name: Source settings gate before any benchmark
+  hosts: client
+  gather_facts: false
+  tags: [bench]
+  roles:
+    - role: bench
+      vars:
+        bench_action: settle
+      when: site_prepare_data | bool
+
 - name: Optional live run right after deployment
   gather_facts: false
   hosts: source:replica:client:proxy

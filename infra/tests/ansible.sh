@@ -352,18 +352,210 @@ assert not later, "plays that gather facts again: %s" % later
 bench = root + "/roles/bench/tasks/"
 st = open(bench + "prepare_start.yml").read()
 wt = open(bench + "prepare_wait.yml").read()
-assert "poll: 0" in st and "innodb_doublewrite = OFF" in st and "innodb_log_file_size" in st
-assert "Innodb_buffer_pool_pages_dirty" in wt and "innodb_doublewrite = {{" in wt and "innodb_log_file_size = {{" in wt
-assert wt.index("Innodb_buffer_pool_pages_dirty") < wt.index("innodb_doublewrite = {{"), "restore after the pages are written"
+se = open(bench + "settle.yml").read()
+assert "poll: 0" in st and " lower" in st.replace("- lower", " lower") and "restore" in st
+assert "durable" in wt and "flush" in wt and "rescue:" in wt and "restore" in wt
+assert "wait-dirty" in se and "always:" in se and "restore" in se
+settle = idx("Source settings gate")
+assert role_vars(plays[settle], "bench")["bench_action"] == "settle"
+assert verify < settle, "the gate comes after the last verification and before any benchmark"
 ver = open(root + "/roles/mariadb/tasks/verify.yml").read()
-assert "innodb_doublewrite != 'OFF'" in ver
-common = open(root + "/roles/common/defaults/main.yml").read()
-assert "common_install_mariadb_test: \"{{ common_tls_mode == 'mariadb_test'" in common
+assert "innodb_doublewrite != 'OFF'" in ver and "restore" in ver
+src = open(root + "/roles/mariadb/tasks/source.yml").read()
+assert "prepare_settings.sh" in src and "restore" in src
 PYEOF
 then
-  report PASS ansible:site-order "prepare starts in the background after the source, the snapshot waits for it, ProxySQL verifies after the snapshot, facts are gathered once, the source settings come back after the pages are written"
+  report PASS ansible:site-order "prepare starts in the background after the source, the snapshot waits for it, ProxySQL verifies after the snapshot, facts are gathered once, the load-time settings are restored by a gate before any benchmark and by a failure handler"
 else
   report FAIL ansible:site-order "site.yml order, the prepare tasks or the verify checks changed in a way the provision depends on"
+fi
+
+settings_tool=$A_DIR/roles/mariadb/files/prepare_settings.sh
+if [ ! -f "$settings_tool" ]; then
+  report SKIP ansible:prepare-settings "prepare_settings.sh is missing"
+else
+  ps=$work/prepare-settings
+  mkdir -p "$ps/bin" "$ps/db" "$ps/data"
+  cat > "$ps/bin/mariadb" <<'FAKE'
+#!/bin/bash
+sql=
+while [ $# -gt 0 ]; do
+  if [ "$1" = -e ]; then sql=$2; shift; fi
+  shift
+done
+db=$FAKE_DB
+getv() { cat "$db/$1"; }
+IFS=';' read -ra parts <<< "$sql"
+for part in "${parts[@]}"; do
+  part=$(echo "$part" | sed 's/^ *//; s/ *$//')
+  case $part in
+    "SET GLOBAL "*)
+      rest=${part#SET GLOBAL }
+      var=${rest%% =*}
+      val=${rest#*= }
+      case $val in @@*) val=$(getv "${val#@@}") ;; esac
+      [ "$FAKE_REFUSE" = "$var" ] || printf '%s' "$val" > "$db/$var"
+      ;;
+    "SELECT COUNT(*) FROM information_schema.processlist"*) getv running ;;
+    "SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_pages_dirty'") printf 'Innodb_buffer_pool_pages_dirty\t%s\n' "$(getv dirty)" ;;
+    "SELECT @@"*)
+      out=
+      for v in $(echo "${part#SELECT }" | tr -d ',@'); do
+        out="$out${out:+\t}$(getv "$v")"
+      done
+      printf '%b\n' "$out"
+      ;;
+  esac
+done
+FAKE
+  chmod +x "$ps/bin/mariadb"
+  reset_db() {
+    rm -f "$ps/state.env"
+    printf 'ON' > "$ps/db/innodb_doublewrite"
+    printf '100663296' > "$ps/db/innodb_log_file_size"
+    printf '777' > "$ps/db/innodb_io_capacity"
+    printf '3000' > "$ps/db/innodb_io_capacity_max"
+    printf '55.500000' > "$ps/db/innodb_max_dirty_pages_pct"
+    printf '12.500000' > "$ps/db/innodb_max_dirty_pages_pct_lwm"
+    printf '0' > "$ps/db/running"
+    printf '5000' > "$ps/db/dirty"
+  }
+  tool() {
+    FAKE_DB=$ps/db FAKE_REFUSE=${FAKE_REFUSE:-} MARIADB_BIN=$ps/bin/mariadb STATE_FILE=$ps/state.env DATADIR=$ps/data POLL_SECONDS=1 \
+      run_capture "$ps/out.log" 30 bash "$settings_tool" "$@"
+  }
+  live() { cat "$ps/db/$1"; }
+  bad=""
+  reset_db
+  tool restore || bad="$bad restore-without-state-fails"
+  tool lower 1073741824 || bad="$bad lower-fails"
+  [ "$(live innodb_doublewrite)" = OFF ] || bad="$bad doublewrite-not-lowered"
+  [ "$(live innodb_log_file_size)" = 1073741824 ] || bad="$bad redo-not-raised"
+  tool flush || bad="$bad flush-fails"
+  [ "$(live innodb_io_capacity)" = 3000 ] || bad="$bad flush-rate-not-raised"
+  tool lower 2147483648 || bad="$bad second-lower-fails"
+  grep -q '^innodb_doublewrite=ON$' "$ps/state.env" && grep -q '^innodb_io_capacity=777$' "$ps/state.env" && grep -q '^innodb_max_dirty_pages_pct=55.500000$' "$ps/state.env" || bad="$bad rerun-saved-lowered-values"
+  tool durable || bad="$bad durable-fails"
+  [ "$(live innodb_doublewrite)" = ON ] || bad="$bad doublewrite-not-back"
+  [ "$(live innodb_log_file_size)" = 2147483648 ] || bad="$bad redo-lowered-too-early"
+  printf '1' > "$ps/db/running"
+  tool restore && bad="$bad restore-during-prepare-passes"
+  [ -f "$ps/state.env" ] || bad="$bad state-lost-while-prepare-runs"
+  tool restore --force || bad="$bad forced-restore-fails"
+  [ "$(live innodb_doublewrite)" = ON ] && [ "$(live innodb_log_file_size)" = 100663296 ] && [ "$(live innodb_io_capacity)" = 777 ] || bad="$bad values-not-restored"
+  [ "$(live innodb_max_dirty_pages_pct)" = 55.500000 ] && [ "$(live innodb_max_dirty_pages_pct_lwm)" = 12.500000 ] || bad="$bad dirty-settings-not-restored"
+  [ ! -f "$ps/state.env" ] || bad="$bad state-kept-after-restore"
+  reset_db
+  tool lower 1073741824
+  FAKE_REFUSE=innodb_log_file_size tool restore && bad="$bad unrestored-value-passes"
+  grep -q 'innodb_log_file_size' "$ps/out.log" || bad="$bad unrestored-value-not-named"
+  [ -f "$ps/state.env" ] || bad="$bad state-dropped-after-failed-restore"
+  tool restore || bad="$bad retry-restore-fails"
+  reset_db
+  tool wait-dirty 100 1 || bad="$bad wait-without-lowering-fails"
+  tool lower 1073741824
+  tool wait-dirty 100 2 && bad="$bad dirty-timeout-passes"
+  printf '10' > "$ps/db/dirty"
+  tool wait-dirty 100 2 || bad="$bad low-dirty-fails"
+  reset_db
+  tool lower 1000000000000000000
+  [ "$(live innodb_log_file_size)" -le "$(( $(df --output=avail -B1 "$ps/data" | tail -n 1 | tr -d ' ') / 3 + 1048576 ))" ] || bad="$bad redo-exceeds-third-of-free-space"
+  if [ -z "$bad" ]; then
+    report PASS ansible:prepare-settings "the load-time settings are saved once, restored exactly (also after a rerun and a failed restore), not restored under a running prepare, and the flush wait times out"
+  else
+    report FAIL ansible:prepare-settings "wrong result for:$bad"
+  fi
+fi
+
+if ! has ansible-playbook; then
+  report SKIP ansible:prepare-decision "ansible-playbook is missing"
+else
+  dd=$work/prepare-decision
+  mkdir -p "$dd"
+  cat > "$dd/play.yml" <<'PLAY'
+- hosts: localhost
+  gather_facts: false
+  connection: local
+  vars:
+    bench_tables: 8
+    bench_table_size: 100
+    bench_force: false
+  tasks:
+    - ansible.builtin.include_role:
+        name: bench
+        tasks_from: prepare_decide.yml
+    - ansible.builtin.debug:
+        msg: "NEEDED={{ bench_prepare_needed | bool }}"
+PLAY
+  mk() {
+    python3 - "$@" <<'PYEOF'
+import base64, json, sys
+tables, marker, rows, idx, force = sys.argv[1:6]
+text = "tables=8 size=100 seed=1"
+v = {"bench_existing_tables": int(tables), "bench_rand_seed": 1, "bench_force": force == "1"}
+if marker == "ok":
+    v["bench_prepare_marker_file"] = {"content": base64.b64encode((text + "\n").encode()).decode()}
+elif marker == "stale":
+    v["bench_prepare_marker_file"] = {"content": base64.b64encode(b"tables=8 size=7 seed=1\n").decode()}
+else:
+    v["bench_prepare_marker_file"] = {"msg": "file not found"}
+if rows == "full":
+    v["bench_prepare_rows"] = {"query_result": [[{"c": 100}] * 8]}
+elif rows == "short":
+    v["bench_prepare_rows"] = {"query_result": [[{"c": 100}] * 7 + [{"c": 41}]]}
+else:
+    v["bench_prepare_rows"] = {"skipped": True}
+if idx == "all":
+    v["bench_prepare_indexes"] = {"query_result": [[{"c": 8}]]}
+elif idx == "some":
+    v["bench_prepare_indexes"] = {"query_result": [[{"c": 7}]]}
+else:
+    v["bench_prepare_indexes"] = {"skipped": True}
+print(json.dumps(v))
+PYEOF
+  }
+  needed() {
+    mk "$@" > "$dd/vars.json"
+    ANSIBLE_CONFIG=$A_DIR/ansible.cfg ANSIBLE_ROLES_PATH=$A_DIR/roles ANSIBLE_STDOUT_CALLBACK=default \
+      ansible-playbook -i localhost, -e @"$dd/vars.json" "$dd/play.yml" 2>&1 | sed -n 's/.*NEEDED=\(True\|False\).*/\1/p' | head -n 1
+  }
+  bad=""
+  [ "$(needed 8 ok none none 0)" = False ] || bad="$bad marker-fixture-rebuilt"
+  [ "$(needed 8 none full all 0)" = False ] || bad="$bad complete-without-marker-rebuilt"
+  [ "$(needed 8 none short all 0)" = True ] || bad="$bad short-table-accepted"
+  [ "$(needed 8 none full some 0)" = True ] || bad="$bad missing-index-accepted"
+  [ "$(needed 3 none none none 0)" = True ] || bad="$bad partial-tables-accepted"
+  [ "$(needed 8 stale short all 0)" = True ] || bad="$bad stale-marker-accepted"
+  [ "$(needed 0 ok none none 0)" = True ] || bad="$bad marker-without-tables-accepted"
+  [ "$(needed 8 ok none none 1)" = True ] || bad="$bad force-ignored"
+  if [ -z "$bad" ]; then
+    report PASS ansible:prepare-decision "a fixture is kept only with a matching marker or full rows and indexes; anything else is rebuilt, force always rebuilds"
+  else
+    report FAIL ansible:prepare-decision "wrong result for:$bad"
+  fi
+
+  pe=$work/probe-roles
+  mkdir -p "$pe/probe_common/tasks"
+  ln -sfn "$A_DIR/roles/common/defaults" "$pe/probe_common/defaults"
+  printf -- '- ansible.builtin.debug:\n    msg: "MARIADB_TEST={{ common_install_mariadb_test | bool }}"\n' > "$pe/probe_common/tasks/main.yml"
+  cat > "$pe/play.yml" <<'PLAY'
+- hosts: all
+  gather_facts: false
+  roles:
+    - probe_common
+PLAY
+  effective() {
+    ANSIBLE_CONFIG=$A_DIR/ansible.cfg ANSIBLE_ROLES_PATH=$pe ANSIBLE_CALLBACKS_ENABLED=default \
+      ansible-playbook -i "$A_DIR/inventories/test/hosts.yml" -e @"$A_DIR/group_vars/all.yml" "$@" "$pe/play.yml" 2>&1 | sed -n 's/.*MARIADB_TEST=\(True\|False\).*/\1/p' | sort | uniq -c | tr -s ' ' | tr '\n' ','
+  }
+  bad=""
+  [ "$(effective)" = " 3 False," ] || bad="$bad aws-defaults-install-mariadb-test:$(effective)"
+  [ "$(effective -e common_tls_mode=mariadb_test)" = " 1 False, 2 True," ] || bad="$bad mariadb_test-mode-wrong:$(effective -e common_tls_mode=mariadb_test)"
+  if [ -z "$bad" ]; then
+    report PASS ansible:mariadb-test-effective "with the group variables of a real provision mariadb-test is not installed, and with common_tls_mode=mariadb_test only on source and replica"
+  else
+    report FAIL ansible:mariadb-test-effective "wrong effective value:$bad"
+  fi
 fi
 
 CDC_FIX=$SMOKE_TESTS_DIR/fixtures/cdc_switch

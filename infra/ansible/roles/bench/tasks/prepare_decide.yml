@@ -1,0 +1,20 @@
+---
+- name: Decide whether the fixture is complete
+  ansible.builtin.set_fact:
+    bench_prepare_marker_ok: >-
+      {{ bench_existing_tables | int == bench_tables | int
+         and bench_prepare_marker_file.content is defined
+         and (bench_prepare_marker_file.content | b64decode | trim) == bench_prepare_marker_text }}
+    bench_prepare_rows_ok: >-
+      {{ bench_prepare_rows is defined and bench_prepare_rows.query_result is defined
+         and (bench_prepare_rows.query_result[0] | map(attribute='c') | map('int') | select('equalto', bench_table_size | int) | list | length) == bench_tables | int
+         and bench_prepare_indexes.query_result is defined
+         and bench_prepare_indexes.query_result[0][0].c | int == bench_tables | int }}
+
+- name: Decide whether the fixture has to be built
+  ansible.builtin.set_fact:
+    bench_prepare_needed: >-
+      {{ bench_force | bool
+         or not (bench_prepare_marker_ok | bool or bench_prepare_rows_ok | bool) }}
+    bench_prepare_light_applied: false
+

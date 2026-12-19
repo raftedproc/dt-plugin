@@ -31,7 +31,7 @@
           - cdc_plugin_tables | length > 0
           - cdc_plugin_snapshot_client | length > 0
         fail_msg: >-
-          cdc_plugin_tables is empty or no client host is in the inventory;
+          cdc_plugin_tables is empty or cdc_plugin_snapshot_client names no host;
           neither can take the snapshot.
         quiet: true
 

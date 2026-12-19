@@ -44,6 +44,9 @@ bench_helper_files:
   - summarize.py
   - drain_node.py
 bench_prepare_light_writes: true
+bench_prepare_marker: prepare.done
+bench_prepare_marker_text: "tables={{ bench_tables }} size={{ bench_table_size }} seed={{ bench_rand_seed }}"
+bench_prepare_settings_tool: /usr/local/sbin/cdc-prepare-settings
 bench_prepare_log_file_size: 32G
 bench_prepare_dirty_pages_max: 1000
 bench_prepare_dirty_wait: 3600

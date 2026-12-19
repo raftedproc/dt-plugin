@@ -31,7 +31,10 @@
       - mariadb_source_variables.query_result[0][0].innodb_io_capacity | int == mariadb_source_tuning.innodb_io_capacity | int
       - mariadb_source_variables.query_result[0][0].innodb_io_capacity_max | int == mariadb_source_tuning.innodb_io_capacity_max | int
     fail_msg: >-
-      Source is not ready for CDC: {{ mariadb_source_variables.query_result[0][0] }}
+      Source is not ready for CDC: {{ mariadb_source_variables.query_result[0][0] }}.
+      If a sysbench prepare stopped half way, the load-time settings may still be
+      lowered: run "sudo {{ mariadb_prepare_settings_tool }} restore" on the source
+      (or run site.yml again, its source play does the same) and restart nothing.
       (need 13.2.1, log_bin=1, ROW, FULL, CRC32, have_ssl=YES, innodb_doublewrite not OFF (a load that stopped half way leaves it off) and the redo size and io capacity of
       mariadb_source_tuning {{ mariadb_source_tuning }}).
     quiet: true

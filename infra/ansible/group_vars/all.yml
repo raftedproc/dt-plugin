@@ -72,7 +72,6 @@ bench_use_proxysql: false
 # --- common role ----------------------------------------------------------
 common_install_packages: true
 common_install_perf: true
-common_install_mariadb_test: true
 common_tls_mode: generate
 common_tls_dir: /etc/mysql/tls
 common_sysctl_settings:

@@ -17,26 +17,78 @@
   ansible.builtin.set_fact:
     bench_existing_tables: "{{ bench_prepare_tables.query_result[0][0].tables_count | default(0) | int }}"
 
+- name: Read the marker of a finished prepare
+  ansible.builtin.slurp:
+    src: "{{ bench_workdir }}/{{ bench_prepare_marker }}"
+  register: bench_prepare_marker_file
+  failed_when: false
+
+- name: Check the rows and the secondary index of tables that have no marker
+  when:
+    - bench_existing_tables | int == bench_tables | int
+    - bench_prepare_marker_file.content is not defined or (bench_prepare_marker_file.content | b64decode | trim) != bench_prepare_marker_text
+  block:
+    - name: Count the rows of every table
+      ansible.mysql.mysql_query:
+        query: "{{ range(1, bench_tables | int + 1) | map('string') | map('regex_replace', '^', 'SELECT COUNT(*) AS c FROM sbtest') | join(' UNION ALL ') }}"
+        login_host: "{{ bench_source_host }}"
+        login_port: "{{ bench_source_port }}"
+        login_user: "{{ bench_user }}"
+        login_password: "{{ bench_password }}"
+        login_db: "{{ bench_db }}"
+        config_file: ""
+      register: bench_prepare_rows
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Count the tables that have the secondary index
+      ansible.mysql.mysql_query:
+        query: "SELECT COUNT(DISTINCT table_name) AS c FROM information_schema.statistics WHERE table_schema='{{ bench_db }}' AND table_name REGEXP '^sbtest[0-9]+$' AND index_name REGEXP '^k_[0-9]+$'"
+        login_host: "{{ bench_source_host }}"
+        login_port: "{{ bench_source_port }}"
+        login_user: "{{ bench_user }}"
+        login_password: "{{ bench_password }}"
+        login_db: "{{ bench_db }}"
+        config_file: ""
+      register: bench_prepare_indexes
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+- name: Decide whether the fixture is complete and has to be built
+  ansible.builtin.import_tasks: prepare_decide.yml
+
+- name: Write the marker for a fixture that is complete but has none
+  ansible.builtin.copy:
+    content: "{{ bench_prepare_marker_text }}\n"
+    dest: "{{ bench_workdir }}/{{ bench_prepare_marker }}"
+    owner: "{{ cdc_bench_user }}"
+    group: "{{ cdc_bench_group }}"
+    mode: "0644"
+  when:
+    - not bench_prepare_marker_ok | bool
+    - bench_prepare_rows_ok | bool
+
 - name: Skip prepare when the fixture is already complete
   ansible.builtin.debug:
     msg: >-
-      {{ bench_existing_tables }} sbtest tables already exist; prepare is
-      skipped. Use -e bench_force=true to rebuild.
+      The fixture of {{ bench_tables }} tables with {{ bench_table_size }} rows is complete;
+      prepare is skipped. Use -e bench_force=true to rebuild.
   changed_when: false
+  when: not bench_prepare_needed | bool
+
+- name: Stop a prepare that an interrupted run left behind
+  ansible.builtin.command:
+    argv: [pkill, -x, sysbench]
+  register: bench_prepare_orphan
+  changed_when: bench_prepare_orphan.rc == 0
+  failed_when: bench_prepare_orphan.rc not in [0, 1]
   when:
-    - bench_existing_tables | int == bench_tables | int
-    - not bench_force | bool
+    - bench_prepare_needed | bool
+    - bench_existing_tables | int != 0
 
-- name: Refuse to overwrite a partially prepared fixture
-  ansible.builtin.assert:
-    that:
-      - bench_existing_tables | int == 0 or bench_existing_tables | int == bench_tables | int or bench_force | bool
-    fail_msg: >-
-      {{ bench_existing_tables }} sbtest tables exist, expected 0 or
-      {{ bench_tables }}. Re-run with -e bench_force=true to clean and rebuild.
-    quiet: true
-
-- name: Clean the old fixture before a forced prepare
+- name: Clean a partial or forced fixture before the prepare starts again
   ansible.builtin.command:
     argv:
       - sysbench
@@ -57,13 +109,14 @@
   no_log: true
   changed_when: true
   when:
-    - bench_force | bool
+    - bench_prepare_needed | bool
     - bench_existing_tables | int != 0
 
-- name: Remember whether the fixture has to be built
-  ansible.builtin.set_fact:
-    bench_prepare_needed: "{{ bench_force | bool or bench_existing_tables | int == 0 }}"
-    bench_prepare_light_applied: false
+- name: Remove the marker of the fixture that is being rebuilt
+  ansible.builtin.file:
+    path: "{{ bench_workdir }}/{{ bench_prepare_marker }}"
+    state: absent
+  when: bench_prepare_needed | bool
 
 - name: Lighten the source writes for the load
   when:
@@ -71,66 +124,25 @@
     - bench_prepare_light_writes | bool
   delegate_to: "{{ source_host }}"
   block:
-    - name: Read the server defaults that the configuration files give
+    - name: Put the configured settings back after an earlier interrupted load
       ansible.builtin.command:
         argv:
-          - "{{ bench_source_server_binary }}"
-          - --print-defaults
-      register: bench_source_print_defaults
+          - "{{ bench_prepare_settings_tool }}"
+          - restore
+          - --force
+      environment:
+        SOCKET: "{{ bench_source_root_socket }}"
       changed_when: false
-      check_mode: false
-
-    - name: Read the live redo size and doublewrite setting
-      ansible.mysql.mysql_query:
-        query: "SELECT @@innodb_log_file_size AS log_size, @@innodb_doublewrite AS doublewrite"
-        login_user: root
-        login_unix_socket: "{{ bench_source_root_socket }}"
-        config_file: ""
-      register: bench_source_live
-      changed_when: false
-      check_mode: false
-
-    - name: Read the free space of the data disk
-      ansible.builtin.command:
-        argv: [df, --output=avail, -B1, "{{ bench_source_datadir }}"]
-      register: bench_source_df
-      changed_when: false
-      check_mode: false
-
-    - name: Work out the redo size for the load and the values to restore
-      ansible.builtin.set_fact:
-        bench_prepare_log_target: >-
-          {{ [bench_prepare_log_file_size | human_to_bytes,
-              (bench_source_df.stdout_lines[-1] | trim | int) // 3] | min }}
-        bench_prepare_log_restore: >-
-          {{ ((bench_source_print_defaults.stdout | regex_findall('--innodb[-_]log[-_]file[-_]size=([0-9]+[KkMmGgTt]?)') | last | default('96M'))
-              | human_to_bytes) }}
-        bench_prepare_doublewrite_restore: >-
-          {{ (bench_source_print_defaults.stdout | regex_findall('--innodb[-_]doublewrite=([A-Za-z0-9]+)') | last | default('ON')) | upper }}
-        bench_prepare_dirty_pct_restore: >-
-          {{ bench_source_print_defaults.stdout | regex_findall('--innodb[-_]max[-_]dirty[-_]pages[-_]pct=([0-9.]+)') | last | default('90') }}
-        bench_prepare_dirty_lwm_restore: >-
-          {{ bench_source_print_defaults.stdout | regex_findall('--innodb[-_]max[-_]dirty[-_]pages[-_]pct[-_]lwm=([0-9.]+)') | last | default('0') }}
-        bench_prepare_io_capacity_restore: >-
-          {{ bench_source_print_defaults.stdout | regex_findall('--innodb[-_]io[-_]capacity=([0-9]+)') | last | default('200') }}
-
-    - name: Require values that are safe to restore
-      ansible.builtin.assert:
-        that:
-          - bench_prepare_doublewrite_restore in ['ON', 'OFF', 'FAST']
-          - bench_prepare_log_restore | int > 0
-        fail_msg: "Cannot work out the configured doublewrite setting and redo size from {{ bench_source_print_defaults.stdout }}."
-        quiet: true
 
     - name: Stop flushing every write twice and give the redo log room
-      ansible.mysql.mysql_query:
-        query: >-
-          {{ ['SET GLOBAL innodb_doublewrite = OFF']
-             + (['SET GLOBAL innodb_log_file_size = ' ~ bench_prepare_log_target]
-                if bench_prepare_log_target | int > bench_source_live.query_result[0][0].log_size | int else []) }}
-        login_user: root
-        login_unix_socket: "{{ bench_source_root_socket }}"
-        config_file: ""
+      ansible.builtin.command:
+        argv:
+          - "{{ bench_prepare_settings_tool }}"
+          - lower
+          - "{{ bench_prepare_log_file_size | human_to_bytes }}"
+      environment:
+        SOCKET: "{{ bench_source_root_socket }}"
+        DATADIR: "{{ bench_source_datadir }}"
       changed_when: true
 
     - name: Remember that the settings are lowered

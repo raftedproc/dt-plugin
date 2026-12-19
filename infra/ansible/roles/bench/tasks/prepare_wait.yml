@@ -1,101 +1,67 @@
 ---
-- name: Wait for the sysbench prepare to finish
-  ansible.builtin.async_status:
-    jid: "{{ bench_prepare_job.ansible_job_id }}"
-  register: bench_prepare_status
-  until: bench_prepare_status.finished
-  retries: "{{ (bench_prepare_timeout | int // 15) + 1 }}"
-  delay: 15
-  no_log: true
-  when:
-    - bench_prepare_job is defined
-    - bench_prepare_job.ansible_job_id is defined
-
-- name: Verify the prepared table count
-  ansible.mysql.mysql_query:
-    query: "SELECT COUNT(*) AS tables_count FROM information_schema.tables WHERE table_schema='{{ bench_db }}' AND table_name REGEXP '^sbtest[0-9]+$'"
-    login_host: "{{ bench_source_host }}"
-    login_port: "{{ bench_source_port }}"
-    login_user: "{{ bench_user }}"
-    login_password: "{{ bench_password }}"
-    login_db: "{{ bench_db }}"
-    config_file: ""
-  register: bench_prepared_tables
-  changed_when: false
-  no_log: true
-
-- name: Require the full fixture
-  ansible.builtin.assert:
-    that:
-      - bench_prepared_tables.query_result[0][0].tables_count | int == bench_tables | int
-    fail_msg: "prepare created {{ bench_prepared_tables.query_result[0][0].tables_count | default('?') }} tables, expected {{ bench_tables }}"
-    quiet: true
-
-- name: Bring the source back to its configured settings
-  when: bench_prepare_light_applied | default(false) | bool
-  delegate_to: "{{ source_host }}"
+- name: Wait for the sysbench prepare and check what it built
   block:
-    - name: Read the highest flush rate the source is configured for
+    - name: Wait for the sysbench prepare to finish
+      ansible.builtin.async_status:
+        jid: "{{ bench_prepare_job.ansible_job_id }}"
+      register: bench_prepare_status
+      until: bench_prepare_status.finished
+      retries: "{{ (bench_prepare_timeout | int // 15) + 1 }}"
+      delay: 15
+      no_log: true
+      when:
+        - bench_prepare_job is defined
+        - bench_prepare_job.ansible_job_id is defined
+
+    - name: Verify the prepared table count
       ansible.mysql.mysql_query:
-        query: "SELECT @@innodb_io_capacity_max AS io_capacity_max"
-        login_user: root
-        login_unix_socket: "{{ bench_source_root_socket }}"
+        query: "SELECT COUNT(*) AS tables_count FROM information_schema.tables WHERE table_schema='{{ bench_db }}' AND table_name REGEXP '^sbtest[0-9]+$'"
+        login_host: "{{ bench_source_host }}"
+        login_port: "{{ bench_source_port }}"
+        login_user: "{{ bench_user }}"
+        login_password: "{{ bench_password }}"
+        login_db: "{{ bench_db }}"
         config_file: ""
-      register: bench_source_flush_rate
+      register: bench_prepared_tables
       changed_when: false
-      check_mode: false
+      no_log: true
 
-    - name: Make the source write the loaded pages out now
-      ansible.mysql.mysql_query:
-        query:
-          - "SET GLOBAL innodb_io_capacity = {{ bench_source_flush_rate.query_result[0][0].io_capacity_max }}"
-          - "SET GLOBAL innodb_max_dirty_pages_pct_lwm = 0.001"
-          - "SET GLOBAL innodb_max_dirty_pages_pct = 0.001"
-        login_user: root
-        login_unix_socket: "{{ bench_source_root_socket }}"
-        config_file: ""
-      changed_when: true
-
-    - name: Wait until the source has written the loaded pages out
-      ansible.mysql.mysql_query:
-        query: "SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_pages_dirty'"
-        login_user: root
-        login_unix_socket: "{{ bench_source_root_socket }}"
-        config_file: ""
-      register: bench_source_dirty
-      until: bench_source_dirty.query_result[0][0].Value | int <= bench_prepare_dirty_pages_max | int
-      retries: "{{ (bench_prepare_dirty_wait | int // 10) + 1 }}"
-      delay: 10
-      changed_when: false
-      check_mode: false
-
-    - name: Restore the doublewrite setting and the redo size
-      ansible.mysql.mysql_query:
-        query:
-          - "SET GLOBAL innodb_doublewrite = {{ bench_prepare_doublewrite_restore }}"
-          - "SET GLOBAL innodb_log_file_size = {{ bench_prepare_log_restore }}"
-          - "SET GLOBAL innodb_max_dirty_pages_pct = {{ bench_prepare_dirty_pct_restore }}"
-          - "SET GLOBAL innodb_max_dirty_pages_pct_lwm = {{ bench_prepare_dirty_lwm_restore }}"
-          - "SET GLOBAL innodb_io_capacity = {{ bench_prepare_io_capacity_restore }}"
-        login_user: root
-        login_unix_socket: "{{ bench_source_root_socket }}"
-        config_file: ""
-      changed_when: true
-
-    - name: Read the settings back
-      ansible.mysql.mysql_query:
-        query: "SELECT @@innodb_log_file_size AS log_size, @@innodb_doublewrite AS doublewrite"
-        login_user: root
-        login_unix_socket: "{{ bench_source_root_socket }}"
-        config_file: ""
-      register: bench_source_restored
-      changed_when: false
-      check_mode: false
-
-    - name: Require the configured values again
+    - name: Require the full fixture
       ansible.builtin.assert:
         that:
-          - bench_source_restored.query_result[0][0].log_size | int == bench_prepare_log_restore | int
-          - bench_source_restored.query_result[0][0].doublewrite == bench_prepare_doublewrite_restore
-        fail_msg: "The source still runs with {{ bench_source_restored.query_result[0][0] }} after the load; the configuration asks for redo {{ bench_prepare_log_restore }} and doublewrite {{ bench_prepare_doublewrite_restore }}."
+          - bench_prepared_tables.query_result[0][0].tables_count | int == bench_tables | int
+        fail_msg: "prepare created {{ bench_prepared_tables.query_result[0][0].tables_count | default('?') }} tables, expected {{ bench_tables }}"
         quiet: true
+
+    - name: Mark the fixture as finished
+      ansible.builtin.copy:
+        content: "{{ bench_prepare_marker_text }}\n"
+        dest: "{{ bench_workdir }}/{{ bench_prepare_marker }}"
+        owner: "{{ cdc_bench_user }}"
+        group: "{{ cdc_bench_group }}"
+        mode: "0644"
+      when: bench_prepare_needed | default(false) | bool
+
+    - name: Turn the doublewrite buffer back on and start flushing the loaded pages
+      ansible.builtin.command:
+        argv: ["{{ bench_prepare_settings_tool }}", "{{ item }}"]
+      environment:
+        SOCKET: "{{ bench_source_root_socket }}"
+      loop: [durable, flush]
+      delegate_to: "{{ source_host }}"
+      changed_when: true
+      when: bench_prepare_light_applied | default(false) | bool
+  rescue:
+    - name: Put the configured settings back on the source
+      ansible.builtin.command:
+        argv: ["{{ bench_prepare_settings_tool }}", restore]
+      environment:
+        SOCKET: "{{ bench_source_root_socket }}"
+      delegate_to: "{{ source_host }}"
+      changed_when: false
+      failed_when: false
+      when: bench_prepare_light_applied | default(false) | bool
+
+    - name: Stop with the original failure
+      ansible.builtin.fail:
+        msg: "The prepare or its check failed; the source settings were put back unless a prepare is still running on it."
