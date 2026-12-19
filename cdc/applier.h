@@ -5,11 +5,26 @@
 
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
+#include <string>
 
 namespace myduck::cdc
 {
 
 class TableSelection;
+
+class LockConflict : public std::runtime_error
+{
+public:
+  LockConflict(unsigned errno_value, const std::string &message)
+      : std::runtime_error(message), code(errno_value) {}
+  unsigned code;
+};
+
+inline bool IsLockConflict(unsigned errno_value)
+{
+  return errno_value == 1205 || errno_value == 1213;
+}
 
 struct Checkpoint
 {

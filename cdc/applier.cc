@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <exception>
 #include <ctime>
 #include <functional>
 #include <limits>
@@ -203,11 +204,15 @@ struct Link
     Require(sql.size() < packet && sql.size() <= std::numeric_limits<unsigned long>::max(),
             "statement exceeds target max_allowed_packet");
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))
+    {
       // the error text is the only thing that says which statement and why; without
       // it every failure reads as "errno 1296" and the statement is lost
-      throw std::runtime_error("CDC applier: local SQL failed (errno " +
-                               std::to_string(mysql_errno(mysql)) + ": " + mysql_error(mysql) +
-                               ") while running: " + sql.substr(0, 300));
+      const unsigned code = mysql_errno(mysql);
+      std::string message = "CDC applier: local SQL failed (errno " + std::to_string(code) + ": " +
+                            mysql_error(mysql) + ") while running: " + sql.substr(0, 300);
+      if (IsLockConflict(code)) throw LockConflict(code, message);
+      throw std::runtime_error(message);
+    }
     MYSQL_RES *raw = mysql_store_result(mysql);
     std::unique_ptr<MYSQL_RES, void (*)(MYSQL_RES *)> result(raw,
         [](MYSQL_RES *r) { if (r) mysql_free_result(r); });
@@ -274,11 +279,11 @@ public:
       job_ = std::move(work);
       pending_ = true;
       idle_ = false;
-      error_.clear();
+      error_ = nullptr;
     }
     wake_.notify_all();
   }
-  std::string Wait()
+  std::exception_ptr Wait()
   {
     std::unique_lock<std::mutex> guard(mutex_);
     finished_.wait(guard, [this] { return idle_; });
@@ -318,7 +323,7 @@ private:
         work = std::move(job_);
         pending_ = false;
       }
-      std::string failure;
+      std::exception_ptr failure;
       const auto started = std::chrono::steady_clock::now();
       const uint64_t cpu_started = ThreadCpuUs();
       try
@@ -331,13 +336,12 @@ private:
         }
         work(link);
       }
-      catch (const std::exception &error) { failure = error.what(); }
-      catch (...) { failure = "unexpected worker failure"; }
+      catch (...) { failure = std::current_exception(); }
       // A failed slice still took its time, and the connection setup above is not part of the
       // slice: the figures describe the work the applier submitted, not the worker's lifetime.
       const uint64_t busy_us = UsSince(started);
       const uint64_t cpu_end = ThreadCpuUs();
-      if (!failure.empty() && opened)
+      if (failure && opened)
       {
         try { link.Sql("ROLLBACK"); } catch (...) {}
       }
@@ -358,7 +362,7 @@ private:
   std::mutex mutex_;
   std::condition_variable wake_, finished_;
   std::function<void(Link &)> job_;
-  std::string error_;
+  std::exception_ptr error_;
   uint64_t last_busy_us_ = 0, last_cpu_us_ = 0;
   bool pending_ = false, stopping_ = false, idle_ = true;
 };
@@ -758,16 +762,16 @@ struct Applier::Impl : Link
   void Collect()
   {
     if (!commit_pending) return;
-    std::string failure;
+    std::exception_ptr failure;
     {
       Duration duration{timings.wait_committer_us};
       failure = committer->Wait();
     }
     commit_pending = false;
-    if (!failure.empty())
+    if (failure)
     {
       flushes.Fail();
-      throw std::runtime_error(failure);
+      std::rethrow_exception(failure);
     }
     flushes.Commit(pending_batches);
     checkpoint = pending_checkpoint;
@@ -817,6 +821,8 @@ struct Applier::Impl : Link
       catch (...)
       {
         commit_failures_total.fetch_add(1, std::memory_order_relaxed);
+        uint64_t ignored_first, ignored_last;
+        EngineStage::TakeMerge(ignored_first, ignored_last);
         throw;
       }
       commit_calls_total.fetch_add(1, std::memory_order_relaxed);
@@ -881,11 +887,11 @@ struct Applier::Impl : Link
     inject_pending = false;
     const auto wait_started = std::chrono::steady_clock::now();
     {
-      std::string failure;
+      std::exception_ptr failure;
       for (size_t w = 0; w < inflight_slices.size(); ++w)
       {
         auto error = workers[w]->Wait();
-        if (failure.empty()) failure = error;
+        if (!failure) failure = error;
       }
       // The measurements belong to the phase whether or not a slice was accepted: the time was
       // spent either way, and a failed phase that reports nothing hides the cost of the failure.
@@ -900,7 +906,7 @@ struct Applier::Impl : Link
           uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
               done - wait_started).count()),
           measured));
-      if (!failure.empty()) throw std::runtime_error(failure);
+      if (failure) std::rethrow_exception(failure);
     }
     if (!committer) committer = std::make_unique<Worker>();
     if (!open_batches) open_first = inflight_batch;
