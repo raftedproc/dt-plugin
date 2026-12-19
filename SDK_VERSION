@@ -11,4 +11,4 @@
 # engine against each MariaDB release in the build.yml matrix, so the server
 # versions always agree; only the plugin version is pinned here via the commit.
 SDK_ENGINE_REPO=https://github.com/drrtuy/duckdb-engine
-SDK_ENGINE_COMMIT=46a90284ce0e24ff792e5bf41ef4600228ba85ff
+SDK_ENGINE_COMMIT=f807fd6f9089d8e5b73a8b7db9b6adce3dcfcb12
