@@ -191,7 +191,7 @@ def thread_roles(directory, episode):
     roles = {}
     for stack in episode.get("stacks", []):
         path = os.path.join(directory, stack["file"])
-        if not os.path.exists(path):
+        if not stack.get("usable", stack.get("rc") == 0) or not os.path.exists(path):
             continue
         for tid, frames in parse_stacks(path).items():
             useful = [f for f in frames if not SYSTEM_FRAME.match(f)]
@@ -420,6 +420,7 @@ def analyse_episode(directory, run):
         if bounds:
             stats = interval(bounds[0], bounds[1], clk, ncpu)
             entry.update(stats)
+            entry["reader_growing"] = num(bounds[1]["status"], "received") > num(bounds[0]["status"], "received")
             for t in entry.get("threads_top", []):
                 role = roles.get(t["tid"])
                 if role:
@@ -506,8 +507,10 @@ def k(value):
     return "-" if value is None else "%.1fk" % (value / 1000)
 
 
-def last_window(res):
+def last_window(res, reader_growing=None):
     windows = [w for w in res["windows"] if w.get("tps")]
+    if reader_growing is not None:
+        windows = [w for w in windows if w.get("reader_growing") == reader_growing]
     return windows[-1] if windows else None
 
 
@@ -522,10 +525,11 @@ def mean(values):
 
 
 def breakdown(variant, items):
-    lw = [last_window(r) for r in items]
+    live = any(r.get("live_records") for r in items)
+    lw = [last_window(r, True if live else None) for r in items]
     lw = [w for w in lw if w]
     if not lw:
-        return "- %s: no window with samples" % variant
+        return "- %s: no window with samples%s" % (variant, " while the reader still read the source" if live else "")
     m = lambda path: mean([eval_path(w, path) for w in lw])
     perf = [w.get("perf") for w in lw if w.get("perf")]
     cats = {}
@@ -553,12 +557,12 @@ def breakdown(variant, items):
             k(mean([p["tps"] for p in phases])), k(mean([p["reader_tps"] for p in phases])),
             fmt(mean([p["seconds"] for p in phases]), "%.0f"), ", ".join(k(p["tps"]) for p in phases), drain_text)
     return (
-        "- %s: %s. Last window (%d run(s), tables %s%% dead at its start): %s tx/s; CPU %s cores, %s us/tx; hottest thread %s of a core. "
+        "- %s: %s. Last window%s (%d run(s), tables %s%% dead at its start): %s tx/s; CPU %s cores, %s us/tx; hottest thread %s of a core. "
         "Committer thread busy %s: merge %s (delete %s, insert %s), position write and other flush %s, commit %s, clear %s. "
         "Applying thread in Apply %s (decode %s, waits for workers %s, waits for committer %s), spool read %s. "
         "Per flush: %s tx, commit %s ms, delete %s ms. perf: %s. Disk %s MB/s, util %s.%s"
         % (
-            variant, drain_text, len(items), fmt(mean([w.get("dead_pct") for w in lw]), "%.0f"), k(m("tps")), fmt(m("cpu_cores"), "%.1f"),
+            variant, drain_text, " while the reader still read the source" if live else "", len(lw), fmt(mean([w.get("dead_pct") for w in lw]), "%.0f"), k(m("tps")), fmt(m("cpu_cores"), "%.1f"),
             fmt(m("cpu_us_per_tx"), "%.0f"), pct(hottest),
             pct(busy), pct(m("committer.merge")), pct(m("committer.delete")), pct(m("committer.insert")),
             pct(m("committer.position_and_other_flush")), pct(m("committer.commit")), pct(m("committer.clear")),
@@ -595,7 +599,7 @@ def markdown(results):
                 r.get("step"), role.get("variant") or "-", role.get("round"),
                 fmt(r["tables_before"].get("dead_pct"), "%.1f"), "%s (%s)" % (k(role.get("records_per_s")), k(r.get("tps_outside_stacks"))),
                 "%s / %s" % (k(role.get("first_half_records_per_s")), k(role.get("second_half_records_per_s"))),
-                w.get("name", "-"), fmt(w.get("dead_pct"), "%.1f"), k(w.get("tps")), pct(w.get("perf_overhead_estimate")),
+                w.get("name", "-") + ((" reading source" if w.get("reader_growing") else " spool tail") if r.get("live_records") and w else ""), fmt(w.get("dead_pct"), "%.1f"), k(w.get("tps")), pct(w.get("perf_overhead_estimate")),
                 fmt(w.get("cpu_cores"), "%.1f"), fmt(w.get("cpu_us_per_tx"), "%.0f"), pct(w.get("hottest_thread_share")),
                 pct(eval_path(w, "committer.busy")), pct(eval_path(w, "committer.commit")), pct(eval_path(w, "committer.merge")),
                 pct(eval_path(w, "applying.apply")), pct(eval_path(w, "applying.wait_committer")), fmt(eval_path(w, "per_flush.tx"), "%.0f"),

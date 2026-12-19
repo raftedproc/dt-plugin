@@ -39,7 +39,10 @@ Environment:
                (default: 20, 99, dwarf)
   STACKS STACK_AT STACK_TOOL   stack snapshots per run, backlog fraction after
                which they start, auto|eu-stack|none (default: 3, 0.85, auto);
-               without a working eu-stack no snapshots are taken
+               without a working eu-stack, or when one probe snapshot takes longer
+               than STACK_MAX_MS (default: 2500), no snapshots are taken
+  TABLE_ROWS   rows per table, used as the live row count in LIVE=1 steps
+               instead of counting the tables (default: 10000000)
   MIN_BACKLOG  held records that arm the profiler (default: TX/2)
   LIVE         1 keeps the backlog in the source binlog, see above (default: 0)
   FINAL_CHECKPOINT  0 ends every run without the forced duckdb_checkpoint(1), so
@@ -57,9 +60,10 @@ Environment:
   DRAIN_ARGS   further arguments for 'stand.sh bench drain'
   STAND_CMD    stand.sh to use (default: the one next to this script)
 
-Exit code: the drain's exit code when it failed; 3 when a drain run has no
-matching profile or the perf data could not be folded (the step is then
-partial); 0 otherwise.
+Exit code: 1 when the drain session failed before any run result was
+published, or the profile could not be fetched; 3 when the drain failed after
+publishing run results, a drain run has no matching profile or the perf data
+could not be folded (the step is then invalid or partial); 0 otherwise.
 EOF
 }
 
@@ -90,6 +94,8 @@ LIVE=${LIVE:-0}
 FINAL_CHECKPOINT=${FINAL_CHECKPOINT:-1}
 DRAIN_TIMEOUT_S=${DRAIN_TIMEOUT_S:-900}
 CHECKPOINT_TIMEOUT_S=${CHECKPOINT_TIMEOUT_S:-600}
+STACK_MAX_MS=${STACK_MAX_MS:-2500}
+TABLE_ROWS=${TABLE_ROWS:-10000000}
 FILE_TIMEOUT_S=${FILE_TIMEOUT_S:-900}
 FINALIZE_MAX_S=${FINALIZE_MAX_S:-3600}
 FINALIZE_JOBS=${FINALIZE_JOBS:-4}
@@ -97,7 +103,7 @@ DRAIN_ARGS=${DRAIN_ARGS:-}
 LABEL=$(basename "$OUT")
 NODE_DIR=/srv/cdc-bench/ceiling/$LABEL
 
-for v in "$TX" "$RUNS" "$THREADS" "$PERF" "$PERF_S" "$PERF_HZ" "$STACKS" "$MIN_BACKLOG" "$REQUIRE_PERF" "$INSTALL" "$WATCH_MAX_S" "$FILE_TIMEOUT_S" "$FINALIZE_MAX_S" "$FINALIZE_JOBS" "$DRAIN_TIMEOUT_S" "$CHECKPOINT_TIMEOUT_S"; do
+for v in "$TX" "$RUNS" "$THREADS" "$PERF" "$PERF_S" "$PERF_HZ" "$STACKS" "$MIN_BACKLOG" "$REQUIRE_PERF" "$INSTALL" "$WATCH_MAX_S" "$FILE_TIMEOUT_S" "$FINALIZE_MAX_S" "$FINALIZE_JOBS" "$DRAIN_TIMEOUT_S" "$CHECKPOINT_TIMEOUT_S" "$STACK_MAX_MS" "$TABLE_ROWS"; do
   case $v in '' | *[!0-9]*) echo "not a number: $v" >&2; exit 2 ;; esac
 done
 case $CALLGRAPH in dwarf | fp | none) ;; *) echo "CALLGRAPH must be dwarf, fp or none: $CALLGRAPH" >&2; exit 2 ;; esac
@@ -161,7 +167,31 @@ if running; then echo "the profiler did not stop in 180 s: terminating it"; sudo
 true
 EOF
 }
-trap 'rc=$?; stop_watcher; exit $rc' EXIT
+FETCHED=0
+FETCH_TRIED=0
+fetch_profile() {
+  FETCH_TRIED=1
+  rm -rf "$OUT/ceiling/node"
+  mkdir -p "$OUT/ceiling/node"
+  if node "sudo -n tar -C $NODE_DIR -czf - --exclude='*.perf.data' ." > "$OUT/ceiling/node.tgz" && tar -xzf "$OUT/ceiling/node.tgz" -C "$OUT/ceiling/node"; then
+    rm -f "$OUT/ceiling/node.tgz"
+    FETCHED=1
+    return 0
+  fi
+  return 1
+}
+finish() {
+  local rc=$1
+  trap - EXIT INT TERM
+  stop_watcher
+  if [ "$PROFILING" -eq 1 ] && [ "$FETCH_TRIED" -eq 0 ]; then
+    log "ended early (rc $rc): fetching the partial profile from $NODE_DIR"
+    fetch_profile || log "WARNING: the partial profile could not be fetched; it stays in $NODE_DIR"
+  fi
+  exit "$rc"
+}
+PROFILING=0
+trap 'finish $?' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -208,7 +238,10 @@ fi
 stack_tool=none
 if command -v eu-stack >/dev/null 2>&1 && [ -n "\$pid" ]; then
   t0=\$(date +%s%N)
-  if sudo -n timeout 120 eu-stack -p "\$pid" </dev/null >/dev/null 2>&1; then r=ok; stack_tool=eu-stack; else r=failed; sudo -n kill -CONT "\$pid" 2>/dev/null || true; fi
+  out=\$(sudo -n timeout 120 eu-stack -p "\$pid" </dev/null 2>/dev/null); rc=\$?
+  n=\$(printf '%s\n' "\$out" | grep -c '^TID [0-9]*:')
+  if [ "\$rc" -eq 0 ] || { [ "\$rc" -eq 1 ] && [ "\$n" -ge 2 ]; }; then r=ok; stack_tool=eu-stack; else r=failed; fi
+  [ "\$rc" -eq 0 ] || sudo -n kill -CONT "\$pid" 2>/dev/null || true
   echo "eu_stack_probe=\$r ms=\$(( (\$(date +%s%N) - t0) / 1000000 ))"
 fi
 echo "stack_tool=\$stack_tool"
@@ -226,6 +259,11 @@ if [ "$STACK_TOOL" != none ] && ! printf '%s\n' "$probe" | grep -q '^stack_tool=
   log "eu-stack does not work on the replica: no stack snapshots"
   STACK_TOOL=none
 fi
+probe_ms=$(printf '%s\n' "$probe" | sed -n 's/^eu_stack_probe=ok ms=\([0-9]*\).*/\1/p' | head -1)
+if [ "$STACK_TOOL" != none ] && [ "${probe_ms:-0}" -gt "$STACK_MAX_MS" ]; then
+  log "one eu-stack snapshot took ${probe_ms} ms (more than $STACK_MAX_MS): no stack snapshots, they would stall the drain past the run's poll-gap limit"
+  STACK_TOOL=none
+fi
 if [ "$STACK_TOOL" = none ]; then STACKS=0; else STACK_TOOL=eu-stack; fi
 
 log "profiler to $NODE_DIR (windows $WINDOWS, perf=$PERF ${PERF_S}s at ${PERF_HZ} Hz $CALLGRAPH, stacks $STACKS from $STACK_AT with $STACK_TOOL, armed at $MIN_BACKLOG held records)"
@@ -236,12 +274,13 @@ d=$NODE_DIR
 sudo -n rm -rf "\$d"
 sudo -n mkdir -p "\$d"
 printf '%s' '$payload' | base64 -d | sudo -n tee "\$d/ceiling_node.py" >/dev/null
-sudo -n bash -c "cd \$d && setsid timeout -k 60 $WATCH_MAX_S python3 ceiling_node.py watch --out \$d --min-backlog $MIN_BACKLOG --windows $WINDOW_ARG --perf $PERF --perf-s $PERF_S --perf-hz $PERF_HZ --perf-bin $PERF_BIN --callgraph $CALLGRAPH --stacks $STACKS --stack-at $STACK_AT --stack-tool $STACK_TOOL --live-records $LIVE_RECORDS --episode-max $DRAIN_TIMEOUT_S > \$d/watch.log 2>&1 < /dev/null & echo \\\$! > \$d/watch.pid"
+sudo -n bash -c "cd \$d && setsid timeout -k 60 $WATCH_MAX_S python3 ceiling_node.py watch --out \$d --min-backlog $MIN_BACKLOG --windows $WINDOW_ARG --perf $PERF --perf-s $PERF_S --perf-hz $PERF_HZ --perf-bin $PERF_BIN --callgraph $CALLGRAPH --stacks $STACKS --stack-at $STACK_AT --stack-tool $STACK_TOOL --live-records $LIVE_RECORDS --table-rows $TABLE_ROWS --episode-max $DRAIN_TIMEOUT_S > \$d/watch.log 2>&1 < /dev/null & echo \\\$! > \$d/watch.pid"
 i=0
 while [ "\$i" -lt 30 ] && ! sudo -n grep -q watching "\$d/watch.events" 2>/dev/null; do sleep 1; i=\$((i + 1)); done
 if ! sudo -n grep -q watching "\$d/watch.events" 2>/dev/null; then sudo -n cat "\$d/watch.log"; exit 1; fi
 EOF
 WATCHING=1
+PROFILING=1
 
 log "drain session $LABEL: $TX transactions, $RUNS round(s), variants: $VARIANTS; fill and runs with: ${DRAIN_CNF:-nothing}; backlog in the $([ "$LIVE" -eq 1 ] && echo source binlog || echo spool); final checkpoint $FINAL_CHECKPOINT"
 FROM_SOURCE=false
@@ -266,12 +305,7 @@ EOF
 fi
 
 log "fetching the profile"
-rm -rf "$OUT/ceiling/node"
-mkdir -p "$OUT/ceiling/node"
-fetched=0
-if node "sudo -n tar -C $NODE_DIR -czf - --exclude='*.perf.data' ." > "$OUT/ceiling/node.tgz" && tar -xzf "$OUT/ceiling/node.tgz" -C "$OUT/ceiling/node"; then
-  fetched=1
-  rm -f "$OUT/ceiling/node.tgz"
+if fetch_profile; then
   if [ "$folded" -eq 1 ]; then
     node "sudo -n rm -rf $NODE_DIR" || log "WARNING: could not remove $NODE_DIR on the replica"
   fi
@@ -280,12 +314,16 @@ else
 fi
 
 sum_rc=0
-if [ "$fetched" -eq 1 ]; then
+if [ "$FETCHED" -eq 1 ]; then
   python3 -I "$here/ceiling_summary.py" "$OUT" > "$OUT/ceiling/summary.md" || sum_rc=$?
   cat "$OUT/ceiling/summary.md"
 fi
-if [ "$drain_rc" -ne 0 ]; then exit "$drain_rc"; fi
-if [ "$fetched" -ne 1 ]; then exit 1; fi
-if [ "$sum_rc" -ne 0 ]; then log "summary rc=$sum_rc: a drain run has no matching profile"; exit 3; fi
-if [ "$folded" -ne 1 ]; then log "the perf data was not folded: the step has no call graphs"; exit 3; fi
-exit 0
+if [ "$drain_rc" -ne 0 ]; then
+  if ls "$OUT"/run_*.json > /dev/null 2>&1; then log "the drain session failed (rc $drain_rc) after it published run results: the step is invalid"; finish 3; fi
+  log "the drain session failed (rc $drain_rc) without run results"
+  finish 1
+fi
+if [ "$FETCHED" -ne 1 ]; then finish 1; fi
+if [ "$sum_rc" -ne 0 ]; then log "summary rc=$sum_rc: a drain run has no matching profile"; finish 3; fi
+if [ "$folded" -ne 1 ]; then log "the perf data was not folded: the step has no call graphs"; finish 3; fi
+finish 0

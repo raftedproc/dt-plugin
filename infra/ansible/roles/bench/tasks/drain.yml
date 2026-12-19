@@ -102,6 +102,20 @@
         config_file: ""
       delegate_to: "{{ replica_host }}"
 
+    - name: Wait for CDC to stop before a fill that stays in the source binlog
+      ansible.mysql.mysql_query:
+        query: "SELECT VARIABLE_VALUE AS value FROM information_schema.GLOBAL_STATUS WHERE UPPER(VARIABLE_NAME) = 'DUCKDB_CDC_STATE'"
+        login_user: root
+        login_unix_socket: "{{ bench_socket }}"
+        config_file: ""
+      delegate_to: "{{ replica_host }}"
+      register: bench_drain_stopped_before_fill
+      until: bench_drain_stopped_before_fill.query_result[0][0].value == 'STOPPED'
+      retries: 120
+      delay: 2
+      changed_when: false
+      when: bench_drain_from_source | bool
+
     - name: Fill the source with write traffic while apply is held
       ansible.builtin.shell:
         cmd: |

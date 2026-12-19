@@ -297,6 +297,7 @@ need=$(sed -n 's/.*required_version *= *">= *\([0-9.]*\)".*/\1/p' "$ROOT"/terraf
 if [ "$need" = "1.9.0 " ]; then pass "every terraform env requires the version preflight checks for"; else fail "terraform envs require '$need', preflight checks for 1.9.0: change both together"; fi
 
 DRAIN_TIMEOUT=15 bash "$AWS_DIR/tests/drain_node_test.sh" > "$tmp/drain-node.log" 2>&1 && pass "drain_node.py unit checks" || { fail "drain_node.py unit checks"; cat "$tmp/drain-node.log"; }
+bash "$AWS_DIR/tests/ceiling_test.sh" > "$tmp/ceiling.log" 2>&1 && pass "ceiling_node.py and ceiling_summary.py unit checks" || { fail "ceiling_node.py and ceiling_summary.py unit checks"; cat "$tmp/ceiling.log"; }
 bash "$AWS_DIR/tests/proxy_ceiling_test.sh" > "$tmp/proxy-ceiling.log" 2>&1 && pass "proxy_ceiling.sh unit checks" || { fail "proxy_ceiling.sh unit checks"; cat "$tmp/proxy-ceiling.log"; }
 bash "$AWS_DIR/tests/content_check_test.sh" > "$tmp/content-check.log" 2>&1 && pass "content_check.sh unit checks" || { fail "content_check.sh unit checks"; cat "$tmp/content-check.log"; }
 bash "$AWS_DIR/tests/stand_test.sh" > "$tmp/stand.log" 2>&1 && pass "stand.sh checks against fake terraform, aws and ssh (account pin, resize re-arming, watchdog identity, kept terraform variables)" || { fail "stand.sh checks against fake terraform, aws and ssh"; cat "$tmp/stand.log"; }
