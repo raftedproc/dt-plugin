@@ -67,10 +67,12 @@ def stretches(samples):
     return out
 
 
-def still_value(s):
+def still_value(s, writing):
     applied = s.get("Duckdb_cdc_applied")
-    waiting = (s.get("Duckdb_cdc_backlog_records", "0") not in ("0", "")
+    waiting = (writing
+               or s.get("Duckdb_cdc_backlog_records", "0") not in ("0", "")
                or s.get("Duckdb_cdc_pending_records", "0") not in ("0", "")
+               or s.get("Duckdb_cdc_buffered_records", "0") not in ("0", "")
                or s.get("Duckdb_cdc_received", applied) != applied)
     return applied if waiting else ("idle", applied, id(s))
 
@@ -208,12 +210,13 @@ def main():
 
     window = [r for r in rows if start <= r.get("t", 0) <= end]
     statuses = [r for r in window if isinstance(r.get("s"), dict)]
-    sampled = [(r["t"], still_value(r["s"])) for r in statuses if r["s"].get("Duckdb_cdc_applied") not in (None, "")]
+    writers_end = min(driver_end, start + float(ctx.get("measure_s") or 0)) if has_window else start
+    sampled = [(r["t"], still_value(r["s"], start <= r["t"] <= writers_end)) for r in statuses if r["s"].get("Duckdb_cdc_applied") not in (None, "")]
     applied = [(t, v) for t, v in sampled if first_error is None or t < first_error]
     if applied:
         tail_value = applied[-1][1]
         for r in statuses_all:
-            t, v = r["t"], still_value(r["s"])
+            t, v = r["t"], still_value(r["s"], start <= r["t"] <= writers_end)
             if t <= end or r["s"].get("Duckdb_cdc_applied") in (None, "") or (first_error is not None and t >= first_error):
                 continue
             applied.append((t, v))
@@ -281,7 +284,17 @@ def main():
     driver_problem = ctx.get("driver_problem") or ""
     stall = longest[2] >= stall_s
     measured = bool(window_ran and has_window)
-    stopped = measured and (stall or cdc_phase == "window" or (catchup_timeout and catchup_phase == "after_window"))
+    catchup_outcome = ""
+    catchup_longest = 0.0
+    if catchup_timeout and catchup_phase == "after_window":
+        post = [r for r in statuses_all if r["t"] > writers_end and (first_error is None or r["t"] < first_error)
+                and r["s"].get("Duckdb_cdc_applied") not in (None, "")]
+        counters = [(number(r["s"].get("Duckdb_cdc_received")), number(r["s"].get("Duckdb_cdc_applied"))) for r in post]
+        advanced = len(counters) > 1 and (counters[-1][0] > counters[0][0] or counters[-1][1] > counters[0][1])
+        post_runs = stretches([(r["t"], still_value(r["s"], False)) for r in post])
+        catchup_longest = max([(b - a) - overlap(a, b, pauses) for a, b in post_runs], default=0.0)
+        catchup_outcome = "stalled" if (not advanced or catchup_longest >= stall_s) else "slow"
+    stopped = measured and (stall or cdc_phase == "window" or catchup_outcome == "stalled")
     if not window_ran and not (cdc_error or catchup_timeout or driver_problem):
         problems.append("the measured window did not run")
     if driver_problem.startswith("window"):
@@ -320,6 +333,9 @@ def main():
         "cdc_error_message": ctx.get("cdc_error_message") or (cdc_errors[0] if cdc_errors else ""),
         "catchup_timeout": catchup_timeout,
         "catchup_timeout_phase": catchup_phase,
+        "catchup_outcome": catchup_outcome,
+        "catchup_longest_still_s": round(catchup_longest, 1),
+        "leftover_queries": ctx.get("leftover_queries"),
         "driver_problem": driver_problem,
         "data_age_mean_s": round(sum(ages) / len(ages), 1) if ages else None,
         "data_age_max_s": round(max(ages), 1) if ages else None,

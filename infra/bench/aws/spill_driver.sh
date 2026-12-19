@@ -52,6 +52,7 @@ case $mode in
     else
       echo "gotpc=missing"
     fi
+    echo "apuser=$(cnf "$REP_CNF" user)"
     echo "source=$(src_sql -e 'select 1' 2>/dev/null || echo failed)"
     echo "replica=$(rep_sql -e 'select 1' 2>/dev/null || echo failed)"
     ;;

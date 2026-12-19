@@ -54,7 +54,12 @@ Environment (defaults in brackets):
   CAP_BYTES [6442450944]  CATCHUP_TIMEOUT_S [600]  QUIET_TIMEOUT_S [120]  RESTART_TIMEOUT_S [600]
   STOP_TIMEOUT_S [120]  LOAD_TIMEOUT_S [5400]  REPLICA_RESTART_CMD [ssh replica: systemctl restart mariadb]
   SPILL_NODE_ROOT [/srv/cdc-bench/spill]  SPILL_CNF_DIR [/srv/cdc-bench/bench]  BENCH_DATABASE [cdc_bench]
-  AP_USER [app: the user of the query streams, whose leftover queries are killed after a run]
+  SQL_TIMEOUT_S [60: limit of one remote mariadb call]
+The user of the query streams, whose leftover queries are killed after a run,
+is read from the replica.cnf that the driver uses.
+When OUT lies in a campaign state directory (OUT/../../stand.env with UP_AT)
+and CDC_BENCH_MAX_HOURS is set, a run starts only if its worst case ends
+25 minutes before the stand's lifetime does; otherwise the block ends with 3.
 
 go-tpc takes the database password only on its command line, so it is
 visible in the process list of the client while a driver step runs.
@@ -96,7 +101,8 @@ STOP_TIMEOUT_S=${STOP_TIMEOUT_S:-120}
 LOAD_TIMEOUT_S=${LOAD_TIMEOUT_S:-5400}
 POLL_S=${POLL_S:-5}
 REPLICA_RESTART_CMD=${REPLICA_RESTART_CMD:-}
-AP_USER=${AP_USER:-app}
+AP_USER=""
+SQL_TIMEOUT_S=${SQL_TIMEOUT_S:-60}
 NODE_ROOT=${SPILL_NODE_ROOT:-/srv/cdc-bench/spill}
 CNF_DIR=${SPILL_CNF_DIR:-/srv/cdc-bench/bench}
 PREFIX=${SPILL_PREFIX:-spill}
@@ -106,24 +112,28 @@ FETCH_S=120
 
 for v in $WAREHOUSES $LOAD_THREADS $COPY_PARALLEL $RUNS $TP_THREADS $AP_THREADS $WARMUP_S $MEASURE_S $INTERVAL_S $STALL_S \
   $SNAPSHOT_STILL_S $SNAPSHOT_MAX $SNAPSHOT_GAP_S $CAP_BYTES $CATCHUP_TIMEOUT_S $QUIET_TIMEOUT_S $RESTART_TIMEOUT_S \
-  $STOP_TIMEOUT_S $LOAD_TIMEOUT_S $POLL_S $Q15_VIEW $STRICT; do
+  $STOP_TIMEOUT_S $LOAD_TIMEOUT_S $POLL_S $Q15_VIEW $STRICT $SQL_TIMEOUT_S; do
   case $v in '' | *[!0-9]*) echo "not a number: '$v'" >&2; exit 2 ;; esac
 done
 case $CH_QUERIES in '' | *[!q0-9,]*) echo "CH_QUERIES must be a comma separated list like q1,q2" >&2; exit 2 ;; esac
-case $NODE_ROOT$CNF_DIR$DB$AP_USER$PREFIX in *[!A-Za-z0-9/_.-]*) echo "SPILL_NODE_ROOT, SPILL_CNF_DIR, BENCH_DATABASE, AP_USER and SPILL_PREFIX must be plain paths and names" >&2; exit 2 ;; esac
+case $NODE_ROOT$CNF_DIR$DB$PREFIX in *[!A-Za-z0-9/_.-]*) echo "SPILL_NODE_ROOT, SPILL_CNF_DIR, BENCH_DATABASE and SPILL_PREFIX must be plain paths and names" >&2; exit 2 ;; esac
 
 WARM_LIMIT_S=$(( WARMUP_S + 120 ))
 CH_LIMIT_S=$(( MEASURE_S + 300 ))
-RECOVER_S=$(( STOP_TIMEOUT_S + RESTART_TIMEOUT_S + CATCHUP_TIMEOUT_S + 60 ))
+SLACK_S=$(( SQL_TIMEOUT_S + POLL_S ))
+QUICK_S=$(( 2 * SQL_TIMEOUT_S ))
+COUNTS_S=$(( 10 * SQL_TIMEOUT_S ))
+RECOVER_S=$(( STOP_TIMEOUT_S + SLACK_S + RESTART_TIMEOUT_S + RESTART_TIMEOUT_S + SLACK_S + 3 * SQL_TIMEOUT_S + CATCHUP_TIMEOUT_S + SLACK_S ))
+WAIT_S=$(( CATCHUP_TIMEOUT_S + SLACK_S ))
+RUN_WORST_S=$(( WAIT_S + RECOVER_S + 3 * SQL_TIMEOUT_S + WARM_LIMIT_S + SLACK_S + WAIT_S + CH_LIMIT_S + SLACK_S \
+  + QUIET_TIMEOUT_S + 2 * SQL_TIMEOUT_S + SLACK_S + WAIT_S + SAMPLER_STOP_S + SLACK_S + FETCH_S + RECOVER_S ))
 
 worst_minutes() {
   local s run
   case $1 in
-    load) s=$(( CATCHUP_TIMEOUT_S + 2 * LOAD_TIMEOUT_S + CATCHUP_TIMEOUT_S + 600 )) ;;
+    load) s=$(( CATCHUP_TIMEOUT_S + 2 * LOAD_TIMEOUT_S + CATCHUP_TIMEOUT_S + 600 + 2 * COUNTS_S + 5 * QUICK_S )) ;;
     block)
-      run=$(( CATCHUP_TIMEOUT_S + RECOVER_S + WARM_LIMIT_S + CATCHUP_TIMEOUT_S + CH_LIMIT_S + QUIET_TIMEOUT_S \
-        + CATCHUP_TIMEOUT_S + SAMPLER_STOP_S + FETCH_S + RECOVER_S ))
-      s=$(( 120 + RECOVER_S + RUNS * run + 120 ))
+      s=$(( 120 + QUICK_S + 2 * SQL_TIMEOUT_S + RECOVER_S + COUNTS_S + RUNS * RUN_WORST_S + 4 * SQL_TIMEOUT_S + 120 ))
       ;;
     *) echo "worst load|block" >&2; exit 2 ;;
   esac
@@ -145,12 +155,16 @@ node_script() {
   return "$rc"
 }
 replica_sql() {
-  printf "sudo -n mariadb -NB <<'SPILL_SQL'\n%s\nSPILL_SQL\n" "$1" | node_script replica
+  printf "sudo -n timeout %s mariadb -NB <<'SPILL_SQL'\n%s\nSPILL_SQL\n" "$SQL_TIMEOUT_S" "$1" | node_script replica
 }
 source_sql() {
-  printf "sudo -n mariadb -NB <<'SPILL_SQL'\n%s\nSPILL_SQL\n" "$1" | node_script source
+  printf "sudo -n timeout %s mariadb -NB <<'SPILL_SQL'\n%s\nSPILL_SQL\n" "$SQL_TIMEOUT_S" "$1" | node_script source
 }
-driver() { node client "SPILL_CNF_DIR=$CNF_DIR SPILL_DB=$DB bash $NODE_ROOT/driver.sh $*"; }
+driver() {
+  local limit=$QUICK_S
+  [ "$1" = counts ] && limit=$COUNTS_S
+  node client "SPILL_CNF_DIR=$CNF_DIR SPILL_DB=$DB timeout $limit bash $NODE_ROOT/driver.sh $*"
+}
 field() { printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k{print $2; exit}'; }
 
 install_file() {
@@ -176,27 +190,35 @@ install_tools() {
   grep -qx 'gotpc=1.0.12' "$OUT/check.txt" || { log "FAIL: go-tpc on the client is not 1.0.12 (run the bench action tpcc_tools): $(tr '\n' ' ' < "$OUT/check.txt")"; return 1; }
   { grep -qx 'source=1' "$OUT/check.txt" && grep -qx 'replica=1' "$OUT/check.txt"; } || { log "FAIL: the client cannot reach the source and the replica with the bench credentials: $(tr '\n' ' ' < "$OUT/check.txt")"; return 1; }
   node replica "command -v gdb >/dev/null && command -v python3 >/dev/null" || { log "FAIL: gdb or python3 is missing on the replica (run the bench action tpcc_tools)"; return 1; }
+  AP_USER=$(sed -n 's/^apuser=//p' "$OUT/check.txt")
+  case $AP_USER in '' | *[!A-Za-z0-9_.-]*) log "FAIL: the driver reports no usable query user in replica.cnf: '$AP_USER'"; return 1 ;; esac
 }
 
 replica_status() { replica_sql "SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'"; }
 
 BINLOG_AT=""
 received_all() {
-  local rf=$1 rp=$2 out
+  local rf=$1 rp=$2 af=${3:-} out
   BINLOG_AT=""
   case $rf in '' | *[!A-Za-z0-9._-]*) return 1 ;; esac
   case $rp in '' | *[!0-9]*) return 1 ;; esac
+  case $af in *[!A-Za-z0-9._-]*) return 1 ;; esac
   out=$({
-    printf 'rf=%s\nrp=%s\n' "$rf" "$rp"
+    printf 'set -o pipefail\nrf=%s\nrp=%s\naf=%s\nlimit=%s\n' "$rf" "$rp" "$af" "$SQL_TIMEOUT_S"
     cat <<'EOF_BINLOG'
-m=$(sudo -n mariadb -NBe 'SHOW MASTER STATUS' | cut -f1,2)
+m=$(sudo -n timeout "$limit" mariadb -NBe 'SHOW MASTER STATUS') || exit 0
 mf=$(printf '%s\n' "$m" | cut -f1)
 mp=$(printf '%s\n' "$m" | cut -f2)
 echo "at $mf:$mp"
-[ -n "$mf" ] && [ "$rf" = "$mf" ] || exit 0
+[ -n "$mf" ] && [ -n "$mp" ] && [ "$rf" = "$mf" ] || exit 0
+[ -z "$af" ] || [ "$af" = "$mf" ] || exit 0
 if [ "$rp" -ge "$mp" ]; then echo received; exit 0; fi
-rest=$(sudo -n mariadb -NBe "SHOW BINLOG EVENTS IN '$rf' FROM $rp" | cut -f3) || exit 0
-printf '%s\n' "$rest" | grep -vxE 'Format_desc|Gtid_list|Binlog_checkpoint|Rotate|Start_encryption|' > /dev/null || echo received
+rest=$(sudo -n timeout "$limit" mariadb -NBe "SHOW BINLOG EVENTS IN '$rf' FROM $rp LIMIT 50") || exit 0
+[ "$(grep -c . <<< "$rest")" -lt 50 ] || exit 0
+types=$(cut -f3 <<< "$rest") || exit 0
+rc=0
+grep -vxE 'Format_desc|Gtid_list|Binlog_checkpoint|Rotate|Start_encryption|' <<< "$types" > /dev/null || rc=$?
+if [ "$rc" -eq 1 ]; then echo received; fi
 EOF_BINLOG
   } | node_script source 2>/dev/null) || return 1
   BINLOG_AT=$(printf '%s\n' "$out" | sed -n 's/^at //p')
@@ -265,7 +287,7 @@ wait_driver() {
     fi
     if [ $(( $(date +%s) - t0 )) -ge "$limit" ]; then
       log "driver step $name did not end within ${limit}s"
-      node client "kill \$(cat $dir/$name.pid) 2>/dev/null; pkill -x go-tpc; true" || true
+      node client "kill \$(cat $dir/$name.pid) 2>/dev/null; pkill -x go-tpc; sudo -n pkill -x mariadb-dump; true" || true
       return 2
     fi
     sleep "$POLL_S"
@@ -335,9 +357,9 @@ restart_replica() {
   replica_sql "SET GLOBAL duckdb_cdc_enabled=OFF" > /dev/null || { log "FAIL: could not switch CDC off on the replica"; return 1; }
   wait_state STOPPED "$STOP_TIMEOUT_S" || { log "FAIL: CDC did not stop before the restart"; return 1; }
   if [ -n "$REPLICA_RESTART_CMD" ]; then
-    bash -c "$REPLICA_RESTART_CMD" || { log "FAIL: the restart command failed"; return 1; }
+    timeout "$RESTART_TIMEOUT_S" bash -c "$REPLICA_RESTART_CMD" || { log "FAIL: the restart command failed or took over ${RESTART_TIMEOUT_S}s"; return 1; }
   else
-    node replica "sudo -n systemctl restart mariadb" || { log "FAIL: systemctl restart mariadb failed on the replica"; return 1; }
+    node replica "sudo -n timeout $RESTART_TIMEOUT_S systemctl restart mariadb" || { log "FAIL: systemctl restart mariadb failed on the replica or took over ${RESTART_TIMEOUT_S}s"; return 1; }
   fi
   t0=$(date +%s)
   until replica_sql "SELECT 1" > /dev/null 2>&1; do
@@ -360,11 +382,11 @@ restart_replica() {
 
 quiesce_replica() {
   {
-    printf 'user=%s\n' "$AP_USER"
+    printf 'user=%s\nlimit=%s\n' "$AP_USER" "$SQL_TIMEOUT_S"
     cat <<'EOF_QUIESCE'
-ids=$(sudo -n mariadb -NBe "select id from information_schema.processlist where user='$user' and command='Query'")
+ids=$(sudo -n timeout "$limit" mariadb -NBe "select id from information_schema.processlist where user='$user' and command='Query'")
 n=0
-for id in $ids; do sudo -n mariadb -e "KILL QUERY $id" 2>/dev/null && n=$((n + 1)); done
+for id in $ids; do sudo -n timeout "$limit" mariadb -e "KILL QUERY $id" 2>/dev/null && n=$((n + 1)); done
 echo "$n"
 EOF_QUIESCE
   } | node_script replica
@@ -383,18 +405,19 @@ disk_use() {
 }
 
 purge_binlogs() {
-  local st rf rp
+  local st rf rp af
   st=$(replica_status 2>/dev/null) || st=""
   rf=$(field "$st" Duckdb_cdc_received_file)
   rp=$(field "$st" Duckdb_cdc_received_position)
-  if received_all "$rf" "$rp"; then
+  af=$(field "$st" Duckdb_cdc_applied_file)
+  if [ -n "$af" ] && received_all "$rf" "$rp" "$af"; then
     if source_sql "PURGE BINARY LOGS BEFORE NOW()" > /dev/null; then
       log "purged the source binlogs before $BINLOG_AT (CDC received $rf:$rp)"
     else
       log "WARNING: PURGE BINARY LOGS failed on the source"
     fi
   else
-    log "WARNING: binlogs kept: CDC received ${rf:-?}:${rp:-?}, source at ${BINLOG_AT:-?}"
+    log "WARNING: binlogs kept: CDC received ${rf:-?}:${rp:-?}, applied file ${af:-?}, source at ${BINLOG_AT:-?}"
   fi
 }
 
@@ -409,7 +432,7 @@ RUN_RC=0
 CAP=0
 STAND_ID=""
 run_one() {
-  local run=$1 label dir out_l json pre=0 warm_c=0 catch=0 killed=0 tmp_after=0 t0 order w
+  local run=$1 label dir out_l json pre=0 warm_c=0 catch=0 killed=0 leftover=0 tmp_after=0 t0 order w
   local cdc_phase="" catchup_timeout="" driver_problem="" window_ran=0
   label=$PREFIX-$VARIANT-b$BLOCK-r$run
   dir=$NODE_ROOT/$label
@@ -441,7 +464,7 @@ run_one() {
   fi
   if [ -z "$driver_problem$cdc_phase$catchup_timeout" ]; then
     log "run $label: measured window ${MEASURE_S}s, $TP_THREADS TPC-C threads and $AP_THREADS query streams on the replica ($CH_QUERIES)"
-    node replica "sudo -n touch $dir/armed" || log "WARNING: could not arm the gdb snapshots"
+    node replica "echo \$(( \$(date +%s) + $MEASURE_S )) | sudo -n tee $dir/armed > /dev/null" || log "WARNING: could not arm the gdb snapshots"
     window_ran=1
     w=0
     driver bg "$dir" ch ch "$dir" "$WAREHOUSES" "$MEASURE_S" "$TP_THREADS" "$AP_THREADS" "$CH_QUERIES" || w=1
@@ -450,10 +473,13 @@ run_one() {
     case $w in 0) ;; 2) driver_problem=window_timeout ;; *) driver_problem=window_failed ;; esac
     killed=$(quiesce_replica 2>/dev/null || echo 0)
     t0=$(date +%s)
-    while [ "$(ap_queries)" != 0 ]; do
-      if [ $(( $(date +%s) - t0 )) -ge "$QUIET_TIMEOUT_S" ]; then log "WARNING: queries of $AP_USER still run on the replica ${QUIET_TIMEOUT_S}s after the run"; break; fi
+    while :; do
+      leftover=$(ap_queries)
+      [ "$leftover" != 0 ] || break
+      if [ $(( $(date +%s) - t0 )) -ge "$QUIET_TIMEOUT_S" ]; then log "WARNING: $leftover queries of $AP_USER still run on the replica ${QUIET_TIMEOUT_S}s after the run"; break; fi
       sleep "$POLL_S"
     done
+    case $leftover in '' | *[!0-9]*) leftover=-1 ;; esac
     w=0
     wait_caught_up "$CATCHUP_TIMEOUT_S" || w=$?
     case $w in 0) catch=$CATCHUP_S ;; 2) cdc_phase=after_window ;; *) catchup_timeout=after_window ;; esac
@@ -485,7 +511,7 @@ json.dump({
     "catchup_ok": $( [ -z "$cdc_phase$catchup_timeout" ] && echo True || echo False ),
     "catchup_timeout": $( [ -n "$catchup_timeout" ] && echo True || echo False ), "catchup_timeout_phase": "$catchup_timeout",
     "driver_problem": "$driver_problem",
-    "killed_queries": int("${killed:-0}" or 0), "tmp_after_kb": int("${tmp_after:-0}" or 0),
+    "killed_queries": int("${killed:-0}" or 0), "leftover_queries": $leftover, "tmp_after_kb": int("${tmp_after:-0}" or 0),
     "cdc_error": $( [ -n "$cdc_phase" ] && echo True || echo False ), "cdc_error_detected": "$cdc_phase",
     "cdc_error_message": sys.argv[2],
 }, open(sys.argv[1], "w"), indent=2, sort_keys=True)

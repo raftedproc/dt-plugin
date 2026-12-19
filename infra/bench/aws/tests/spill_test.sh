@@ -33,13 +33,14 @@ if window:
 applied = 0
 received = 0
 idle_from = spec.get("idle_from")
+freeze = spec.get("freeze", [0, 0])
 with open(os.path.join(d, "replica/x/cdc.jsonl"), "w") as f:
     for t in range(960, 1400, 5):
         rel = t - start
         if pause and pause[0] <= rel < pause[1]:
             f.write(json.dumps({"t": t + 0.5, "err": "status query timed out"}) + "\n")
             continue
-        if idle_from is None or rel < idle_from:
+        if (idle_from is None or rel < idle_from) and not (freeze[0] <= rel < freeze[1]):
             received += 100
         if not (hold[0] <= rel < hold[1]):
             applied = received
@@ -85,9 +86,9 @@ no_error_key() { [ -f "$1" ] && ! grep -q '"error"' "$1"; }
 make_run "$tmp/a1" '{"variant": "A", "block": 1, "run": 1, "hold": [100, 185], "pause": [120, 150]}'
 j=$tmp/out/spill_A_b1_r1.json
 check "spill_run accepts a complete run" analyse a1 "$j"
-check "a still stretch of 80 s with a 30 s gdb pause is not a stall, raw it is" is "$j" False stall
+check "a still stretch of 85 s with a 30 s gdb pause is not a stall, raw it is" is "$j" False stall
 check "the raw still stretch is kept as the secondary metric" is "$j" True stall_raw
-check "the corrected still stretch subtracts the gdb pause" is "$j" 50.0 longest_still_s
+check "the corrected still stretch subtracts the gdb pause" is "$j" 55.0 longest_still_s
 check "missing samples during a gdb pause do not fail the coverage check" no_error_key "$j"
 check "the gdb pause is reported" is "$j" 30.0 gdb_pause_s_in_window
 check "errors while reading results count" is "$j" 2 query_errors
@@ -101,13 +102,19 @@ check "tpmC is read" is "$j" 6000.0 tpmc
 make_run "$tmp/a2" '{"variant": "A", "block": 1, "run": 2, "hold": [260, 345]}'
 j=$tmp/out/spill_A_b1_r2.json
 analyse a2 "$j" || true
-check "a still stretch open at window end continues to the next change" is "$j" 80.0 longest_still_s
+check "a still stretch open at window end continues to the next change" is "$j" 85.0 longest_still_s
 check "that stretch is a stall and the run stopped" is "$j" True stopped
 
-make_run "$tmp/a3" '{"variant": "A", "block": 1, "run": 3, "idle_from": 150}'
+make_run "$tmp/a3" '{"variant": "A", "block": 1, "run": 3, "idle_from": 300}'
 j=$tmp/out/spill_A_b1_r3.json
 analyse a3 "$j" || true
-check "a flat applied counter with nothing to apply is not a stall" is "$j" False stall
+check "flat counters with nothing to apply after the writers stopped are not a stall" is "$j" False stall
+
+make_run "$tmp/a4" '{"variant": "A", "block": 1, "run": 4, "freeze": [150, 230]}'
+j=$tmp/out/spill_A_b1_r4.json
+analyse a4 "$j" || true
+check "a stuck receiver (received equal to applied, both flat) while the writers run is a stall" is "$j" True stall
+check "the stuck receiver stretch lasts 80 s" is "$j" 80.0 longest_still_s
 
 make_run "$tmp/b1" '{"variant": "B", "block": 2, "run": 1, "error_at": 120}'
 j=$tmp/out/spill_B_b2_r1.json
@@ -123,11 +130,18 @@ analyse b2 "$j" || true
 check "a CDC error after the window end is classified after_window" is "$j" after_window cdc_error_phase
 check "a CDC error after the window does not stop the run" is "$j" False stopped
 
-make_run "$tmp/b3" '{"variant": "B", "block": 3, "run": 1, "catchup_timeout": "after_window"}'
+make_run "$tmp/b3" '{"variant": "B", "block": 3, "run": 1, "catchup_timeout": "after_window", "hold": [290, 1000], "idle_from": 300}'
 j=$tmp/out/spill_B_b3_r1.json
 analyse b3 "$j" || true
-check "a catch-up timeout after the window stops the run" is "$j" True stopped
+check "a catch-up timeout with the applied counter still is stalled" is "$j" stalled catchup_outcome
+check "a stalled catch-up after the window stops the run" is "$j" True stopped
 check "a catch-up timeout run carries no error key" no_error_key "$j"
+
+make_run "$tmp/b6" '{"variant": "B", "block": 3, "run": 3, "catchup_timeout": "after_window"}'
+j=$tmp/out/spill_B_b3_r3.json
+analyse b6 "$j" || true
+check "a catch-up timeout while the counters advance is slow" is "$j" slow catchup_outcome
+check "a slow catch-up does not stop the run" is "$j" False stopped
 
 make_run "$tmp/b4" '{"variant": "B", "block": 3, "run": 2, "error_at": -20, "window": false}'
 j=$tmp/out/spill_B_b3_r2.json
@@ -149,8 +163,8 @@ cp "$tmp/out/spill_B_b3_r1.json" "$tmp/out/spill-b3-B-a2/spill_B_b3_r1.json"
 check "spill_summary runs" bash -c "python3 -I '$here/spill_summary.py' --stand-id stand1 --out '$tmp/sum' '$tmp/out' '$tmp/other' > '$tmp/sum.txt'"
 s=$tmp/sum/summary.json
 check "runs of another stand are ignored" bash -c "[ \"\$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))[\"ignored_other_stands\"]))' '$s')\" = 1 ]"
-check "measured runs per variant exclude the warmup error and the broken run" bash -c "[ \"\$(python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))[\"variants\"]; print(v[\"A\"][\"runs\"], v[\"B\"][\"runs\"], v[\"B\"][\"excluded\"], v[\"B\"][\"not_measured\"])' '$s')\" = '3 3 1 1' ]"
-check "stopped counts the stall, the CDC error in the window and the catch-up timeout" bash -c "[ \"\$(python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))[\"variants\"]; print(v[\"A\"][\"stopped\"], v[\"B\"][\"stopped\"], v[\"B\"][\"cdc_errors_warmup\"], v[\"B\"][\"cdc_errors_after_window\"])' '$s')\" = '1 2 1 1' ]"
+check "measured runs per variant exclude the warmup error and the broken run" bash -c "[ \"\$(python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))[\"variants\"]; print(v[\"A\"][\"runs\"], v[\"B\"][\"runs\"], v[\"B\"][\"excluded\"], v[\"B\"][\"not_measured\"])' '$s')\" = '4 4 1 1' ]"
+check "stopped counts the stall, the CDC error in the window and the catch-up timeout" bash -c "[ \"\$(python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))[\"variants\"]; print(v[\"A\"][\"stopped\"], v[\"B\"][\"stopped\"], v[\"B\"][\"cdc_errors_warmup\"], v[\"B\"][\"cdc_errors_after_window\"], v[\"B\"][\"catchup_slow\"])' '$s')\" = '2 2 1 1 1' ]"
 check "a block is stopped when any of its runs stopped" bash -c "[ \"\$(python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))[\"variants\"]; print(v[\"A\"][\"blocks_stopped\"], v[\"A\"][\"blocks\"], v[\"B\"][\"blocks_stopped\"], v[\"B\"][\"blocks\"])' '$s')\" = '1 1 2 2' ]"
 check "the summary prints the run and block level Fisher tests" bash -c "grep -q 'one-sided Fisher exact test that A stops more often than B: p = ' '$tmp/sum.txt' && grep -q 'Blocks with at least one stopped run' '$tmp/sum.txt'"
 check "a later attempt replaces an earlier one" grep -q 'Superseded by a later attempt' "$tmp/sum.txt"

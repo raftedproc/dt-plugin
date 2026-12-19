@@ -70,7 +70,7 @@ def top(values):
 COLUMNS = [
     ("order", "order", 0), ("label", "run", 0), ("variant", "variant", 0), ("stopped", "stopped", 0),
     ("stall", "stall", 0), ("longest_still_s", "longest still s", 0), ("longest_still_raw_s", "raw, with gdb pauses", 0),
-    ("cdc_error_phase", "CDC error", 0), ("catchup_timeout_phase", "catch-up timeout", 0), ("driver_problem", "driver", 0),
+    ("cdc_error_phase", "CDC error", 0), ("catchup_timeout_phase", "catch-up timeout", 0), ("catchup_outcome", "catch-up outcome", 0), ("driver_problem", "driver", 0),
     ("data_age_mean_s", "age mean s", 1), ("data_age_max_s", "age max s", 0), ("tmp_kb_at_window_start", "tmp KiB at start", 0),
     ("peak_tmp_gib", "peak tmp GiB", 1), ("cap_effective_bytes", "cap seen B", 0), ("applied_tps", "applied tx/s", 0),
     ("tpmc", "tpmC", 0), ("queries", "queries", 0), ("query_errors", "query errors", 0),
@@ -103,7 +103,7 @@ def main():
     for v in ("A", "B"):
         mine = [r for r in runs if r.get("variant") == v]
         ok = [r for r in mine if not r.get("error") and r.get("measured")]
-        clean = [r for r in ok if not r.get("cdc_error_in_window") and not r.get("catchup_timeout")]
+        clean = [r for r in ok if not r.get("cdc_error_in_window") and r.get("catchup_outcome") != "stalled"]
         for r in ok:
             blocks.setdefault((v, r.get("block")), []).append(bool(r.get("stopped")))
         variants[v] = {
@@ -114,7 +114,8 @@ def main():
             "cdc_errors_in_window": sum(1 for r in ok if r.get("cdc_error_in_window")),
             "cdc_errors_warmup": sum(1 for r in mine if r.get("cdc_error_phase") == "warmup"),
             "cdc_errors_after_window": sum(1 for r in mine if r.get("cdc_error_phase") == "after_window"),
-            "catchup_timeouts": sum(1 for r in ok if r.get("catchup_timeout") and r.get("catchup_timeout_phase") == "after_window"),
+            "catchup_timeouts": sum(1 for r in ok if r.get("catchup_outcome") == "stalled"),
+            "catchup_slow": sum(1 for r in ok if r.get("catchup_outcome") == "slow"),
             "catchup_timeouts_warmup": sum(1 for r in mine if r.get("catchup_timeout_phase") == "warmup"),
             "driver_problems": sum(1 for r in mine if r.get("driver_problem")),
             "not_measured": sum(1 for r in mine if not r.get("error") and not r.get("measured")),
@@ -152,8 +153,8 @@ def main():
 
     lines.append("")
     head = ["variant", "runs", "stopped", "stalls", "stalls raw", "CDC errors in window / warmup / after",
-            "catch-up timeouts after window / warmup", "driver problems", "not measured", "excluded",
-            "longest still s, median / max (runs without CDC error or timeout)", "age mean s, median (same)",
+            "catch-up timeouts after window stalled / slow / warmup", "driver problems", "not measured", "excluded",
+            "longest still s, median / max (runs without CDC error or stalled catch-up)", "age mean s, median (same)",
             "age max s, max (same)", "peak tmp GiB, median / max (same)", "applied tx/s, median (same)",
             "tpmC, median", "queries", "query errors", "of them cap", "cap seen B", "blocks stopped"]
     lines.append("| " + " | ".join(head) + " |")
@@ -163,7 +164,7 @@ def main():
         lines.append("| " + " | ".join([
             label, str(x["runs"]), str(x["stopped"]), str(x["stalls"]), str(x["stalls_raw"]),
             "%d / %d / %d" % (x["cdc_errors_in_window"], x["cdc_errors_warmup"], x["cdc_errors_after_window"]),
-            "%d / %d" % (x["catchup_timeouts"], x["catchup_timeouts_warmup"]), str(x["driver_problems"]),
+            "%d / %d / %d" % (x["catchup_timeouts"], x["catchup_slow"], x["catchup_timeouts_warmup"]), str(x["driver_problems"]),
             str(x["not_measured"]), str(x["excluded"]),
             "%s / %s" % (fmt(x["longest_still_s_median"]), fmt(x["longest_still_s_max"])),
             fmt(x["data_age_mean_s_median"]), fmt(x["data_age_max_s_max"]),
@@ -176,13 +177,13 @@ def main():
     if p is None:
         lines.append("Fisher exact test: not computed, a variant has no measured run.")
     else:
-        lines.append("Replication stopped in the window (applied counter still >= %s s outside gdb pauses, a CDC error in the window, or no catch-up after it): A %d of %d, B %d of %d; one-sided Fisher exact test that A stops more often than B: p = %.4f."
+        lines.append("Replication stopped in the window (applied counter still >= %s s outside gdb pauses, a CDC error in the window, or a catch-up after it that timed out while stalled): A %d of %d, B %d of %d; one-sided Fisher exact test that A stops more often than B: p = %.4f."
                      % (threshold, a["stopped"], a["runs"], b["stopped"], b["runs"], p))
     if p_block is not None:
         lines.append("Blocks with at least one stopped run: A %d of %d, B %d of %d; one-sided Fisher exact test: p = %.4f."
                      % (a["blocks_stopped"], a["blocks"], b["blocks_stopped"], b["blocks"], p_block))
     if p_stall is not None:
-        lines.append("Stalls only, runs without a CDC error or catch-up timeout: A %d of %d, B %d of %d; one-sided Fisher exact test: p = %.4f."
+        lines.append("Stalls only, runs without a CDC error in the window or a stalled catch-up: A %d of %d, B %d of %d; one-sided Fisher exact test: p = %.4f."
                      % (a["clean_stalls"], a["clean_runs"], b["clean_stalls"], b["clean_runs"], p_stall))
     if p_raw is not None:
         lines.append("Stalls with gdb pauses counted as still time: A %d of %d, B %d of %d; one-sided Fisher exact test: p = %.4f."
