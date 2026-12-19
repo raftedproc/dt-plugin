@@ -133,6 +133,11 @@ def file_size(path):
         return None
 
 
+def expected_tables(args):
+    stored = stored_rows()
+    return {"stored": stored, "live": {name: args.table_rows for name in stored}, "live_source": "table_size"}
+
+
 def table_state(database):
     state = {"stored": stored_rows(), "live": {}}
     names = mariadb(
@@ -198,6 +203,7 @@ def take_stack(tool, pid, path, timeout):
     except subprocess.TimeoutExpired as exc:
         output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
         rc = "timeout"
+    usable = stack_usable(tool, rc, output)
     if rc != 0:
         try:
             os.kill(int(pid), signal.SIGCONT)
@@ -206,7 +212,15 @@ def take_stack(tool, pid, path, timeout):
     ended = time.time()
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(output)
-    return {"tool": tool, "file": os.path.basename(path), "start": round(started, 3), "end": round(ended, 3), "rc": rc}
+    return {"tool": tool, "file": os.path.basename(path), "start": round(started, 3), "end": round(ended, 3), "rc": rc, "usable": usable}
+
+
+def stack_usable(tool, rc, output):
+    if rc == 0:
+        return True
+    if tool == "eu-stack" and rc == 1:
+        return len(re.findall(r"^TID \d+:", output, re.M)) >= 2
+    return False
 
 
 class Perf:
@@ -406,8 +420,6 @@ def run_episode(args, index, armed, release_t):
         episode["windows"].append(current)
     episode["end_t"] = round(time.time(), 3)
     episode["stack_tool"] = tool
-    if live and episode["end_reason"] == "drained" and args.tables:
-        episode["tables_after"] = table_state(args.database)
     with open(os.path.join(directory, "episode.json"), "w", encoding="utf-8") as handle:
         json.dump(episode, handle, indent=1)
     return episode
@@ -446,11 +458,11 @@ def watch(args):
             previous["active"], previous["pid"] = active, pid
             if started:
                 armed = {"pid": pid, "t": round(time.time(), 3), "status": status, "cnf": read_text(args.drain_cnf),
-                         "settings": variables(), "tables": {"stored": stored_rows(), "live": {}} if args.tables else {}}
+                         "settings": variables(), "tables": expected_tables(args) if args.tables else {}}
                 index += 1
                 note("episode %d started pid=%s applied=%s" % (index, pid, status.get("Duckdb_cdc_applied")))
                 episode = run_episode(args, index, armed, armed["t"])
-                if episode["end_reason"] in ("idle", "cdc_stopped", "server_lost") and episode["windows"] == []:
+                if episode["end_reason"] in ("idle", "cdc_stopped", "server_lost", "stopped") and episode["windows"] == []:
                     shutil.rmtree(os.path.join(args.out, "ep-%03d" % index), ignore_errors=True)
                     note("episode %d discarded: %s before the first window" % (index, episode["end_reason"]))
                     index -= 1
@@ -550,26 +562,36 @@ def fold(script_text_lines):
     return counts
 
 
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def finalize_file(args, entry, data):
     base = data[: -len(".perf.data")]
     item = {"episode": entry, "file": os.path.basename(data), "bytes": file_size(data)}
     started = time.time()
+    proc = subprocess.Popen(
+        [args.perf_bin, "report", "-i", data, "--stdio", "--no-inline", "--no-children",
+         "--sort", "dso,sym", "-g", "none", "--percent-limit", "0.3"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            [args.perf_bin, "report", "-i", data, "--stdio", "--no-inline", "--no-children",
-             "--sort", "dso,sym", "-g", "none", "--percent-limit", "0.3"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", timeout=args.file_timeout,
-        )
+        out, err = proc.communicate(timeout=args.file_timeout)
         with open(base + ".self.txt", "w", encoding="utf-8") as handle:
-            handle.write(proc.stdout if proc.returncode == 0 else proc.stderr)
+            handle.write(out if proc.returncode == 0 else err)
         item["report"] = proc.returncode
     except subprocess.TimeoutExpired:
+        kill_group(proc)
+        proc.communicate()
         item["report"] = "timeout"
     proc = subprocess.Popen(
         [args.perf_bin, "script", "-i", data, "--no-inline", "-F", "comm,tid,ip,sym,dso"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True,
     )
-    timer = threading.Timer(args.file_timeout, proc.kill)
+    timer = threading.Timer(args.file_timeout, kill_group, (proc,))
     timer.start()
     try:
         counts = fold(proc.stdout)
@@ -650,6 +672,7 @@ def main():
     w.add_argument("--max-episodes", type=int, default=64)
     w.add_argument("--live-records", type=int, default=0)
     w.add_argument("--live-idle", type=float, default=30.0)
+    w.add_argument("--table-rows", type=int, default=10000000)
     f = sub.add_parser("finalize")
     f.add_argument("--out", required=True)
     f.add_argument("--file-timeout", type=int, default=900)

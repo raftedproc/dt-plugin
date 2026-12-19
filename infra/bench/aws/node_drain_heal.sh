@@ -15,6 +15,15 @@ if [ -n "${pids// /}" ]; then
   sudo -n timeout 900 bash -c 'for p; do tail --pid="$p" -f /dev/null; done' _ $pids
   sudo -n kill -KILL $pids 2> /dev/null
 fi
+watchers=$(sudo -n pgrep -f '^python3 ceiling_node[.]py (watch|finalize)( |$)' | tr '\n' ' ')
+if [ -n "${watchers// /}" ]; then
+  echo "drain heal: SIGTERM to ceiling_node.py $watchers"
+  for d in /srv/cdc-bench/ceiling/*/; do [ -d "$d" ] && sudo -n touch "$d/stop"; done
+  sudo -n kill -TERM $watchers 2> /dev/null
+  sudo -n timeout 120 bash -c 'for p; do tail --pid="$p" -f /dev/null; done' _ $watchers
+  sudo -n kill -KILL $watchers 2> /dev/null
+  sudo -n pkill -x perf
+fi
 if [ ! -e "$datadir" ] && [ -d "$backup" ]; then
   echo "drain heal: $datadir is missing, moving $backup back"
   sudo -n mv "$backup" "$datadir"

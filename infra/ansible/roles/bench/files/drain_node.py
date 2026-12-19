@@ -188,6 +188,20 @@ def half_rates(samples, applied0, count, elapsed):
     return half, round(first), round(second)
 
 
+def start_cdc(poll):
+    query("SET GLOBAL duckdb_cdc_enabled=ON")
+    ready = time.time() + 900
+    while True:
+        state = status()
+        if state.get("Duckdb_cdc_state") == "ERROR":
+            raise RuntimeError(state.get("Duckdb_cdc_error", "CDC error"))
+        if state.get("Duckdb_cdc_state") in ("CONNECTING", "RUNNING", "BACKPRESSURE"):
+            return state
+        if time.time() > ready:
+            raise RuntimeError(f"CDC did not start: state {state.get('Duckdb_cdc_state')}")
+        time.sleep(poll)
+
+
 def source_phase(samples, reader, applied0, count):
     first_received = reader[0][1]
     total = reader[-1][1] - first_received
@@ -553,21 +567,11 @@ def main():
         wait_service(180)
         previous, backup = backup, ""
         drop_datadir_backup(previous)
-        query("SET GLOBAL duckdb_cdc_enabled=ON")
 
         # R12: baseline for the delta waits. The counters are cumulative; with
         # the old "received >= target" comparison a replica that had been
         # running for a while satisfied it immediately.
-        ready = time.time() + 900
-        while True:
-            baseline = status()
-            if baseline.get("Duckdb_cdc_state") == "ERROR":
-                raise RuntimeError(baseline.get("Duckdb_cdc_error", "CDC error"))
-            if baseline.get("Duckdb_cdc_state") in ("CONNECTING", "RUNNING", "BACKPRESSURE"):
-                break
-            if time.time() > ready:
-                raise RuntimeError(f"CDC did not start: state {baseline.get('Duckdb_cdc_state')}")
-            time.sleep(1)
+        baseline = status() if args.from_source else start_cdc(1)
         applied0 = int(baseline.get("Duckdb_cdc_applied", 0) or 0)
         deadline = time.time() + args.timeout
         last_received = -1
@@ -600,9 +604,9 @@ def main():
         mismatched = [name for name, wanted in requested.items() if not same_value(wanted, settings.get(name))]
         if mismatched:
             raise RuntimeError("settings not in effect: " + ", ".join(f"{name}={settings.get(name)}" for name in mismatched))
-        held = status() if args.from_source else state
-        applied_held = int(held.get("Duckdb_cdc_applied", 0) or 0)
         profiler = start_profiler(args.profile_dir, args.name, pid) if args.profile_dir else None
+        held = start_cdc(0.05) if args.from_source else state
+        applied_held = int(held.get("Duckdb_cdc_applied", 0) or 0)
         cpu0 = cpu_seconds(pid)
         io0 = written_bytes(pid)
         host0 = host_sample()
@@ -611,7 +615,6 @@ def main():
         latest = dict(threads0)
         start_ts = time.time()
         started = time.monotonic()
-        source_base = applied0
         if args.from_source:
             applied0 = applied_held
             received = int(held.get("Duckdb_cdc_received", 0) or 0)
@@ -630,7 +633,7 @@ def main():
                 if now_received != reader[-1][1]:
                     reader.append((polled, now_received))
                 received = now_received
-                if received - source_base < 0.9 * args.target_records or polled - reader[-1][0] < 5:
+                if received - applied0 < 0.9 * args.target_records or polled - reader[-1][0] < 5:
                     time.sleep(args.poll)
                     continue
             if applied >= received:
