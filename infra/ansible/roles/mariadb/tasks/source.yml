@@ -112,3 +112,23 @@
     timeout: 180
     delay: 1
   when: not ansible_check_mode
+
+- name: Install the helper that lowers and restores the load-time settings
+  ansible.builtin.copy:
+    src: prepare_settings.sh
+    dest: "{{ mariadb_prepare_settings_tool }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Put the configured settings back after a load that was interrupted
+  ansible.builtin.command:
+    argv:
+      - "{{ mariadb_prepare_settings_tool }}"
+      - restore
+  environment:
+    SOCKET: "{{ mariadb_socket }}"
+  register: mariadb_prepare_settings_restore
+  changed_when: "'restored:' in mariadb_prepare_settings_restore.stdout"
+  failed_when: mariadb_prepare_settings_restore.rc != 0
+  when: not ansible_check_mode

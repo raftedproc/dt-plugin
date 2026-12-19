@@ -12,17 +12,22 @@
   tags: [common]
 
 - name: Create the bench working directories
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: directory
-    owner: "{{ cdc_bench_user }}"
-    group: "{{ cdc_bench_group }}"
-    mode: "0755"
-  loop:
-    - "{{ cdc_bench_root }}"
-    - "{{ cdc_bench_root }}/bench"
-    - "{{ cdc_bench_root }}/results"
-    - "{{ cdc_bench_root }}/collect"
+  ansible.builtin.command:
+    argv:
+      - install
+      - -d
+      - -o
+      - "{{ cdc_bench_user }}"
+      - -g
+      - "{{ cdc_bench_group }}"
+      - -m
+      - "0755"
+      - "{{ cdc_bench_root }}"
+      - "{{ cdc_bench_root }}/bench"
+      - "{{ cdc_bench_root }}/results"
+      - "{{ cdc_bench_root }}/collect"
+  changed_when: false
+  check_mode: false
   when: cdc_bench_root | length > 0
 
 - name: Apply kernel performance settings

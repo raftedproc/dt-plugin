@@ -5,7 +5,10 @@
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `bench_action` | `setup` | `setup`, `prepare`, `run`, `live`, `paced`, `drain` |
+| `bench_action` | `setup` | `setup`, `prepare` (старт, ожидание и возврат настроек source), `prepare_start`, `prepare_wait`, `settle`, `run`, `live`, `paced`, `drain` |
+| `bench_prepare_light_writes` | `true` | на время `prepare` source получает `innodb_doublewrite=OFF` и больший redo (`bench_prepare_log_file_size`, не больше трети свободного места); значения сохраняются в `/run/cdc-prepare-saved.env` и возвращаются `cdc-prepare-settings restore` |
+| `bench_prepare_dirty_pages_max` / `bench_prepare_dirty_wait` | `1000` / `3600` | сколько грязных страниц допустимо и сколько секунд ждать перед возвратом настроек |
+| `bench_prepare_marker` | `prepare.done` | метка успешного `prepare` в `bench_workdir`; без неё фикстура проверяется по строкам и индексу `k`, неполная строится заново |
 | `bench_tables` | `8` | число таблиц sbtest |
 | `bench_table_size` | `10000000` | строк на таблицу |
 | `bench_threads` | `16` | потоки sysbench |

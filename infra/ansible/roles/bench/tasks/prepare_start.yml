@@ -1,0 +1,179 @@
+---
+- name: Read the number of sbtest tables on the source
+  ansible.mysql.mysql_query:
+    query: "SELECT COUNT(*) AS tables_count FROM information_schema.tables WHERE table_schema='{{ bench_db }}' AND table_name REGEXP '^sbtest[0-9]+$'"
+    login_host: "{{ bench_source_host }}"
+    login_port: "{{ bench_source_port }}"
+    login_user: "{{ bench_user }}"
+    login_password: "{{ bench_password }}"
+    login_db: "{{ bench_db }}"
+    config_file: ""
+  register: bench_prepare_tables
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Remember the current fixture size
+  ansible.builtin.set_fact:
+    bench_existing_tables: "{{ bench_prepare_tables.query_result[0][0].tables_count | default(0) | int }}"
+
+- name: Read the marker of a finished prepare
+  ansible.builtin.slurp:
+    src: "{{ bench_workdir }}/{{ bench_prepare_marker }}"
+  register: bench_prepare_marker_file
+  failed_when: false
+
+- name: Check the rows and the secondary index of tables that have no marker
+  when:
+    - bench_existing_tables | int == bench_tables | int
+    - bench_prepare_marker_file.content is not defined or (bench_prepare_marker_file.content | b64decode | trim) != bench_prepare_marker_text
+  block:
+    - name: Count the rows of every table
+      ansible.mysql.mysql_query:
+        query: "{{ range(1, bench_tables | int + 1) | map('string') | map('regex_replace', '^', 'SELECT COUNT(*) AS c FROM sbtest') | join(' UNION ALL ') }}"
+        login_host: "{{ bench_source_host }}"
+        login_port: "{{ bench_source_port }}"
+        login_user: "{{ bench_user }}"
+        login_password: "{{ bench_password }}"
+        login_db: "{{ bench_db }}"
+        config_file: ""
+      register: bench_prepare_rows
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Count the tables that have the secondary index
+      ansible.mysql.mysql_query:
+        query: "SELECT COUNT(DISTINCT table_name) AS c FROM information_schema.statistics WHERE table_schema='{{ bench_db }}' AND table_name REGEXP '^sbtest[0-9]+$' AND index_name REGEXP '^k_[0-9]+$'"
+        login_host: "{{ bench_source_host }}"
+        login_port: "{{ bench_source_port }}"
+        login_user: "{{ bench_user }}"
+        login_password: "{{ bench_password }}"
+        login_db: "{{ bench_db }}"
+        config_file: ""
+      register: bench_prepare_indexes
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+- name: Decide whether the fixture is complete and has to be built
+  ansible.builtin.import_tasks: prepare_decide.yml
+
+- name: Write the marker for a fixture that is complete but has none
+  ansible.builtin.copy:
+    content: "{{ bench_prepare_marker_text }}\n"
+    dest: "{{ bench_workdir }}/{{ bench_prepare_marker }}"
+    owner: "{{ cdc_bench_user }}"
+    group: "{{ cdc_bench_group }}"
+    mode: "0644"
+  when:
+    - not bench_prepare_marker_ok | bool
+    - bench_prepare_rows_ok | bool
+
+- name: Skip prepare when the fixture is already complete
+  ansible.builtin.debug:
+    msg: >-
+      The fixture of {{ bench_tables }} tables with {{ bench_table_size }} rows is complete;
+      prepare is skipped. Use -e bench_force=true to rebuild.
+  changed_when: false
+  when: not bench_prepare_needed | bool
+
+- name: Stop a prepare that an interrupted run left behind
+  ansible.builtin.command:
+    argv: [pkill, -x, sysbench]
+  register: bench_prepare_orphan
+  changed_when: bench_prepare_orphan.rc == 0
+  failed_when: bench_prepare_orphan.rc not in [0, 1]
+  when:
+    - bench_prepare_needed | bool
+    - bench_existing_tables | int != 0
+
+- name: Clean a partial or forced fixture before the prepare starts again
+  ansible.builtin.command:
+    argv:
+      - sysbench
+      - "{{ bench_workdir }}/{{ bench_lua }}"
+      - --db-driver=mysql
+      - "--mysql-host={{ bench_source_host }}"
+      - "--mysql-port={{ bench_source_port }}"
+      - "--mysql-user={{ bench_user }}"
+      - "--config-file={{ bench_workdir }}/password.sysbench"
+      - "--mysql-db={{ bench_db }}"
+      - --mysql-ssl=off
+      - "--tables={{ bench_tables }}"
+      - "--table-size={{ bench_table_size }}"
+      - "--threads={{ bench_threads }}"
+      - cleanup
+  args:
+    chdir: "{{ bench_workdir }}"
+  no_log: true
+  changed_when: true
+  when:
+    - bench_prepare_needed | bool
+    - bench_existing_tables | int != 0
+
+- name: Remove the marker of the fixture that is being rebuilt
+  ansible.builtin.file:
+    path: "{{ bench_workdir }}/{{ bench_prepare_marker }}"
+    state: absent
+  when: bench_prepare_needed | bool
+
+- name: Lighten the source writes for the load
+  when:
+    - bench_prepare_needed | bool
+    - bench_prepare_light_writes | bool
+  delegate_to: "{{ source_host }}"
+  block:
+    - name: Put the configured settings back after an earlier interrupted load
+      ansible.builtin.command:
+        argv:
+          - "{{ bench_prepare_settings_tool }}"
+          - restore
+          - --force
+      environment:
+        SOCKET: "{{ bench_source_root_socket }}"
+      changed_when: false
+
+    - name: Stop flushing every write twice and give the redo log room
+      ansible.builtin.command:
+        argv:
+          - "{{ bench_prepare_settings_tool }}"
+          - lower
+          - "{{ bench_prepare_log_file_size | human_to_bytes }}"
+      environment:
+        SOCKET: "{{ bench_source_root_socket }}"
+        DATADIR: "{{ bench_source_datadir }}"
+      changed_when: true
+
+    - name: Remember that the settings are lowered
+      ansible.builtin.set_fact:
+        bench_prepare_light_applied: true
+
+- name: Prepare the sysbench fixture on the source
+  ansible.builtin.command:
+    argv:
+      - sysbench
+      - "{{ bench_workdir }}/{{ bench_lua }}"
+      - --db-driver=mysql
+      - "--mysql-host={{ bench_source_host }}"
+      - "--mysql-port={{ bench_source_port }}"
+      - "--mysql-user={{ bench_user }}"
+      - "--config-file={{ bench_workdir }}/password.sysbench"
+      - "--mysql-db={{ bench_db }}"
+      - --mysql-storage-engine=innodb
+      - --mysql-ssl=off
+      - --auto-inc=off
+      - "--tables={{ bench_tables }}"
+      - "--table-size={{ bench_table_size }}"
+      - "--threads={{ bench_threads }}"
+      - "--rand-seed={{ bench_rand_seed }}"
+      - prepare
+  args:
+    chdir: "{{ bench_workdir }}"
+  async: "{{ bench_prepare_timeout }}"
+  poll: 0
+  register: bench_prepare_job
+  no_log: true
+  changed_when: true
+  when: bench_prepare_needed | bool
+

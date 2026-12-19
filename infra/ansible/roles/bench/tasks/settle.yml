@@ -1,0 +1,22 @@
+---
+- name: Let the source finish writing the loaded pages and return to its configured settings
+  delegate_to: "{{ source_host }}"
+  block:
+    - name: Wait until the source has written the loaded pages out
+      ansible.builtin.command:
+        argv:
+          - "{{ bench_prepare_settings_tool }}"
+          - wait-dirty
+          - "{{ bench_prepare_dirty_pages_max }}"
+          - "{{ bench_prepare_dirty_wait }}"
+      environment:
+        SOCKET: "{{ bench_source_root_socket }}"
+      changed_when: false
+  always:
+    - name: Restore the configured settings and read every one of them back
+      ansible.builtin.command:
+        argv: ["{{ bench_prepare_settings_tool }}", restore]
+      environment:
+        SOCKET: "{{ bench_source_root_socket }}"
+      register: bench_settle_restore
+      changed_when: "'restored:' in bench_settle_restore.stdout"

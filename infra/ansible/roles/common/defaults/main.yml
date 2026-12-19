@@ -9,7 +9,7 @@ mariadb_keyring: /etc/apt/keyrings/mariadb.gpg
 common_require_ubuntu_2404: true
 common_install_packages: true
 common_install_perf: true
-common_install_mariadb_test: "{{ inventory_hostname in ((groups['source'] | default([])) + (groups['replica'] | default([]))) }}"
+common_install_mariadb_test: "{{ common_tls_mode == 'mariadb_test' and inventory_hostname in ((groups['source'] | default([])) + (groups['replica'] | default([]))) }}"
 common_update_cache: true
 
 common_base_packages:

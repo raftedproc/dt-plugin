@@ -1,16 +1,20 @@
 ---
 - name: Install ProxySQL
   ansible.builtin.import_tasks: install.yml
+  when: proxysql_phase in ['full', 'install']
   tags: [proxysql]
 
 - name: Render the ProxySQL configuration
   ansible.builtin.import_tasks: configure.yml
+  when: proxysql_phase in ['full', 'install']
   tags: [proxysql]
 
 - name: Apply the ProxySQL runtime configuration
   ansible.builtin.import_tasks: apply.yml
+  when: proxysql_phase in ['full', 'install']
   tags: [proxysql]
 
 - name: Verify ProxySQL
   ansible.builtin.import_tasks: verify.yml
+  when: proxysql_phase in ['full', 'verify']
   tags: [proxysql, verify]

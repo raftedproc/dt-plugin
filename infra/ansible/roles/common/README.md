@@ -9,7 +9,7 @@ sysctl и TLS-материал. Роль идемпотентна; все ком
 | `common_base_packages` | список | базовые пакеты, sysbench, mariadb-client, python3-pymysql |
 | `common_build_packages` | список | cmake/gcc/libmariadb-dev для сборки из исходников |
 | `common_install_perf` | `true` | ставить `linux-tools-<kernel>` с fallback на generic |
-| `common_install_mariadb_test` | source/replica | ставить `mariadb-test` для std_data |
+| `common_install_mariadb_test` | source/replica при `common_tls_mode=mariadb_test` | ставить `mariadb-test` для std_data; при `generate` и `provided` не ставится |
 | `common_tls_mode` | `mariadb_test` | `mariadb_test`, `generate`, `provided` |
 | `common_tls_dir` | `/etc/mysql/tls` | куда кладутся `ca.pem`, `server-cert.pem`, `server-key.pem` |
 | `common_sysctl_settings` | perf/kptr | настройки ядра; в Docker пустой словарь |

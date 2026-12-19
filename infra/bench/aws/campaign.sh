@@ -720,6 +720,7 @@ do_up() {
 do_provision() {
   ensure_safety || return $?
   local args=() a
+  args+=(-e @vars/fixture_fast.yml)
   for a in $PROVISION_ARGS; do args+=("$a"); done
   stand provision --placement "${FIRST_PLACEMENT:-client}" ${args[@]+"${args[@]}"} || return $?
 }

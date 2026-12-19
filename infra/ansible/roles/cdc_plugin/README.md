@@ -22,6 +22,8 @@ snapshot в DuckDB и включает поток. Артефакт `.so` не �
 | `cdc_plugin_wait_running_seconds` / `cdc_plugin_wait_stopped_seconds` | см. defaults | сколько ждать `RUNNING` после включения и `STOPPED` после выключения |
 | `cdc_plugin_verify_snapshot` | `true` | сверять count(*) source/replica |
 | `cdc_plugin_snapshot_client` | `client_host` | узел с mariadb-dump |
+| `cdc_plugin_snapshot_method` | `dump` | `dump`: `mariadb-dump` и INSERT; `load_data`: строки текстом в `LOAD DATA LOCAL INFILE`, нужны только NOT NULL колонки (роль проверяет это на source до остановки потока) |
+| `cdc_plugin_snapshot_parallel` | `1` | сколько таблиц грузится одновременно; быстрый вариант (`vars/fixture_fast.yml`): `load_data` и 8 |
 
 Snapshot: `SHOW CREATE TABLE` → замена `ENGINE=InnoDB` на `ENGINE=DuckDB`,
 drop/create на реплике, `mariadb-dump | mariadb`, затем сверка counts.
@@ -37,7 +39,9 @@ drop/create на реплике, `mariadb-dump | mariadb`, затем сверк
 остановки потока и после загрузки; если она сдвинулась, плей падает с
 сообщением, что в источник писали во время snapshot, и маркер не ставится.
 `snapshot_load.sh` ждёт каждую фоновую загрузку и завершается с ошибкой,
-если упала хотя бы одна таблица.
+если упала хотя бы одна таблица. В режиме `load_data` каждая таблица читается
+одним `SELECT` внутри `START TRANSACTION WITH CONSISTENT SNAPSHOT`, как и
+`--single-transaction` у `dump`; позиция binlog и сверка `COUNT(*)` те же.
 
 Включение (`enable.yml`): после `duckdb_cdc_enabled=ON` роль ждёт
 `Duckdb_cdc_state=RUNNING` и `Duckdb_cdc_source_connected=1`. `ERROR`
