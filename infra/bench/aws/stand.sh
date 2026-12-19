@@ -384,7 +384,8 @@ watchdog_stop() {
 }
 
 watchdog_start() {
-  ( nohup "$SELF" "$SHAPE" "$WORKSPACE" watchdog "$@" > /dev/null 2>&1 < /dev/null & )
+  ( perl -e '$SIG{$_} = "DEFAULT" for qw(INT TERM HUP PIPE); setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' \
+      nohup "$SELF" "$SHAPE" "$WORKSPACE" watchdog "$@" > /dev/null 2>&1 < /dev/null & )
 }
 
 arm_until() {
