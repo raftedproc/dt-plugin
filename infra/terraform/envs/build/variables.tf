@@ -143,3 +143,20 @@ variable "ansible_ssh_private_key_file" {
   type        = string
   default     = null
 }
+
+variable "allowed_account_ids" {
+  description = "AWS account ids the provider may act in; empty means no restriction. stand.sh passes CDC_BENCH_AWS_ACCOUNT here."
+  type        = list(string)
+  default     = []
+}
+
+variable "max_lifetime_minutes" {
+  description = "Each node powers itself off, and so terminates, this many minutes after first boot; 0 disables the timer. The default covers a plan made without stand.sh; stand.sh up passes its own value (CDC_BENCH_MAX_HOURS plus two hours)."
+  type        = number
+  default     = 840
+
+  validation {
+    condition     = var.max_lifetime_minutes >= 0
+    error_message = "max_lifetime_minutes must not be negative."
+  }
+}
