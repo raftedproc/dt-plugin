@@ -1,12 +1,12 @@
 spill-tools|10|0|none|timeout=30|{stand} bench tpcc_tools --skip-tags collect
-spill-load|60|0|none|timeout=215|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 bench/aws/spill_series.sh {shape} {ws} load
-spill-canary|12|0|plain|metrics=1,client=100,steal=3,files=canary_*.json,timeout=120|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=1 WARMUP_S=10 MEASURE_S=60 SPILL_PREFIX=canary STRICT=1 bench/aws/spill_series.sh {shape} {ws} block B 1
-spill-b1-A|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=220|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block A 1
-spill-b2-B|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=220|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block B 2
-spill-b3-B|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=220|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block B 3
-spill-b4-A|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=220|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block A 4
-spill-b5-A|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=220|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block A 5
-spill-b6-B|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=220|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block B 6
-spill-b7-B|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=220|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block B 7
-spill-b8-A|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=220|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block A 8
+spill-load|60|0|none|timeout=245|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 bench/aws/spill_series.sh {shape} {ws} load
+spill-canary|12|0|plain|metrics=1,client=100,steal=3,files=canary_*.json,timeout=195|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=1 WARMUP_S=10 MEASURE_S=60 SPILL_PREFIX=canary STRICT=1 bench/aws/spill_series.sh {shape} {ws} block B 1
+spill-b1-A|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=340|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block A 1
+spill-b2-B|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=340|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block B 2
+spill-b3-B|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=340|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block B 3
+spill-b4-A|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=340|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block A 4
+spill-b5-A|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=340|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block A 5
+spill-b6-B|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=340|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block B 6
+spill-b7-B|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=340|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block B 7
+spill-b8-A|24|0|plain|metrics=1,client=100,steal=3,files=spill_*.json,timeout=340|OUT={out} STAND_CMD={stand_cmd} WAREHOUSES=100 RUNS=2 bench/aws/spill_series.sh {shape} {ws} block A 8
 spill-summary|2|0|none|timeout=10|sid=$(OUT={out} STAND_CMD={stand_cmd} bench/aws/spill_series.sh {shape} {ws} standid) && [ -n "$sid" ] && python3 -I bench/aws/spill_summary.py --stand-id "$sid" --out {out} {out}/..

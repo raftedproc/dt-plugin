@@ -44,6 +44,14 @@ def db_bytes(datadir):
     return total
 
 
+def writers_until(path):
+    try:
+        with open(path) as handle:
+            return float(handle.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
+
+
 def server_pid():
     out = subprocess.run(["pgrep", "-x", "mariadbd"], capture_output=True, text=True)
     pids = out.stdout.split()
@@ -84,7 +92,9 @@ def main():
                 still_since = now
             waiting = (values.get("Duckdb_cdc_backlog_records", "0") not in ("0", "")
                        or values.get("Duckdb_cdc_pending_records", "0") not in ("0", "")
-                       or values.get("Duckdb_cdc_received") != applied)
+                       or values.get("Duckdb_cdc_buffered_records", "0") not in ("0", "")
+                       or values.get("Duckdb_cdc_received") != applied
+                       or now <= writers_until(armed_file))
             if not waiting:
                 still_since = now
         samples.write(json.dumps(row, sort_keys=True) + "\n")
