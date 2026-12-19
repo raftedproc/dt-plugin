@@ -53,10 +53,13 @@ Environment:
   WATCH_MAX_S  the profiler ends by itself after this many seconds (default: 21600)
   REQUIRE_PERF 1 fails before the fill when perf cannot record call graphs of
                mariadbd on the replica (default: 1)
-  INSTALL      1 installs perf (linux-tools of the running kernel), gdb and
+  INSTALL      1 installs perf (linux-tools of the running kernel) and
                elfutils on the replica when missing (default: 1)
-  FILE_TIMEOUT_S FINALIZE_MAX_S FINALIZE_JOBS   folding limits per perf file and
-               in all, parallel folds (default: 900, 3600, 4)
+  FINALIZE_MAX_S FINALIZE_JOBS FILE_TIMEOUT_S   folding limit in all, parallel
+               folds, limit per perf report and per perf script (default: 3600,
+               4, and FINALIZE_MAX_S / (2 * ceil(files / FINALIZE_JOBS)) with
+               files = windows * RUNS * variants; a larger FILE_TIMEOUT_S is
+               refused because the last files could not finish in time)
   DRAIN_ARGS   further arguments for 'stand.sh bench drain'
   STAND_CMD    stand.sh to use (default: the one next to this script)
 
@@ -96,14 +99,14 @@ DRAIN_TIMEOUT_S=${DRAIN_TIMEOUT_S:-900}
 CHECKPOINT_TIMEOUT_S=${CHECKPOINT_TIMEOUT_S:-600}
 STACK_MAX_MS=${STACK_MAX_MS:-2500}
 TABLE_ROWS=${TABLE_ROWS:-10000000}
-FILE_TIMEOUT_S=${FILE_TIMEOUT_S:-900}
+FILE_TIMEOUT_S=${FILE_TIMEOUT_S:-}
 FINALIZE_MAX_S=${FINALIZE_MAX_S:-3600}
 FINALIZE_JOBS=${FINALIZE_JOBS:-4}
 DRAIN_ARGS=${DRAIN_ARGS:-}
 LABEL=$(basename "$OUT")
 NODE_DIR=/srv/cdc-bench/ceiling/$LABEL
 
-for v in "$TX" "$RUNS" "$THREADS" "$PERF" "$PERF_S" "$PERF_HZ" "$STACKS" "$MIN_BACKLOG" "$REQUIRE_PERF" "$INSTALL" "$WATCH_MAX_S" "$FILE_TIMEOUT_S" "$FINALIZE_MAX_S" "$FINALIZE_JOBS" "$DRAIN_TIMEOUT_S" "$CHECKPOINT_TIMEOUT_S" "$STACK_MAX_MS" "$TABLE_ROWS"; do
+for v in "$TX" "$RUNS" "$THREADS" "$PERF" "$PERF_S" "$PERF_HZ" "$STACKS" "$MIN_BACKLOG" "$REQUIRE_PERF" "$INSTALL" "$WATCH_MAX_S" "$FINALIZE_MAX_S" "$FINALIZE_JOBS" "$DRAIN_TIMEOUT_S" "$CHECKPOINT_TIMEOUT_S" "$STACK_MAX_MS" "$TABLE_ROWS"; do
   case $v in '' | *[!0-9]*) echo "not a number: $v" >&2; exit 2 ;; esac
 done
 case $CALLGRAPH in dwarf | fp | none) ;; *) echo "CALLGRAPH must be dwarf, fp or none: $CALLGRAPH" >&2; exit 2 ;; esac
@@ -135,6 +138,21 @@ PY
 case $EXTRA_CNF in *[!A-Za-z0-9_.=,-]*) echo "EXTRA_CNF holds characters other than name=value pairs and commas: $EXTRA_CNF" >&2; exit 2 ;; esac
 DRAIN_CNF=$(printf '%s' "$EXTRA_CNF" | tr ',' ';')
 WINDOW_ARG=$(printf '%s' "$WINDOWS" | tr ' ' ',')
+[ "$FINALIZE_JOBS" -ge 1 ] || { echo "FINALIZE_JOBS must be at least 1" >&2; exit 2; }
+NVARIANTS=$(printf '%s' "$VARIANTS_JSON" | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)["bench_drain_variants"]))')
+NWINDOWS=$(printf '%s\n' "$WINDOWS" | wc -w | tr -d ' ')
+PERF_FILES=$((NWINDOWS * RUNS * NVARIANTS))
+FOLD_BATCHES=$(( (PERF_FILES + FINALIZE_JOBS - 1) / FINALIZE_JOBS ))
+[ "$FOLD_BATCHES" -ge 1 ] || FOLD_BATCHES=1
+if [ -z "$FILE_TIMEOUT_S" ]; then
+  FILE_TIMEOUT_S=$((FINALIZE_MAX_S / (2 * FOLD_BATCHES)))
+fi
+case $FILE_TIMEOUT_S in '' | *[!0-9]*) echo "not a number: $FILE_TIMEOUT_S" >&2; exit 2 ;; esac
+if [ $((2 * FILE_TIMEOUT_S * FOLD_BATCHES)) -gt "$FINALIZE_MAX_S" ]; then
+  echo "FILE_TIMEOUT_S=$FILE_TIMEOUT_S: $PERF_FILES perf files in $FOLD_BATCHES round(s) of $FINALIZE_JOBS need up to $((2 * FILE_TIMEOUT_S * FOLD_BATCHES)) s, more than FINALIZE_MAX_S=$FINALIZE_MAX_S" >&2
+  exit 2
+fi
+[ "$FILE_TIMEOUT_S" -ge 60 ] || { echo "FILE_TIMEOUT_S=$FILE_TIMEOUT_S is below 60 s: raise FINALIZE_MAX_S or FINALIZE_JOBS" >&2; exit 2; }
 
 mkdir -p "$OUT/ceiling"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/ceiling/events.log"; }
@@ -298,7 +316,7 @@ stop_watcher
 
 folded=1
 if [ "$PERF" -eq 1 ]; then
-  log "folding the perf data on the replica"
+  log "folding the perf data on the replica: up to $PERF_FILES files, $FINALIZE_JOBS at a time, ${FILE_TIMEOUT_S}s per perf command, ${FINALIZE_MAX_S}s in all"
   node_script <<EOF || { folded=0; log "WARNING: folding the perf data failed; the samples and stack snapshots are still fetched, the raw perf data stays in $NODE_DIR"; }
 sudo -n bash -c "cd $NODE_DIR && timeout $FINALIZE_MAX_S python3 ceiling_node.py finalize --out $NODE_DIR --file-timeout $FILE_TIMEOUT_S --jobs $FINALIZE_JOBS --perf-bin $PERF_BIN"
 EOF

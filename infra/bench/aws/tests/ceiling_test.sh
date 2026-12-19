@@ -7,7 +7,12 @@ FAILED=0
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; FAILED=$((FAILED + 1)); }
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+cleanup() {
+  local f
+  for f in "$tmp"/pids-*; do [ -f "$f" ] && xargs kill < "$f" 2> /dev/null; done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 check() {
   local name=$1
@@ -140,10 +145,46 @@ assert [w["reader_growing"] for w in r["windows"]] == [True, False], r["windows"
 assert r["source_phase"]["seconds"] == 6 and r["tables_before"]["dead_pct"] == 9.1, r
 text = summary.breakdown("cprof-x/base", results)
 assert "while the reader still read the source" in text and "1.0k tx/s" in text, text
+assert "used: round 1: w1 at 0.10 of the backlog, 4.8% deleted rows" in text, text
+tail = [dict(results[0], windows=[dict(w, reader_growing=False) for w in results[0]["windows"]])]
+text = summary.breakdown("cprof-x/base", tail)
+assert "in the spool tail" in text and "round 1: w2 at 0.80 of the backlog, 9.1% deleted rows" in text, text
 json.dump(dict(json.load(open(os.path.join(ep, "episode.json"))), live_records=0, release_t=104, armed_t=99, release_seen_late=True),
           open(os.path.join(ep, "episode.json"), "w"))
 results, unmatched, extra = summary.step(step)
 assert not unmatched and results[0]["match_gap_s"] == 0.0 and results[0]["anchor_t"] == 100, results[0]
 PY
+
+mkdir -p "$tmp/fin/ep-001" "$tmp/bin"
+: > "$tmp/fin/ep-001/w1.perf.data"
+cat > "$tmp/bin/perf" <<'STUB'
+#!/usr/bin/env bash
+sleep 300 &
+echo $! >> "$STUB_PIDS"
+echo $$ >> "$STUB_PIDS"
+wait
+STUB
+chmod +x "$tmp/bin/perf"
+alive() { local p n=0; while read -r p; do kill -0 "$p" 2> /dev/null && n=$((n + 1)); done < "$1"; echo "$n"; }
+: > "$tmp/pids-timeout"
+STUB_PIDS="$tmp/pids-timeout" timeout 60 python3 -I "$AWS/ceiling_node.py" finalize --out "$tmp/fin" --perf-bin "$tmp/bin/perf" --file-timeout 1 --jobs 1 > /dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 1 ] && [ "$(wc -l < "$tmp/pids-timeout")" -eq 4 ] && [ "$(alive "$tmp/pids-timeout")" -eq 0 ]; then
+  pass "a per-file timeout kills perf report and perf script with their children"
+else
+  fail "per-file timeout: rc $rc, $(alive "$tmp/pids-timeout") of $(wc -l < "$tmp/pids-timeout") processes alive"
+fi
+: > "$tmp/pids-term"
+STUB_PIDS="$tmp/pids-term" python3 -I "$AWS/ceiling_node.py" finalize --out "$tmp/fin" --perf-bin "$tmp/bin/perf" --file-timeout 120 --jobs 1 > /dev/null 2>&1 &
+fin=$!
+for _ in $(seq 1 50); do [ "$(wc -l < "$tmp/pids-term")" -ge 2 ] && break; sleep 0.1; done
+kill -TERM "$fin"
+wait "$fin"
+rc=$?
+if [ "$rc" -eq 143 ] && [ "$(wc -l < "$tmp/pids-term")" -ge 2 ] && [ "$(alive "$tmp/pids-term")" -eq 0 ]; then
+  pass "SIGTERM to finalize kills the running perf process groups"
+else
+  fail "SIGTERM to finalize: rc $rc, $(alive "$tmp/pids-term") of $(wc -l < "$tmp/pids-term") processes alive"
+fi
 
 if [ "$FAILED" -eq 0 ]; then echo "== OK: ceiling profiler checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi

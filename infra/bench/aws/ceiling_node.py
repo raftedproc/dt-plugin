@@ -17,6 +17,8 @@ import time
 IGNORED_DISKS = ("loop", "ram", "zram", "sr", "fd", "dm-", "md")
 RUNNING_STATES = ("RUNNING", "BACKPRESSURE", "CONNECTING")
 STOP = {"flag": False}
+CHILDREN = set()
+CHILDREN_LOCK = threading.Lock()
 
 
 def on_signal(_signum, _frame):
@@ -569,15 +571,36 @@ def kill_group(proc):
         pass
 
 
+def child(argv, stderr=subprocess.PIPE):
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stderr, text=True, errors="replace", start_new_session=True)
+    with CHILDREN_LOCK:
+        CHILDREN.add(proc)
+    return proc
+
+
+def release(proc):
+    with CHILDREN_LOCK:
+        CHILDREN.discard(proc)
+
+
+def kill_children():
+    with CHILDREN_LOCK:
+        procs = list(CHILDREN)
+    for proc in procs:
+        kill_group(proc)
+
+
+def on_finalize_signal(signum, _frame):
+    kill_children()
+    os._exit(128 + signum)
+
+
 def finalize_file(args, entry, data):
     base = data[: -len(".perf.data")]
     item = {"episode": entry, "file": os.path.basename(data), "bytes": file_size(data)}
     started = time.time()
-    proc = subprocess.Popen(
-        [args.perf_bin, "report", "-i", data, "--stdio", "--no-inline", "--no-children",
-         "--sort", "dso,sym", "-g", "none", "--percent-limit", "0.3"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True,
-    )
+    proc = child([args.perf_bin, "report", "-i", data, "--stdio", "--no-inline", "--no-children",
+                  "--sort", "dso,sym", "-g", "none", "--percent-limit", "0.3"])
     try:
         out, err = proc.communicate(timeout=args.file_timeout)
         with open(base + ".self.txt", "w", encoding="utf-8") as handle:
@@ -587,10 +610,9 @@ def finalize_file(args, entry, data):
         kill_group(proc)
         proc.communicate()
         item["report"] = "timeout"
-    proc = subprocess.Popen(
-        [args.perf_bin, "script", "-i", data, "--no-inline", "-F", "comm,tid,ip,sym,dso"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True,
-    )
+    finally:
+        release(proc)
+    proc = child([args.perf_bin, "script", "-i", data, "--no-inline", "-F", "comm,tid,ip,sym,dso"], subprocess.DEVNULL)
     timer = threading.Timer(args.file_timeout, kill_group, (proc,))
     timer.start()
     try:
@@ -598,6 +620,7 @@ def finalize_file(args, entry, data):
         proc.wait()
     finally:
         timer.cancel()
+        release(proc)
     if proc.returncode == 0:
         with open(base + ".folded", "w", encoding="utf-8") as handle:
             for key, value in sorted(counts.items(), key=lambda kv: -kv[1]):
@@ -613,6 +636,15 @@ def finalize_file(args, entry, data):
 
 
 def finalize(args):
+    signal.signal(signal.SIGTERM, on_finalize_signal)
+    signal.signal(signal.SIGINT, on_finalize_signal)
+    try:
+        return finalize_all(args)
+    finally:
+        kill_children()
+
+
+def finalize_all(args):
     jobs = []
     for entry in sorted(os.listdir(args.out)):
         directory = os.path.join(args.out, entry)
