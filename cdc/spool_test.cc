@@ -460,6 +460,7 @@ void ConcurrentDiscard()
   Spool spool(temp.path, "source", 1, LIMIT);
   const std::string payload(1ULL << 20, 'd');
   constexpr int RECORDS = 60;
+  std::atomic<int> finished{0};
   std::atomic<bool> done{false};
   std::atomic<uint64_t> read{0};
   std::thread writer([&] {
@@ -468,10 +469,11 @@ void ConcurrentDiscard()
       std::vector<SpoolRecord> batch(3, SpoolRecord{0, "bin.001", uint64_t(i), payload});
       spool.AppendBatch(batch);
     }
-    done = true;
+    if (++finished == 2) done = true;
   });
   std::thread second([&] {
-    while (!done) spool.Append("bin.002", 1, "x");
+    for (int i = 0; i < RECORDS; ++i) spool.Append("bin.002", uint64_t(i), "x");
+    if (++finished == 2) done = true;
   });
   uint64_t sequence = 0;
   auto drain = [&](bool wait) {
