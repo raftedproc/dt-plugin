@@ -267,7 +267,7 @@ This is the one place where measured bottlenecks and ideas for the next speed-up
 
 ## How to measure
 
-`mysql-test/duckdb/speed-bench/drain.py` runs a source and a target server on this machine (`/usr/sbin/mariadbd`, sysbench, and the TLS files of the MariaDB test package are needed) and must run as root. The `new` variant uses `build/ha_duckdb.so` and `build-cdc/duckdb_cdc.so`; any other variant is given as `name|engine.so|cdc.so`, built from its own commit. Results are written as JSON under `--root`.
+`mysql-test/duckdb/speed-bench/drain.py` runs a source and a target server on this machine (`/usr/sbin/mariadbd`, sysbench, and the TLS files of the MariaDB test package are needed) and must run as root. The `new` variant uses the engine of a sibling duckdb-engine checkout, `../duckdb-engine/build/ha_duckdb.so`, and `build/duckdb_cdc.so` of this repository, unless `CDC_TEST_PLUGIN` and `CDC_TEST_CDC_PLUGIN` name others; any other variant is given as `name|engine.so|cdc.so`, built from its own commit. Results are written as JSON under `--root`.
 
 Prepare the standard fixture (8 tables of 200,000 rows, 60 s of backlog from 32 threads):
 
@@ -302,5 +302,31 @@ mkdir -p /tmp/opencode/bench/front
 ```
 
 It prints microseconds per transaction for `AppendBatch`, `ReadAfter` and `DecodeEffects`, and checksum speeds. It writes its spool under a fixed `/tmp` path that must exist (see the source); the `mkdir` above creates it.
+
+### The experimental branch
+
+The `cdc-apply-speed` branches carry the apply-speed mechanisms that still need a measurement, each behind its
+own switch and off by default: key table reuse, deleted-key sorting, the winner map, a key arena, an
+integer-key form, folding repeated images within a batch, the initial chunk capacity, the batched
+stage drop, and the spool read buffer. With every switch off they behave like
+the pair before the experiments (engine `b45c238`, plugin `4901890`) except for its always-on timers
+and counters and the per-table merge
+dispatch, which a product build no longer takes from the environment; the matrix measures that pair
+first. The inventory, the counter
+that proves each mechanism ran, what would confirm or refute it, and the commands that build and run
+the matrix are in `docs/cdc-experiments.md`.
+
+Two mechanics of that branch are worth knowing before reading any of its numbers. A switch is read
+from the setting itself: MariaDB does not run a plugin variable's update callback for a value that
+comes from the configuration file or the command line, so a copy kept in an atomic would stay at its
+default while `SHOW VARIABLES` reports the given value. The CDC plugin's spool switch is the
+exception that follows the plugin's other runtime options: its atomic copy is seeded at plugin
+init, before any thread reads it, and the update callback keeps it current. And a switch being on is not evidence that
+its code ran: every mechanism publishes a counter of its own executions, and the matrix verifies
+that the counter moved for the variants that claim the switch.
+
+The staged integration suite exercises pause and kill phases through test hooks; it needs the
+`DUCKDB_CDC_TEST_HOOKS=ON` builds of both modules (`build-hooks` in each repository) and silently cannot reach those
+phases in a product build.
 
 Rejected ideas, with their measurements, are in `docs/cdc-ideas-not-adopted.md`.

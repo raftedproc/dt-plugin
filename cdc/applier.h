@@ -48,6 +48,8 @@ struct ApplyTimings
   uint64_t committer_commit_us = 0;
   uint64_t committer_clear_us = 0;
   uint64_t ddl_us = 0;
+  uint64_t decode_us = 0;
+  uint64_t wait_committer_us = 0;
   // What the decode of this window's records saw, counted where the row events were still in front
   // of the decoder. Unknown row events are counted apart and never inside the other two.
   uint64_t row_events = 0;
@@ -56,6 +58,8 @@ struct ApplyTimings
   // Bytes of the statements the applier handed to the engine: a BINLOG chunk per slice in the
   // staged modes and one per statement in the synchronous path, counted before they are sent.
   uint64_t staged_statement_bytes = 0;
+  uint64_t count_single_pass_runs = 0;
+  uint64_t known_once_runs = 0;
 
   // Adds one completed phase to the deltas published since the previous Timings() call. The
   // slowest worker is a maximum, not a sum: it describes one flush, not the window.
@@ -102,6 +106,8 @@ public:
   ApplyTimings Timings();
   void Recover();
   static void SetNativeDecode(bool enabled);
+  static void SetCountSinglePass(bool enabled);
+  static void SetKnownOnce(bool enabled);
   static uint64_t NativeBatches();
   static uint64_t NativeFallbacks();
   static uint64_t PositionCompactions();

@@ -1,0 +1,295 @@
+{
+ "base_variant": "exp-off",
+ "all_variant": "all-on",
+ "baseline_variant": "baseline",
+ "experiments": [
+  "crc32_hw",
+  "count_single_pass",
+  "known_once",
+  "read_ahead",
+  "key_arena",
+  "dedup_batch",
+  "chunk_rows"
+ ],
+ "experiment_values": {
+  "chunk_rows": "2048"
+ },
+ "variants": {
+  "baseline": {
+   "engine": "/data/cdc-variants/baseline/build/ha_duckdb.so",
+   "cdc": "/data/cdc-variants/baseline/build-cdc/duckdb_cdc.so"
+  },
+  "exp-off": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so"
+  },
+  "all-on": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "ON",
+    "duckdb-cdc-exp-count_single_pass": "ON",
+    "duckdb-cdc-exp-known_once": "ON",
+    "duckdb-cdc-exp-read_ahead": "ON",
+    "duckdb-cdc-exp-key_arena": "ON",
+    "duckdb-cdc-exp-dedup_batch": "ON",
+    "duckdb-cdc-exp-chunk_rows": "8192"
+   }
+  },
+  "batch-32": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so",
+   "flags": "--duckdb-cdc-batch-bytes=33554432 --duckdb-cdc-batch-timeout-ms=200"
+  },
+  "batch-64": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so",
+   "flags": "--duckdb-cdc-batch-bytes=67108864 --duckdb-cdc-batch-timeout-ms=200"
+  },
+  "batch-128": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so",
+   "flags": "--duckdb-cdc-batch-bytes=134217728 --duckdb-cdc-batch-timeout-ms=200"
+  },
+  "batch-256": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so",
+   "flags": "--duckdb-cdc-batch-bytes=268435456 --duckdb-cdc-batch-timeout-ms=200"
+  },
+  "inj-4": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so",
+   "flags": "--duckdb-cdc-inject-workers=4"
+  },
+  "pipe": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so",
+   "flags": "--duckdb-cdc-apply-pipeline=OFF"
+  },
+  "threads-1": {
+   "engine": "../duckdb-engine/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so",
+   "flags": "--duckdb-max-threads=1"
+  },
+  "vec4096": {
+   "engine": "/data/cdc-variants/vec4096/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so"
+  }
+ },
+ "fixtures": {
+  "drain-200k-8t": {
+   "root": "/data/cdc-matrix/fixtures/drain-200k-8t",
+   "rows": 200000,
+   "tables": 8,
+   "backlog-seconds": 60,
+   "load-threads": 32
+  },
+  "drain-1m-8t": {
+   "root": "/data/cdc-matrix/fixtures/drain-1m-8t",
+   "rows": 1000000,
+   "tables": 8,
+   "backlog-seconds": 90,
+   "load-threads": 32
+  },
+  "drain-10m-8t": {
+   "root": "/data/cdc-matrix/fixtures/drain-10m-8t",
+   "rows": 10000000,
+   "tables": 8,
+   "backlog-seconds": 120,
+   "load-threads": 32
+  },
+  "drain-200k-1t": {
+   "root": "/data/cdc-matrix/fixtures/drain-200k-1t",
+   "rows": 200000,
+   "tables": 1,
+   "backlog-seconds": 60,
+   "load-threads": 16
+  },
+  "drain-insert-200k": {
+   "root": "/data/cdc-matrix/fixtures/drain-insert-200k",
+   "rows": 200000,
+   "tables": 8,
+   "backlog-seconds": 60,
+   "load-threads": 32,
+   "workload": "insert"
+  },
+  "drain-text-200k": {
+   "root": "/data/cdc-matrix/fixtures/drain-text-200k",
+   "rows": 200000,
+   "tables": 8,
+   "text-rows": 20000,
+   "text-rate": 400,
+   "backlog-seconds": 60,
+   "load-threads": 32
+  },
+  "drain-vec-200k": {
+   "root": "/data/cdc-matrix/fixtures/drain-vec-200k",
+   "rows": 200000,
+   "tables": 8,
+   "backlog-seconds": 60,
+   "load-threads": 32,
+   "engine": "/data/cdc-variants/vec4096/build/ha_duckdb.so",
+   "cdc": "build/duckdb_cdc.so"
+  }
+ },
+ "matrix": [
+  {
+   "kind": "baseline",
+   "scenario": "drain-200k-8t",
+   "repeats": 3
+  },
+  {
+   "kind": "singles",
+   "scenario": "drain-200k-8t",
+   "repeats": 3
+  },
+  {
+   "kind": "leave-one-out",
+   "scenario": "drain-200k-8t",
+   "repeats": 3
+  },
+  {
+   "kind": "singles",
+   "scenario": "drain-1m-8t",
+   "repeats": 3
+  },
+  {
+   "kind": "singles",
+   "scenario": "drain-10m-8t",
+   "repeats": 2
+  },
+  {
+   "kind": "compare",
+   "scenario": "drain-200k-8t",
+   "pairs": [
+    [
+     "batch-32",
+     "batch-64"
+    ],
+    [
+     "batch-64",
+     "batch-128"
+    ],
+    [
+     "batch-128",
+     "batch-256"
+    ],
+    [
+     "batch-32",
+     "batch-256"
+    ]
+   ],
+   "repeats": 3
+  },
+  {
+   "kind": "compare",
+   "scenario": "drain-1m-8t",
+   "pairs": [
+    [
+     "batch-32",
+     "batch-256"
+    ]
+   ],
+   "repeats": 2
+  },
+  {
+   "kind": "compare",
+   "scenario": "drain-1m-8t",
+   "pairs": [
+    [
+     "exp-off",
+     "inj-4"
+    ],
+    [
+     "exp-off",
+     "pipe"
+    ],
+    [
+     "exp-off",
+     "threads-1"
+    ]
+   ],
+   "repeats": 3
+  },
+  {
+   "kind": "compare",
+   "scenario": "drain-200k-1t",
+   "pairs": [
+    [
+     "exp-off",
+     "all-on"
+    ]
+   ],
+   "repeats": 2
+  },
+  {
+   "kind": "compare",
+   "scenario": "drain-insert-200k",
+   "pairs": [
+    [
+     "exp-off",
+     "all-on"
+    ]
+   ],
+   "repeats": 2
+  },
+  {
+   "kind": "baseline",
+   "scenario": "drain-1m-8t",
+   "repeats": 2
+  },
+  {
+   "kind": "singles",
+   "scenario": "drain-insert-200k",
+   "repeats": 2
+  },
+  {
+   "kind": "compare",
+   "mode": "live",
+   "scenario": "drain-1m-8t",
+   "rate": 15000,
+   "seconds": 60,
+   "pairs": [
+    [
+     "exp-off",
+     "all-on"
+    ]
+   ],
+   "repeats": 2
+  },
+  {
+   "kind": "compare",
+   "scenario": "drain-text-200k",
+   "pairs": [
+    [
+     "exp-off",
+     "on:key_arena"
+    ],
+    [
+     "all-on",
+     "off:key_arena"
+    ]
+   ],
+   "repeats": 2
+  },
+  {
+   "kind": "single",
+   "scenario": "drain-200k-8t",
+   "variants": [
+    "exp-off"
+   ],
+   "repeats": 2
+  },
+  {
+   "kind": "single",
+   "scenario": "drain-vec-200k",
+   "variants": [
+    "vec4096"
+   ],
+   "repeats": 2
+  }
+ ],
+ "experiment_off": {
+  "chunk_rows": "0"
+ }
+}

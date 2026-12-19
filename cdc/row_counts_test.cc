@@ -23,6 +23,25 @@ static void Need(bool ok)
     throw std::runtime_error("CDC row-count test failed");
 }
 
+static bool Same(const Effects &a, const Effects &b)
+{
+  if (a.tables.size() != b.tables.size()) return false;
+  for (size_t i= 0; i < a.tables.size(); ++i)
+    if (a.tables[i].database != b.tables[i].database || a.tables[i].table != b.tables[i].table) return false;
+  return a.format == b.format && a.statements == b.statements && a.ddl.database == b.ddl.database &&
+         a.ddl.query == b.ddl.query && a.rows.images == b.rows.images && a.rows.changes == b.rows.changes &&
+         a.rows.unknown == b.rows.unknown && a.rollback == b.rollback && a.transaction_end == b.transaction_end;
+}
+
+static RowShapeCache shapes;
+
+static Effects Decode(const std::string &payload)
+{
+  auto plain= DecodeEffects(payload, "db");
+  Need(Same(plain, DecodeEffects(payload, "db", nullptr, &shapes)));
+  return plain;
+}
+
 static std::string Event(unsigned type, const std::string &body)
 {
   std::string result(19, 0);
@@ -120,7 +139,7 @@ static int Run()
   // Three rows in one INSERT event: three images, three changes.
   step= 1;
   auto insert= Format() + map + Rows(23, 7, Row(1, "a") + Row(2, "bb") + Row(3, "ccc"));
-  auto insert_counts= DecodeEffects(insert, "db").rows;
+  auto insert_counts= Decode(insert).rows;
   Need(insert_counts.images == 3);
   Need(insert_counts.changes == 3);
   Need(insert_counts.unknown == 0);
@@ -128,14 +147,14 @@ static int Run()
   // One row in a DELETE event: one image, one change.
   step= 2;
   auto remove= Format() + map + Rows(25, 7, Row(4, "d"));
-  auto remove_counts= DecodeEffects(remove, "db").rows;
+  auto remove_counts= Decode(remove).rows;
   Need(remove_counts.images == 1 && remove_counts.changes == 1 && remove_counts.unknown == 0);
 
   // An UPDATE of two rows carries the old and the new image of each: four images, two changes.
   step= 3;
   auto update= Format() + map +
                Rows(24, 7, Row(1, "a") + Row(1, "aa") + Row(2, "b") + Row(2, "bb"));
-  auto update_counts= DecodeEffects(update, "db").rows;
+  auto update_counts= Decode(update).rows;
   Need(update_counts.images == 4);
   Need(update_counts.changes == 2);
   Need(update_counts.unknown == 0);
@@ -143,19 +162,19 @@ static int Run()
   // A null value has no bytes of its own: the bitmap decides, not the length.
   step= 4;
   auto nulls= Format() + map + Rows(23, 7, Row(9, "", true) + Row(10, "x"));
-  auto null_counts= DecodeEffects(nulls, "db").rows;
+  auto null_counts= Decode(nulls).rows;
   Need(null_counts.images == 2 && null_counts.changes == 2 && null_counts.unknown == 0);
 
   // The version 2 events of a newer source carry the same rows behind an extra-data block.
   step= 5;
   auto v2= Format() + map + Rows(31, 7, Row(1, "a") + Row(1, "aa"), true, std::string(1, 0x55));
-  auto v2_counts= DecodeEffects(v2, "db").rows;
+  auto v2_counts= Decode(v2).rows;
   Need(v2_counts.images == 2 && v2_counts.changes == 1 && v2_counts.unknown == 0);
 
   // Two events in one transaction add up.
   step= 6;
   auto two= Format() + map + Rows(23, 7, Row(1, "a"), false) + Rows(23, 7, Row(2, "b"));
-  auto two_counts= DecodeEffects(two, "db").rows;
+  auto two_counts= Decode(two).rows;
   Need(two_counts.images == 2 && two_counts.changes == 2 && two_counts.unknown == 0);
 
   // A column type the walker cannot step over is not guessed: the event is counted as unknown and
@@ -163,25 +182,50 @@ static int Run()
   auto unsupported= TableMap(8, "u", std::string(1, char(242)), std::string());
   step= 7;
   auto skipped= Format() + unsupported + Rows(23, 8, Row(1, "a"), false) + Rows(23, 8, Row(2, "b"));
-  auto skipped_counts= DecodeEffects(skipped, "db").rows;
+  auto skipped_counts= Decode(skipped).rows;
   Need(skipped_counts.images == 0 && skipped_counts.changes == 0 && skipped_counts.unknown == 2);
 
   // A truncated row image is a wrong geometry wherever it comes from, and is counted the same way.
   step= 8;
   auto truncated= Format() + map + Rows(23, 7, Row(1, "a").substr(0, 3));
-  auto truncated_counts= DecodeEffects(truncated, "db").rows;
+  auto truncated_counts= Decode(truncated).rows;
   Need(truncated_counts.images == 0 && truncated_counts.unknown == 1);
 
   // Bytes left over past the last row image mean the walk stepped wrong: published as unknown.
   step= 9;
   auto trailing= Format() + map + Rows(23, 7, Row(1, "a") + std::string(1, char(9)));
-  auto trailing_counts= DecodeEffects(trailing, "db").rows;
+  auto trailing_counts= Decode(trailing).rows;
   Need(trailing_counts.images == 0 && trailing_counts.unknown == 1);
 
   // No row event at all: nothing counted, nothing unknown.
   step= 10;
-  auto empty= DecodeEffects(Format() + Query("COMMIT"), "db").rows;
+  auto empty= Decode(Format() + Query("COMMIT")).rows;
   Need(empty.images == 0 && empty.changes == 0 && empty.unknown == 0);
+
+  step= 12;
+  auto narrow_types= std::string(1, char(3));
+  auto narrow= TableMap(7, "t2", narrow_types, std::string());
+  auto narrow_row= [](int key) {
+    std::string row(1, 0);
+    row.append(reinterpret_cast<const char *>(&key), 4);
+    return row;
+  };
+  auto narrow_rows= [&](const std::string &rows) {
+    std::string body(8, 0);
+    body[0]= 7;
+    body[6]= 1;
+    body+= char(1);
+    body+= char(0x01);
+    body+= rows;
+    return Event(23, body);
+  };
+  Decode(insert);
+  auto rebound= Decode(Format() + narrow + narrow_rows(narrow_row(1) + narrow_row(2)));
+  Need(rebound.rows.images == 2 && rebound.rows.changes == 2 && rebound.rows.unknown == 0);
+  Need(Decode(insert).rows.images == 3);
+  auto twice= Decode(Format() + map + Rows(23, 7, Row(1, "a"), true) + narrow + narrow_rows(narrow_row(5)));
+  auto twice_counted= CountRows(Format() + map + Rows(23, 7, Row(1, "a"), true) + narrow + narrow_rows(narrow_row(5)));
+  Need(twice.rows.images == twice_counted.images && twice.rows.unknown == twice_counted.unknown);
 
   step= 13;
   auto images_of= [&](uint64_t id, const std::string &table_types, const std::string &table_metadata,
@@ -196,8 +240,8 @@ static int Run()
       body+= char(0);
       body+= values;
     }
-    return DecodeEffects(Format() + TableMap(id, "w" + std::to_string(id), table_types, table_metadata) +
-                  Event(23, body), "db").rows;
+    return Decode(Format() + TableMap(id, "w" + std::to_string(id), table_types, table_metadata) +
+                  Event(23, body)).rows;
   };
   auto key_value= [](int key) { return std::string(reinterpret_cast<const char *>(&key), 4); };
   const std::string integer(1, char(3));
@@ -313,6 +357,23 @@ static int Run()
   measure("count", [&] { counted= CountRows(payload); });
   Need(counted.images == rows_per_payload && counted.changes == rows_per_payload);
   measure("decode+count", [&] { DecodeEffects(payload, "db"); });
+  RowShapeCache bulk_shapes;
+  measure("decode+count single pass", [&] { DecodeEffects(payload, "db", nullptr, &bulk_shapes); });
+  auto small= Format() + Query("BEGIN") + map + Rows(24, 7, Row(1, "a") + Row(1, "aa")) + Query("COMMIT");
+  const int transactions= 20000;
+  auto per_transaction= [&](const char *name, RowShapeCache *cache) {
+    const auto started= std::chrono::steady_clock::now();
+    uint64_t images= 0;
+    for (int i= 0; i < transactions; ++i)
+      images+= DecodeEffects(small, "db", nullptr, cache).rows.images;
+    const auto ns= std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    Need(images == uint64_t(transactions) * 2);
+    std::cout << name << ": " << (ns / double(transactions)) << " ns per transaction" << std::endl;
+  };
+  RowShapeCache small_shapes;
+  per_transaction("small transaction decode+count", nullptr);
+  per_transaction("small transaction decode+count single pass", &small_shapes);
   // One reading per iteration, summed so that the loop cannot be optimised away.
   const int readings= rounds * 1000;
   uint64_t sink= 0;

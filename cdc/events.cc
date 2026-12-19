@@ -2,8 +2,10 @@
 #include "crc32.h"
 
 #include <cctype>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace myduck
@@ -531,6 +533,93 @@ size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowSha
   }
   return offset;
 }
+
+void CountRowEvent(std::string_view event, unsigned type, size_t offset, size_t end, const RowShape &shape,
+                   RowCounts &counts)
+{
+  if (type >= 30)
+  {
+    if (end - offset < 2)
+    {
+      ++counts.unknown;
+      return;
+    }
+    const size_t extra= size_t(static_cast<unsigned char>(event[offset])) |
+                        size_t(static_cast<unsigned char>(event[offset + 1])) << 8;
+    if (extra < 2 || extra > end - offset)
+    {
+      ++counts.unknown;
+      return;
+    }
+    offset+= extra;
+  }
+  size_t cursor= offset;
+  uint64_t columns= 0;
+  try
+  {
+    columns= Packed(event, cursor, end);
+  }
+  catch (const std::runtime_error &)
+  {
+    ++counts.unknown;
+    return;
+  }
+  if (columns != shape.count)
+  {
+    ++counts.unknown;
+    return;
+  }
+  const bool update= type == 24 || type == 31;
+  // Each image of the event names the columns it carries in one bitmap before the rows: one for
+  // an INSERT or a DELETE, two for an UPDATE. The walk handles only full images, so an event
+  // whose bitmaps leave a column out is counted as unknown.
+  const size_t bitmap= (shape.count + 7) / 8;
+  const size_t headers= (update ? 2 : 1) * bitmap;
+  if (headers > end - cursor)
+  {
+    ++counts.unknown;
+    return;
+  }
+  for (size_t image= 0; image < (update ? 2u : 1u); ++image)
+    for (uint64_t c= 0; c < shape.count; ++c)
+      if (!(static_cast<unsigned char>(event[cursor + image * bitmap + c / 8]) & (1 << (c % 8))))
+      {
+        ++counts.unknown;
+        return;
+      }
+  cursor+= headers;
+  uint64_t rows= 0;
+  bool failed= false;
+  while (cursor < end)
+  {
+    size_t next= SkipImage(event, cursor, end, shape);
+    if (!next)
+    {
+      failed= true;
+      break;
+    }
+    if (update)
+    {
+      next= SkipImage(event, next, end, shape);
+      if (!next)
+      {
+        failed= true;
+        break;
+      }
+    }
+    cursor= next;
+    ++rows;
+  }
+  // The row images fill the event exactly: a walk that ends anywhere else stepped over the wrong
+  // number of bytes, so its count is not published.
+  if (failed || !rows || cursor != end)
+  {
+    ++counts.unknown;
+    return;
+  }
+  counts.images+= rows * (update ? 2 : 1);
+  counts.changes+= rows;
+}
 } // namespace
 
 // Counts the row images and the logical changes of one payload. The payload is walked once more,
@@ -595,98 +684,109 @@ RowCounts CountRows(const std::string &payload, const TableSelection *selection)
       ++counts.unknown;
       continue;
     }
-    const RowShape &shape= mapped->shape;
-    if (type >= 30)
-    {
-      if (end - offset < 2)
-      {
-        ++counts.unknown;
-        continue;
-      }
-      const size_t extra= size_t(static_cast<unsigned char>(event[offset])) |
-                          size_t(static_cast<unsigned char>(event[offset + 1])) << 8;
-      if (extra < 2 || extra > end - offset)
-      {
-        ++counts.unknown;
-        continue;
-      }
-      offset+= extra;
-    }
-    size_t cursor= offset;
-    uint64_t columns= 0;
-    try
-    {
-      columns= Packed(event, cursor, end);
-    }
-    catch (const std::runtime_error &)
-    {
-      ++counts.unknown;
-      continue;
-    }
-    if (columns != shape.count)
-    {
-      ++counts.unknown;
-      continue;
-    }
-    const bool update= type == 24 || type == 31;
-    // Each image of the event names the columns it carries in one bitmap before the rows: one for
-    // an INSERT or a DELETE, two for an UPDATE. The walk handles only full images, so an event
-    // whose bitmaps leave a column out is counted as unknown.
-    const size_t bitmap= (shape.count + 7) / 8;
-    const size_t headers= (update ? 2 : 1) * bitmap;
-    if (headers > end - cursor)
-    {
-      ++counts.unknown;
-      continue;
-    }
-    bool full= true;
-    for (size_t image= 0; image < (update ? 2u : 1u) && full; ++image)
-      for (uint64_t c= 0; c < shape.count; ++c)
-        if (!(static_cast<unsigned char>(event[cursor + image * bitmap + c / 8]) & (1 << (c % 8))))
-        {
-          full= false;
-          break;
-        }
-    if (!full)
-    {
-      ++counts.unknown;
-      continue;
-    }
-    cursor+= headers;
-    uint64_t rows= 0;
-    bool failed= false;
-    while (cursor < end)
-    {
-      size_t next= SkipImage(event, cursor, end, shape);
-      if (!next)
-      {
-        failed= true;
-        break;
-      }
-      if (update)
-      {
-        next= SkipImage(event, next, end, shape);
-        if (!next)
-        {
-          failed= true;
-          break;
-        }
-      }
-      cursor= next;
-      ++rows;
-    }
-    // The row images fill the event exactly: a walk that ends anywhere else stepped over the wrong
-    // number of bytes, so its count is not published.
-    if (failed || !rows || cursor != end)
-    {
-      ++counts.unknown;
-      continue;
-    }
-    counts.images+= rows * (update ? 2 : 1);
-    counts.changes+= rows;
+    CountRowEvent(event, type, offset, end, mapped->shape, counts);
   }
   return counts;
 }
+
+struct RowShapeCache::Impl
+{
+  struct Entry
+  {
+    std::string body;
+    RowShape shape;
+    bool selected= true;
+  };
+  std::unordered_map<uint64_t, std::unique_ptr<Entry>> entries;
+  std::vector<std::unique_ptr<Entry>> retired;
+  std::vector<std::pair<uint64_t, const Entry *>> mapped;
+  const TableSelection *selection= nullptr;
+  bool checksum= false, format_seen= false;
+  RowCounts counts;
+
+  void Begin(const TableSelection *wanted)
+  {
+    mapped.clear();
+    retired.clear();
+    if (selection != wanted || entries.size() > 4096)
+      entries.clear();
+    selection= wanted;
+    checksum= false;
+    format_seen= false;
+    counts= RowCounts();
+  }
+
+  const Entry *Map(uint64_t id, std::string_view event, size_t end)
+  {
+    const std::string_view body= event.substr(19, end - 19);
+    auto found= entries.find(id);
+    if (found != entries.end() && found->second->body == body)
+      return found->second.get();
+    auto entry= std::make_unique<Entry>();
+    entry->body.assign(body);
+    entry->shape= BuildRowShape(event, end);
+    if (selection && entry->shape.known)
+      entry->selected= selection->Matches({entry->shape.database, entry->shape.table});
+    const Entry *result= entry.get();
+    if (found != entries.end())
+    {
+      retired.push_back(std::move(found->second));
+      found->second= std::move(entry);
+    }
+    else
+      entries.emplace(id, std::move(entry));
+    return result;
+  }
+
+  void Add(std::string_view event)
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    if (type == 15)
+    {
+      format_seen= true;
+      checksum= event.size() >= 24 && static_cast<unsigned char>(event[event.size() - 5]) == 1;
+      return;
+    }
+    if (!format_seen || event.size() < 27 + (checksum ? 4u : 0u))
+      return;
+    const size_t end= event.size() - (checksum ? 4 : 0);
+    if (type == 19)
+    {
+      size_t offset= 19;
+      auto id= Number(event, offset, end, 6);
+      mapped.emplace_back(id, Map(id, event, end));
+      return;
+    }
+    if (type != 23 && type != 24 && type != 25 && type != 30 && type != 31 && type != 32)
+      return;
+    size_t offset= 19;
+    const uint64_t id= Number(event, offset, end, 6);
+    struct EndOfStatement
+    {
+      std::vector<std::pair<uint64_t, const Entry *>> &mapped;
+      bool end;
+      ~EndOfStatement()
+      {
+        if (end) mapped.clear();
+      }
+    } end_of_statement{mapped, (static_cast<unsigned char>(event[offset]) & 1) != 0};
+    offset+= 2;
+    const Entry *entry= nullptr;
+    for (const auto &candidate : mapped)
+      if (candidate.first == id) { entry= candidate.second; break; }
+    if (!entry || !entry->shape.known)
+    {
+      ++counts.unknown;
+      return;
+    }
+    if (!entry->selected)
+      return;
+    CountRowEvent(event, type, offset, end, entry->shape, counts);
+  }
+};
+
+RowShapeCache::RowShapeCache() : impl_(std::make_unique<Impl>()) {}
+RowShapeCache::~RowShapeCache()= default;
 
 using SelectedMaps= std::vector<std::pair<uint64_t, SelectedMap>>;
 
@@ -697,15 +797,18 @@ static SelectedMaps::iterator FindMap(SelectedMaps &maps, uint64_t id)
   return found;
 }
 
-static Effects DecodeSelected(const std::string &payload, const TableSelection &selection)
+static Effects DecodeSelected(const std::string &payload, const TableSelection &selection,
+                              RowShapeCache::Impl *counter)
 {
   Effects result;
   bool checksum= false, begun= false, activity= false, gtid= false, ddl_gtid= false, standalone= false;
   std::vector<std::pair<uint64_t, SelectedMap>> maps;
   std::string statement;
   size_t last_row= 0, last_row_end= 0;
+  if (counter) counter->Begin(&selection);
   for (auto event : EventRange(payload))
   {
+    if (counter) counter->Add(event);
     unsigned type= static_cast<unsigned char>(event[4]);
     if (type == 15)
     {
@@ -827,7 +930,7 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
   }
   Require(!result.format.empty() && maps.empty() &&
           (!(gtid || begun) || result.transaction_end), "incomplete transaction payload");
-  result.rows= CountRows(payload, &selection);
+  result.rows= counter ? counter->counts : CountRows(payload, &selection);
   if (result.rollback)
   {
     result.statements.clear();
@@ -837,20 +940,23 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
 }
 
 Effects DecodeEffects(const std::string &payload, const std::string &legacy_database,
-                      const TableSelection *selection)
+                      const TableSelection *selection, RowShapeCache *shapes)
 {
+  RowShapeCache::Impl *counter= shapes ? &shapes->State() : nullptr;
   if (selection)
   {
     Require(legacy_database.empty(), "table selection requires an empty legacy database");
-    return DecodeSelected(payload, *selection);
+    return DecodeSelected(payload, *selection, counter);
   }
   const auto &database= legacy_database;
   Effects result;
   std::string statement;
   bool checksum= false;
   bool map_seen= false;
+  if (counter) counter->Begin(nullptr);
   for (auto event : EventRange(payload))
   {
+    if (counter) counter->Add(event);
     unsigned type= static_cast<unsigned char>(event[4]);
     if (type == 15)
     {
@@ -944,7 +1050,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
     throw std::runtime_error("CDC: incomplete transaction payload");
   if (result.rollback)
     result.statements.clear();
-  result.rows= CountRows(payload);
+  result.rows= counter ? counter->counts : CountRows(payload);
   return result;
 }
 

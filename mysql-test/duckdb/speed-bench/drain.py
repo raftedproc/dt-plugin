@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import statistics as st
+import threading
 import signal
 import subprocess
 import sys
@@ -30,6 +32,15 @@ p.add_argument('--runs', type=int, default=3)
 p.add_argument('--rate', type=int, default=20000)
 p.add_argument('--seconds', type=int, default=60)
 p.add_argument('--duckdb-threads', type=int, default=0)
+p.add_argument('--inject-workers', type=int, default=1)
+p.add_argument('--pipeline', default='ON')
+p.add_argument('--accumulate', default='ON')
+p.add_argument('--native-decode', default='ON')
+p.add_argument('--batch-bytes', type=int, default=33554432)
+p.add_argument('--batch-timeout-ms', type=int, default=200)
+p.add_argument('--checkpoint-wal-bytes', type=int, default=268435456)
+p.add_argument('--vacuum-every', type=int, default=4)
+p.add_argument('--vacuum-swap', default='ON')
 p.add_argument('--extra', action='append', default=[])
 # sysbench flags, so one workload can be narrowed without editing the script: disabling
 # delete-inserts is how the cost of the DELETE path is measured on an otherwise identical mix
@@ -45,7 +56,11 @@ p.add_argument('--poll-ms', type=float, default=10.0)
 # other part of the mix identical and is the only clean way to price the DELETE path.
 p.add_argument('--delete-inserts', type=int, choices=[0, 1], default=1)
 p.add_argument('--workload', choices=['write', 'insert'], default='write')
+p.add_argument('--series', default='')
+p.add_argument('--resume', action='store_true')
 p.add_argument('--decimal-table', action='store_true')
+p.add_argument('--text-rows', type=int, default=0)
+p.add_argument('--text-rate', type=int, default=400)
 p.add_argument('--cpus', default='')
 p.add_argument('--burn', type=int, default=0)
 p.add_argument('--threads-list', default='0')
@@ -57,8 +72,14 @@ a = p.parse_args()
 ROOT = a.root.resolve()
 FIX = ROOT / 'fixture'
 WORK = ROOT / 'work'
-PLUGINS = {'new': (REPO / 'build' / 'ha_duckdb.so', REPO / 'build-cdc' / 'duckdb_cdc.so')}
+PLUGINS = {'new': (Path(os.environ.get('CDC_TEST_PLUGIN', REPO.parent / 'duckdb-engine' / 'build' / 'ha_duckdb.so')),
+                   Path(os.environ.get('CDC_TEST_CDC_PLUGIN', REPO / 'build' / 'duckdb_cdc.so')))}
 SERVERS = {}
+
+# Status variables that describe one flush or the last call instead of the life of the process: a
+# difference of two readings is not a movement of a counter, so they never enter stage_counters.
+GAUGES = {'duckdb_cdc_state', 'duckdb_cdc_apply_stage', 'duckdb_cdc_flush_keys',
+          'duckdb_cdc_flush_stage_rows'}
 
 
 def log(*args):
@@ -86,6 +107,122 @@ def status(base):
     return {k.lower(): v for k, v in (line.split('\t', 1) for line in rows)}
 
 
+def settings(base):
+    rows = sql(base, 'target', 'SHOW GLOBAL VARIABLES').splitlines()
+    return {k: v for k, v in (line.split('\t', 1) for line in rows) if k.startswith('duckdb')}
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def variant_modules(variant):
+    name, *spec = variant.split('|')
+    engine, cdc = (spec + ['', ''])[:2]
+    if '@' in name and not spec:
+        name, _, engine = name.partition('@')
+    if engine:
+        return Path(engine), Path(cdc)
+    return PLUGINS['new']
+
+
+def fingerprint(variant=None):
+    result = {}
+    if variant:
+        engine, cdc = variant_modules(variant)
+        for label, path in (('engine', engine), ('cdc', cdc)):
+            result[label + '_so'] = str(path)
+            result[label + '_sha256'] = sha256_file(path) if Path(path).exists() else None
+            result[label + '_commit'] = module_commit(path) if Path(path).exists() else None
+    status_out = run(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], check=False)
+    # The checkout the harness runs from. The modules of a variant are identified by their hashes and,
+    # when their build directory sits inside a worktree, by the commit that worktree is at; a baseline
+    # built elsewhere has neither and says so.
+    result['commit'] = status_out.stdout.strip()
+    dirty = run(['git', '-C', str(REPO), 'status', '--porcelain'], check=False)
+    result['dirty'] = dirty.stdout.strip()
+    versions = REPO / 'VERSIONS'
+    result['versions'] = versions.read_text().strip() if versions.exists() else ''
+    return result
+
+
+def module_commit(path):
+    directory = Path(path).resolve().parent
+    for candidate in [directory, *directory.parents]:
+        if (candidate / '.git').exists():
+            out = run(['git', '-C', str(candidate), 'rev-parse', 'HEAD'], check=False)
+            return out.stdout.strip() if out.returncode == 0 else None
+    return None
+
+
+def machine():
+    cpu = ''
+    try:
+        for line in Path('/proc/cpuinfo').read_text().splitlines():
+            if line.startswith('model name'):
+                cpu = line.split(':', 1)[1].strip()
+                break
+    except OSError:
+        pass
+    mem = {}
+    try:
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            key, _, value = line.partition(':')
+            if key in ('MemTotal', 'MemAvailable'):
+                mem[key] = value.strip()
+    except OSError:
+        pass
+    disk = shutil.disk_usage(str(ROOT)) if ROOT.exists() else shutil.disk_usage(str(REPO))
+    return {'cpu': cpu, 'cpus': os.cpu_count(), 'memory': mem,
+            'disk_total': disk.total, 'disk_free': disk.free, 'loadavg': os.getloadavg()}
+
+
+def write_run(command, result, meta):
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    variant = str(result.get('variant', 'run')).split('|')[0].replace('/', '_')
+    if a.series:
+        run_id = a.series + '-' + command + '-' + variant + '-r' + str(result.get('run', 0))
+    else:
+        run_id = command + '-' + stamp + '-' + variant + '-r' + str(result.get('run', 0))
+    directory = ROOT / 'runs'
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (run_id + '.json')
+    suffix = 1
+    while path.exists() and not (a.series and a.resume):
+        path = directory / (run_id + '-' + str(suffix) + '.json')
+        suffix += 1
+    run_id = path.stem
+    result['run_id'] = run_id
+    payload = {'run_id': run_id, 'command': command, 'meta': meta,
+               'args': vars(a) | {'root': str(a.root)},
+               'fingerprint': fingerprint(result.get('variant')), 'machine': machine(),
+               'results': [result]}
+    path.write_text(json.dumps(payload, indent=1, default=str))
+    log('result', path)
+    return run_id
+
+
+def resumed(path, variant):
+    """A finished run may be kept across a restart only when it describes the modules of this run."""
+    if not path.exists():
+        return False
+    try:
+        payload = json.loads(path.read_text())
+    except ValueError:
+        return False
+    recorded = payload.get('fingerprint') or {}
+    engine, cdc = variant_modules(variant)
+    for label, module in (('engine', engine), ('cdc', cdc)):
+        current = sha256_file(module) if Path(module).exists() else None
+        if recorded.get(label + '_sha256') != current:
+            return False
+    return True
+
+
 def server_cmd(base, node, extra):
     port = SOURCE_PORT if node == 'source' else TARGET_PORT
     return [SERVER, '--no-defaults', '--user=root', '--datadir=' + str(base / node),
@@ -108,14 +245,17 @@ def target_extra(base, variant, position, hold):
     if '@' in name and not spec:
         name, _, engine = name.partition('@')
     plugin_dir = base / ('plugins-' + name)
-    if not plugin_dir.exists():
-        plugin_dir.mkdir()
-        if engine or variant in PLUGINS:
-            modules = (Path(engine), Path(cdc) if cdc else PLUGINS['new'][1]) if engine else PLUGINS[variant]
-        else:
-            raise SystemExit('variant ' + variant + ' is not known: use name|engine.so|cdc.so|flags (a base must be built from its own commit)')
-        for module, link in zip(modules, ('ha_duckdb.so', 'duckdb_cdc.so')):
-            (plugin_dir / link).symlink_to(module)
+    plugin_dir.mkdir(exist_ok=True)
+    if engine:
+        modules = (Path(engine), Path(cdc) if cdc else PLUGINS['new'][1])
+    elif variant in PLUGINS:
+        modules = PLUGINS[variant]
+    else:
+        raise SystemExit('variant ' + variant + ' is not known: use name|engine.so|cdc.so|flags (a base must be built from its own commit)')
+    for module, link in zip(modules, ('ha_duckdb.so', 'duckdb_cdc.so')):
+        path = plugin_dir / link
+        if not path.exists():
+            path.symlink_to(module)
     return ['--plugin-dir=' + str(plugin_dir), '--plugin-maturity=gamma', '--plugin-load-add=ha_duckdb.so',
             '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so', '--innodb-buffer-pool-size=256M',
             '--duckdb-memory-limit=' + str(16 << 30), '--duckdb-max-threads=' + str(a.duckdb_threads),
@@ -127,10 +267,13 @@ def target_extra(base, variant, position, hold):
             '--duckdb-cdc-source-file=' + position[0], '--duckdb-cdc-source-position=' + position[1],
             '--duckdb-cdc-database=sbtest', '--duckdb-cdc-spool-directory=' + str(base / 'target-spool'),
             '--duckdb-cdc-spool-bytes=' + str(24 << 30),
-            '--duckdb-cdc-inject-workers=4', '--duckdb-cdc-apply-pipeline=ON', '--duckdb-cdc-apply-accumulate=ON',
-            '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-checkpoint-wal-bytes=268435456',
-            '--duckdb-cdc-vacuum-swap=ON', '--duckdb-cdc-vacuum-every=4',
-            '--duckdb-cdc-batch-bytes=33554432', '--duckdb-cdc-batch-timeout-ms=200',
+            '--duckdb-cdc-inject-workers=' + str(a.inject_workers),
+            '--duckdb-cdc-apply-pipeline=' + a.pipeline,
+            '--duckdb-cdc-apply-accumulate=' + a.accumulate,
+            '--duckdb-cdc-native-decode=' + a.native_decode,
+            '--duckdb-cdc-checkpoint-wal-bytes=' + str(a.checkpoint_wal_bytes),
+            '--duckdb-cdc-vacuum-swap=' + a.vacuum_swap, '--duckdb-cdc-vacuum-every=' + str(a.vacuum_every),
+            '--duckdb-cdc-batch-bytes=' + str(a.batch_bytes), '--duckdb-cdc-batch-timeout-ms=' + str(a.batch_timeout_ms),
             '--duckdb-cdc-enabled=ON', '--duckdb-cdc-apply-hold=' + ('ON' if hold else 'OFF')] + a.extra + flags.split()
 
 
@@ -204,6 +347,16 @@ def table_hash(base, node):
         if proc.returncode:
             raise RuntimeError(f'hashing sbtest{n} on {node} failed with exit code {proc.returncode}')
         out[n] = d.hexdigest()
+    if a.text_rows:
+        d = hashlib.sha256()
+        proc = subprocess.Popen(client(base, node) + ['-e', 'SELECT * FROM sbtest.' + TEXT_TABLE + ' ORDER BY k1, k2'],
+                                stdout=subprocess.PIPE)
+        for chunk in iter(lambda: proc.stdout.read(1 << 20), b''):
+            d.update(chunk)
+        proc.wait()
+        if proc.returncode:
+            raise RuntimeError('hashing ' + TEXT_TABLE + ' on ' + node + ' failed')
+        out[TEXT_TABLE] = d.hexdigest()
     return out
 
 
@@ -226,6 +379,87 @@ def wait_received(base, target_head, count=None):
     raise TimeoutError('receive')
 
 
+
+TEXT_TABLE = 'sbtest_txt'
+
+
+def text_ddl():
+    return ("CREATE TABLE IF NOT EXISTS sbtest." + TEXT_TABLE +
+            " (k1 VARCHAR(32) NOT NULL, k2 VARCHAR(32) NOT NULL, v INT NOT NULL, "
+            "pad VARCHAR(64) NOT NULL, PRIMARY KEY (k1, k2)) ENGINE=InnoDB")
+
+
+def text_key(i):
+    return 'a%08d' % i, 'b%04d' % (i % 1000)
+
+
+def load_text_rows(base, rows):
+    sql(base, 'source', text_ddl())
+    batch = 500
+    for start in range(0, rows, batch):
+        values = []
+        for i in range(start, min(start + batch, rows)):
+            k1, k2 = text_key(i)
+            values.append("('%s','%s',%d,'p%062d')" % (k1, k2, i, i))
+        sql(base, 'source', 'INSERT INTO sbtest.' + TEXT_TABLE + ' VALUES ' + ','.join(values))
+
+
+def start_text_writers(base, rows, rate, state):
+    # The writers keep a wall-clock schedule instead of a fixed sleep: one statement costs a client
+    # process, so the rate is a ceiling and state reports what was offered and for how long.
+    stop = threading.Event()
+    lock = threading.Lock()
+    started = time.monotonic()
+
+    def note():
+        with lock:
+            state['tx'] += 1
+            state['seconds'] = round(time.monotonic() - started, 3)
+
+    def loop(seed):
+        rnd = random.Random(seed)
+        interval = 1.0 / max(1, rate)
+        next_at = time.monotonic()
+        while not stop.is_set():
+            i = rnd.randrange(max(1, rows))
+            k1, k2 = text_key(i)
+            key = "k1='%s' AND k2='%s'" % (k1, k2)
+            op = rnd.random()
+            try:
+                if op < 0.7:
+                    sql(base, 'source', 'UPDATE sbtest.' + TEXT_TABLE + ' SET v=v+1 WHERE ' + key)
+                elif op < 0.9:
+                    sql(base, 'source', 'UPDATE sbtest.' + TEXT_TABLE + ' SET pad=REVERSE(pad) WHERE ' + key)
+                else:
+                    sql(base, 'source', 'DELETE FROM sbtest.' + TEXT_TABLE + ' WHERE ' + key)
+                    sql(base, 'source', "INSERT INTO sbtest." + TEXT_TABLE +
+                        " VALUES ('%s','%s',%d,'p%062d')" % (k1, k2, i, i))
+                note()
+            except Exception:
+                pass
+            next_at += interval
+            remaining = next_at - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, interval))
+            else:
+                next_at = time.monotonic()
+    threads = [threading.Thread(target=loop, args=(seed,), daemon=True) for seed in (1, 2)]
+    for thread in threads:
+        thread.start()
+    return stop, threads
+
+
+def text_rate(state):
+    seconds = max(0.001, state.get('seconds', 0.0))
+    return round(state.get('tx', 0) / seconds, 1)
+
+
+def stop_text_writers(stop, threads):
+    stop.set()
+    for thread in threads:
+        thread.join(timeout=5)
+
+
 def prepare():
     if ROOT.exists():
         raise SystemExit(str(ROOT) + ' exists; remove it first')
@@ -242,12 +476,16 @@ def prepare():
     sysbench(base, ['--threads=' + str(a.tables), 'prepare'], 'prepare', timeout=7200)
     if a.decimal_table:
         sql(base, 'source', 'SET SESSION sql_log_bin=0; ALTER TABLE sbtest.sbtest1 ADD COLUMN amount DECIMAL(10,2) NOT NULL DEFAULT 1.5')
+    if a.text_rows:
+        log('text-key rows', a.text_rows)
+        load_text_rows(base, a.text_rows)
     position = head(base)
     log('snapshot position', position)
     start(base, 'target', target_extra(base, 'new', position, True))
     sql(base, 'target', 'CREATE DATABASE sbtest')
-    for n in range(1, a.tables + 1):
-        ddl = sql(base, 'source', f'SHOW CREATE TABLE sbtest.sbtest{n}').split('\t', 1)[1]
+    text_tables = ['sbtest' + str(n) for n in range(1, a.tables + 1)] + ([TEXT_TABLE] if a.text_rows else [])
+    for name in text_tables:
+        ddl = sql(base, 'source', f'SHOW CREATE TABLE sbtest.{name}').split('\t', 1)[1]
         ddl = ddl.replace('ENGINE=InnoDB', 'ENGINE=DuckDB')
         sql(base, 'target', 'USE sbtest; ' + ddl)
     log('loading target')
@@ -262,8 +500,17 @@ def prepare():
         raise RuntimeError('source moved during load')
     meta = {'rows': a.rows, 'tables': a.tables, 'position': position}
     log('backlog workload', a.backlog_seconds, 's with', a.load_threads, 'threads, apply held')
-    out = sysbench(base, ['--threads=' + str(a.load_threads), '--time=' + str(a.backlog_seconds), 'run'], 'backlog',
-                   timeout=a.backlog_seconds + 600)
+    text_state = {'tx': 0}
+    text_stop, text_threads = (start_text_writers(base, a.text_rows, a.text_rate, text_state)
+                               if a.text_rows else (None, []))
+    try:
+        out = sysbench(base, ['--threads=' + str(a.load_threads), '--time=' + str(a.backlog_seconds), 'run'],
+                       'backlog', timeout=a.backlog_seconds + 600)
+    finally:
+        if text_stop:
+            stop_text_writers(text_stop, text_threads)
+    meta['text_tx'] = text_state['tx']
+    meta['text_rate_achieved'] = text_rate(text_state)
     meta['backlog_sysbench'] = re.findall(r'transactions:\s+(\d+)\s+\(([\d.]+) per sec', out)
     meta['head'] = head(base)
     s = wait_received(base, meta['head'])
@@ -351,6 +598,11 @@ def drain():
     results = []
     order = [v for _ in range(a.runs) for v in (variants if _ % 2 == 0 else variants[::-1])]
     for i, variant in enumerate(order):
+        if a.resume and a.series:
+            expected = ROOT / 'runs' / (a.series + '-drain-' + variant.split('|')[0].replace('/', '_') + '-r' + str(i) + '.json')
+            if resumed(expected, variant):
+                log('resume: skip', expected.name)
+                continue
         restore(['source', 'target', 'target-spool'])
         base = WORK
         start(base, 'source', source_extra(base))
@@ -370,6 +622,7 @@ def drain():
         # number the whole measurement is about. The gap between the last two
         # samples bounds the residual error, and it is reported.
         samples = []
+        loads = []
         prev = (time.monotonic(), int(status(base)['duckdb_cdc_applied']))
         while True:
             s = status(base)
@@ -378,6 +631,7 @@ def drain():
             now = time.monotonic()
             applied = int(s['duckdb_cdc_applied'])
             samples.append((round(now - t0, 4), applied, s.get('duckdb_cdc_apply_stage', '')))
+            loads.append(os.getloadavg()[0])
             if applied >= received:
                 # linear interpolation inside the last poll interval
                 t_prev, a_prev = prev
@@ -409,6 +663,8 @@ def drain():
         for key in counters1:
             if not key.startswith('duckdb_cdc_'):
                 continue
+            if key in GAUGES or key.startswith('duckdb_cdc_last_') or key.startswith('duckdb_cdc_max_'):
+                continue
             try:
                 a0, a1 = int(counters0.get(key, 0)), int(counters1[key])
             except (TypeError, ValueError):
@@ -427,23 +683,32 @@ def drain():
              'ctxt_switches': top_switches,
              'voluntary_switches': sum(v for _, v, _ in switches.values()),
              'involuntary_switches': sum(n for _, _, n in switches.values()), 'flushes': s.get('duckdb_cdc_flushes'), 'samples': samples}
-        r['hash_ok'] = table_hash(base, 'target') == expected
+        r['loadavg_series'] = {'min': round(min(loads), 2), 'mean': round(sum(loads) / len(loads), 2), 'max': round(max(loads), 2)}
+        target_hashes = table_hash(base, 'target')
+        r['table_hashes'] = {'source': expected, 'target': target_hashes}
+        r['hash_ok'] = target_hashes == expected
         if not r['hash_ok']:
             raise RuntimeError('target table hashes differ from the source after ' + variant + ' run ' + str(i))
         log(variant, 'run', i, r['seconds'], 's', r['tx_per_s'], 'tx/s', r['cpu_us_per_tx'], 'us/tx',
             'load', round(load, 1), 'hash', r.get('hash_ok'), 'busiest', busiest[:4])
+        r['settings'] = settings(base)
         results.append(r)
         stop('target')
         stop('source')
-        out = ROOT / ('drain-' + time.strftime('%Y%m%d-%H%M%S') + '.json')
-        out.write_text(json.dumps({'meta': {k: meta[k] for k in ('rows', 'tables', 'received', 'applied_before')},
-                                   'args': vars(a) | {'root': str(a.root)}, 'results': results}, indent=1, default=str))
+        write_run('drain', r, {k: meta[k] for k in ('rows', 'tables', 'received', 'applied_before')})
     summary = {}
     for v in variants:
         vals = sorted(r['tx_per_s'] for r in results if r['variant'] == v)
         cpu = sorted(r['cpu_us_per_tx'] for r in results if r['variant'] == v)
+        if not vals:
+            summary[v] = {'tx_per_s_median': None, 'tx_per_s_all': [], 'cpu_us_per_tx_median': None}
+            continue
         summary[v] = {'tx_per_s_median': st.median(vals), 'tx_per_s_all': vals, 'cpu_us_per_tx_median': st.median(cpu)}
     log('summary', json.dumps(summary))
+    (ROOT / ('drain-' + time.strftime('%Y%m%d-%H%M%S') + '-summary.json')).write_text(
+        json.dumps({'command': 'drain', 'args': vars(a) | {'root': str(a.root)},
+                    'fingerprint': fingerprint(), 'summary': summary,
+                    'runs': [r.get('run_id') for r in results]}, indent=1, default=str))
 
 
 def aggregation_seconds(base, name):
@@ -562,6 +827,11 @@ def live():
     order = [v for _ in range(a.runs) for v in (variants if _ % 2 == 0 else variants[::-1])]
     results = []
     for i, variant in enumerate(order):
+        if a.resume and a.series:
+            expected = ROOT / 'runs' / (a.series + '-live-' + variant.split('|')[0].replace('/', '_') + '-r' + str(i) + '.json')
+            if resumed(expected, variant):
+                log('resume: skip', expected.name)
+                continue
         restore(['source', 'target', 'target-spool'])
         base = WORK
         start(base, 'source', source_extra(base))
@@ -580,6 +850,7 @@ def live():
         applied0 = int(status(base)['duckdb_cdc_applied'])
         lua = workload_lua(base, 'oltp_insert.lua' if a.workload == 'insert' else 'oltp_read_write.lua')
         burners = []
+        text_stop, text_threads = None, []
         try:
             burners = [subprocess.Popen(['taskset', '-c', a.cpus or '0-%d' % (os.cpu_count() - 1), 'python3', '-c', 'while True: pass'])
                        for _ in range(a.burn)]
@@ -589,8 +860,11 @@ def live():
                    '--index-updates=1', '--non-index-updates=1', '--delete-inserts=1',
                    '--mysql-ignore-errors=1213,1020,1205,1062'] + a.sysbench_extra + ['--threads=' + str(a.load_threads), '--rate=' + str(a.rate),
                    '--time=' + str(a.seconds), '--rand-seed=' + str(1000 + i), 'run']
+            text_state = {'tx': 0}
+            text_stop, text_threads = (start_text_writers(base, a.text_rows, a.text_rate, text_state)
+                                       if a.text_rows else (None, []))
             sb = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            ages, failed = [], ''
+            ages, loads, failed = [], [], ''
             while sb.poll() is None:
                 s = status(base)
                 if s.get('duckdb_cdc_state') == 'ERROR':
@@ -601,6 +875,7 @@ def live():
                 # this is seconds of staleness with 1 s resolution - never report
                 # it as milliseconds
                 ages.append(max(0, int(time.time()) - ac) if ac else None)
+                loads.append(os.getloadavg()[0])
                 time.sleep(1)
             out = sb.stdout.read()
             if sb.returncode != 0 or 'FATAL' in out:
@@ -608,6 +883,8 @@ def live():
             if failed:
                 raise RuntimeError('CDC state ERROR during the live run: ' + failed)
         finally:
+            if text_stop:
+                stop_text_writers(text_stop, text_threads)
             for burner in burners:
                 burner.kill()
         t1, c1, th1 = time.monotonic(), cpu_seconds(pid), thread_cpu(pid)
@@ -615,6 +892,20 @@ def live():
         txns = applied1 - applied0
         if txns <= 0:
             raise RuntimeError('the replica applied nothing during the live run')
+        # The run ends when sysbench stopped offering work, not when the replica caught up: the two
+        # sides are compared only after the applier reached the last committed transaction, or a
+        # lagging replica would be reported as a data difference.
+        deadline = time.monotonic() + 600
+        while True:
+            s = status(base)
+            if s.get('duckdb_cdc_state') == 'ERROR':
+                raise RuntimeError('CDC state ERROR while draining: ' + str(s.get('duckdb_cdc_error')))
+            if int(s.get('duckdb_cdc_applied', 0)) >= int(s.get('duckdb_cdc_received', 0)):
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError('the replica did not drain the live backlog in time')
+            time.sleep(0.5)
+        drained = round(time.monotonic() - t1, 3)
         threads = {}
         for tid, (name, cpu, wait) in th1.items():
             n0 = th0.get(tid, (name, 0.0, 0.0))
@@ -626,14 +917,28 @@ def live():
         valid = [x for x in ages if x is not None]
         r = {'variant': variant, 'run': i, 'source_tps': tps, 'applied_during': txns,
              'cpu_s': round(c1 - c0, 2), 'cpu_us_per_tx': round((c1 - c0) / txns * 1e6, 1),
+             'drained_seconds': drained,
+             'text_rate_achieved': text_rate(text_state) if a.text_rows else None,
              'age_p50': st.median(valid) if valid else None, 'age_max': max(valid) if valid else None,
              'busiest_threads_cpu_wait_s': busiest, 'loadavg': os.getloadavg()[0]}
+        source_hashes = table_hash(base, 'source')
+        target_hashes = table_hash(base, 'target')
+        r['table_hashes'] = {'source': source_hashes, 'target': target_hashes}
+        r['hash_ok'] = source_hashes == target_hashes
+        r['loadavg_series'] = {'min': round(min(loads), 2), 'mean': round(sum(loads) / len(loads), 2), 'max': round(max(loads), 2)}
+        if not r['hash_ok']:
+            raise RuntimeError('live run left the target different from the source')
         log(variant, 'run', i, 'source', tps, 'applied', txns, 'cpu', r['cpu_s'], 's', r['cpu_us_per_tx'], 'us/tx',
             'age p50/max', r['age_p50'], r['age_max'], 'busiest', busiest[:4])
+        r['settings'] = settings(base)
         results.append(r)
         stop('target')
         stop('source')
-        (ROOT / ('live-' + time.strftime('%Y%m%d-%H%M%S') + '.json')).write_text(json.dumps(results, indent=1, default=str))
+        write_run('live', r, {k: meta[k] for k in ('rows', 'tables', 'received', 'applied_before')})
+    (ROOT / ('live-' + time.strftime('%Y%m%d-%H%M%S') + '-summary.json')).write_text(
+        json.dumps({'command': 'live', 'args': vars(a) | {'root': str(a.root)},
+                    'fingerprint': fingerprint(), 'runs': [r.get('run_id') for r in results]},
+                   indent=1, default=str))
 
 
 try:
