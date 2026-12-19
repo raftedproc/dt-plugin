@@ -301,6 +301,7 @@ bash "$AWS_DIR/tests/proxy_ceiling_test.sh" > "$tmp/proxy-ceiling.log" 2>&1 && p
 bash "$AWS_DIR/tests/content_check_test.sh" > "$tmp/content-check.log" 2>&1 && pass "content_check.sh unit checks" || { fail "content_check.sh unit checks"; cat "$tmp/content-check.log"; }
 bash "$AWS_DIR/tests/stand_test.sh" > "$tmp/stand.log" 2>&1 && pass "stand.sh checks against fake terraform, aws and ssh (account pin, resize re-arming, watchdog identity, kept terraform variables)" || { fail "stand.sh checks against fake terraform, aws and ssh"; cat "$tmp/stand.log"; }
 bash "$AWS_DIR/tests/campaign_test.sh" > "$tmp/campaign.log" 2>&1 && pass "campaign.sh checks against a fake stand (phase endings, campaign ownership, gate re-probes, time budget order)" || { fail "campaign.sh checks against a fake stand"; cat "$tmp/campaign.log"; }
+bash "$AWS_DIR/tests/itest_test.sh" > "$tmp/itest.log" 2>&1 && pass "itest.sh checks against a fake stand (engine packing, what is pushed, exit status, pull after a failure, teardown)" || { fail "itest.sh checks against a fake stand"; cat "$tmp/itest.log"; }
 line=$(grep '^resize-proxy|' "$AWS_DIR/campaign/s2q.steps")
 case $line in
   *'resize prx=m7g.2xlarge '*'proxysql_threads=8'*'{metrics} install'*) pass "s2q: the proxy resize restarts ProxySQL with one worker per vCPU and re-installs the metrics targets" ;;

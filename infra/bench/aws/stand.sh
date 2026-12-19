@@ -27,7 +27,8 @@ Commands
   placement P                     switch ProxySQL placement (tag proxysql only)
   bench ACTION [ansible args]     ansible bench role
   harness SCRIPT [args]           bench/*.sh over ssh, ProxySQL host taken from the recorded placement
-  ssh ROLE [command...]           run a command on a node (source|replica|client|proxy)
+  ssh ROLE [command...]           run a command on a node (source|replica|client|proxy|build)
+  rsync ROLE [rsync args]         rsync with the stand's key and known_hosts; an argument that starts with ':' is a path on ROLE
   resize NODE=TYPE... | --reset   change instance types in place, re-run mariadb and engine tuning
   status                          local state only: age, placement, proxy flag; no AWS calls
   instances                       instances, volumes and security groups carrying the cluster tag
@@ -389,7 +390,7 @@ arm_until() {
   local until=$1 minutes role
   minutes=$(( (until - $(epoch)) / 60 ))
   [ "$minutes" -ge 5 ] || die "arm: only $minutes min to the deadline"
-  for role in source replica client proxy; do
+  for role in source replica client proxy build; do
     [ -n "$(host_of "$role")" ] || continue
     node_ssh "$role" "sudo -n shutdown -c >/dev/null 2>&1; sudo -n shutdown -P +$minutes 'cdc-bench max lifetime' >/dev/null 2>&1 && echo armed $role"
   done
@@ -755,6 +756,28 @@ PY
     if [ -n "${BENCH_SSH_KEY:-}" ]; then opts+=(-i "$BENCH_SSH_KEY"); fi
     ssh_reachable ssh "${opts[@]}" "$host" || exit 255
     ssh "${opts[@]}" "$host" 'bash -s' < "$file"
+    ;;
+
+  rsync)
+    require_state
+    export_ssh_env
+    role=${1:?rsync needs a role}
+    shift
+    host=$(host_of "$role")
+    [ -n "$host" ] || die "no $role node in the inventory"
+    opts=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ServerAliveInterval=30)
+    if [ -n "${BENCH_SSH_KEY:-}" ]; then opts+=(-i "$BENCH_SSH_KEY"); fi
+    ssh_reachable ssh "${opts[@]}" "$host" || exit 255
+    rsh=ssh
+    for o in "${opts[@]}"; do
+      case $o in *"'"*) die "rsync cannot pass the ssh option '$o': it contains a single quote" ;; esac
+      rsh="$rsh '$o'"
+    done
+    args=()
+    for a in "$@"; do
+      case $a in :*) args+=("$host$a") ;; *) args+=("$a") ;; esac
+    done
+    rsync -e "$rsh" ${args[@]+"${args[@]}"}
     ;;
 
   quota)

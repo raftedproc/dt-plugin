@@ -86,6 +86,7 @@ X
 
 cat > "$tmp/bin/ansible-inventory" <<'X'
 #!/usr/bin/env bash
+if [ -n "${FAKE_INVENTORY_JSON:-}" ]; then cat "$FAKE_INVENTORY_JSON"; exit 0; fi
 cat <<'J'
 {"_meta": {"hostvars": {
   "src": {"cluster": "htap-demo", "ansible_host": "198.51.100.11", "ansible_user": "ubuntu"},
@@ -99,6 +100,14 @@ cat > "$tmp/bin/ssh" <<'X'
 #!/usr/bin/env bash
 printf 'ssh %s\n' "$*" >> "$FAKE_LOG"
 exit "${FAKE_SSH_RC:-0}"
+X
+
+cat > "$tmp/bin/rsync" <<'X'
+#!/usr/bin/env bash
+printf 'rsync' >> "$FAKE_LOG"
+printf ' [%s]' "$@" >> "$FAKE_LOG"
+printf '\n' >> "$FAKE_LOG"
+exit 0
 X
 chmod +x "$tmp/bin"/*
 
@@ -328,6 +337,26 @@ out=$(FAKE_ACCOUNT=999999999999 stand sweep --yes 2>&1)
 if [ "$?" -ne 0 ] && ! grep -Eq 'describe|terminate|delete' "$LOG"; then pass "sweep terminates nothing in a foreign account"; else fail "sweep in a foreign account: $out $(cat "$LOG")"; fi
 out=$(FAKE_ACCOUNT=999999999999 stand resize src=m7g.large 2>&1)
 if [ "$?" -ne 0 ] && ! grep -q '^terraform' "$LOG" && armed_now; then pass "resize stops at the quota check in a foreign account, before terraform and with the timers untouched"; else fail "resize in a foreign account: $out $(cat "$LOG")"; fi
+
+BST=$tmp/state/htap-cdcbuild
+mkdir -p "$BST"
+printf 'SHAPE=build\nWORKSPACE=htap-cdcbuild\nCLUSTER=htap-cdcbuild\nREGION=us-east-1\nUP_AT=%s\nPLACEMENT=client\nPLACEMENT_OK=0\nPROXY=false\n' "$NOW" > "$BST/stand.env"
+: > "$tmp/inv/htap-cdcbuild.yml"
+cat > "$tmp/build-inv.json" <<'J'
+{"_meta": {"hostvars": {"build": {"cluster": "htap-cdcbuild", "ansible_host": "198.51.100.21", "ansible_user": "ubuntu"}}},
+ "build": {"hosts": ["build"]}}
+J
+: > "$LOG"
+out=$(FAKE_INVENTORY_JSON=$tmp/build-inv.json "$STAND" build htap-cdcbuild arm 3 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(grep -c 'shutdown -P' "$LOG")" -eq 1 ] && grep 'shutdown -P' "$LOG" | grep -q 'ubuntu@198.51.100.21'; then pass "the build shape arms the power-off timer on its build node"; else fail "build shape arm (rc=$rc): $out $(cat "$LOG")"; fi
+: > "$LOG"
+out=$(FAKE_INVENTORY_JSON=$tmp/build-inv.json "$STAND" build htap-cdcbuild rsync build -rt /local/dir/ :remote/dir/ 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && grep -qF '[/local/dir/] [ubuntu@198.51.100.21:remote/dir/]' "$LOG" && grep '^rsync' "$LOG" | grep -qF "UserKnownHostsFile=$BST/known_hosts"; then pass "rsync puts the build host in front of ':' paths and uses the stand's known_hosts"; else fail "build shape rsync (rc=$rc): $out $(cat "$LOG")"; fi
+: > "$LOG"
+out=$("$STAND" build htap-cdcbuild leftovers 2>&1)
+if grep -q 'describe-instances' "$LOG" && ! grep -E 'describe-(instances|volumes|security-groups)' "$LOG" | grep -vq 'Name=tag:cluster,Values=htap-cdcbuild'; then pass "leftovers of the build shape query the cluster tag htap-cdcbuild only"; else fail "build shape leftovers: $out $(cat "$LOG")"; fi
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then echo "== OK: stand.sh checks passed =="; else echo "== FAILED: $FAILED =="; exit 1; fi
