@@ -28,7 +28,8 @@ Commands
   bench ACTION [ansible args]     ansible bench role
   harness SCRIPT [args]           bench/*.sh over ssh, ProxySQL host taken from the recorded placement
   ssh ROLE [command...]           run a command on a node (source|replica|client|proxy|build)
-  rsync ROLE [rsync args]         rsync with the stand's key and known_hosts; an argument that starts with ':' is a path on ROLE
+  rsync ROLE [rsync args]         rsync with the stand's key and known_hosts through STATE_DIR/ssh_config (-e 'ssh -F FILE',
+                                  which the macOS openrsync splits correctly); an argument that starts with ':' is a path on ROLE
   resize NODE=TYPE... | --reset   change instance types in place, re-run mariadb and engine tuning
   status                          local state only: age, placement, proxy flag; no AWS calls
   instances                       instances, volumes and security groups carrying the cluster tag
@@ -765,14 +766,23 @@ PY
     shift
     host=$(host_of "$role")
     [ -n "$host" ] || die "no $role node in the inventory"
-    opts=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ServerAliveInterval=30)
-    if [ -n "${BENCH_SSH_KEY:-}" ]; then opts+=(-i "$BENCH_SSH_KEY"); fi
-    ssh_reachable ssh "${opts[@]}" "$host" || exit 255
-    rsh=ssh
-    for o in "${opts[@]}"; do
-      case $o in *"'"*) die "rsync cannot pass the ssh option '$o': it contains a single quote" ;; esac
-      rsh="$rsh '$o'"
+    cfg=$STATE_DIR/ssh_config
+    for p in "$cfg" "$KNOWN_HOSTS" "${BENCH_SSH_KEY:-}"; do
+      case $p in *[[:space:]]*) die "rsync: '$p' contains whitespace, which the ssh -e command of rsync cannot carry" ;; esac
     done
+    {
+      echo "Host *"
+      echo "  BatchMode yes"
+      echo "  ConnectTimeout 15"
+      echo "  StrictHostKeyChecking accept-new"
+      echo "  UserKnownHostsFile $KNOWN_HOSTS"
+      echo "  ServerAliveInterval 30"
+      if [ -n "${BENCH_SSH_KEY:-}" ]; then echo "  IdentityFile $BENCH_SSH_KEY"; fi
+      echo "  Include ~/.ssh/config"
+    } > "$cfg.tmp"
+    mv "$cfg.tmp" "$cfg"
+    ssh_reachable ssh -F "$cfg" "$host" || exit 255
+    rsh="ssh -F $cfg"
     args=()
     for a in "$@"; do
       case $a in :*) args+=("$host$a") ;; *) args+=("$a") ;; esac

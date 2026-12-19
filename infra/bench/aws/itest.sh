@@ -12,6 +12,8 @@ REMOTE=cdc-itest
 WAIT_MIN=${CDC_ITEST_WAIT_MIN:-480}
 LOST_MIN=${CDC_ITEST_SSH_LOST_MIN:-20}
 GRACE_MIN=${CDC_ITEST_GRACE_MIN:-120}
+RETRY_SEC=${CDC_ITEST_SSH_RETRY_SEC:-20}
+WAIT_MARK="==> itest_node wait attached"
 
 usage() {
   cat <<'USAGE'
@@ -27,23 +29,33 @@ checkout with initialised submodules exists, and is copied to the control machin
 
   bench/aws/itest.sh pack-engine ENGINE_CHECKOUT OUT.tar.gz [COMMIT]   (default COMMIT: HEAD)
 
-The plugin travels as 'git archive' of a commit of this repository (default HEAD); uncommitted changes are
-not shipped, and nothing else of the working tree (secrets, stand state) leaves the machine.
+The plugin travels as 'git archive' of a commit of this repository, with ITEST_MANIFEST naming the commit;
+uncommitted changes are not shipped, and nothing else of the working tree (secrets, stand state) leaves the
+machine. Where this infra directory is not inside a git checkout (the control Mac holds a plain copy), make the
+tarball on a checkout and pass it with --plugin-tar:
+
+  bench/aws/itest.sh pack-plugin OUT.tar.gz [REF]   (default REF: HEAD)
+
+Without --plugin-tar, push, run and all pack REF of the checkout around this directory themselves.
 
 Commands
   pack-engine DIR OUT [COMMIT]   engine sources at COMMIT plus its submodules at their pinned commits, MANIFEST;
                                  submodules of submodules stay empty, as in an engine checkout (the build does not use them)
-  all --engine-tar F [--yes] [--ref REF] [--only LIST] [--keep]
-                                 up, run, down; the stand is destroyed at the end unless --keep, or unless the node
-                                 stayed unreachable (then it lives CDC_ITEST_GRACE_MIN, default 120 min, more)
+  pack-plugin OUT [REF]          plugin sources at REF of this checkout plus plugin/ITEST_MANIFEST
+  all --engine-tar F [--plugin-tar F | --ref REF] [--yes] [--only LIST] [--keep]
+                                 check both tarballs, then up, run, down. The stand is destroyed at the end, after a
+                                 failure, an error or Ctrl-C as well, unless --keep, or unless the node stopped answering
+                                 after the run started (then it lives CDC_ITEST_GRACE_MIN, default 120 min, more)
   up [--yes]                     stand.sh build htap-cdcbuild up
-  run --engine-tar F [--ref REF] [--only LIST]
+  run --engine-tar F [--plugin-tar F | --ref REF] [--only LIST]
                                  push, start, wait, pull; exit 1 when a test or build failed (artifacts are pulled anyway)
-  push --engine-tar F [--ref REF]   copy the engine tarball, a plugin tarball, itest_node.sh and meta.env
+  push --engine-tar F [--plugin-tar F | --ref REF]
+                                 refuse while a node run is going, then copy the engine tarball, the plugin tarball,
+                                 itest_node.sh and meta.env
   start [--only LIST]            start the node run detached (survives a dropped ssh session)
   wait                           follow the node log until the run ends (at most CDC_ITEST_WAIT_MIN, default 480 min);
-                                 a dropped ssh session is attached again, until CDC_ITEST_SSH_LOST_MIN (default 20) min
-                                 pass without any session
+                                 a dropped session is attached again; attempts that reach no session are repeated every
+                                 CDC_ITEST_SSH_RETRY_SEC (default 20) s until CDC_ITEST_SSH_LOST_MIN (default 20) min pass
   status                         node: running or not, results so far
   pull                           mirror the node results to local/artifacts/aws/htap-cdcbuild/itest/
   down [--yes]                   stand.sh down (checks terraform state and the AWS list by the cluster tag htap-cdcbuild)
@@ -60,15 +72,59 @@ USAGE
 
 die() { printf 'itest.sh: %s\n' "$*" >&2; exit 1; }
 stand() { "$STAND" "$SHAPE" "$WS" "$@"; }
+stand_tries() {
+  local n=$1
+  shift
+  BENCH_SSH_CONNECT_TRIES=$n "$STAND" "$SHAPE" "$WS" "$@"
+}
 on_node() { stand ssh build "$@"; }
+sha256_of() {
+  if command -v sha256sum > /dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
 TMPD=
+TEARDOWN=0
+STARTED=0
+IN_ALL=0
+KEEP=0
 scratch() {
-  if [ -z "$TMPD" ]; then
-    TMPD=$(mktemp -d)
-    trap 'rm -rf "$TMPD"' EXIT
-  fi
+  [ -n "$TMPD" ] || TMPD=$(mktemp -d)
   mkdir -p "$TMPD/$1"
 }
+
+teardown() {
+  local rc=$1 drc=0
+  if [ "$KEEP" -eq 1 ]; then
+    echo "the stand is kept (--keep): '$0 down' destroys it; the watchdog destroys it at its deadline otherwise"
+    return "$rc"
+  fi
+  if [ "$rc" -eq 255 ] && [ "$STARTED" -eq 1 ]; then
+    echo "itest.sh: the build node stopped answering after the run started, its run may still be going: the stand is kept for $GRACE_MIN min. '$0 wait', '$0 pull', then '$0 down'" >&2
+    stand_tries 2 grace "$GRACE_MIN" || echo "itest.sh: 'stand.sh grace' failed (rc=$?): the controller watchdog may already carry the grace deadline, but the node's own power-off timer was not moved. '$0 leftovers' shows what runs; '$0 down' destroys it now" >&2
+    return "$rc"
+  fi
+  echo "destroying the stand (rc=$rc)"
+  stand down --yes || drc=$?
+  if [ "$drc" -ne 0 ]; then
+    echo "itest.sh: DOWN FAILED (rc=$drc): run '$0 leftovers' and '$0 down'" >&2
+    [ "$rc" -ne 0 ] || rc=$drc
+  fi
+  return "$rc"
+}
+
+on_exit() {
+  local rc=$?
+  trap '' INT TERM
+  if [ "$TEARDOWN" -eq 1 ]; then
+    TEARDOWN=0
+    teardown "$rc" || rc=$?
+  fi
+  if [ -n "$TMPD" ]; then rm -rf "$TMPD"; fi
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 pack_engine() {
   local eng=${1:?pack-engine needs the engine checkout} out=${2:?pack-engine needs the output file} commit=${3:-HEAD}
@@ -100,15 +156,36 @@ pack_engine() {
   cat "$tmp/engine/MANIFEST"
 }
 
+pack_plugin() {
+  local out=${1:?pack-plugin needs the output file} ref=${2:-HEAD} sha tmp
+  git -C "$REPO" rev-parse --git-dir > /dev/null 2>&1 || die "$REPO is not a git checkout: make the plugin tarball with 'pack-plugin' on a checkout and pass --plugin-tar"
+  sha=$(git -C "$REPO" rev-parse --verify "$ref^{commit}") || die "no commit $ref in $REPO"
+  if [ "$ref" = HEAD ] && [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
+    echo "itest.sh: WARNING: $REPO has uncommitted changes; only commit $sha is packed" >&2
+  fi
+  scratch pplugin
+  tmp=$TMPD/pplugin
+  rm -rf "$tmp/plugin"
+  git -C "$REPO" archive --format=tar --prefix=plugin/ "$sha" | tar -xf - -C "$tmp"
+  {
+    echo "plugin_commit=$sha"
+    echo "plugin_describe=$(git -C "$REPO" describe --always 2> /dev/null || echo unknown)"
+    echo "packed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$tmp/plugin/ITEST_MANIFEST"
+  tar -czf "$out" -C "$tmp" plugin
+  printf 'packed plugin %s into %s: %s\n' "$sha" "$out" "$(du -h "$out" | cut -f1)"
+}
+
 ENGINE_TAR=
-REF=HEAD
+PLUGIN_TAR=
+REF=
 ONLY=
 YES=
-KEEP=0
 parse() {
   while [ $# -gt 0 ]; do
     case $1 in
       --engine-tar) ENGINE_TAR=${2:?--engine-tar needs a file}; shift 2 ;;
+      --plugin-tar) PLUGIN_TAR=${2:?--plugin-tar needs a file}; shift 2 ;;
       --ref) REF=${2:?--ref needs a commit}; shift 2 ;;
       --only) ONLY=${2:?--only needs a list}; shift 2 ;;
       --yes) YES=--yes; shift ;;
@@ -117,32 +194,60 @@ parse() {
     esac
   done
   case $ONLY in *[!A-Za-z0-9_,:-]*) die "--only accepts letters, digits, '_', '-', ':' and ','" ;; esac
+  if [ -n "$PLUGIN_TAR" ] && [ -n "$REF" ]; then die "--plugin-tar and --ref exclude each other: the tarball names its own commit"; fi
+}
+
+ENGINE_COMMIT=
+PLUGIN_COMMIT=
+PREPARED=0
+prepare() {
+  [ "$PREPARED" -eq 0 ] || return 0
+  [ -n "$ENGINE_TAR" ] || die "needs --engine-tar FILE (made by pack-engine)"
+  [ -f "$ENGINE_TAR" ] || die "no engine tarball $ENGINE_TAR"
+  ENGINE_COMMIT=$(tar -xzOf "$ENGINE_TAR" engine/MANIFEST 2> /dev/null | sed -n 's/^engine_commit=//p') || ENGINE_COMMIT=
+  [ -n "$ENGINE_COMMIT" ] || die "$ENGINE_TAR has no engine/MANIFEST with engine_commit: make it with pack-engine"
+  scratch push
+  if [ -n "$PLUGIN_TAR" ]; then
+    [ -f "$PLUGIN_TAR" ] || die "no plugin tarball $PLUGIN_TAR"
+  else
+    PLUGIN_TAR=$TMPD/push/plugin-packed.tar.gz
+    pack_plugin "$PLUGIN_TAR" "${REF:-HEAD}"
+  fi
+  PLUGIN_COMMIT=$(tar -xzOf "$PLUGIN_TAR" plugin/ITEST_MANIFEST 2> /dev/null | sed -n 's/^plugin_commit=//p') || PLUGIN_COMMIT=
+  [ -n "$PLUGIN_COMMIT" ] || die "$PLUGIN_TAR has no plugin/ITEST_MANIFEST with plugin_commit: make it with pack-plugin"
+  tar -tzf "$PLUGIN_TAR" plugin/build.sh > /dev/null 2>&1 || die "$PLUGIN_TAR has no plugin/build.sh"
+  PREPARED=1
+}
+
+node_idle() {
+  local state
+  state=$(on_node "pid=\$(cat $REMOTE/run.pid 2> /dev/null); if [ -n \"\$pid\" ] && [ -d /proc/\$pid ]; then echo running \$pid; else echo idle; fi") || return $?
+  case $state in
+    idle) return 0 ;;
+    running*) echo "itest.sh: a node run is still going (${state#running }): '$0 wait' and '$0 pull' first; nothing was pushed" >&2; return 1 ;;
+    *) echo "itest.sh: unexpected node state '$state'" >&2; return 1 ;;
+  esac
 }
 
 push() {
-  [ -n "$ENGINE_TAR" ] || die "push needs --engine-tar FILE (made by pack-engine)"
-  [ -f "$ENGINE_TAR" ] || die "no engine tarball $ENGINE_TAR"
-  tar -tzf "$ENGINE_TAR" engine/MANIFEST > /dev/null 2>&1 || die "$ENGINE_TAR has no engine/MANIFEST: make it with pack-engine"
-  local sha tmp dirty=0
-  sha=$(git -C "$REPO" rev-parse --verify "$REF^{commit}") || die "no commit $REF in $REPO"
-  if [ "$REF" = HEAD ] && [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
-    dirty=1
-    echo "itest.sh: WARNING: $REPO has uncommitted changes; only commit $sha is shipped" >&2
-  fi
-  scratch push
-  tmp=$TMPD/push
+  prepare
+  node_idle || return $?
+  local tmp=$TMPD/push
+  rm -rf "$tmp/in"
   mkdir -p "$tmp/in"
-  git -C "$REPO" archive --format=tar.gz --prefix=plugin/ -o "$tmp/in/plugin.tar.gz" "$sha"
+  cp "$PLUGIN_TAR" "$tmp/in/plugin.tar.gz"
   cp "$ENGINE_TAR" "$tmp/in/engine.tar.gz"
   cp "$HERE/itest_node.sh" "$tmp/in/itest_node.sh"
   {
-    echo "plugin_commit=$sha"
-    echo "plugin_dirty_on_controller=$dirty"
+    echo "plugin_commit=$PLUGIN_COMMIT"
+    echo "plugin_tarball=$(basename "$PLUGIN_TAR")"
+    echo "engine_commit=$ENGINE_COMMIT"
+    echo "node_script_sha256=$(sha256_of "$HERE/itest_node.sh")"
     echo "pushed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } > "$tmp/in/meta.env"
-  on_node "command -v rsync > /dev/null || { sudo -n apt-get update -q && sudo -n apt-get install -y -q rsync; } > /dev/null; mkdir -p $REMOTE/in"
-  stand rsync build -rt --delete "$tmp/in/" ":$REMOTE/in/"
-  echo "pushed plugin $sha and $(basename "$ENGINE_TAR") to the build node"
+  on_node "command -v rsync > /dev/null || { sudo -n apt-get -o DPkg::Lock::Timeout=900 update -q && sudo -n apt-get -o DPkg::Lock::Timeout=900 install -y -q rsync; } > /dev/null; mkdir -p $REMOTE/in" || return $?
+  stand rsync build -rt --delete "$tmp/in/" ":$REMOTE/in/" || return $?
+  echo "pushed plugin $PLUGIN_COMMIT and engine $ENGINE_COMMIT to the build node"
 }
 
 start() {
@@ -152,29 +257,42 @@ start() {
 }
 
 wait_node() {
-  local deadline lost_since="" rc left lines=+1 began now
+  local deadline lost_since="" rc left lines=+1 began now w
+  scratch wait
+  w=$TMPD/wait
   deadline=$(( $(date +%s) + WAIT_MIN * 60 ))
   while :; do
     left=$(( deadline - $(date +%s) ))
     if [ "$left" -le 0 ]; then echo "itest.sh: the node run is still going after $WAIT_MIN min" >&2; return 124; fi
     began=$(date +%s)
-    rc=0
-    on_node "bash $REMOTE/in/itest_node.sh wait $left $lines" || rc=$?
+    rm -f "$w/seen" "$w/rc"
+    {
+      rc=0
+      stand_tries 1 ssh build "bash $REMOTE/in/itest_node.sh wait $left $lines" || rc=$?
+      echo "$rc" > "$w/rc"
+    } | awk -v f="$w/seen" -v m="$WAIT_MARK" '$0 == m { printf "" > f; close(f); next } { print; fflush() }'
+    rc=$(cat "$w/rc")
+    if [ -f "$w/seen" ]; then lost_since=""; fi
     [ "$rc" -eq 255 ] || return "$rc"
+    lines=20
+    if [ -f "$w/seen" ]; then
+      echo "itest.sh: the ssh session to the build node dropped; attaching again to the node run, which keeps going on the node" >&2
+      continue
+    fi
+    [ -n "$lost_since" ] || lost_since=$began
     now=$(date +%s)
-    if [ -z "$lost_since" ] || [ $(( now - began )) -ge 120 ]; then lost_since=$began; fi
     if [ $(( now - lost_since )) -ge $(( LOST_MIN * 60 )) ]; then
       echo "itest.sh: no ssh session to the build node for $(( (now - lost_since) / 60 )) min; the node run may still be going" >&2
       return 255
     fi
-    echo "itest.sh: the ssh session to the build node dropped; attaching again to the node run, which keeps going on the node" >&2
-    lines=20
+    echo "itest.sh: no ssh session to the build node; trying again in ${RETRY_SEC}s (giving up after $LOST_MIN min without one)" >&2
+    sleep "$RETRY_SEC"
   done
 }
 
 pull() {
   mkdir -p "$DEST"
-  stand rsync build -rtz --delete ":$REMOTE/results/" "$DEST/"
+  stand rsync build -rt --delete ":$REMOTE/results/" "$DEST/" || return $?
   if [ -f "$DEST/results.tsv" ]; then
     awk -F'\t' 'NR > 1 {n[$4]++} END {for (s in n) printf "%s=%d ", s, n[s]; print ""}' "$DEST/results.tsv"
   fi
@@ -183,11 +301,15 @@ pull() {
 
 run() {
   local rc=0 prc=0
-  push
-  start
+  push || return $?
+  start || return $?
+  STARTED=1
   wait_node || rc=$?
   pull || prc=$?
-  if [ "$rc" -eq 124 ]; then echo "itest.sh: the node run is still going after $WAIT_MIN min: '$0 wait' and '$0 pull' later, or '$0 down'" >&2; fi
+  if [ "$rc" -eq 124 ]; then
+    if [ "$IN_ALL" -eq 1 ] && [ "$KEEP" -eq 0 ]; then echo "itest.sh: the node run is still going after $WAIT_MIN min: the results so far are pulled and the stand is destroyed" >&2
+    else echo "itest.sh: the node run is still going after $WAIT_MIN min: '$0 wait' and '$0 pull' later, or '$0 down'" >&2; fi
+  fi
   if [ "$prc" -ne 0 ]; then echo "itest.sh: pulling the results failed (rc=$prc)" >&2; [ "$rc" -ne 0 ] || rc=$prc; fi
   if [ "$rc" -eq 0 ]; then echo "all builds and tests passed"; else echo "itest.sh: failures, see $DEST/results.tsv" >&2; fi
   return "$rc"
@@ -198,31 +320,24 @@ cmd=$1
 shift
 case $cmd in
   pack-engine) pack_engine "$@" ;;
+  pack-plugin) pack_plugin "$@" ;;
   up) parse "$@"; stand up ${YES:+"$YES"} ;;
   push) parse "$@"; push ;;
   start) parse "$@"; start ;;
   wait) wait_node ;;
   status) on_node "bash $REMOTE/in/itest_node.sh status" ;;
   pull) pull ;;
-  run) parse "$@"; run ;;
+  run) parse "$@"; prepare; run ;;
   down) parse "$@"; stand down ${YES:+"$YES"} ;;
   leftovers) stand leftovers ;;
   all)
     parse "$@"
-    [ -n "$ENGINE_TAR" ] && [ -f "$ENGINE_TAR" ] || die "all needs --engine-tar FILE (made by pack-engine)"
+    IN_ALL=1
+    prepare
+    TEARDOWN=1
+    stand up ${YES:+"$YES"}
     rc=0
-    stand up ${YES:+"$YES"} || rc=$?
-    if [ "$rc" -eq 0 ]; then run || rc=$?; fi
-    if [ "$KEEP" -eq 1 ]; then
-      echo "the stand is kept (--keep): '$0 down' destroys it; the watchdog destroys it at its deadline otherwise"
-    elif [ "$rc" -eq 255 ]; then
-      echo "itest.sh: the build node did not answer, its run may still be going: the stand is kept for $GRACE_MIN min. '$0 wait', '$0 pull', then '$0 down'" >&2
-      stand grace "$GRACE_MIN" || echo "itest.sh: setting the grace period failed: the watchdog destroys the stand at its deadline; '$0 down' destroys it now" >&2
-    else
-      drc=0
-      stand down --yes || drc=$?
-      if [ "$drc" -ne 0 ]; then echo "itest.sh: DOWN FAILED (rc=$drc): run '$0 leftovers' and '$0 down'" >&2; [ "$rc" -ne 0 ] || rc=$drc; fi
-    fi
+    run || rc=$?
     exit "$rc"
     ;;
   -h | --help | help) usage ;;

@@ -353,7 +353,7 @@ if [ "$rc" -eq 0 ] && [ "$(grep -c 'shutdown -P' "$LOG")" -eq 1 ] && grep 'shutd
 : > "$LOG"
 out=$(FAKE_INVENTORY_JSON=$tmp/build-inv.json "$STAND" build htap-cdcbuild rsync build -rt /local/dir/ :remote/dir/ 2>&1)
 rc=$?
-if [ "$rc" -eq 0 ] && grep -qF '[/local/dir/] [ubuntu@198.51.100.21:remote/dir/]' "$LOG" && grep '^rsync' "$LOG" | grep -qF "UserKnownHostsFile=$BST/known_hosts"; then pass "rsync puts the build host in front of ':' paths and uses the stand's known_hosts"; else fail "build shape rsync (rc=$rc): $out $(cat "$LOG")"; fi
+if [ "$rc" -eq 0 ] && grep -qF '[/local/dir/] [ubuntu@198.51.100.21:remote/dir/]' "$LOG" && grep '^rsync' "$LOG" | grep -qF "[-e] [ssh -F $BST/ssh_config]" && grep -qx "  UserKnownHostsFile $BST/known_hosts" "$BST/ssh_config" && grep -qx "  BatchMode yes" "$BST/ssh_config"; then pass "rsync puts the build host in front of ':' paths and reaches it through an ssh config with the stand's known_hosts"; else fail "build shape rsync (rc=$rc): $out $(cat "$LOG")"; fi
 : > "$LOG"
 out=$("$STAND" build htap-cdcbuild leftovers 2>&1)
 if grep -q 'describe-instances' "$LOG" && ! grep -E 'describe-(instances|volumes|security-groups)' "$LOG" | grep -vq 'Name=tag:cluster,Values=htap-cdcbuild'; then pass "leftovers of the build shape query the cluster tag htap-cdcbuild only"; else fail "build shape leftovers: $out $(cat "$LOG")"; fi

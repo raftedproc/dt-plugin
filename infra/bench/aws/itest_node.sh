@@ -8,7 +8,17 @@ IN=$BASE/in
 WORK=$BASE/work
 RES=$BASE/results
 SERVER_VERSION=${ITEST_SERVER_VERSION:-13.2.1}
-JOBS=${ITEST_JOBS:-$(nproc)}
+mem_jobs() {
+  local n m
+  n=$(nproc)
+  m=$(awk '/^MemTotal:/ {print int($2 / 1048576 / 3)}' /proc/meminfo)
+  [ "$m" -ge 1 ] || m=1
+  [ "$m" -ge "$n" ] || n=$m
+  echo "$n"
+}
+JOBS=${ITEST_JOBS:-$(mem_jobs)}
+APT=(apt-get -o DPkg::Lock::Timeout=900)
+WAIT_MARK="==> itest_node wait attached"
 STAGED_EXPECT=${ITEST_STAGED_EXPECT:-64}
 UNIT_TIMEOUT=${ITEST_UNIT_TIMEOUT:-600}
 SCENARIO_TIMEOUT=${ITEST_SCENARIO_TIMEOUT:-1200}
@@ -26,8 +36,8 @@ where BASE is the parent of the directory holding this script (or ITEST_BASE).
                       build the product pair (engine ./build.sh, plugin ./build.sh --run-tests, test-only API
                       modules) and the hooks pair (DUCKDB_CDC_TEST_HOOKS=ON), then run the tests one by one
   start [--only LIST] the same, detached; output in BASE/results/run.log
-  wait [SECONDS] [LINES]  follow run.log until the detached run ends (default: no limit, from the first line);
-                      exit with its status
+  wait [SECONDS] [LINES]  print a marker line, then follow run.log until the detached run ends (default: no limit,
+                      from the first line); exit with its status
   status              running or not, and results.tsv so far
 
 LIST is comma-separated: unit, product, product-defaults, staged, a test name (cdc_plugin_integration, runs in
@@ -38,7 +48,7 @@ each summary must show the switches the pair asked for. Staged scenarios set the
 Results: BASE/results/results.tsv (name, pair, checks, status, seconds, detail), logs/, fixtures/, build/,
 BUILD_INFO, node.rc. A test passes when it exits 0 and every summary JSON it wrote has status pass.
 
-Environment: ITEST_JOBS (default nproc), ITEST_SCENARIO_TIMEOUT (s, default 1200), ITEST_UNIT_TIMEOUT
+Environment: ITEST_JOBS (default: nproc, at most one job per 3 GiB of memory), ITEST_SCENARIO_TIMEOUT (s, default 1200), ITEST_UNIT_TIMEOUT
 (s, default 600), ITEST_TIMEOUT_SCALE (multiplies the per-file timeouts, default 1), ITEST_STAGED_EXPECT
 (default 64 scenarios), ITEST_SERVER_VERSION (default 13.2.1).
 USAGE
@@ -95,12 +105,23 @@ stage() {
   return "$rc"
 }
 
+quiet_apt() {
+  [ -d /run/systemd/system ] || return 0
+  local u
+  for u in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
+    if systemctl cat "$u" > /dev/null 2>&1; then systemctl stop "$u"; fi
+  done
+  systemd-run --wait --quiet -p After=apt-daily.service -p After=apt-daily-upgrade.service true
+  echo "apt timers and unattended-upgrades stopped; running apt jobs finished"
+}
+
 install_deps() {
   export DEBIAN_FRONTEND=noninteractive
+  quiet_apt
   printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
   chmod 755 /usr/sbin/policy-rc.d
-  apt-get update -q
-  apt-get install -y -q --no-install-recommends ca-certificates build-essential git cmake patch pkg-config curl \
+  "${APT[@]}" update -q
+  "${APT[@]}" install -y -q --no-install-recommends ca-certificates build-essential git cmake patch pkg-config curl \
     libssl-dev libcurl4-openssl-dev zlib1g-dev file lsb-release python3 gdb rsync iproute2 procps
   cat > /etc/apt/sources.list.d/mariadb.sources <<REPO
 X-Repolib-Name: MariaDB $SERVER_VERSION
@@ -119,11 +140,11 @@ Package: mariadb-plugin-duckdb
 Pin: release *
 Pin-Priority: -1
 PIN
-  apt-get update -q
+  "${APT[@]}" update -q
   local cand
   cand=$(apt-cache policy mariadb-server | sed -n 's/^ *Candidate: //p')
   case $cand in *":$SERVER_VERSION+"* | "$SERVER_VERSION+"*) echo "mariadb-server candidate $cand" ;; *) echo "mariadb-server candidate is $cand, not $SERVER_VERSION from archive.mariadb.org"; return 1 ;; esac
-  apt-get install -y -q --no-install-recommends mariadb-server mariadb-client mariadb-test libmariadb-dev
+  "${APT[@]}" install -y -q --no-install-recommends mariadb-server mariadb-client mariadb-test libmariadb-dev
   rm -f /usr/sbin/policy-rc.d
   if [ -d /run/systemd/system ]; then systemctl disable --now mariadb > /dev/null 2>&1 || true; fi
   local got
@@ -134,6 +155,12 @@ PIN
     [ -f "/usr/share/mariadb/mariadb-test/std_data/$f" ] || { echo "TLS asset $f is missing"; return 1; }
   done
   python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || { echo "python3 older than 3.11"; return 1; }
+  if command -v aa-status > /dev/null && aa-status --enabled 2> /dev/null; then
+    if grep -q mariadbd <<< "$(aa-status | awk '/profiles are in enforce mode/ {f = 1; next} /profiles are in|processes have profiles/ {f = 0} f')"; then
+      echo "AppArmor enforces a mariadbd profile: the fixtures run mariadbd from /tmp with modules from the work tree"; return 1
+    fi
+    echo "AppArmor: no mariadbd profile in enforce mode"
+  fi
 }
 
 unpack_one() {
@@ -172,8 +199,8 @@ engine_build() {
   local dir=$1 sdk=$2 rc=0
   (cd "$WORK/src/engine" && ./build.sh -t RelWithDebInfo -j "$JOBS" -c --build-dir "$dir" --sdk-prefix "$sdk") || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "engine build.sh failed (rc=$rc); its output is cut to one line per step, the full compiler output of the failing step follows"
-    cmake --build "$dir" -j 1 2>&1 | tail -n 200
+    echo "engine build.sh failed (rc=$rc); its output is cut to one line per step, the compiler output of the failing step follows"
+    cmake --build "$dir" -j "$JOBS" 2>&1 | tail -n 200
     return "$rc"
   fi
 }
@@ -204,6 +231,9 @@ build_info() {
     echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     cat "$IN/meta.env" 2> /dev/null || true
     sed 's/^/engine_manifest: /' "$WORK/src/engine/MANIFEST" 2> /dev/null || true
+    sed 's/^/plugin_manifest: /' "$WORK/src/plugin/ITEST_MANIFEST" 2> /dev/null || true
+    echo "node_script_sha256: $(sha256sum "$SELF" | cut -d' ' -f1)"
+    echo "plugin_node_script_sha256: $(sha256sum "$WORK/src/plugin/infra/bench/aws/itest_node.sh" 2> /dev/null | cut -d' ' -f1)"
     echo "versions: $(cat "$WORK/src/plugin/VERSIONS" 2> /dev/null)"
     echo "server: $(/usr/sbin/mariadbd --version)"
     echo "libmariadb-dev: $(dpkg-query -W -f='${Version}' libmariadb-dev)"
@@ -237,6 +267,9 @@ for f in sorted(dest.rglob("*summary*.json")):
     except ValueError as error:
         bad.append("%s: unreadable (%s)" % (f.relative_to(dest), error))
         continue
+    if not isinstance(data, dict):
+        bad.append("%s: not a JSON object" % f.relative_to(dest))
+        continue
     checks += len(data.get("checks", []))
     if data.get("status") != "pass":
         bad.append("%s: status %s %s" % (f.relative_to(dest), data.get("status"), (data.get("error") or "")[:200]))
@@ -259,7 +292,7 @@ run_case() {
     product) expect=legacy=0,0,0 ;;
     product-defaults) expect=defaults=1,1,1 ;;
   esac
-  local before after d dest start rc secs killed=0 pid status detail checks nsum bad
+  local before after d dest start rc secs killed=0 stuck=0 pid pids="" status detail checks nsum bad sum
   before=$(fixture_dirs)
   dest=$RES/fixtures/$name
   mkdir -p "$dest" "$RES/logs"
@@ -277,7 +310,7 @@ run_case() {
       [ -f "$pidfile" ] || continue
       pid=$(cat "$pidfile" 2> /dev/null || true)
       case $pid in '' | *[!0-9]*) continue ;; esac
-      if kill -0 "$pid" 2> /dev/null; then kill -9 "$pid" 2> /dev/null || true; killed=$((killed + 1)); fi
+      if kill -0 "$pid" 2> /dev/null; then kill -9 "$pid" 2> /dev/null || true; killed=$((killed + 1)); pids="$pids $pid"; fi
     done
     find "$d" -maxdepth 1 -type f \( -name '*summary*.json' -o -name 'gdb-mi.log' \) -exec cp {} "$dest/$(basename "$d")/" \;
     for f in "$d"/*.err "$d"/*-console.log "$d"/*-bootstrap.log; do
@@ -292,7 +325,15 @@ run_case() {
     fi
     rm -rf "$d"
   done
-  IFS=$'\t' read -r checks nsum bad < <(summarize "$dest" "$expect")
+  for pid in $pids; do
+    timeout 30 tail --pid="$pid" -f /dev/null || stuck=$((stuck + 1))
+  done
+  if sum=$(summarize "$dest" "$expect"); then
+    IFS=$'\t' read -r checks nsum bad <<< "$sum"
+  else
+    checks=- nsum=0 bad="checking the summary JSON files failed, see run.log"
+  fi
+  find "$dest" -name '*summary*.json' -size +1024k -exec gzip -f {} +
   status=pass
   detail=
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then status="timeout"; detail="no exit within ${limit}s"
@@ -301,6 +342,7 @@ run_case() {
   if [ -n "$bad" ]; then status=${status/pass/fail}; detail="${detail:+$detail; }$bad"; fi
   if [ "$pair" != none ] && [ "$nsum" -eq 0 ]; then status=${status/pass/fail}; detail="${detail:+$detail; }no summary JSON written"; fi
   if [ "$killed" -gt 0 ]; then status=${status/pass/fail}; detail="${detail:+$detail; }$killed server process(es) left running and killed"; fi
+  if [ "$stuck" -gt 0 ]; then status=${status/pass/fail}; detail="${detail:+$detail; }$stuck killed process(es) still there after 30 s"; fi
   if ports_busy; then status=${status/pass/fail}; detail="${detail:+$detail; }ports 24491/24492 still in use after the run"; fi
   [ "$pair" = none ] && checks=-
   [ "$status" = pass ] || FAILED=$((FAILED + 1))
@@ -392,13 +434,19 @@ do_run() {
       row staged hooks - skip 0 "build-hooks failed"
       FAILED=$((FAILED + 1))
     else
-      staged=$(staged_names)
-      read -r -a names <<< "$staged"
-      if [ "${#names[@]}" -ne "$STAGED_EXPECT" ]; then
+      names=()
+      if ! staged=$(staged_names); then
+        staged=""
+        row staged-list hooks - fail 0 "listing the staged scenarios failed, see run.log"
+        FAILED=$((FAILED + 1))
+      else
+        read -r -a names <<< "$staged"
+      fi
+      if [ -n "$staged" ] && [ "${#names[@]}" -ne "$STAGED_EXPECT" ]; then
         row staged-list hooks "${#names[@]}" fail 0 "the staged script lists ${#names[@]} scenarios, expected $STAGED_EXPECT"
         FAILED=$((FAILED + 1))
       fi
-      for name in "${names[@]}"; do
+      for name in ${names[@]+"${names[@]}"}; do
         if [ -n "$ONLY" ] && [[ ",$ONLY," != *,staged,* ]] && [[ ",$ONLY," != *,staged:$name,* ]]; then continue; fi
         run_case "staged:$name" hooks "$SCENARIO_TIMEOUT" python3 -B mysql-test/duckdb/cdc_staged_apply_integration.py "$name"
       done
@@ -430,6 +478,7 @@ do_start() {
 do_wait() {
   local limit=${1:-0} lines=${2:-+1} pid rc=0
   case $lines in +1 | [0-9] | [0-9][0-9] | [0-9][0-9][0-9]) ;; *) die "wait: LINES must be +1 or a number below 1000" ;; esac
+  echo "$WAIT_MARK"
   pid=$(cat "$BASE/run.pid" 2> /dev/null || true)
   case $pid in '' | *[!0-9]*) die "no run was started" ;; esac
   if [ "$limit" -gt 0 ]; then
@@ -446,7 +495,7 @@ do_status() {
   local pid
   pid=$(cat "$BASE/run.pid" 2> /dev/null || true)
   if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then echo "running (pid $pid)"; elif [ -f "$RES/node.rc" ]; then echo "finished, rc=$(cat "$RES/node.rc")"; else echo "not running"; fi
-  [ -f "$RES/results.tsv" ] && column -t -s $'\t' "$RES/results.tsv"
+  if [ -f "$RES/results.tsv" ]; then cat "$RES/results.tsv"; fi
   return 0
 }
 
