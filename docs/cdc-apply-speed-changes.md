@@ -164,9 +164,9 @@ Other local checks:
 
 ```
 duckdb_cdc_inject_workers = 4
-duckdb_cdc_apply_pipeline = ON
-duckdb_cdc_apply_accumulate = ON
-duckdb_cdc_native_decode = ON
+duckdb_cdc_apply_pipeline = ON                   # default
+duckdb_cdc_apply_accumulate = ON                 # default
+duckdb_cdc_native_decode = ON                    # default
 duckdb_cdc_checkpoint_wal_bytes = 268435456      # 256 MiB
 duckdb_cdc_checkpoint_max_interval_ms = 0        # off; see item 11
 duckdb_checkpoint_threshold = 17179869184        # 16 GiB, so DuckDB does not checkpoint inside a commit
@@ -186,12 +186,12 @@ New variables on this branch, with their defaults:
 | Variable | Default | What it does |
 |---|---|---|
 | `duckdb_cdc_inject_workers` | 1 | connections that stage a batch in parallel (1 disables) |
-| `duckdb_cdc_apply_pipeline` | OFF | stage the next batch while the previous one commits |
-| `duckdb_cdc_apply_accumulate` | OFF | commit every batch staged so far in one transaction; needs `duckdb_cdc_apply_pipeline` |
+| `duckdb_cdc_apply_pipeline` | ON | stage the next batch while the previous one commits |
+| `duckdb_cdc_apply_accumulate` | ON | commit every batch staged so far in one transaction; needs `duckdb_cdc_apply_pipeline` |
 | `duckdb_cdc_accumulate_bytes` | 512 MiB | staged statement bytes at which staging waits for the running flush; at most 2 GiB |
 | `duckdb_cdc_batch_bytes` | 4 MiB | spool bytes one batch reads; at most 256 MiB, and CDC refuses to start (state ERROR, reason in `Duckdb_cdc_error`) when four batches do not fit in `duckdb_cdc_spool_bytes` |
 | `duckdb_cdc_batch_timeout_ms` | 100 | how long a partial batch waits for more records; at most 60000 |
-| `duckdb_cdc_native_decode` | OFF | decode row events in the plugin instead of BINLOG statements |
+| `duckdb_cdc_native_decode` | ON | decode row events in the plugin instead of BINLOG statements; row events of a table with a column type it does not support still go through BINLOG |
 | `duckdb_cdc_checkpoint_wal_bytes` | 0 | log size at which the background checkpoint runs; 0 leaves checkpoints to DuckDB |
 | `duckdb_cdc_checkpoint_max_interval_ms` | 0 | also checkpoint after this many ms if the log is not empty; 0 is off; needs `duckdb_cdc_checkpoint_wal_bytes` above 0 and is capped at 86400000 (a day) |
 | `duckdb_cdc_vacuum_swap` | OFF | compact by copying one table and swapping it in; needs `duckdb_cdc_checkpoint_wal_bytes` and `duckdb_cdc_database`, so it cannot be combined with `include_tables` |
@@ -203,6 +203,13 @@ New variables on this branch, with their defaults:
 | `duckdb_cdc_apply_hold` | OFF | receive into the spool without applying |
 | `duckdb_cdc_reader_max_tps` | 0 | release at most this many source transactions per second; 0 no limit |
 | `duckdb_disabled_compression_methods` | empty | DuckDB compression methods to disable for new row groups |
+| `duckdb_cdc_exp_key_arena` | ON | keep the staged keys of a stage table in one arena instead of a string per row |
+| `duckdb_cdc_exp_dedup_batch` | ON | fold a staged row into the row staged just before it when both carry the same key |
+| `duckdb_cdc_exp_chunk_rows` | 0 | initial row capacity of a stage chunk; 0 starts at 128 rows and doubles |
+| `duckdb_cdc_exp_crc32_hw` | ON | spool and binlog CRC32 with the ARMv8 CRC32 instructions when the CPU has them, zlib otherwise |
+| `duckdb_cdc_exp_count_single_pass` | ON | count the row images in the decode pass instead of a second walk over the payload |
+| `duckdb_cdc_exp_known_once` | ON | check each table against the native decoder once until the next DDL instead of once per transaction |
+| `duckdb_cdc_exp_read_ahead` | ON | read the next full batch from the spool on a second thread while the current one is applied |
 
 `duckdb_max_threads`: with the default 0 DuckDB starts one thread per core; where other work shares the machine, set it to a number of threads below the core count, not a share of the cores. A local backlog drain showed no difference between 0 and 4 to 15 threads. On the 8-core AWS replica next to 4 aggregation streams, a backlog drained in 41 s instead of 56 s (27 % less time) with 4 threads instead of 0, and live at 80k tx/s of the 4-row-change mix 2 to 4 threads applied 73-77k tx/s against 59-64k with 0. Under the CH-benCHmark HTAP load the effect was large but not consistent; the runs, the mechanism and the open questions are in Bottlenecks and leads, item 4. No value is recommended for this case yet; 0 is the default (one thread per core).
 
@@ -305,10 +312,14 @@ It prints microseconds per transaction for `AppendBatch`, `ReadAfter` and `Decod
 
 ### The experimental branch
 
-The `cdc-apply-speed` branches carry the apply-speed mechanisms that still need a measurement, each behind its
-own switch and off by default: key table reuse, deleted-key sorting, the winner map, a key arena, an
-integer-key form, folding repeated images within a batch, the initial chunk capacity, the batched
-stage drop, and the spool read buffer. With every switch off they behave like
+The `cdc-apply-speed` branches carry the apply-speed mechanisms, each behind its own switch. The
+six that the AWS drain measured as a gain are on by default: the key arena and the fold of repeated
+images within a batch in the engine (`duckdb_cdc_exp_key_arena`, `duckdb_cdc_exp_dedup_batch`), and
+in the CDC plugin the hardware CRC32 (`duckdb_cdc_exp_crc32_hw`), the row counts taken in the decode
+pass (`duckdb_cdc_exp_count_single_pass`), the table check once per table
+(`duckdb_cdc_exp_known_once`) and the spool read-ahead (`duckdb_cdc_exp_read_ahead`). The initial
+chunk capacity (`duckdb_cdc_exp_chunk_rows`) is still being measured and defaults to 0. With every
+switch set off they behave like
 the pair before the experiments (engine `b45c238`, plugin `4901890`) except for its always-on timers
 and counters and the per-table merge
 dispatch, which a product build no longer takes from the environment; the matrix measures that pair
@@ -319,9 +330,9 @@ the matrix are in `docs/cdc-experiments.md`.
 Two mechanics of that branch are worth knowing before reading any of its numbers. A switch is read
 from the setting itself: MariaDB does not run a plugin variable's update callback for a value that
 comes from the configuration file or the command line, so a copy kept in an atomic would stay at its
-default while `SHOW VARIABLES` reports the given value. The CDC plugin's spool switch is the
-exception that follows the plugin's other runtime options: its atomic copy is seeded at plugin
-init, before any thread reads it, and the update callback keeps it current. And a switch being on is not evidence that
+default while `SHOW VARIABLES` reports the given value. The CDC plugin's switches are the
+exception that follows the plugin's other runtime options: their atomic copies are seeded at plugin
+init, before any thread reads them, and the update callbacks keep them current. And a switch being on is not evidence that
 its code ran: every mechanism publishes a counter of its own executions, and the matrix verifies
 that the counter moved for the variants that claim the switch.
 

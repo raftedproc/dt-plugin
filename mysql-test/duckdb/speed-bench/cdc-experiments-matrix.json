@@ -21,7 +21,15 @@
   },
   "exp-off": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
-   "cdc": "build/duckdb_cdc.so"
+   "cdc": "build/duckdb_cdc.so",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   },
   "all-on": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
@@ -39,41 +47,105 @@
   "batch-32": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
-   "flags": "--duckdb-cdc-batch-bytes=33554432 --duckdb-cdc-batch-timeout-ms=200"
+   "flags": "--duckdb-cdc-batch-bytes=33554432 --duckdb-cdc-batch-timeout-ms=200",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   },
   "batch-64": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
-   "flags": "--duckdb-cdc-batch-bytes=67108864 --duckdb-cdc-batch-timeout-ms=200"
+   "flags": "--duckdb-cdc-batch-bytes=67108864 --duckdb-cdc-batch-timeout-ms=200",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   },
   "batch-128": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
-   "flags": "--duckdb-cdc-batch-bytes=134217728 --duckdb-cdc-batch-timeout-ms=200"
+   "flags": "--duckdb-cdc-batch-bytes=134217728 --duckdb-cdc-batch-timeout-ms=200",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   },
   "batch-256": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
-   "flags": "--duckdb-cdc-batch-bytes=268435456 --duckdb-cdc-batch-timeout-ms=200"
+   "flags": "--duckdb-cdc-batch-bytes=268435456 --duckdb-cdc-batch-timeout-ms=200",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   },
   "inj-4": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
-   "flags": "--duckdb-cdc-inject-workers=4"
+   "flags": "--duckdb-cdc-inject-workers=4",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   },
   "pipe": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
-   "flags": "--duckdb-cdc-apply-pipeline=OFF"
+   "flags": "--duckdb-cdc-apply-pipeline=OFF",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   },
   "threads-1": {
    "engine": "../duckdb-engine/build/ha_duckdb.so",
    "cdc": "build/duckdb_cdc.so",
-   "flags": "--duckdb-max-threads=1"
+   "flags": "--duckdb-max-threads=1",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   },
   "vec4096": {
    "engine": "/data/cdc-variants/vec4096/build/ha_duckdb.so",
-   "cdc": "build/duckdb_cdc.so"
+   "cdc": "build/duckdb_cdc.so",
+   "settings": {
+    "duckdb-cdc-exp-crc32_hw": "OFF",
+    "duckdb-cdc-exp-count_single_pass": "OFF",
+    "duckdb-cdc-exp-known_once": "OFF",
+    "duckdb-cdc-exp-read_ahead": "OFF",
+    "duckdb-cdc-exp-key_arena": "OFF",
+    "duckdb-cdc-exp-dedup_batch": "OFF"
+   }
   }
  },
  "fixtures": {
