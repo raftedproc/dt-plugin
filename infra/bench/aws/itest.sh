@@ -10,6 +10,8 @@ STAND=${CDC_ITEST_STAND:-$HERE/stand.sh}
 DEST=${CDC_BENCH_STATE_ROOT:-$ROOT/local/artifacts/aws}/$WS/itest
 REMOTE=cdc-itest
 WAIT_MIN=${CDC_ITEST_WAIT_MIN:-480}
+LOST_MIN=${CDC_ITEST_SSH_LOST_MIN:-20}
+GRACE_MIN=${CDC_ITEST_GRACE_MIN:-120}
 
 usage() {
   cat <<'USAGE'
@@ -32,19 +34,24 @@ Commands
   pack-engine DIR OUT [COMMIT]   engine sources at COMMIT plus its submodules at their pinned commits, MANIFEST;
                                  submodules of submodules stay empty, as in an engine checkout (the build does not use them)
   all --engine-tar F [--yes] [--ref REF] [--only LIST] [--keep]
-                                 up, run, down; the stand is destroyed at the end unless --keep
+                                 up, run, down; the stand is destroyed at the end unless --keep, or unless the node
+                                 stayed unreachable (then it lives CDC_ITEST_GRACE_MIN, default 120 min, more)
   up [--yes]                     stand.sh build htap-cdcbuild up
   run --engine-tar F [--ref REF] [--only LIST]
                                  push, start, wait, pull; exit 1 when a test or build failed (artifacts are pulled anyway)
   push --engine-tar F [--ref REF]   copy the engine tarball, a plugin tarball, itest_node.sh and meta.env
   start [--only LIST]            start the node run detached (survives a dropped ssh session)
-  wait                           follow the node log until the run ends (at most CDC_ITEST_WAIT_MIN, default 480 min)
+  wait                           follow the node log until the run ends (at most CDC_ITEST_WAIT_MIN, default 480 min);
+                                 a dropped ssh session is attached again, until CDC_ITEST_SSH_LOST_MIN (default 20) min
+                                 pass without any session
   status                         node: running or not, results so far
   pull                           mirror the node results to local/artifacts/aws/htap-cdcbuild/itest/
   down [--yes]                   stand.sh down (checks terraform state and the AWS list by the cluster tag htap-cdcbuild)
   leftovers                      stand.sh leftovers for htap-cdcbuild
 
-LIST (comma-separated): unit, product, staged, a test file name such as cdc_plugin_integration, staged:SCENARIO.
+LIST (comma-separated): unit, product, product-defaults, staged, a test file name such as cdc_plugin_integration
+(both product pairs), defaults:NAME, staged:SCENARIO. Pair product pins the old apply path (pipeline, accumulate,
+native decode OFF), pair product-defaults runs the same tests with the module's built-in defaults.
 Results: itest/results.tsv (name, pair, checks, status, seconds, detail), itest/fixtures/*/**/*summary*.json,
 itest/logs/, itest/build/, itest/BUILD_INFO, itest/node.rc. The pull replaces what an earlier pull left there.
 CDC_BENCH_AWS_ACCOUNT and the usual stand.sh environment apply (BENCH_SSH_KEY, credentials).
@@ -145,9 +152,24 @@ start() {
 }
 
 wait_node() {
-  local rc=0
-  on_node "bash $REMOTE/in/itest_node.sh wait $((WAIT_MIN * 60))" || rc=$?
-  return "$rc"
+  local deadline lost_since= rc left lines=+1 began now
+  deadline=$(( $(date +%s) + WAIT_MIN * 60 ))
+  while :; do
+    left=$(( deadline - $(date +%s) ))
+    if [ "$left" -le 0 ]; then echo "itest.sh: the node run is still going after $WAIT_MIN min" >&2; return 124; fi
+    began=$(date +%s)
+    rc=0
+    on_node "bash $REMOTE/in/itest_node.sh wait $left $lines" || rc=$?
+    [ "$rc" -eq 255 ] || return "$rc"
+    now=$(date +%s)
+    if [ -z "$lost_since" ] || [ $(( now - began )) -ge 120 ]; then lost_since=$began; fi
+    if [ $(( now - lost_since )) -ge $(( LOST_MIN * 60 )) ]; then
+      echo "itest.sh: no ssh session to the build node for $(( (now - lost_since) / 60 )) min; the node run may still be going" >&2
+      return 255
+    fi
+    echo "itest.sh: the ssh session to the build node dropped; attaching again to the node run, which keeps going on the node" >&2
+    lines=20
+  done
 }
 
 pull() {
@@ -193,6 +215,9 @@ case $cmd in
     if [ "$rc" -eq 0 ]; then run || rc=$?; fi
     if [ "$KEEP" -eq 1 ]; then
       echo "the stand is kept (--keep): '$0 down' destroys it; the watchdog destroys it at its deadline otherwise"
+    elif [ "$rc" -eq 255 ]; then
+      echo "itest.sh: the build node did not answer, its run may still be going: the stand is kept for $GRACE_MIN min. '$0 wait', '$0 pull', then '$0 down'" >&2
+      stand grace "$GRACE_MIN" || echo "itest.sh: setting the grace period failed: the watchdog destroys the stand at its deadline; '$0 down' destroys it now" >&2
     else
       drc=0
       stand down --yes || drc=$?

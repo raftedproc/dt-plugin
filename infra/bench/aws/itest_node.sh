@@ -26,10 +26,15 @@ where BASE is the parent of the directory holding this script (or ITEST_BASE).
                       build the product pair (engine ./build.sh, plugin ./build.sh --run-tests, test-only API
                       modules) and the hooks pair (DUCKDB_CDC_TEST_HOOKS=ON), then run the tests one by one
   start [--only LIST] the same, detached; output in BASE/results/run.log
-  wait [SECONDS]      follow run.log until the detached run ends (default: no limit); exit with its status
+  wait [SECONDS] [LINES]  follow run.log until the detached run ends (default: no limit, from the first line);
+                      exit with its status
   status              running or not, and results.tsv so far
 
-LIST is comma-separated: unit, product, staged, a test name (cdc_plugin_integration), or staged:SCENARIO.
+LIST is comma-separated: unit, product, product-defaults, staged, a test name (cdc_plugin_integration, runs in
+both product pairs), defaults:NAME (only with the built-in apply defaults), or staged:SCENARIO.
+Pair product starts the target with apply-pipeline, apply-accumulate and native-decode OFF (CDC_IT_APPLY_PATH=legacy);
+pair product-defaults runs the same tests with the module's built-in defaults (CDC_IT_APPLY_PATH=defaults), and
+each summary must show the switches the pair asked for. Staged scenarios set their own paths and run once.
 Results: BASE/results/results.tsv (name, pair, checks, status, seconds, detail), logs/, fixtures/, build/,
 BUILD_INFO, node.rc. A test passes when it exits 0 and every summary JSON it wrote has status pass.
 
@@ -223,7 +228,8 @@ summarize() {
   python3 -I - "$@" <<'PY'
 import json, pathlib, sys
 dest = pathlib.Path(sys.argv[1])
-checks, bad, n = 0, [], 0
+want = sys.argv[2] if len(sys.argv) > 2 else ""
+checks, bad, n, seen = 0, [], 0, 0
 for f in sorted(dest.rglob("*summary*.json")):
     n += 1
     try:
@@ -234,13 +240,25 @@ for f in sorted(dest.rglob("*summary*.json")):
     checks += len(data.get("checks", []))
     if data.get("status") != "pass":
         bad.append("%s: status %s %s" % (f.relative_to(dest), data.get("status"), (data.get("error") or "")[:200]))
+    if want and "apply_switches" in data:
+        seen += 1
+        path, switches = want.split("=")
+        if data.get("apply_path") != path or data["apply_switches"].split("\t") != switches.split(","):
+            bad.append("%s: apply path %s with pipeline,accumulate,native %s, expected %s with %s" % (
+                f.relative_to(dest), data.get("apply_path"), data["apply_switches"].replace("\t", ","), path, switches))
+if want and n and not seen:
+    bad.append("no summary records the apply switches of the target")
 print("%d\t%d\t%s" % (checks, n, "; ".join(bad).replace("\t", " ").replace("\n", " ")))
 PY
 }
 
 run_case() {
-  local name=$1 pair=$2 limit=$3
+  local name=$1 pair=$2 limit=$3 expect=
   shift 3
+  case $pair in
+    product) expect=legacy=0,0,0 ;;
+    product-defaults) expect=defaults=1,1,1 ;;
+  esac
   local before after d dest start rc secs killed=0 pid status detail checks nsum bad
   before=$(fixture_dirs)
   dest=$RES/fixtures/$name
@@ -274,7 +292,7 @@ run_case() {
     fi
     rm -rf "$d"
   done
-  IFS=$'\t' read -r checks nsum bad < <(summarize "$dest")
+  IFS=$'\t' read -r checks nsum bad < <(summarize "$dest" "$expect")
   status=pass
   detail=
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then status="timeout"; detail="no exit within ${limit}s"
@@ -331,7 +349,9 @@ do_run() {
 
   local want_unit=0 want_product=0 want_staged=0 t name limit staged names
   for t in $UNIT_TESTS; do selected "$t" unit && want_unit=1; done
-  for t in $PRODUCT_TESTS; do selected "${t%%:*}" product && want_product=1; done
+  for t in $PRODUCT_TESTS; do
+    if selected "${t%%:*}" product || selected "${t%%:*}" product-defaults || selected "defaults:${t%%:*}" product-defaults; then want_product=1; fi
+  done
   if [ -z "$ONLY" ] || [[ ",$ONLY," == *,staged,* || ",$ONLY," == *,staged:* ]]; then want_staged=1; fi
 
   stage deps install_deps || { build_info; exit 1; }
@@ -355,7 +375,14 @@ do_run() {
       limit=$(( ${t#*:} * TIMEOUT_SCALE ))
       selected "$name" product || continue
       if [ "$product_ok" -ne 1 ]; then row "$name" product - skip 0 "build-product failed"; FAILED=$((FAILED + 1)); continue; fi
-      run_case "$name" product "$limit" python3 -B "mysql-test/duckdb/$name.py"
+      run_case "$name" product "$limit" env CDC_IT_APPLY_PATH=legacy python3 -B "mysql-test/duckdb/$name.py"
+    done
+    for t in $PRODUCT_TESTS; do
+      name=${t%%:*}
+      limit=$(( ${t#*:} * TIMEOUT_SCALE ))
+      selected "$name" product-defaults || selected "defaults:$name" product-defaults || continue
+      if [ "$product_ok" -ne 1 ]; then row "defaults:$name" product-defaults - skip 0 "build-product failed"; FAILED=$((FAILED + 1)); continue; fi
+      run_case "defaults:$name" product-defaults "$limit" env CDC_IT_APPLY_PATH=defaults python3 -B "mysql-test/duckdb/$name.py"
     done
   fi
 
@@ -401,14 +428,15 @@ do_start() {
 }
 
 do_wait() {
-  local limit=${1:-0} pid rc=0
+  local limit=${1:-0} lines=${2:-+1} pid rc=0
+  case $lines in +1 | [0-9] | [0-9][0-9] | [0-9][0-9][0-9]) ;; *) die "wait: LINES must be +1 or a number below 1000" ;; esac
   pid=$(cat "$BASE/run.pid" 2> /dev/null || true)
   case $pid in '' | *[!0-9]*) die "no run was started" ;; esac
   if [ "$limit" -gt 0 ]; then
-    timeout "$limit" tail -n +1 --pid="$pid" -f "$RES/run.log" || rc=$?
+    timeout "$limit" tail -n "$lines" --pid="$pid" -f "$RES/run.log" || rc=$?
     if [ "$rc" -eq 124 ]; then echo "itest_node: the run (pid $pid) is still going after ${limit}s" >&2; exit 124; fi
   else
-    tail -n +1 --pid="$pid" -f "$RES/run.log"
+    tail -n "$lines" --pid="$pid" -f "$RES/run.log"
   fi
   [ -f "$RES/node.rc" ] || die "the run ended without writing node.rc"
   exit "$(cat "$RES/node.rc")"

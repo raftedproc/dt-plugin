@@ -37,7 +37,15 @@ printf '%s\n' "$*" >> "$FAKE_LOG"
 case $1 in
   ssh)
     case $3 in
-      *" wait "*) exit "${FAKE_NODE_RC:-0}" ;;
+      *" wait "*)
+        if [ -n "${FAKE_WAIT_SEQ:-}" ] && [ -s "$FAKE_WAIT_SEQ" ]; then
+          rc=$(head -1 "$FAKE_WAIT_SEQ")
+          tail -n +2 "$FAKE_WAIT_SEQ" > "$FAKE_WAIT_SEQ.n"
+          mv "$FAKE_WAIT_SEQ.n" "$FAKE_WAIT_SEQ"
+          exit "$rc"
+        fi
+        exit "${FAKE_NODE_RC:-0}"
+        ;;
     esac
     ;;
   rsync)
@@ -85,6 +93,34 @@ if [ "$rc" -ne 0 ] && grep -q '^down --yes' <<< "$(tail -1 "$tmp/log")"; then pa
 out=$(bash "$AWS_DIR/itest.sh" run --engine-tar "$tmp/engine.tar.gz" --only 'unit;rm -rf /' 2>&1)
 rc=$?
 if [ "$rc" -ne 0 ] && ! grep -q 'start' "$tmp/log"; then pass "an --only list with shell characters is refused before it reaches the node"; else fail "--only with shell characters: $out $(cat "$tmp/log")"; fi
+
+: > "$tmp/log"
+printf '255\n1\n' > "$tmp/seq"
+out=$(FAKE_WAIT_SEQ=$tmp/seq bash "$AWS_DIR/itest.sh" run --engine-tar "$tmp/engine.tar.gz" 2>&1)
+rc=$?
+if [ "$rc" -eq 1 ] && [ "$(grep -c 'itest_node.sh wait ' "$tmp/log")" -eq 2 ] && grep -q 'itest_node.sh wait [0-9]* 20$' "$tmp/log" && grep -q 'attaching again' <<< "$out"; then
+  pass "a dropped ssh session during wait is attached again and the node's own status decides"
+else
+  fail "re-attach after an ssh drop (rc=$rc): $out $(cat "$tmp/log")"
+fi
+: > "$tmp/log"
+out=$(FAKE_NODE_RC=255 CDC_ITEST_SSH_LOST_MIN=0 bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
+rc=$?
+if [ "$rc" -eq 255 ] && ! grep -q '^down' "$tmp/log" && grep -q '^grace 120$' "$tmp/log"; then
+  pass "all keeps an unreachable stand for the grace period instead of destroying it under a running node"
+else
+  fail "all with an unreachable node (rc=$rc): $out $(cat "$tmp/log")"
+fi
+
+mkdir -p "$tmp/sum/a" "$tmp/sum/b"
+printf '{"status": "pass", "checks": [1, 2], "apply_path": "defaults", "apply_switches": "1\\t1\\t1"}' > "$tmp/sum/a/x-summary.json"
+out=$(bash "$AWS_DIR/itest_node.sh" _fn summarize "$tmp/sum/a" defaults=1,1,1)
+if [ "$out" = "$(printf '2\t1\t')" ]; then pass "a product-defaults summary with the switches on passes"; else fail "summarize defaults: '$out'"; fi
+out=$(bash "$AWS_DIR/itest_node.sh" _fn summarize "$tmp/sum/a" legacy=0,0,0)
+if grep -q 'expected legacy' <<< "$out"; then pass "a summary whose target ran another apply path than its pair fails"; else fail "summarize mismatch: '$out'"; fi
+printf '{"status": "pass", "checks": [1]}' > "$tmp/sum/b/y-summary.json"
+out=$(bash "$AWS_DIR/itest_node.sh" _fn summarize "$tmp/sum/b" defaults=1,1,1)
+if grep -q 'no summary records the apply switches' <<< "$out"; then pass "a product run whose summaries do not show the apply switches fails"; else fail "summarize without switches: '$out'"; fi
 
 out=$(bash "$AWS_DIR/itest_node.sh" status 2>&1)
 if grep -q 'not running' <<< "$out"; then pass "itest_node.sh status works without a run"; else fail "itest_node.sh status: $out"; fi
