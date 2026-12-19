@@ -2,6 +2,8 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/login_env.sh"
+relogin "$HERE/itest.sh" "$@"
 ROOT=$(cd "$HERE/../.." && pwd)
 REPO=$(cd "$ROOT/.." && pwd)
 SHAPE=build
@@ -42,9 +44,10 @@ Commands
   pack-engine DIR OUT [COMMIT]   engine sources at COMMIT plus its submodules at their pinned commits, MANIFEST;
                                  submodules of submodules stay empty, as in an engine checkout (the build does not use them)
   pack-plugin OUT [REF]          plugin sources at REF of this checkout plus plugin/ITEST_MANIFEST
-  all --engine-tar F [--plugin-tar F | --ref REF] [--yes] [--only LIST] [--keep]
-                                 check both tarballs, the account pin and credentials for CDC_ITEST_WAIT_MIN + 60 min,
-                                 refuse when a stand htap-cdcbuild already exists, then up, run, down. All output goes
+  all --engine-tar F [--plugin-tar F | --ref REF] --yes [--only LIST] [--keep]
+                                 --yes is required. Check both tarballs, the account pin and credentials for
+                                 CDC_ITEST_WAIT_MIN + 60 min, refuse when instances or volumes tagged htap-cdcbuild
+                                 already exist, then up, run, down. All output goes
                                  to local/artifacts/aws/htap-cdcbuild/itest-all.log and is shown while the terminal
                                  lives; a closed terminal or a dead reader does not stop the run (SIGHUP and SIGPIPE are
                                  ignored). The stand is destroyed at the end, after a failure, an error, Ctrl-C or TERM
@@ -105,7 +108,7 @@ MIRROR=
 OUTCOME=
 final() {
   printf '%s\n' "$*" >&2
-  if [ -n "$ALL_LOG" ]; then printf '%s\n' "$*" >&3 2> /dev/null || true; fi
+  if [ -n "$ALL_LOG" ]; then printf '%s\n' "$*" 2> /dev/null >&3 || true; fi
 }
 
 own_group() { perl -e 'setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' "$@" < /dev/null; }
@@ -113,29 +116,29 @@ own_group() { perl -e 'setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' "
 teardown() {
   local rc=$1 drc=0
   if [ "$KEEP" -eq 1 ]; then
-    echo "the stand is kept (--keep): '$0 down' destroys it; the watchdog destroys it at its deadline otherwise"
+    final "the stand is kept (--keep): '$0 down' destroys it; the watchdog destroys it at its deadline otherwise"
     OUTCOME="stand kept (--keep)"
     return "$rc"
   fi
   if [ "$rc" -eq 255 ] && [ "$STARTED" -eq 1 ]; then
-    echo "itest.sh: the build node stopped answering or the results were not pulled after the run started: the stand is kept for $GRACE_MIN min. '$0 wait', '$0 pull', then '$0 down'" >&2
+    final "itest.sh: the build node stopped answering or the results were not pulled after the run started: the stand is kept for $GRACE_MIN min. '$0 wait', '$0 pull', then '$0 down'"
     if stand_tries 2 grace "$GRACE_MIN" < /dev/null; then OUTCOME="stand kept for $GRACE_MIN min: '$0 pull', then '$0 down'"
     else
-      echo "itest.sh: 'stand.sh grace' failed: the controller watchdog may already carry the grace deadline, but the node's own power-off timer was not moved" >&2
+      final "itest.sh: 'stand.sh grace' failed: the controller watchdog may already carry the grace deadline, but the node's own power-off timer was not moved"
       OUTCOME="stand kept, grace not fully set: '$0 pull', then '$0 down'"
     fi
     return "$rc"
   fi
-  echo "destroying the stand (rc=$rc)"
+  final "destroying the stand (rc=$rc)"
   own_group "$STAND" "$SHAPE" "$WS" down --yes || drc=$?
   if [ "$drc" -ne 0 ]; then
-    echo "itest.sh: stand down failed (rc=$drc); running it once more" >&2
+    final "itest.sh: stand down failed (rc=$drc); running it once more"
     drc=0
     own_group "$STAND" "$SHAPE" "$WS" down --yes || drc=$?
   fi
   if [ "$drc" -ne 0 ]; then
-    echo "itest.sh: stand down failed again (rc=$drc); sweeping the instances and volumes tagged cluster=$WS" >&2
-    own_group "$STAND" "$SHAPE" "$WS" sweep --yes || echo "itest.sh: sweep failed (rc=$?)" >&2
+    final "itest.sh: stand down failed again (rc=$drc); sweeping the instances and volumes tagged cluster=$WS"
+    own_group "$STAND" "$SHAPE" "$WS" sweep --yes || final "itest.sh: sweep failed (rc=$?)"
     OUTCOME="DOWN FAILED (rc=$drc): run '$0 leftovers' and '$0 down'"
     [ "$rc" -ne 0 ] || rc=$drc
   else
@@ -147,12 +150,12 @@ teardown() {
 on_exit() {
   local rc=$?
   trap '' INT TERM PIPE HUP
+  if [ -n "$MIRROR" ]; then kill "$MIRROR" 2> /dev/null || true; MIRROR=; fi
   if [ "$TEARDOWN" -eq 1 ]; then
     TEARDOWN=0
     teardown "$rc" || rc=$?
   fi
   if [ -n "$TMPD" ]; then rm -rf "$TMPD"; fi
-  if [ -n "$MIRROR" ]; then kill "$MIRROR" 2> /dev/null || true; fi
   if [ -n "$ALL_LOG" ]; then final "itest.sh all: rc=$rc${OUTCOME:+, $OUTCOME}; log $ALL_LOG"; fi
   exit "$rc"
 }
@@ -374,18 +377,20 @@ case $cmd in
   all)
     parse "$@"
     IN_ALL=1
+    [ -n "$YES" ] || die "all needs --yes: it starts billable instances and destroys them again without asking"
     prepare
     stand credcheck $((WAIT_MIN + 60)) || die "the AWS account pin or credentials do not hold for $((WAIT_MIN + 60)) min: nothing was started"
     counts=$(stand count | tail -n 1) || die "cannot count the instances tagged cluster=$WS: nothing was started"
     case $counts in
-      instances=0\ *) ;;
+      "instances=0 volumes=0") ;;
       *) die "a stand $WS already exists ($counts): 'all' destroys only a stand it created; use '$0 run' on it and '$0 down' afterwards" ;;
     esac
-    ALL_LOG=$(dirname "$DEST")/itest-all.log
-    mkdir -p "$(dirname "$ALL_LOG")"
-    : > "$ALL_LOG"
+    log=$(dirname "$DEST")/itest-all.log
+    mkdir -p "$(dirname "$log")"
+    : > "$log"
     trap '' PIPE HUP
     exec 3>&2
+    ALL_LOG=$log
     echo "itest.sh all: the output goes to $ALL_LOG (shown here while this terminal lives)" >&2
     tail -n +1 -f "$ALL_LOG" >&3 2> /dev/null &
     MIRROR=$!

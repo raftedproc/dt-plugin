@@ -303,6 +303,27 @@ if [ -n "$new" ]; then
   done
   if [ -n "$newer" ]; then started+=("$newer"); fi
   if [ "$rc" -eq 0 ] && [ -n "$newer" ] && ! kill -0 "$new" 2> /dev/null && kill -0 "$OTHER" 2> /dev/null; then pass "grace replaces the real watchdog and stops only that process"; else fail "grace (rc=$rc, old=$new, new='$newer'): $out"; fi
+  if [ -n "$newer" ]; then
+    out=$(bash -c 'trap "" INT TERM PIPE HUP; exec "$@"' _ "$STAND" "$SHAPE" "$WS" grace 50 2>&1)
+    rc=$?
+    ign=
+    for _ in $(seq 1 100); do
+      ign=$(cat "$ST/watchdog.pid" 2> /dev/null)
+      if [ -n "$ign" ] && [ "$ign" != "$newer" ]; then break; fi
+      ign=
+      sleep 0.1
+    done
+    if [ -n "$ign" ]; then started+=("$ign"); fi
+    mask=$(awk '/^SigIgn:/ {print $2}' "/proc/$ign/status" 2> /dev/null)
+    pgrp=$(awk '{print $5}' "/proc/$ign/stat" 2> /dev/null)
+    if [ "$rc" -eq 0 ] && [ -n "$ign" ] && [ "$pgrp" = "$ign" ] && [ -n "$mask" ] && [ $(( 0x$mask & ((1 << 1) | (1 << 14)) )) -eq 0 ]; then
+      out=$(stand grace 40 2>&1)
+      for _ in $(seq 1 50); do kill -0 "$ign" 2> /dev/null || break; sleep 0.1; done
+      if ! kill -0 "$ign" 2> /dev/null; then pass "a watchdog started from a shell that ignores INT and TERM runs in its own process group with default signals and is stopped by the next grace"; else fail "watchdog started under ignored signals survived grace: $out"; fi
+    else
+      fail "watchdog started under ignored signals (rc=$rc, pid='$ign', pgrp='$pgrp', SigIgn='$mask'): $out"
+    fi
+  fi
 fi
 
 seed

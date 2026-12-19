@@ -142,7 +142,7 @@ out=$(bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/nomanifest.tar.gz" --yes 2
 rc=$?
 if [ "$rc" -ne 0 ] && ! grep -q "^up" "$tmp/log" && grep -q MANIFEST <<< "$out"; then pass "all checks the engine tarball before up"; else fail "all checks the engine tarball before up (rc=$rc): $out $(cat "$tmp/log")"; fi
 mkdir -p "$tmp/plain/infra/bench/aws"
-cp "$AWS_DIR/itest.sh" "$AWS_DIR/itest_node.sh" "$tmp/plain/infra/bench/aws/"
+cp "$AWS_DIR/itest.sh" "$AWS_DIR/itest_node.sh" "$AWS_DIR/login_env.sh" "$tmp/plain/infra/bench/aws/"
 : > "$tmp/log"
 out=$(bash "$tmp/plain/infra/bench/aws/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
 rc=$?
@@ -230,12 +230,25 @@ read -r sigrc sigpgid <<< "$sig"
 if [ "$sigrc" = 130 ] && grep -q "^down --yes" "$tmp/log" && [ -s "$tmp/pgid" ] && ! grep -qx "$sigpgid" "$tmp/pgid"; then pass "with its output reader gone, Ctrl-C still destroys the stand, and down runs in its own process group"; else fail "reader killed then INT ($sig): $(cat "$tmp/log") pgid=$(cat "$tmp/pgid")"; fi
 
 mkdir -p "$tmp/outer/x/infra/bench/aws"
-cp "$AWS_DIR/itest.sh" "$tmp/outer/x/infra/bench/aws/"
+cp "$AWS_DIR/itest.sh" "$AWS_DIR/login_env.sh" "$tmp/outer/x/infra/bench/aws/"
 ( cd "$tmp/outer" && g init -q && echo '#!/bin/sh' > build.sh && g add -A && g commit -qm outer ) > /dev/null 2>&1
 out=$(bash "$tmp/outer/x/infra/bench/aws/itest.sh" pack-plugin "$tmp/outer.tar.gz" 2>&1)
 rc=$?
 if [ "$rc" -ne 0 ] && [ ! -f "$tmp/outer.tar.gz" ] && grep -q "not the top of a git checkout" <<< "$out"; then pass "pack-plugin refuses a copy that only sits inside another git checkout"; else fail "pack-plugin inside another repo (rc=$rc): $out"; fi
 
+: > "$tmp/log"
+out=$(bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ ! -s "$tmp/log" ] && grep -q "all needs --yes" <<< "$out"; then pass "all without --yes stops before any stand call"; else fail "all without --yes (rc=$rc): $out $(cat "$tmp/log")"; fi
+: > "$tmp/log"
+out=$(FAKE_COUNT="instances=0 volumes=3" bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -Eq "^(up|down)" "$tmp/log"; then pass "tagged volumes alone also count as an existing stand"; else fail "all with leftover volumes (rc=$rc): $out $(cat "$tmp/log")"; fi
+: > "$tmp/log"
+mkdir -p "$tmp/rostate/htap-cdcbuild/itest-all.log"
+out=$(CDC_BENCH_STATE_ROOT=$tmp/rostate bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -q "Bad file descriptor" <<< "$out" && ! grep -Eq "^(up|down)" "$tmp/log"; then pass "a log that cannot be created stops all before up without a bad descriptor message"; else fail "unwritable log (rc=$rc): $out $(cat "$tmp/log")"; fi
 mkdir -p "$tmp/sum/a" "$tmp/sum/b"
 printf '{"status": "pass", "checks": [1, 2], "apply_path": "defaults", "apply_switches": "1\\t1\\t1"}' > "$tmp/sum/a/x-summary.json"
 out=$(bash "$AWS_DIR/itest_node.sh" _fn summarize "$tmp/sum/a" defaults=1,1,1)
