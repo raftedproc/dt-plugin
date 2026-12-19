@@ -83,6 +83,8 @@ bench_drain_profile: false
 bench_drain_snapshot_dir: "{{ bench_root }}/drain_snapshot"
 bench_drain_timeout: 3600
 bench_drain_checkpoint_timeout: 1800
+bench_drain_from_source: false
+bench_drain_final_checkpoint: true
 # R12: DuckDB's CDC counters are cumulative, so the harness works with deltas.
 # A transaction does not always produce exactly one record; accept this share
 # of the fill as "the reader consumed it". The second value is the maximum

@@ -127,7 +127,12 @@ if sql.startswith("SHOW GLOBAL STATUS"):
             state, rec, app = "RECOVERING", 0, 0
         else:
             state, rec, app = "RUNNING", received, applied
-            if rd("hold_off", "0") == "1":
+            if os.environ.get("STUB_LIVE"):
+                rec = min(received, int(os.environ["STUB_APPLIED"]) + 1500 * calls)
+                applied = min(rec, applied + 1000)
+                wr("applied", applied)
+                app = applied
+            elif rd("hold_off", "0") == "1":
                 applied = min(received, applied + 1000)
                 wr("applied", applied)
                 app = applied
@@ -162,7 +167,7 @@ new_datadir() {
 
 run_drain() {
   PATH="$tmp/bin:$PATH" STUB_DIR="$tmp/state" STUB_PID=$$ "$@" python3 -I "$SCRIPT" --name t --target-records 3000 \
-    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}" --checkpoint-timeout "${DRAIN_CHECKPOINT_TIMEOUT:-60}" --extra-cnf "${DRAIN_CNF:-}" --poll 0.01 ${DRAIN_PROC:+--proc-root "$DRAIN_PROC"} ${DRAIN_ROUND:+--round "$DRAIN_ROUND" --position 2 --variant knob}
+    --snapshot "$tmp/snap" --datadir "$tmp/mysql" --config-dir "$tmp/cnf" --timeout "${DRAIN_TIMEOUT:-120}" --checkpoint-timeout "${DRAIN_CHECKPOINT_TIMEOUT:-60}" --extra-cnf "${DRAIN_CNF:-}" --poll 0.01 ${DRAIN_PROC:+--proc-root "$DRAIN_PROC"} ${DRAIN_ROUND:+--round "$DRAIN_ROUND" --position 2 --variant knob} ${DRAIN_SOURCE:+--from-source "$DRAIN_SOURCE"} ${DRAIN_FINAL:+--final-checkpoint "$DRAIN_FINAL"}
 }
 
 python3 -I - "$SCRIPT" <<'CHECK' && pass "end and half times are interpolated from the hold point, also when the first poll crosses the target" || fail "interpolation of the end and half times"
@@ -291,6 +296,32 @@ else
 fi
 [ "$(tail -n 1 "$tmp/state/systemctl.log")" = "start mariadb" ] && pass "the server is not stopped after the measurement: the checkpoint is the last thing the script does to it" || fail "systemctl after the measurement: $(tail -n 1 "$tmp/state/systemctl.log")"
 [ "$(cat "$tmp/state/checkpoint_applied")" = 1000000 ] && pass "the checkpoint starts only after every record is applied" || fail "the checkpoint ran before the drain finished: $(cat "$tmp/state/checkpoint_applied")"
+
+new_datadir
+out=$(DRAIN_SOURCE=1 STUB_LIVE=1 STUB_RECEIVED=1030000 STUB_APPLIED=1000000 run_drain env)
+rc=$?
+if [ "$rc" -eq 0 ] && python3 -I - "$out" "$tmp/state/status.log" "$tmp/cnf/z95-drain.cnf" <<'CHECK'
+import json, sys
+r = json.loads(sys.argv[1])
+assert "error" not in r and r["from_source"] is True, r
+assert r["records"] <= 30000 and r["records"] >= 27000, r
+assert r["reader_secs"] > 0 and r["reader_records_per_s"] > 0 and 0 < r["source_phase_share"] <= 1, r
+assert "hold_off" not in open(sys.argv[2]).read().split(), "hold was switched"
+assert "apply-hold" not in open(sys.argv[3]).read(), "the run cnf holds apply"
+CHECK
+then
+  pass "--from-source 1 starts with apply running, waits for the reader to finish the source backlog and reports the reader and source-phase rates"
+else
+  fail "--from-source run (rc $rc): $out"
+fi
+
+new_datadir
+out=$(DRAIN_FINAL=0 STUB_RECEIVED=1000000 STUB_APPLIED=997000 run_drain env)
+if python3 -I -c "import json,sys; r=json.loads(sys.argv[1]); assert 'error' not in r and r['checkpoint']=={'skipped': True} and r['records']==3000, r" "$out" && [ ! -f "$tmp/state/checkpoint_done" ]; then
+  pass "--final-checkpoint 0 ends the run without duckdb_checkpoint(1)"
+else
+  fail "--final-checkpoint 0: $out"
+fi
 
 new_datadir
 mkdir -p "$tmp/proc"

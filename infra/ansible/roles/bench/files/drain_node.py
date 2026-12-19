@@ -188,6 +188,20 @@ def half_rates(samples, applied0, count, elapsed):
     return half, round(first), round(second)
 
 
+def source_phase(samples, reader, applied0, count):
+    first_received = reader[0][1]
+    total = reader[-1][1] - first_received
+    done = next((t for t, value in reader if value - first_received >= 0.99 * total), reader[-1][0]) if total > 0 else 0.0
+    applied_then = max((value for t, value in samples if t <= done), default=applied0)
+    return {
+        "from_source": True,
+        "reader_secs": round(done, 3),
+        "reader_records_per_s": round(0.99 * total / done) if done > 0 else None,
+        "source_phase_records_per_s": round((applied_then - applied0) / done) if done > 0 else None,
+        "source_phase_share": round((applied_then - applied0) / count, 3) if count else None,
+    }
+
+
 def kill_checkpoint_queries():
     ids = query("SELECT id FROM information_schema.processlist WHERE info LIKE 'SELECT duckdb_checkpoint(%'").split()
     for conn in ids:
@@ -508,6 +522,8 @@ def main():
     parser.add_argument("--round", type=int, default=None)
     parser.add_argument("--position", type=int, default=None)
     parser.add_argument("--variant", default=None)
+    parser.add_argument("--from-source", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--final-checkpoint", type=int, choices=(0, 1), default=1)
     args = parser.parse_args()
 
     result = {"name": args.name}
@@ -525,7 +541,7 @@ def main():
         run(["systemctl", "stop", args.service])
         backup = install_datadir(args.datadir, staging)
 
-        cnf_lines = ["[mariadbd]", "duckdb-cdc-apply-hold=ON"]
+        cnf_lines = ["[mariadbd]"] if args.from_source else ["[mariadbd]", "duckdb-cdc-apply-hold=ON"]
         cnf_lines.extend(line.strip() for line in args.extra_cnf.split(";") if line.strip())
         os.makedirs(args.config_dir, exist_ok=True)
         with open(os.path.join(args.config_dir, "z95-drain.cnf"), "w", encoding="utf-8") as handle:
@@ -557,24 +573,25 @@ def main():
         last_received = -1
         stable = 0
         state = baseline
-        while time.time() < deadline:
-            state = status()
-            if state.get("Duckdb_cdc_state") == "ERROR":
-                raise RuntimeError(state.get("Duckdb_cdc_error", "CDC error"))
-            received = int(state.get("Duckdb_cdc_received", 0) or 0)
-            if received - applied0 >= args.target_records and received == last_received:
-                stable += 1
-                if stable >= 10:
-                    break
+        if not args.from_source:
+            while time.time() < deadline:
+                state = status()
+                if state.get("Duckdb_cdc_state") == "ERROR":
+                    raise RuntimeError(state.get("Duckdb_cdc_error", "CDC error"))
+                received = int(state.get("Duckdb_cdc_received", 0) or 0)
+                if received - applied0 >= args.target_records and received == last_received:
+                    stable += 1
+                    if stable >= 10:
+                        break
+                else:
+                    stable = 0
+                last_received = received
+                time.sleep(1)
             else:
-                stable = 0
-            last_received = received
-            time.sleep(1)
-        else:
-            raise RuntimeError(
-                f"the restored spool holds {last_received - applied0} unapplied records, "
-                f"expected at least {args.target_records}"
-            )
+                raise RuntimeError(
+                    f"the restored spool holds {last_received - applied0} unapplied records, "
+                    f"expected at least {args.target_records}"
+                )
 
         pid = run(["pidof", "mariadbd"]).stdout.split()[0]
         received = int(state.get("Duckdb_cdc_received", 0) or 0)
@@ -583,7 +600,7 @@ def main():
         mismatched = [name for name, wanted in requested.items() if not same_value(wanted, settings.get(name))]
         if mismatched:
             raise RuntimeError("settings not in effect: " + ", ".join(f"{name}={settings.get(name)}" for name in mismatched))
-        held = state
+        held = status() if args.from_source else state
         applied_held = int(held.get("Duckdb_cdc_applied", 0) or 0)
         profiler = start_profiler(args.profile_dir, args.name, pid) if args.profile_dir else None
         cpu0 = cpu_seconds(pid)
@@ -594,14 +611,28 @@ def main():
         latest = dict(threads0)
         start_ts = time.time()
         started = time.monotonic()
-        query("SET GLOBAL duckdb_cdc_apply_hold=OFF")
+        source_base = applied0
+        if args.from_source:
+            applied0 = applied_held
+            received = int(held.get("Duckdb_cdc_received", 0) or 0)
+        else:
+            query("SET GLOBAL duckdb_cdc_apply_hold=OFF")
 
         samples = [(0.0, applied_held)]
+        reader = [(0.0, received)]
         while time.time() < deadline:
             polled_state = progress()
             polled = time.monotonic() - started
             applied = int(polled_state.get("Duckdb_cdc_applied", 0) or 0)
             samples.append((polled, applied))
+            if args.from_source:
+                now_received = int(polled_state.get("Duckdb_cdc_received", 0) or 0)
+                if now_received != reader[-1][1]:
+                    reader.append((polled, now_received))
+                received = now_received
+                if received - source_base < 0.9 * args.target_records or polled - reader[-1][0] < 5:
+                    time.sleep(args.poll)
+                    continue
             if applied >= received:
                 cpu1 = cpu_seconds(pid)
                 io1 = written_bytes(pid)
@@ -619,7 +650,7 @@ def main():
         wal = os.path.join(args.datadir, "__duckdb.db.wal")
         wal_before = file_bytes(wal)
         checkpoint_started = time.monotonic()
-        checkpoint_report = checkpoint(args.checkpoint_timeout)
+        checkpoint_report = checkpoint(args.checkpoint_timeout) if args.final_checkpoint else {"skipped": True}
         checkpointed = time.monotonic()
         cpu2 = cpu_seconds(pid)
         io2 = written_bytes(pid)
@@ -690,6 +721,8 @@ def main():
             "settings": settings,
             "counters": deltas,
         })
+        if args.from_source:
+            result.update(source_phase(samples, reader, applied0, count))
     except Exception as exc:  # noqa: BLE001 - the JSON error is the contract
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if not backup and not os.path.exists(args.datadir) and os.path.exists(args.datadir + BACKUP_SUFFIX):
