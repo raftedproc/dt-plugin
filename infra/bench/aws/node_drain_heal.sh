@@ -22,7 +22,6 @@ if [ -n "${watchers// /}" ]; then
   sudo -n kill -TERM $watchers 2> /dev/null
   sudo -n timeout 120 bash -c 'for p; do tail --pid="$p" -f /dev/null; done' _ $watchers
   sudo -n kill -KILL $watchers 2> /dev/null
-  sudo -n pkill -x perf
 fi
 if [ ! -e "$datadir" ] && [ -d "$backup" ]; then
   echo "drain heal: $datadir is missing, moving $backup back"

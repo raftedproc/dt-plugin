@@ -526,10 +526,18 @@ def mean(values):
 
 def breakdown(variant, items):
     live = any(r.get("live_records") for r in items)
-    lw = [last_window(r, True if live else None) for r in items]
-    lw = [w for w in lw if w]
+    phase = None
+    if live:
+        phase = True if any(last_window(r, True) for r in items) else False
+    chosen = [(r, last_window(r, phase)) for r in items]
+    lw = [w for _, w in chosen if w]
     if not lw:
-        return "- %s: no window with samples%s" % (variant, " while the reader still read the source" if live else "")
+        return "- %s: no window with samples" % variant
+    phase_text = {None: "", True: " while the reader still read the source", False: " in the spool tail (no window fell while the reader still read the source)"}[phase]
+    used = "; ".join(
+        "round %s: %s" % ((r.get("role_run") or {}).get("round"),
+                          "%s at %s of the backlog, %s%% deleted rows" % (w["name"], fmt(w.get("fraction"), "%.2f"), fmt(w.get("dead_pct"), "%.1f")) if w else "no such window")
+        for r, w in chosen)
     m = lambda path: mean([eval_path(w, path) for w in lw])
     perf = [w.get("perf") for w in lw if w.get("perf")]
     cats = {}
@@ -557,12 +565,12 @@ def breakdown(variant, items):
             k(mean([p["tps"] for p in phases])), k(mean([p["reader_tps"] for p in phases])),
             fmt(mean([p["seconds"] for p in phases]), "%.0f"), ", ".join(k(p["tps"]) for p in phases), drain_text)
     return (
-        "- %s: %s. Last window%s (%d run(s), tables %s%% dead at its start): %s tx/s; CPU %s cores, %s us/tx; hottest thread %s of a core. "
+        "- %s: %s. Last window%s (%d run(s); used: %s): %s tx/s; CPU %s cores, %s us/tx; hottest thread %s of a core. "
         "Committer thread busy %s: merge %s (delete %s, insert %s), position write and other flush %s, commit %s, clear %s. "
         "Applying thread in Apply %s (decode %s, waits for workers %s, waits for committer %s), spool read %s. "
         "Per flush: %s tx, commit %s ms, delete %s ms. perf: %s. Disk %s MB/s, util %s.%s"
         % (
-            variant, drain_text, " while the reader still read the source" if live else "", len(lw), fmt(mean([w.get("dead_pct") for w in lw]), "%.0f"), k(m("tps")), fmt(m("cpu_cores"), "%.1f"),
+            variant, drain_text, phase_text, len(lw), used, k(m("tps")), fmt(m("cpu_cores"), "%.1f"),
             fmt(m("cpu_us_per_tx"), "%.0f"), pct(hottest),
             pct(busy), pct(m("committer.merge")), pct(m("committer.delete")), pct(m("committer.insert")),
             pct(m("committer.position_and_other_flush")), pct(m("committer.commit")), pct(m("committer.clear")),
