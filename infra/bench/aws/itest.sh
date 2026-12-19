@@ -133,7 +133,7 @@ push() {
     echo "plugin_dirty_on_controller=$dirty"
     echo "pushed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } > "$tmp/in/meta.env"
-  on_node "mkdir -p $REMOTE/in"
+  on_node "command -v rsync > /dev/null || { sudo -n apt-get update -q && sudo -n apt-get install -y -q rsync; } > /dev/null; mkdir -p $REMOTE/in"
   stand rsync build -rt --delete "$tmp/in/" ":$REMOTE/in/"
   echo "pushed plugin $sha and $(basename "$ENGINE_TAR") to the build node"
 }
