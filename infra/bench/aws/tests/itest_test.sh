@@ -37,6 +37,8 @@ printf '%s\n' "$*" >> "$FAKE_LOG"
 mark() { echo "==> itest_node wait attached"; }
 case $1 in
   up) exit "${FAKE_UP_RC:-0}" ;;
+  credcheck) exit "${FAKE_CRED_RC:-0}" ;;
+  count) echo "${FAKE_COUNT:-instances=0 volumes=0}" ;;
   ssh)
     case $3 in
       *run.pid*) echo "${FAKE_NODE_STATE:-idle}" ;;
@@ -60,11 +62,14 @@ case $1 in
     shift 2
     for a in "$@"; do last=$a; done
     case $* in
-      *":cdc-itest/results/"*) printf 'name\tpair\tchecks\tstatus\tseconds\tdetail\nx\tproduct\t3\tfail\t1\texit 1\n' > "$last/results.tsv" ;;
+      *":cdc-itest/results/"*) [ "${FAKE_PULL_RC:-0}" -eq 0 ] || exit "$FAKE_PULL_RC"; printf 'name\tpair\tchecks\tstatus\tseconds\tdetail\nx\tproduct\t3\tfail\t1\texit 1\n' > "$last/results.tsv" ;;
       *) [ "${FAKE_PUSH_RC:-0}" -eq 0 ] || exit "$FAKE_PUSH_RC"; cp -R "${@: -2:1}" "$FAKE_PUSHED" ;;
     esac
     ;;
-  down) exit "${FAKE_DOWN_RC:-0}" ;;
+  down)
+    if [ -n "${FAKE_PGID_LOG:-}" ]; then awk '{print $5}' "/proc/$$/stat" >> "$FAKE_PGID_LOG"; fi
+    exit "${FAKE_DOWN_RC:-0}"
+    ;;
 esac
 exit 0
 X
@@ -98,7 +103,7 @@ rm -rf "$tmp/pushed"
 : > "$tmp/log"
 out=$(FAKE_NODE_RC=0 bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
 rc=$?
-if [ "$rc" -eq 0 ] && grep -q "^up --yes" <<< "$(head -1 "$tmp/log")" && grep -q "^down --yes" <<< "$(tail -1 "$tmp/log")"; then pass "all brings the stand up, runs and destroys it"; else fail "all brings the stand up, runs and destroys it (rc=$rc): $out $(cat "$tmp/log")"; fi
+if [ "$rc" -eq 0 ] && [ "$(sed -n 1p "$tmp/log")" = "credcheck 540" ] && [ "$(sed -n 2p "$tmp/log")" = count ] && [ "$(sed -n 3p "$tmp/log")" = "up --yes" ] && grep -q "^down --yes" <<< "$(tail -1 "$tmp/log")" && grep -q "itest.sh all: rc=0, stand destroyed; log .*itest-all.log" <<< "$out" && grep -q "pushed plugin" "$tmp/state/htap-cdcbuild/itest-all.log"; then pass "all checks credentials and existing instances, brings the stand up, runs, destroys it and logs to itest-all.log"; else fail "all brings the stand up, runs and destroys it (rc=$rc): $out $(cat "$tmp/log")"; fi
 : > "$tmp/log"
 out=$(FAKE_NODE_RC=3 bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
 rc=$?
@@ -183,6 +188,53 @@ if [ "$rc" -eq 255 ] && [ "$(grep -c "itest_node.sh wait " "$tmp/log")" -eq 1 ];
 out=$(FAKE_NODE_RC=255 CDC_ITEST_SSH_LOST_MIN=0 bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
 rc=$?
 if [ "$rc" -eq 255 ] && ! grep -q "^down" "$tmp/log" && grep -q "^grace 120$" "$tmp/log"; then pass "all keeps an unreachable stand for the grace period instead of destroying it under a running node"; else fail "all keeps an unreachable stand for the grace period instead of destroying it under a running node (rc=$rc): $out $(cat "$tmp/log")"; fi
+
+: > "$tmp/log"
+out=$(FAKE_NODE_RC=1 FAKE_PULL_RC=23 bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
+rc=$?
+if [ "$rc" -eq 255 ] && grep -q "^grace 120$" "$tmp/log" && ! grep -q "^down" "$tmp/log"; then pass "a failed pull after the run started keeps the stand for the grace period"; else fail "pull failure in all (rc=$rc): $out $(cat "$tmp/log")"; fi
+: > "$tmp/log"
+out=$(FAKE_COUNT="instances=1 volumes=2" bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -Eq "^(up|down)" "$tmp/log" && grep -q "already exists" <<< "$out"; then pass "all refuses an existing stand and destroys nothing"; else fail "all on an existing stand (rc=$rc): $out $(cat "$tmp/log")"; fi
+: > "$tmp/log"
+out=$(FAKE_CRED_RC=1 bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -Eq "^(up|down)" "$tmp/log"; then pass "all checks the account pin and credentials before up"; else fail "all with bad credentials (rc=$rc): $out $(cat "$tmp/log")"; fi
+: > "$tmp/log"
+out=$(FAKE_NODE_RC=0 FAKE_DOWN_RC=1 bash "$AWS_DIR/itest.sh" all --engine-tar "$tmp/engine.tar.gz" --yes 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(grep -c "^down --yes" "$tmp/log")" -eq 2 ] && grep -q "^sweep --yes$" <<< "$(tail -1 "$tmp/log")" && grep -q "DOWN FAILED" <<< "$out"; then pass "a failed down is run once more, then the cluster tag is swept"; else fail "down failure (rc=$rc): $out $(cat "$tmp/log")"; fi
+
+: > "$tmp/log"
+: > "$tmp/pgid"
+cat > "$tmp/sig.py" <<'PY'
+import os, signal, subprocess, sys, time
+itest, tmp = sys.argv[1], sys.argv[2]
+def pre():
+    os.setpgrp()
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+p = subprocess.Popen(["bash", itest, "all", "--engine-tar", tmp + "/engine.tar.gz", "--yes"],
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=pre)
+deadline = time.time() + 60
+while time.time() < deadline and "tries=" not in open(tmp + "/log").read():
+    time.sleep(0.1)
+p.stdout.close()
+time.sleep(0.5)
+os.killpg(p.pid, signal.SIGINT)
+print(p.wait(timeout=120), p.pid)
+PY
+sig=$(FAKE_WAIT_SLEEP=30 FAKE_PGID_LOG=$tmp/pgid python3 "$tmp/sig.py" "$AWS_DIR/itest.sh" "$tmp")
+read -r sigrc sigpgid <<< "$sig"
+if [ "$sigrc" = 130 ] && grep -q "^down --yes" "$tmp/log" && [ -s "$tmp/pgid" ] && ! grep -qx "$sigpgid" "$tmp/pgid"; then pass "with its output reader gone, Ctrl-C still destroys the stand, and down runs in its own process group"; else fail "reader killed then INT ($sig): $(cat "$tmp/log") pgid=$(cat "$tmp/pgid")"; fi
+
+mkdir -p "$tmp/outer/x/infra/bench/aws"
+cp "$AWS_DIR/itest.sh" "$tmp/outer/x/infra/bench/aws/"
+( cd "$tmp/outer" && g init -q && echo '#!/bin/sh' > build.sh && g add -A && g commit -qm outer ) > /dev/null 2>&1
+out=$(bash "$tmp/outer/x/infra/bench/aws/itest.sh" pack-plugin "$tmp/outer.tar.gz" 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ ! -f "$tmp/outer.tar.gz" ] && grep -q "not the top of a git checkout" <<< "$out"; then pass "pack-plugin refuses a copy that only sits inside another git checkout"; else fail "pack-plugin inside another repo (rc=$rc): $out"; fi
 
 mkdir -p "$tmp/sum/a" "$tmp/sum/b"
 printf '{"status": "pass", "checks": [1, 2], "apply_path": "defaults", "apply_switches": "1\\t1\\t1"}' > "$tmp/sum/a/x-summary.json"

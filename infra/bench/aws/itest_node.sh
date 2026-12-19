@@ -292,7 +292,7 @@ run_case() {
     product) expect=legacy=0,0,0 ;;
     product-defaults) expect=defaults=1,1,1 ;;
   esac
-  local before after d dest start rc secs killed=0 stuck=0 pid pids="" status detail checks nsum bad sum
+  local before after d dest start rc secs killed=0 stuck=0 pid pids="" status detail checks nsum bad sum sumfail=0 note=""
   before=$(fixture_dirs)
   dest=$RES/fixtures/$name
   mkdir -p "$dest" "$RES/logs"
@@ -331,20 +331,21 @@ run_case() {
   if sum=$(summarize "$dest" "$expect"); then
     IFS=$'\t' read -r checks nsum bad <<< "$sum"
   else
-    checks=- nsum=0 bad="checking the summary JSON files failed, see run.log"
+    checks=- nsum=0 sumfail=1 bad="checking the summary JSON files failed, see run.log"
   fi
-  find "$dest" -name '*summary*.json' -size +1024k -exec gzip -f {} +
+  find "$dest" -name '*summary*.json' -size +1024k -exec gzip -f {} + || note="compressing the large summaries failed"
   status=pass
   detail=
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then status="timeout"; detail="no exit within ${limit}s"
   elif [ "$rc" -ne 0 ]; then status=fail; detail="exit $rc"
   fi
   if [ -n "$bad" ]; then status=${status/pass/fail}; detail="${detail:+$detail; }$bad"; fi
-  if [ "$pair" != none ] && [ "$nsum" -eq 0 ]; then status=${status/pass/fail}; detail="${detail:+$detail; }no summary JSON written"; fi
+  if [ "$pair" != none ] && [ "$sumfail" -eq 0 ] && [ "$nsum" -eq 0 ]; then status=${status/pass/fail}; detail="${detail:+$detail; }no summary JSON written"; fi
   if [ "$killed" -gt 0 ]; then status=${status/pass/fail}; detail="${detail:+$detail; }$killed server process(es) left running and killed"; fi
   if [ "$stuck" -gt 0 ]; then status=${status/pass/fail}; detail="${detail:+$detail; }$stuck killed process(es) still there after 30 s"; fi
   if ports_busy; then status=${status/pass/fail}; detail="${detail:+$detail; }ports 24491/24492 still in use after the run"; fi
   [ "$pair" = none ] && checks=-
+  if [ -n "$note" ]; then detail="${detail:+$detail; }$note"; fi
   [ "$status" = pass ] || FAILED=$((FAILED + 1))
   row "$name" "$pair" "$checks" "$status" "$secs" "${detail:--}"
   if ports_busy; then die "ports 24491/24492 are still in use: the next fixture cannot start"; fi
