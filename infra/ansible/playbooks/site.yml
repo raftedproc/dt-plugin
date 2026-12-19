@@ -40,7 +40,12 @@
   roles:
     - role: bench
       vars:
-        bench_action: "{{ 'prepare_start' if site_prepare_data | bool else 'setup' }}"
+        bench_action: prepare_start
+      when: site_prepare_data | bool
+    - role: bench
+      vars:
+        bench_action: setup
+      when: not (site_prepare_data | bool)
 
 - name: MariaDB replica with the DuckDB engine
   hosts: replica
