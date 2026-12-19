@@ -46,10 +46,14 @@ case $mode in
     echo "$rc" > "$rcf"
     ;;
   check)
-    endpoints
-    go-tpc version 2>/dev/null | sed -n 's/^Release version: /gotpc=/p'
-    echo "source=$(src_sql -e 'select 1')"
-    echo "replica=$(rep_sql -e 'select 1')"
+    if command -v go-tpc > /dev/null; then
+      v=$(go-tpc version 2>/dev/null | sed -n 's/^Release version: //p' || true)
+      echo "gotpc=${v:-unknown}"
+    else
+      echo "gotpc=missing"
+    fi
+    echo "source=$(src_sql -e 'select 1' 2>/dev/null || echo failed)"
+    echo "replica=$(rep_sql -e 'select 1' 2>/dev/null || echo failed)"
     ;;
   binlog)
     src_sql -e 'SHOW MASTER STATUS' | cut -f1,2
@@ -130,9 +134,10 @@ case $mode in
     secs=$3
     tp=$4
     ap=$5
+    queries=${6:-q1,q2,q3,q4,q5,q6,q7,q8,q9,q10,q11,q12,q13,q14,q15,q16,q17,q18,q19,q20,q21,q22}
     endpoints
     echo "start $(date +%s)" > "$dir/ch.times"
-    go-tpc ch run --warehouses "$w" -T "$tp" -t "$ap" --time "${secs}s" --interval 5s -H "$SRC_HOST" -P "$SRC_PORT" -U "$APP_USER" -p "$PW" -D "$DB" \
+    go-tpc ch run --warehouses "$w" -T "$tp" -t "$ap" --queries "$queries" --time "${secs}s" --interval 5s -H "$SRC_HOST" -P "$SRC_PORT" -U "$APP_USER" -p "$PW" -D "$DB" \
       --ap-host "$REP_HOST" --ap-port "$REP_PORT" --ignore-error 2>&1 | stamp > "$dir/ch.out"
     echo "end $(date +%s)" >> "$dir/ch.times"
     ;;

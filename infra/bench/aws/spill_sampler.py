@@ -58,6 +58,7 @@ def main():
     gdb_gap = float(gdb_gap)
     deadline = time.time() + float(deadline_s)
     stop_file = os.path.join(outdir, "stop")
+    armed_file = os.path.join(outdir, "armed")
     samples = open(os.path.join(outdir, "cdc.jsonl"), "a", buffering=1)
     events = open(os.path.join(outdir, "sampler.log"), "a", buffering=1)
     events.write("%d start interval=%s still=%s gdb_max=%d gdb_gap=%s tmpdir=%s\n"
@@ -90,7 +91,7 @@ def main():
         if gdb_proc is not None and gdb_proc.poll() is not None:
             events.write("%d gdb end n=%d rc=%d seconds=%.1f\n" % (time.time(), gdb_count, gdb_proc.returncode, time.time() - gdb_started))
             gdb_proc = None
-        if (gdb_proc is None and still_since is not None and now - still_since >= still_s
+        if (gdb_proc is None and still_since is not None and now - still_since >= still_s and os.path.exists(armed_file)
                 and gdb_count < gdb_max and now - last_gdb >= gdb_gap):
             pid = server_pid()
             if pid:
