@@ -152,7 +152,7 @@ wait_node() {
 
 pull() {
   mkdir -p "$DEST"
-  stand rsync build -rt --delete ":$REMOTE/results/" "$DEST/"
+  stand rsync build -rtz --delete ":$REMOTE/results/" "$DEST/"
   if [ -f "$DEST/results.tsv" ]; then
     awk -F'\t' 'NR > 1 {n[$4]++} END {for (s in n) printf "%s=%d ", s, n[s]; print ""}' "$DEST/results.tsv"
   fi
