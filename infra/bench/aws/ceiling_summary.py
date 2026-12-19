@@ -144,12 +144,16 @@ def interval(a, b, clk, ncpu):
         busiest = max(disks, key=lambda k: disks[k]["util"])
         result["disk"] = dict(disks[busiest], name=busiest)
     threads = []
+    started = []
     before = a.get("threads") or {}
     for tid, (comm, ticks) in (b.get("threads") or {}).items():
         if tid not in before:
+            started.append({"tid": tid, "comm": comm, "core_share_at_least": round(ticks / clk / dt, 3)})
             continue
         start = before[tid][1]
         threads.append({"tid": tid, "comm": comm, "core_share": round((ticks - start) / clk / dt, 3)})
+    started.sort(key=lambda t: -t["core_share_at_least"])
+    result["threads_started_inside"] = started[:8]
     threads.sort(key=lambda t: -t["core_share"])
     result["threads_top"] = threads[:8]
     result["hottest_thread_share"] = threads[0]["core_share"] if threads else None
@@ -272,7 +276,7 @@ def table_summary(tables):
         return {"stored_rows": sum(stored.values()) or None, "live_rows": sum(live.values()) or None, "dead_pct": None}
     s = sum(stored[n] for n in names)
     lv = sum(live[n] for n in names)
-    worst = max((stored[n] - live[n]) / stored[n] for n in names if stored[n])
+    worst = max(((stored[n] - live[n]) / stored[n] for n in names if stored[n]), default=0.0)
     return {
         "stored_rows": s,
         "live_rows": lv,
@@ -288,8 +292,42 @@ def window_dead_pct(stored, live):
     return round(100 * (s - lv) / s, 1) if s else None
 
 
+def live_rows(episode):
+    return (episode.get("tables_before") or {}).get("live") or (episode.get("tables_after") or {}).get("live") or {}
+
+
+def tables_start(episode):
+    before = dict(episode.get("tables_before") or {})
+    if not before.get("live"):
+        before["live"] = live_rows(episode)
+    return before
+
+
+def outside_stacks(samples, stacks):
+    applied, seconds = 0, 0.0
+    for a, b in zip(samples, samples[1:]):
+        if any(st["start"] < b["t"] and st["end"] > a["t"] for st in stacks):
+            continue
+        applied += num(b["status"], "applied") - num(a["status"], "applied")
+        seconds += b["t"] - a["t"]
+    return round(applied / seconds) if seconds > 0 else None
+
+
+def source_phase(samples, clk, ncpu):
+    last = None
+    for a, b in zip(samples, samples[1:]):
+        if num(b["status"], "received") > num(a["status"], "received"):
+            last = b
+    if last is None or last["t"] - samples[0]["t"] < 3:
+        return None
+    stats = interval(samples[0], last, clk, ncpu)
+    stats["reader_tps"] = round((num(last["status"], "received") - num(samples[0]["status"], "received")) / stats["seconds"])
+    stats["pending_at_end"] = num(last["status"], "pending_records")
+    return stats
+
+
 def dead_curve(samples, episode, clk, ncpu):
-    live = (episode.get("tables_before") or {}).get("live") or {}
+    live = live_rows(episode)
     points = []
     first = (episode.get("tables_before") or {}).get("stored")
     if samples and first:
@@ -343,21 +381,29 @@ def analyse_episode(directory, run):
     samples = load_jsonl(os.path.join(directory, "samples.jsonl"))
     clk = episode.get("clk_tck") or 100
     ncpu = episode.get("ncpu") or 1
-    live = (episode.get("tables_before") or {}).get("live") or {}
+    live = live_rows(episode)
+    if run and run.get("start_ts") and not episode.get("live_records") and len(samples) >= 2 and run["start_ts"] < samples[1]["t"]:
+        samples[0]["t"] = run["start_ts"]
     result = {
         "episode": os.path.basename(directory),
         "end_reason": episode.get("end_reason"),
         "release_t": episode["release_t"],
+        "anchor_t": samples[0]["t"] if samples else None,
+        "release_seen_late": episode.get("release_seen_late"),
+        "live_records": episode.get("live_records") or 0,
         "pending0": episode["pending0"],
         "cnf": (episode.get("cnf") or "").strip().splitlines(),
-        "tables_before": table_summary(episode.get("tables_before") or {}),
+        "tables_before": table_summary(tables_start(episode)),
         "samples": len(samples),
         "max_sample_gap_s": round(max((b["t"] - a["t"] for a, b in zip(samples, samples[1:])), default=0), 2),
         "stack_tool": episode.get("stack_tool"),
         "stacks": episode.get("stacks", []),
         "stack_pause_s": round(sum(s["end"] - s["start"] for s in episode.get("stacks", [])), 2),
+        "tps_outside_stacks": outside_stacks(samples, episode.get("stacks", [])),
         "windows": [],
     }
+    if result["live_records"]:
+        result["source_phase"] = source_phase(samples, clk, ncpu)
     if len(samples) >= 2:
         result["drain"] = interval(samples[0], samples[-1], clk, ncpu)
         walls = [s.get("wal_bytes") or 0 for s in samples]
@@ -409,9 +455,9 @@ def analyse_episode(directory, run):
             "compactions": run.get("compactions"),
             "error": run.get("error"),
         }
-        secs, records = run.get("secs"), run.get("records")
-        if secs and records and secs > result["stack_pause_s"]:
-            result["role_run"]["records_per_s_without_stack_pauses"] = round(records / (secs - result["stack_pause_s"]))
+        for key in ("from_source", "reader_secs", "reader_records_per_s", "source_phase_records_per_s", "source_phase_share"):
+            if key in run:
+                result["role_run"][key] = run[key]
     return result
 
 
@@ -426,7 +472,8 @@ def step(directory):
     releases = {}
     for ep in episodes:
         try:
-            releases[ep] = json.load(open(os.path.join(ep, "episode.json"), encoding="utf-8"))["release_t"]
+            meta = json.load(open(os.path.join(ep, "episode.json"), encoding="utf-8"))
+            releases[ep] = (meta["armed_t"], meta["release_t"])
         except (OSError, ValueError, KeyError):
             continue
     used = set()
@@ -435,8 +482,8 @@ def step(directory):
     for run in runs:
         best = None
         if run.get("start_ts"):
-            for ep, t in releases.items():
-                gap = abs(t - run["start_ts"])
+            for ep, (armed_t, t) in releases.items():
+                gap = 0.0 if armed_t <= run["start_ts"] <= t else abs(t - run["start_ts"])
                 if ep not in used and gap <= 10 and (best is None or gap < best[1]):
                     best = (ep, gap)
         if best is None:
@@ -500,6 +547,11 @@ def breakdown(variant, items):
     hottest = mean([w.get("hottest_thread_share") for w in lw])
     drains = [(r.get("role_run") or {}).get("records_per_s") for r in items]
     drain_text = "drain %s tx/s (runs: %s); %s" % (k(mean(drains)), ", ".join(k(v) for v in drains), curve_text(items))
+    phases = [r.get("source_phase") for r in items if r.get("source_phase")]
+    if phases:
+        drain_text = "while the reader still read the source binlog: applied %s tx/s with the reader at %s tx/s over %ss (runs: %s), then the spool tail; %s" % (
+            k(mean([p["tps"] for p in phases])), k(mean([p["reader_tps"] for p in phases])),
+            fmt(mean([p["seconds"] for p in phases]), "%.0f"), ", ".join(k(p["tps"]) for p in phases), drain_text)
     return (
         "- %s: %s. Last window (%d run(s), tables %s%% dead at its start): %s tx/s; CPU %s cores, %s us/tx; hottest thread %s of a core. "
         "Committer thread busy %s: merge %s (delete %s, insert %s), position write and other flush %s, commit %s, clear %s. "
@@ -531,7 +583,7 @@ def eval_path(obj, path):
 
 def markdown(results):
     lines = [
-        "| step | variant | round | dead % at start | drain tx/s (without stack pauses) | first / second half | window | dead % | tx/s | perf overhead | CPU cores | us/tx | hottest thread | committer busy | commit | merge | apply | wait committer | tx/flush | log rec | commit (perf) | delete scan | sql plan | full stacks | disk MB/s |",
+        "| step | variant | round | dead % at start | drain tx/s (outside stack snapshots) | first / second half | window | dead % | tx/s | perf overhead | CPU cores | us/tx | hottest thread | committer busy | commit | merge | apply | wait committer | tx/flush | log rec | commit (perf) | delete scan | sql plan | full stacks | disk MB/s |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
@@ -541,7 +593,7 @@ def markdown(results):
             cats = (w.get("perf") or {}).get("categories") or {}
             lines.append("| %s |" % " | ".join(str(x) for x in (
                 r.get("step"), role.get("variant") or "-", role.get("round"),
-                fmt(r["tables_before"].get("dead_pct"), "%.1f"), "%s (%s)" % (k(role.get("records_per_s")), k(role.get("records_per_s_without_stack_pauses"))),
+                fmt(r["tables_before"].get("dead_pct"), "%.1f"), "%s (%s)" % (k(role.get("records_per_s")), k(r.get("tps_outside_stacks"))),
                 "%s / %s" % (k(role.get("first_half_records_per_s")), k(role.get("second_half_records_per_s"))),
                 w.get("name", "-"), fmt(w.get("dead_pct"), "%.1f"), k(w.get("tps")), pct(w.get("perf_overhead_estimate")),
                 fmt(w.get("cpu_cores"), "%.1f"), fmt(w.get("cpu_us_per_tx"), "%.0f"), pct(w.get("hottest_thread_share")),

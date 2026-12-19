@@ -94,8 +94,8 @@
 
     - name: Hold CDC before the fill
       ansible.mysql.mysql_variables:
-        variable: duckdb_cdc_apply_hold
-        value: "ON"
+        variable: "{{ 'duckdb_cdc_enabled' if bench_drain_from_source | bool else 'duckdb_cdc_apply_hold' }}"
+        value: "{{ 'OFF' if bench_drain_from_source | bool else 'ON' }}"
         mode: global
         login_user: root
         login_unix_socket: "{{ bench_socket }}"
@@ -148,6 +148,7 @@
         config_file: ""
       delegate_to: "{{ replica_host }}"
       register: bench_drain_received
+      when: not bench_drain_from_source | bool
       # R12: the delta of this fill, not the cumulative counter: on the second
       # and third session the total is already in the tens of millions and the
       # old condition was true on the first poll.
@@ -173,6 +174,7 @@
     # "the backlog is real" checkable: if apply consumed the fill anyway, the
     # drain measurement below measures nothing.
     - name: Require apply to have stayed held during the fill
+      when: not bench_drain_from_source | bool
       ansible.builtin.assert:
         that:
           - >-
@@ -293,6 +295,10 @@
           - "{{ bench_drain_timeout }}"
           - --checkpoint-timeout
           - "{{ bench_drain_checkpoint_timeout }}"
+          - --from-source
+          - "{{ bench_drain_from_source | bool | int }}"
+          - --final-checkpoint
+          - "{{ bench_drain_final_checkpoint | bool | int }}"
           - --profile-dir
           - "{{ (bench_results_root ~ '/' ~ bench_drain_label ~ '/profile') if bench_drain_profile | bool else '' }}"
       loop: "{{ bench_drain_plan }}"

@@ -16,6 +16,13 @@ takes stack snapshots of all threads near the end of the drain. Afterwards the
 perf data is folded on the replica, fetched, and ceiling_summary.py writes one
 JSON per run and a table.
 
+With LIVE=1 the backlog stays in the source binlog instead of the spool: the
+fill runs with CDC stopped on the replica, and every run starts CDC with apply
+running, so the reader (limited by duckdb-cdc-reader-max-tps when a variant or
+EXTRA_CNF sets it) writes spool groups while the applier works, as on a live
+replica. The profiler then starts an episode whenever CDC starts on a new
+mariadbd and keeps only the ones that reach the first window.
+
 Environment:
   OUT          step artifact directory; its basename is the drain label, so the
                role's run_*.json land in OUT and the profile in OUT/ceiling
@@ -31,8 +38,16 @@ Environment:
   PERF_S PERF_HZ CALLGRAPH   window length in s, sampling rate, dwarf|fp|none
                (default: 20, 99, dwarf)
   STACKS STACK_AT STACK_TOOL   stack snapshots per run, backlog fraction after
-               which they start, auto|eu-stack|gdb|none (default: 3, 0.85, auto)
+               which they start, auto|eu-stack|none (default: 3, 0.85, auto);
+               without a working eu-stack no snapshots are taken
   MIN_BACKLOG  held records that arm the profiler (default: TX/2)
+  LIVE         1 keeps the backlog in the source binlog, see above (default: 0)
+  FINAL_CHECKPOINT  0 ends every run without the forced duckdb_checkpoint(1), so
+               the next session starts from the tables as the apply left them
+               (default: 1)
+  DRAIN_TIMEOUT_S CHECKPOINT_TIMEOUT_S   limits of one run's drain and final
+               checkpoint (default: 900, 600)
+  WATCH_MAX_S  the profiler ends by itself after this many seconds (default: 21600)
   REQUIRE_PERF 1 fails before the fill when perf cannot record call graphs of
                mariadbd on the replica (default: 1)
   INSTALL      1 installs perf (linux-tools of the running kernel), gdb and
@@ -43,7 +58,8 @@ Environment:
   STAND_CMD    stand.sh to use (default: the one next to this script)
 
 Exit code: the drain's exit code when it failed; 3 when a drain run has no
-matching profile (the step is then partial); 0 otherwise.
+matching profile or the perf data could not be folded (the step is then
+partial); 0 otherwise.
 EOF
 }
 
@@ -70,6 +86,10 @@ MIN_BACKLOG=${MIN_BACKLOG:-$((TX / 2))}
 REQUIRE_PERF=${REQUIRE_PERF:-1}
 INSTALL=${INSTALL:-1}
 WATCH_MAX_S=${WATCH_MAX_S:-21600}
+LIVE=${LIVE:-0}
+FINAL_CHECKPOINT=${FINAL_CHECKPOINT:-1}
+DRAIN_TIMEOUT_S=${DRAIN_TIMEOUT_S:-900}
+CHECKPOINT_TIMEOUT_S=${CHECKPOINT_TIMEOUT_S:-600}
 FILE_TIMEOUT_S=${FILE_TIMEOUT_S:-900}
 FINALIZE_MAX_S=${FINALIZE_MAX_S:-3600}
 FINALIZE_JOBS=${FINALIZE_JOBS:-4}
@@ -77,11 +97,15 @@ DRAIN_ARGS=${DRAIN_ARGS:-}
 LABEL=$(basename "$OUT")
 NODE_DIR=/srv/cdc-bench/ceiling/$LABEL
 
-for v in "$TX" "$RUNS" "$THREADS" "$PERF" "$PERF_S" "$PERF_HZ" "$STACKS" "$MIN_BACKLOG" "$REQUIRE_PERF" "$INSTALL" "$WATCH_MAX_S" "$FILE_TIMEOUT_S" "$FINALIZE_MAX_S" "$FINALIZE_JOBS"; do
+for v in "$TX" "$RUNS" "$THREADS" "$PERF" "$PERF_S" "$PERF_HZ" "$STACKS" "$MIN_BACKLOG" "$REQUIRE_PERF" "$INSTALL" "$WATCH_MAX_S" "$FILE_TIMEOUT_S" "$FINALIZE_MAX_S" "$FINALIZE_JOBS" "$DRAIN_TIMEOUT_S" "$CHECKPOINT_TIMEOUT_S"; do
   case $v in '' | *[!0-9]*) echo "not a number: $v" >&2; exit 2 ;; esac
 done
 case $CALLGRAPH in dwarf | fp | none) ;; *) echo "CALLGRAPH must be dwarf, fp or none: $CALLGRAPH" >&2; exit 2 ;; esac
-case $STACK_TOOL in auto | eu-stack | gdb | none) ;; *) echo "STACK_TOOL must be auto, eu-stack, gdb or none: $STACK_TOOL" >&2; exit 2 ;; esac
+case $STACK_TOOL in auto | eu-stack | none) ;; *) echo "STACK_TOOL must be auto, eu-stack or none: $STACK_TOOL" >&2; exit 2 ;; esac
+case $LIVE in 0 | 1) ;; *) echo "LIVE must be 0 or 1: $LIVE" >&2; exit 2 ;; esac
+case $FINAL_CHECKPOINT in 0 | 1) ;; *) echo "FINAL_CHECKPOINT must be 0 or 1: $FINAL_CHECKPOINT" >&2; exit 2 ;; esac
+LIVE_RECORDS=0
+if [ "$LIVE" -eq 1 ]; then LIVE_RECORDS=$TX; fi
 case $LABEL in '' | *[!A-Za-z0-9_.-]*) echo "the basename of OUT is not a usable label: $LABEL" >&2; exit 2 ;; esac
 
 VARIANTS_JSON=$(python3 -I - "$VARIANTS" <<'PY'
@@ -154,45 +178,38 @@ find_perf() {
 }
 need=""
 [ -n "\$(find_perf)" ] || need="linux-tools-\$k linux-tools-common"
-command -v gdb >/dev/null 2>&1 || need="\$need gdb"
 command -v eu-stack >/dev/null 2>&1 || need="\$need elfutils"
 if [ -n "\$need" ] && [ "$INSTALL" = 1 ]; then
-  sudo -n apt-get -o DPkg::Lock::Timeout=900 -qq update >/dev/null 2>&1 || echo "apt_update=failed"
+  sudo -n apt-get -o DPkg::Lock::Timeout=900 -qq update </dev/null >/dev/null 2>&1 || echo "apt_update=failed"
   for pkg in \$need; do
-    sudo -n apt-get -o DPkg::Lock::Timeout=900 -qq install -y --no-install-recommends "\$pkg" >/dev/null 2>&1 || echo "install_failed=\$pkg"
+    sudo -n apt-get -o DPkg::Lock::Timeout=900 -qq install -y --no-install-recommends "\$pkg" </dev/null >/dev/null 2>&1 || echo "install_failed=\$pkg"
   done
 fi
 perf_bin=\$(find_perf)
 echo "kernel=\$k"
 echo "perf_bin=\$perf_bin"
-echo "gdb=\$(command -v gdb || true)"
 echo "eu_stack=\$(command -v eu-stack || true)"
 echo "perf_event_paranoid=\$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null)"
 pid=\$(pidof mariadbd | cut -d' ' -f1)
 echo "mariadbd_pid=\$pid"
 if [ -n "\$perf_bin" ] && [ -n "\$pid" ]; then
-  data=\$(mktemp /tmp/ceiling-probe.XXXXXX)
-  if sudo -n "\$perf_bin" record --no-buildid -e cpu-clock -F 99 --call-graph dwarf,16384 -p "\$pid" -o "\$data" -- sleep 2 >/dev/null 2>"\$data.err"; then
-    n=\$(sudo -n "\$perf_bin" report -i "\$data" --stdio --no-inline --sort comm -g none 2>/dev/null | grep -c '%')
+  pd=\$(sudo -n mktemp -d /tmp/ceiling-probe.XXXXXX)
+  if err=\$(sudo -n "\$perf_bin" record --no-buildid -e cpu-clock -F 99 --call-graph dwarf,16384 -p "\$pid" -o "\$pd/perf.data" -- sleep 2 </dev/null 2>&1 >/dev/null); then
+    n=\$(sudo -n "\$perf_bin" report -i "\$pd/perf.data" --stdio --no-inline --sort comm -g none </dev/null 2>/dev/null | grep -c '%')
     echo "perf_probe=ok"
     echo "perf_probe_rows=\$n"
   else
-    echo "perf_probe=failed: \$(tr '\n' ' ' < "\$data.err" | cut -c1-300)"
+    echo "perf_probe=failed: \$(printf '%s' "\$err" | tr '\n' ' ' | cut -c1-300)"
   fi
-  sudo -n rm -f "\$data" "\$data.err"
+  sudo -n rm -rf "\$pd"
 else
   echo "perf_probe=failed: no perf binary for kernel \$k or no mariadbd"
 fi
 stack_tool=none
 if command -v eu-stack >/dev/null 2>&1 && [ -n "\$pid" ]; then
   t0=\$(date +%s%N)
-  if sudo -n eu-stack -p "\$pid" >/dev/null 2>&1; then r=ok; stack_tool=eu-stack; else r=failed; fi
+  if sudo -n timeout 120 eu-stack -p "\$pid" </dev/null >/dev/null 2>&1; then r=ok; stack_tool=eu-stack; else r=failed; sudo -n kill -CONT "\$pid" 2>/dev/null || true; fi
   echo "eu_stack_probe=\$r ms=\$(( (\$(date +%s%N) - t0) / 1000000 ))"
-fi
-if [ "\$stack_tool" = none ] && command -v gdb >/dev/null 2>&1 && [ -n "\$pid" ]; then
-  t0=\$(date +%s%N)
-  if sudo -n timeout 300 gdb -batch -nx -p "\$pid" -ex 'info threads' 2>&1 | grep -q 'Thread '; then r=ok; stack_tool=gdb; else r=failed; fi
-  echo "gdb_probe=\$r ms=\$(( (\$(date +%s%N) - t0) / 1000000 ))"
 fi
 echo "stack_tool=\$stack_tool"
 EOF
@@ -205,10 +222,11 @@ if ! printf '%s\n' "$probe" | grep -q '^perf_probe=ok'; then
   if [ "$PERF" -eq 1 ]; then log "perf is not usable on the replica: the windows are marked, no call graphs are recorded"; PERF=0; fi
 fi
 PERF_BIN=${PERF_BIN:-perf}
-if [ "$STACK_TOOL" = auto ]; then
-  STACK_TOOL=$(printf '%s\n' "$probe" | sed -n 's/^stack_tool=//p' | head -1)
-  STACK_TOOL=${STACK_TOOL:-none}
+if [ "$STACK_TOOL" != none ] && ! printf '%s\n' "$probe" | grep -q '^stack_tool=eu-stack'; then
+  log "eu-stack does not work on the replica: no stack snapshots"
+  STACK_TOOL=none
 fi
+if [ "$STACK_TOOL" = none ]; then STACKS=0; else STACK_TOOL=eu-stack; fi
 
 log "profiler to $NODE_DIR (windows $WINDOWS, perf=$PERF ${PERF_S}s at ${PERF_HZ} Hz $CALLGRAPH, stacks $STACKS from $STACK_AT with $STACK_TOOL, armed at $MIN_BACKLOG held records)"
 payload=$(base64 < "$here/ceiling_node.py" | tr -d '\n')
@@ -218,18 +236,23 @@ d=$NODE_DIR
 sudo -n rm -rf "\$d"
 sudo -n mkdir -p "\$d"
 printf '%s' '$payload' | base64 -d | sudo -n tee "\$d/ceiling_node.py" >/dev/null
-sudo -n bash -c "cd \$d && setsid timeout -k 60 $WATCH_MAX_S python3 ceiling_node.py watch --out \$d --min-backlog $MIN_BACKLOG --windows $WINDOW_ARG --perf $PERF --perf-s $PERF_S --perf-hz $PERF_HZ --perf-bin $PERF_BIN --callgraph $CALLGRAPH --stacks $STACKS --stack-at $STACK_AT --stack-tool $STACK_TOOL > \$d/watch.log 2>&1 < /dev/null & echo \\\$! > \$d/watch.pid"
+sudo -n bash -c "cd \$d && setsid timeout -k 60 $WATCH_MAX_S python3 ceiling_node.py watch --out \$d --min-backlog $MIN_BACKLOG --windows $WINDOW_ARG --perf $PERF --perf-s $PERF_S --perf-hz $PERF_HZ --perf-bin $PERF_BIN --callgraph $CALLGRAPH --stacks $STACKS --stack-at $STACK_AT --stack-tool $STACK_TOOL --live-records $LIVE_RECORDS --episode-max $DRAIN_TIMEOUT_S > \$d/watch.log 2>&1 < /dev/null & echo \\\$! > \$d/watch.pid"
 i=0
 while [ "\$i" -lt 30 ] && ! sudo -n grep -q watching "\$d/watch.events" 2>/dev/null; do sleep 1; i=\$((i + 1)); done
 if ! sudo -n grep -q watching "\$d/watch.events" 2>/dev/null; then sudo -n cat "\$d/watch.log"; exit 1; fi
 EOF
 WATCHING=1
 
-log "drain session $LABEL: $TX transactions, $RUNS round(s), variants: $VARIANTS; fill and runs with: ${DRAIN_CNF:-nothing}"
+log "drain session $LABEL: $TX transactions, $RUNS round(s), variants: $VARIANTS; fill and runs with: ${DRAIN_CNF:-nothing}; backlog in the $([ "$LIVE" -eq 1 ] && echo source binlog || echo spool); final checkpoint $FINAL_CHECKPOINT"
+FROM_SOURCE=false
+if [ "$LIVE" -eq 1 ]; then FROM_SOURCE=true; fi
+FINAL=true
+if [ "$FINAL_CHECKPOINT" -eq 0 ]; then FINAL=false; fi
 drain_rc=0
 read -r -a drain_extra <<< "$DRAIN_ARGS"
 "$STAND" "$SHAPE" "$WS" bench drain -e "bench_drain_label=$LABEL" -e "bench_drain_tx=$TX" -e "bench_drain_runs=$RUNS" \
-  -e "bench_drain_threads=$THREADS" -e "bench_drain_extra_cnf=$DRAIN_CNF" -e "$VARIANTS_JSON" --skip-tags collect \
+  -e "bench_drain_threads=$THREADS" -e "bench_drain_extra_cnf=$DRAIN_CNF" -e "$VARIANTS_JSON" -e "bench_drain_from_source=$FROM_SOURCE" \
+  -e "bench_drain_final_checkpoint=$FINAL" -e "bench_drain_timeout=$DRAIN_TIMEOUT_S" -e "bench_drain_checkpoint_timeout=$CHECKPOINT_TIMEOUT_S" --skip-tags collect \
   ${drain_extra[@]+"${drain_extra[@]}"} || drain_rc=$?
 log "drain session ended rc=$drain_rc"
 stop_watcher
@@ -264,4 +287,5 @@ fi
 if [ "$drain_rc" -ne 0 ]; then exit "$drain_rc"; fi
 if [ "$fetched" -ne 1 ]; then exit 1; fi
 if [ "$sum_rc" -ne 0 ]; then log "summary rc=$sum_rc: a drain run has no matching profile"; exit 3; fi
+if [ "$folded" -ne 1 ]; then log "the perf data was not folded: the step has no call graphs"; exit 3; fi
 exit 0

@@ -183,7 +183,7 @@ def stack_tool(choice):
         return choice if which(choice) else None
     if choice == "none":
         return None
-    return "eu-stack" if which("eu-stack") else ("gdb" if which("gdb") else None)
+    return "eu-stack" if which("eu-stack") else None
 
 
 def take_stack(tool, pid, path, timeout):
@@ -198,6 +198,11 @@ def take_stack(tool, pid, path, timeout):
     except subprocess.TimeoutExpired as exc:
         output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
         rc = "timeout"
+    if rc != 0:
+        try:
+            os.kill(int(pid), signal.SIGCONT)
+        except (OSError, ValueError):
+            pass
     ended = time.time()
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(output)
@@ -254,7 +259,8 @@ def run_episode(args, index, armed, release_t):
     os.makedirs(directory, exist_ok=True)
     pid = armed["pid"]
     applied0 = as_int(armed["status"], "Duckdb_cdc_applied")
-    pending0 = max(as_int(armed["status"], "Duckdb_cdc_pending_records"), 1)
+    live = args.live_records > 0
+    pending0 = args.live_records if live else max(as_int(armed["status"], "Duckdb_cdc_pending_records"), 1)
     episode = {
         "index": index,
         "pid": pid,
@@ -265,6 +271,8 @@ def run_episode(args, index, armed, release_t):
         "cnf": armed["cnf"],
         "settings": armed["settings"],
         "tables_before": armed["tables"],
+        "release_seen_late": bool(armed.get("late")),
+        "live_records": args.live_records,
         "windows": [],
         "stacks": [],
         "clk_tck": os.sysconf("SC_CLK_TCK"),
@@ -289,6 +297,8 @@ def run_episode(args, index, armed, release_t):
     last_stack = 0.0
     last_tables = 0.0
     lost_since = None
+    stopped_since = None
+    last_applied = (applied0, release_t)
     samples_path = os.path.join(directory, "samples.jsonl")
     with open(samples_path, "w", encoding="utf-8") as samples:
         armed_sample = sample(pid, armed["status"], args)
@@ -313,7 +323,7 @@ def run_episode(args, index, armed, release_t):
             else:
                 lost_since = None
                 record = sample(pid, status, args)
-                if args.tables_every and now - last_tables >= args.tables_every:
+                if args.tables_every and perf is None and now - last_tables >= args.tables_every:
                     record["stored"] = stored_rows()
                     last_tables = now
                 samples.write(json.dumps(record) + "\n")
@@ -323,7 +333,24 @@ def run_episode(args, index, armed, release_t):
                 if status.get("Duckdb_cdc_state") == "ERROR":
                     episode["end_reason"] = "cdc_error: " + status.get("Duckdb_cdc_error", "")
                     break
-                if as_int(status, "Duckdb_cdc_pending_records") == 0 or applied - applied0 >= pending0:
+                pending = as_int(status, "Duckdb_cdc_pending_records")
+                if applied != last_applied[0]:
+                    last_applied = (applied, now)
+                if live:
+                    if status.get("Duckdb_cdc_state") not in RUNNING_STATES:
+                        stopped_since = stopped_since or now
+                        if now - stopped_since > args.lost_after:
+                            episode["end_reason"] = "cdc_stopped"
+                            break
+                    else:
+                        stopped_since = None
+                    if pending == 0 and applied - applied0 >= 0.9 * pending0:
+                        episode["end_reason"] = "drained"
+                        break
+                    if pending == 0 and now - last_applied[1] > args.live_idle:
+                        episode["end_reason"] = "idle"
+                        break
+                elif pending == 0 or applied - applied0 >= pending0:
                     episode["end_reason"] = "drained"
                     break
                 if perf is None and pending_windows and fraction >= pending_windows[0]:
@@ -379,6 +406,8 @@ def run_episode(args, index, armed, release_t):
         episode["windows"].append(current)
     episode["end_t"] = round(time.time(), 3)
     episode["stack_tool"] = tool
+    if live and episode["end_reason"] == "drained" and args.tables:
+        episode["tables_after"] = table_state(args.database)
     with open(os.path.join(directory, "episode.json"), "w", encoding="utf-8") as handle:
         json.dump(episode, handle, indent=1)
     return episode
@@ -395,20 +424,42 @@ def watch(args):
         log.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), text))
         log.flush()
 
-    note("watching min_backlog=%d windows=%s perf=%s stacks=%d tool=%s" % (
-        args.min_backlog, args.windows, args.perf, args.stacks, stack_tool(args.stack_tool)))
+    note("watching min_backlog=%d live_records=%d windows=%s perf=%s stacks=%d tool=%s" % (
+        args.min_backlog, args.live_records, args.windows, args.perf, args.stacks, stack_tool(args.stack_tool)))
     index = 0
     armed = None
+    previous = {"active": None, "pid": None}
     while not STOP["flag"] and not os.path.exists(stop_file) and index < args.max_episodes:
         status = read_cdc()
         if status is None:
             if armed:
                 note("server unreachable, disarmed")
             armed = None
+            previous["active"] = False
             time.sleep(args.idle_poll)
             continue
         pid = mariadbd_pid()
         pending = as_int(status, "Duckdb_cdc_pending_records")
+        if args.live_records > 0:
+            active = bool(pid) and not hold_on(status) and status.get("Duckdb_cdc_state") in RUNNING_STATES
+            started = active and (previous["active"] is False or (previous["active"] is True and pid != previous["pid"]))
+            previous["active"], previous["pid"] = active, pid
+            if started:
+                armed = {"pid": pid, "t": round(time.time(), 3), "status": status, "cnf": read_text(args.drain_cnf),
+                         "settings": variables(), "tables": {"stored": stored_rows(), "live": {}} if args.tables else {}}
+                index += 1
+                note("episode %d started pid=%s applied=%s" % (index, pid, status.get("Duckdb_cdc_applied")))
+                episode = run_episode(args, index, armed, armed["t"])
+                if episode["end_reason"] in ("idle", "cdc_stopped", "server_lost") and episode["windows"] == []:
+                    shutil.rmtree(os.path.join(args.out, "ep-%03d" % index), ignore_errors=True)
+                    note("episode %d discarded: %s before the first window" % (index, episode["end_reason"]))
+                    index -= 1
+                else:
+                    note("episode %d ended: %s" % (index, episode["end_reason"]))
+                armed = None
+                continue
+            time.sleep(args.idle_poll)
+            continue
         if hold_on(status) and pending >= args.min_backlog and status.get("Duckdb_cdc_state") in RUNNING_STATES:
             if armed is None or armed["pid"] != pid:
                 armed = {
@@ -417,8 +468,22 @@ def watch(args):
                     "cnf": read_text(args.drain_cnf),
                     "settings": variables(),
                     "tables": table_state(args.database) if args.tables else {},
+                    "status": status,
                 }
                 note("armed pid=%s pending=%d" % (pid, pending))
+                after = read_cdc()
+                if after is not None and not hold_on(after) and mariadbd_pid() == pid:
+                    armed["late"] = True
+                    index += 1
+                    note("episode %d released while the tables were read, pid=%s" % (index, pid))
+                    episode = run_episode(args, index, armed, time.time())
+                    note("episode %d ended: %s" % (index, episode["end_reason"]))
+                    armed = None
+                    continue
+                if after is not None and hold_on(after):
+                    armed["status"] = after
+                time.sleep(args.armed_poll)
+                continue
             armed["status"] = status
             time.sleep(args.armed_poll)
             continue
@@ -583,6 +648,8 @@ def main():
     w.add_argument("--lost-after", type=float, default=10.0)
     w.add_argument("--episode-max", type=float, default=3600.0)
     w.add_argument("--max-episodes", type=int, default=64)
+    w.add_argument("--live-records", type=int, default=0)
+    w.add_argument("--live-idle", type=float, default=30.0)
     f = sub.add_parser("finalize")
     f.add_argument("--out", required=True)
     f.add_argument("--file-timeout", type=int, default=900)
