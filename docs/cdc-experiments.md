@@ -155,7 +155,7 @@ is no second mechanism to switch on; the experiment reduced to keeping `idle_wai
 ## AWS drain, 2026-12-17
 
 The result that decides the switches kept in this branch. Run label `drain-main-a1`; the run files
-are kept with the bench infrastructure under `artifacts/aws/htap-cdc4/bench/drain-main-a1`.
+are kept with the bench infrastructure, outside this repository.
 
 Stand: AWS m7g.2xlarge replica (`arm-article`, Graviton3), us-east-1; 8 sysbench tables of 10M
 rows, `oltp_write_only`; every run drains a backlog of 3,000,000 transactions (3,000,006 records)
@@ -257,7 +257,7 @@ evidence of nothing.
 
 ### The rest of the research hypotheses
 
-These are the hypotheses of `fde-research/HYPOTHESES.md` that are neither in the inventory nor in the
+These are the hypotheses of the research notes (kept outside this repository) that are neither in the inventory nor in the
 table above. None of them has a switch in this branch; the decision and the reason are recorded so
 that an AWS series does not silently leave a hypothesis unanswered.
 
