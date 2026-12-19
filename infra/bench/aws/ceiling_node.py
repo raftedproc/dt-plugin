@@ -279,6 +279,7 @@ def run_episode(args, index, armed, release_t):
             "stacks": args.stacks,
             "stack_at": args.stack_at,
             "stack_gap": args.stack_gap,
+            "tables_every": args.tables_every,
         },
     }
     tool = stack_tool(args.stack_tool)
@@ -286,6 +287,7 @@ def run_episode(args, index, armed, release_t):
     perf = None
     current = None
     last_stack = 0.0
+    last_tables = 0.0
     lost_since = None
     samples_path = os.path.join(directory, "samples.jsonl")
     with open(samples_path, "w", encoding="utf-8") as samples:
@@ -311,6 +313,9 @@ def run_episode(args, index, armed, release_t):
             else:
                 lost_since = None
                 record = sample(pid, status, args)
+                if args.tables_every and now - last_tables >= args.tables_every:
+                    record["stored"] = stored_rows()
+                    last_tables = now
                 samples.write(json.dumps(record) + "\n")
                 samples.flush()
                 applied = as_int(status, "Duckdb_cdc_applied")
@@ -568,6 +573,7 @@ def main():
     w.add_argument("--stack-timeout", type=int, default=120)
     w.add_argument("--tables", type=int, default=1)
     w.add_argument("--window-tables", type=int, default=1)
+    w.add_argument("--tables-every", type=float, default=10.0)
     w.add_argument("--database", default="cdc_bench")
     w.add_argument("--datadir", default="/var/lib/mysql")
     w.add_argument("--drain-cnf", default="/etc/mysql/mariadb.conf.d/z95-drain.cnf")

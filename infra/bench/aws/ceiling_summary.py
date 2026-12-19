@@ -176,9 +176,10 @@ def parse_stacks(path):
             continue
         if current is None:
             continue
-        m = re.match(r"^#\d+\s+(?:0x[0-9a-f]+\s+)?(?:in\s+)?(.+?)(?:\s+\(|\s+at\s+|\s+from\s+|$)", line.strip())
+        m = re.match(r"^#\d+\s+(?:0x[0-9a-f]+\s+)?(?:in\s+)?(.+?)(?:\s+\(|\s+at\s+|\s+from\s+|\s+-\s+|$)", line.strip())
         if m:
-            threads[current].append(m.group(1).strip())
+            name = m.group(1).strip().replace("(anonymous namespace)", "{anon}")
+            threads[current].append(re.sub(r"\(.*$", "", name) or name)
     return threads
 
 
@@ -287,6 +288,56 @@ def window_dead_pct(stored, live):
     return round(100 * (s - lv) / s, 1) if s else None
 
 
+def dead_curve(samples, episode, clk, ncpu):
+    live = (episode.get("tables_before") or {}).get("live") or {}
+    points = []
+    first = (episode.get("tables_before") or {}).get("stored")
+    if samples and first:
+        points.append((samples[0], first))
+    points += [(s, s["stored"]) for s in samples if s.get("stored")]
+    curve = []
+    for (a, sa), (b, _) in zip(points, points[1:]):
+        if b["t"] - a["t"] < 3:
+            continue
+        stats = interval(a, b, clk, ncpu)
+        if not stats:
+            continue
+        curve.append({
+            "start": a["t"],
+            "seconds": stats["seconds"],
+            "dead_pct": window_dead_pct(sa, live),
+            "tps": stats["tps"],
+            "cpu_us_per_tx": stats["cpu_us_per_tx"],
+            "committer_busy": stats["committer"]["busy"],
+            "commit_ms_per_flush": stats["per_flush"]["commit_ms"],
+            "delete_ms_per_flush": stats["per_flush"]["delete_ms"],
+            "tx_per_flush": stats["per_flush"]["tx"],
+        })
+    return curve
+
+
+def curve_text(items):
+    buckets = {}
+    for r in items:
+        for point in r.get("curve") or []:
+            if point["dead_pct"] is None or not point["tps"]:
+                continue
+            key = min(int(point["dead_pct"] // 5) * 5, 40)
+            buckets.setdefault(key, []).append(point)
+    if not buckets:
+        return "no deleted-row curve"
+    parts = []
+    for key in sorted(buckets):
+        points = buckets[key]
+        seconds = sum(p["seconds"] for p in points)
+        tps = sum(p["tps"] * p["seconds"] for p in points) / seconds
+        busy = mean([p["committer_busy"] for p in points])
+        us = mean([p["cpu_us_per_tx"] for p in points])
+        label = "%d%%+" % key if key == 40 else "%d-%d%%" % (key, key + 5)
+        parts.append("%s %s (%ds, committer %s, %s us/tx)" % (label, k(tps), seconds, pct(busy), fmt(us, "%.0f")))
+    return "tx/s by deleted share: " + "; ".join(parts)
+
+
 def analyse_episode(directory, run):
     episode = json.load(open(os.path.join(directory, "episode.json"), encoding="utf-8"))
     samples = load_jsonl(os.path.join(directory, "samples.jsonl"))
@@ -313,6 +364,7 @@ def analyse_episode(directory, run):
         result["wal_max_mb"] = round(max(walls) / 1e6, 1)
         if samples[0].get("db_bytes") and samples[-1].get("db_bytes"):
             result["db_growth_mb"] = round((samples[-1]["db_bytes"] - samples[0]["db_bytes"]) / 1e6, 1)
+    result["curve"] = dead_curve(samples, episode, clk, ncpu)
     roles = thread_roles(directory, episode)
     result["thread_roles"] = roles
     for window in episode.get("windows", []):
@@ -447,7 +499,7 @@ def breakdown(variant, items):
         verdict = " The applying thread is busy almost all the time: decode and staging set the rate."
     hottest = mean([w.get("hottest_thread_share") for w in lw])
     drains = [(r.get("role_run") or {}).get("records_per_s") for r in items]
-    drain_text = "drain %s tx/s (runs: %s)" % (k(mean(drains)), ", ".join(k(v) for v in drains))
+    drain_text = "drain %s tx/s (runs: %s); %s" % (k(mean(drains)), ", ".join(k(v) for v in drains), curve_text(items))
     return (
         "- %s: %s. Last window (%d run(s), tables %s%% dead at its start): %s tx/s; CPU %s cores, %s us/tx; hottest thread %s of a core. "
         "Committer thread busy %s: merge %s (delete %s, insert %s), position write and other flush %s, commit %s, clear %s. "
