@@ -1129,8 +1129,19 @@ static void Run()
       if (!pending_bytes)
       {
         auto idle_started= std::chrono::steady_clock::now();
+        const bool settling= applier.Staged().sequence != applier.Current().sequence;
+        if (settling)
+        {
+          StatsLock guard;
+          statistics.apply_stage= "APPLYING";
+        }
         applier.Settle();
         reclaim();
+        if (settling)
+        {
+          StatsLock guard;
+          statistics.apply_stage= "IDLE";
+        }
         publish_timings();
         pending= false;
         Pause(20);
