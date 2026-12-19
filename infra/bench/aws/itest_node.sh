@@ -253,7 +253,7 @@ PY
 }
 
 run_case() {
-  local name=$1 pair=$2 limit=$3 expect=
+  local name=$1 pair=$2 limit=$3 expect=""
   shift 3
   case $pair in
     product) expect=legacy=0,0,0 ;;

@@ -152,7 +152,7 @@ start() {
 }
 
 wait_node() {
-  local deadline lost_since= rc left lines=+1 began now
+  local deadline lost_since="" rc left lines=+1 began now
   deadline=$(( $(date +%s) + WAIT_MIN * 60 ))
   while :; do
     left=$(( deadline - $(date +%s) ))
