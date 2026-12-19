@@ -43,9 +43,16 @@ Commands
                                  submodules of submodules stay empty, as in an engine checkout (the build does not use them)
   pack-plugin OUT [REF]          plugin sources at REF of this checkout plus plugin/ITEST_MANIFEST
   all --engine-tar F [--plugin-tar F | --ref REF] [--yes] [--only LIST] [--keep]
-                                 check both tarballs, then up, run, down. The stand is destroyed at the end, after a
-                                 failure, an error or Ctrl-C as well, unless --keep, or unless the node stopped answering
-                                 after the run started (then it lives CDC_ITEST_GRACE_MIN, default 120 min, more)
+                                 check both tarballs, the account pin and credentials for CDC_ITEST_WAIT_MIN + 60 min,
+                                 refuse when a stand htap-cdcbuild already exists, then up, run, down. All output goes
+                                 to local/artifacts/aws/htap-cdcbuild/itest-all.log and is shown while the terminal
+                                 lives; a closed terminal or a dead reader does not stop the run (SIGHUP and SIGPIPE are
+                                 ignored). The stand is destroyed at the end, after a failure, an error, Ctrl-C or TERM
+                                 as well (down runs in its own process group, once more if it fails, then sweep),
+                                 unless --keep, or unless after the run started the node stopped answering or the
+                                 results could not be pulled (then it lives CDC_ITEST_GRACE_MIN, default 120 min, more).
+                                 A TERM sent to the itest.sh process alone waits for the ssh step running at that
+                                 moment; Ctrl-C or a TERM to its process group (kill -TERM -- -PGID) acts at once
   up [--yes]                     stand.sh build htap-cdcbuild up
   run --engine-tar F [--plugin-tar F | --ref REF] [--only LIST]
                                  push, start, wait, pull; exit 1 when a test or build failed (artifacts are pulled anyway)
@@ -64,7 +71,8 @@ Commands
 LIST (comma-separated): unit, product, product-defaults, staged, a test file name such as cdc_plugin_integration
 (both product pairs), defaults:NAME, staged:SCENARIO. Pair product pins the old apply path (pipeline, accumulate,
 native decode OFF), pair product-defaults runs the same tests with the module's built-in defaults.
-Results: itest/results.tsv (name, pair, checks, status, seconds, detail), itest/fixtures/*/**/*summary*.json,
+Results: itest/results.tsv (name, pair, checks, status, seconds, detail), itest/fixtures/*/**/*summary*.json
+(gzipped to *summary*.json.gz when larger than 1 MiB, after the node checked them),
 itest/logs/, itest/build/, itest/BUILD_INFO, itest/node.rc. The pull replaces what an earlier pull left there.
 CDC_BENCH_AWS_ACCOUNT and the usual stand.sh environment apply (BENCH_SSH_KEY, credentials).
 USAGE
@@ -92,34 +100,60 @@ scratch() {
   mkdir -p "$TMPD/$1"
 }
 
+ALL_LOG=
+MIRROR=
+OUTCOME=
+final() {
+  printf '%s\n' "$*" >&2
+  if [ -n "$ALL_LOG" ]; then printf '%s\n' "$*" >&3 2> /dev/null || true; fi
+}
+
+own_group() { perl -e 'setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' "$@" < /dev/null; }
+
 teardown() {
   local rc=$1 drc=0
   if [ "$KEEP" -eq 1 ]; then
     echo "the stand is kept (--keep): '$0 down' destroys it; the watchdog destroys it at its deadline otherwise"
+    OUTCOME="stand kept (--keep)"
     return "$rc"
   fi
   if [ "$rc" -eq 255 ] && [ "$STARTED" -eq 1 ]; then
-    echo "itest.sh: the build node stopped answering after the run started, its run may still be going: the stand is kept for $GRACE_MIN min. '$0 wait', '$0 pull', then '$0 down'" >&2
-    stand_tries 2 grace "$GRACE_MIN" || echo "itest.sh: 'stand.sh grace' failed (rc=$?): the controller watchdog may already carry the grace deadline, but the node's own power-off timer was not moved. '$0 leftovers' shows what runs; '$0 down' destroys it now" >&2
+    echo "itest.sh: the build node stopped answering or the results were not pulled after the run started: the stand is kept for $GRACE_MIN min. '$0 wait', '$0 pull', then '$0 down'" >&2
+    if stand_tries 2 grace "$GRACE_MIN" < /dev/null; then OUTCOME="stand kept for $GRACE_MIN min: '$0 pull', then '$0 down'"
+    else
+      echo "itest.sh: 'stand.sh grace' failed: the controller watchdog may already carry the grace deadline, but the node's own power-off timer was not moved" >&2
+      OUTCOME="stand kept, grace not fully set: '$0 pull', then '$0 down'"
+    fi
     return "$rc"
   fi
   echo "destroying the stand (rc=$rc)"
-  stand down --yes || drc=$?
+  own_group "$STAND" "$SHAPE" "$WS" down --yes || drc=$?
   if [ "$drc" -ne 0 ]; then
-    echo "itest.sh: DOWN FAILED (rc=$drc): run '$0 leftovers' and '$0 down'" >&2
+    echo "itest.sh: stand down failed (rc=$drc); running it once more" >&2
+    drc=0
+    own_group "$STAND" "$SHAPE" "$WS" down --yes || drc=$?
+  fi
+  if [ "$drc" -ne 0 ]; then
+    echo "itest.sh: stand down failed again (rc=$drc); sweeping the instances and volumes tagged cluster=$WS" >&2
+    own_group "$STAND" "$SHAPE" "$WS" sweep --yes || echo "itest.sh: sweep failed (rc=$?)" >&2
+    OUTCOME="DOWN FAILED (rc=$drc): run '$0 leftovers' and '$0 down'"
     [ "$rc" -ne 0 ] || rc=$drc
+  else
+    OUTCOME="stand destroyed"
   fi
   return "$rc"
 }
 
 on_exit() {
   local rc=$?
-  trap '' INT TERM
+  trap '' INT TERM PIPE HUP
   if [ "$TEARDOWN" -eq 1 ]; then
     TEARDOWN=0
     teardown "$rc" || rc=$?
   fi
   if [ -n "$TMPD" ]; then rm -rf "$TMPD"; fi
+  if [ -n "$MIRROR" ]; then kill "$MIRROR" 2> /dev/null || true; fi
+  if [ -n "$ALL_LOG" ]; then final "itest.sh all: rc=$rc${OUTCOME:+, $OUTCOME}; log $ALL_LOG"; fi
   exit "$rc"
 }
 trap on_exit EXIT
@@ -158,7 +192,11 @@ pack_engine() {
 
 pack_plugin() {
   local out=${1:?pack-plugin needs the output file} ref=${2:-HEAD} sha tmp
-  git -C "$REPO" rev-parse --git-dir > /dev/null 2>&1 || die "$REPO is not a git checkout: make the plugin tarball with 'pack-plugin' on a checkout and pass --plugin-tar"
+  local top
+  top=$(git -C "$REPO" rev-parse --show-toplevel 2> /dev/null) || top=
+  if [ -z "$top" ] || [ "$(cd -P "$top" && pwd)" != "$(cd -P "$REPO" && pwd)" ]; then
+    die "$REPO is not the top of a git checkout: make the plugin tarball with 'pack-plugin' on a checkout and pass --plugin-tar"
+  fi
   sha=$(git -C "$REPO" rev-parse --verify "$ref^{commit}") || die "no commit $ref in $REPO"
   if [ "$ref" = HEAD ] && [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
     echo "itest.sh: WARNING: $REPO has uncommitted changes; only commit $sha is packed" >&2
@@ -310,7 +348,10 @@ run() {
     if [ "$IN_ALL" -eq 1 ] && [ "$KEEP" -eq 0 ]; then echo "itest.sh: the node run is still going after $WAIT_MIN min: the results so far are pulled and the stand is destroyed" >&2
     else echo "itest.sh: the node run is still going after $WAIT_MIN min: '$0 wait' and '$0 pull' later, or '$0 down'" >&2; fi
   fi
-  if [ "$prc" -ne 0 ]; then echo "itest.sh: pulling the results failed (rc=$prc)" >&2; [ "$rc" -ne 0 ] || rc=$prc; fi
+  if [ "$prc" -ne 0 ]; then
+    echo "itest.sh: pulling the results failed (rc=$prc): the node still holds them; '$0 pull' fetches them" >&2
+    rc=255
+  fi
   if [ "$rc" -eq 0 ]; then echo "all builds and tests passed"; else echo "itest.sh: failures, see $DEST/results.tsv" >&2; fi
   return "$rc"
 }
@@ -334,8 +375,23 @@ case $cmd in
     parse "$@"
     IN_ALL=1
     prepare
+    stand credcheck $((WAIT_MIN + 60)) || die "the AWS account pin or credentials do not hold for $((WAIT_MIN + 60)) min: nothing was started"
+    counts=$(stand count | tail -n 1) || die "cannot count the instances tagged cluster=$WS: nothing was started"
+    case $counts in
+      instances=0\ *) ;;
+      *) die "a stand $WS already exists ($counts): 'all' destroys only a stand it created; use '$0 run' on it and '$0 down' afterwards" ;;
+    esac
+    ALL_LOG=$(dirname "$DEST")/itest-all.log
+    mkdir -p "$(dirname "$ALL_LOG")"
+    : > "$ALL_LOG"
+    trap '' PIPE HUP
+    exec 3>&2
+    echo "itest.sh all: the output goes to $ALL_LOG (shown here while this terminal lives)" >&2
+    tail -n +1 -f "$ALL_LOG" >&3 2> /dev/null &
+    MIRROR=$!
+    exec >> "$ALL_LOG" 2>&1
     TEARDOWN=1
-    stand up ${YES:+"$YES"}
+    stand up ${YES:+"$YES"} < /dev/null
     rc=0
     run || rc=$?
     exit "$rc"
