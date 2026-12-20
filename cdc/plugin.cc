@@ -646,6 +646,7 @@ static void Run()
   };
   if (!open_applier(false))
     return;
+  lock_wait.End(true);
   auto checkpoint= applier->Current();
   std::string directory= Value(spool_directory);
   if (directory.empty())
@@ -1157,7 +1158,7 @@ static void Run()
   };
   auto reopen= [&](const LockConflict &error, bool recover) {
     lock_wait.Conflict(error.what());
-    try { applier->Quiesce(); } catch (...) {}
+    try { applier->Quiesce(); } catch (const LockConflict &) {}
     try { publish_timings(); } catch (...) {}
     {
       StatsLock guard;

@@ -874,8 +874,22 @@ struct Applier::Impl : Link
   // sent.
   void Quiesce()
   {
-    if (inject_pending) JoinInject();
-    if (commit_pending) Collect();
+    std::exception_ptr failure;
+    if (inject_pending)
+    {
+      try { JoinInject(); }
+      catch (...) { failure = std::current_exception(); }
+    }
+    if (commit_pending)
+    {
+      try { Collect(); }
+      catch (...)
+      {
+        auto error = std::current_exception();
+        if (!failure || (LockFailure(failure) && !LockFailure(error))) failure = error;
+      }
+    }
+    if (failure) std::rethrow_exception(failure);
   }
   bool InjectBusy()
   {
