@@ -49,6 +49,12 @@ struct Duration
         std::chrono::steady_clock::now() - start).count();
   }
 };
+bool LockFailure(const std::exception_ptr &failure)
+{
+  try { std::rethrow_exception(failure); }
+  catch (const LockConflict &) { return true; }
+  catch (...) { return false; }
+}
 void Require(bool ok, const char *message)
 {
   if (!ok) throw std::runtime_error(std::string("CDC applier: ") + message);
@@ -891,7 +897,7 @@ struct Applier::Impl : Link
       for (size_t w = 0; w < inflight_slices.size(); ++w)
       {
         auto error = workers[w]->Wait();
-        if (!failure) failure = error;
+        if (error && (!failure || (LockFailure(failure) && !LockFailure(error)))) failure = error;
       }
       // The measurements belong to the phase whether or not a slice was accepted: the time was
       // spent either way, and a failed phase that reports nothing hides the cost of the failure.

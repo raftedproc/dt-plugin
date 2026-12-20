@@ -1157,6 +1157,7 @@ static void Run()
   };
   auto reopen= [&](const LockConflict &error, bool recover) {
     lock_wait.Conflict(error.what());
+    try { applier->Quiesce(); } catch (...) {}
     try { publish_timings(); } catch (...) {}
     {
       StatsLock guard;
@@ -1165,7 +1166,19 @@ static void Run()
     applier.reset();
     published_flushes= FlushCounters();
     PauseWhileActive(lock_wait.Backoff());
-    return open_applier(recover);
+    if (!open_applier(recover))
+      return false;
+    if (applier->Current().sequence != checkpoint.sequence)
+    {
+      checkpoint= applier->Current();
+      publish_applied();
+      spool.DiscardThrough(checkpoint.sequence);
+      std::lock_guard<std::mutex> publication(publication_lock);
+      auto figures= spool_figures();
+      StatsLock guard;
+      publish_spool(figures);
+    }
+    return true;
   };
   try
   {
