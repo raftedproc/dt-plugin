@@ -242,7 +242,7 @@ ANALYTICS = {
 
 def seed_big():
     table = ('CREATE TABLE cdc_test.big(id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL) ENGINE=')
-    fill = ('INSERT INTO cdc_test.big SELECT seq, seq % 40, seq % 1000 FROM seq_1_to_' + str(BIG_ROWS))
+    fill = ('INSERT INTO cdc_test.big SELECT seq, seq % 20, seq % 1000 FROM seq_1_to_' + str(BIG_ROWS))
     c.sql('source', 'USE cdc_test; SET SESSION sql_log_bin=0; ' + table + 'InnoDB; ' + fill)
     c.sql('target', 'USE cdc_test; ' + table + 'DuckDB; ' + fill)
     c.check('analytics table seed parity', c.snapshot('target', ('big',)), c.snapshot('source', ('big',)))
