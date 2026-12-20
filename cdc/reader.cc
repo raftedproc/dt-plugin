@@ -1,4 +1,5 @@
 #include "reader.h"
+#include "events.h"
 
 #include <mysql.h>
 #include <mariadb_rpl.h>
@@ -19,7 +20,10 @@ struct Connector {
   decltype(&mysql_options) options = &mysql_options;
   decltype(&mysql_real_connect) connect = &mysql_real_connect;
   decltype(&mysql_errno) error_number = &mysql_errno;
+  decltype(&mysql_error) error_text = &mysql_error;
   decltype(&mysql_get_ssl_cipher) ssl_cipher = &mysql_get_ssl_cipher;
+  decltype(&mysql_get_server_info) server_info = &mysql_get_server_info;
+  decltype(&mariadb_get_infov) info = &mariadb_get_infov;
   decltype(&mysql_query) query = &mysql_query;
   decltype(&mysql_store_result) store_result = &mysql_store_result;
   decltype(&mysql_fetch_row) fetch_row = &mysql_fetch_row;
@@ -31,6 +35,7 @@ struct Connector {
   decltype(&mariadb_rpl_close) rpl_close = &mariadb_rpl_close;
   decltype(&mariadb_rpl_fetch) rpl_fetch = &mariadb_rpl_fetch;
   decltype(&mariadb_rpl_errno) rpl_errno = &mariadb_rpl_errno;
+  decltype(&mariadb_rpl_error) rpl_error = &mariadb_rpl_error;
   decltype(&mariadb_free_rpl_event) free_event = &mariadb_free_rpl_event;
 
   Connector() {
@@ -50,12 +55,22 @@ Connector &GetConnector() {
   return connector;
 }
 
-void Fail(const char *operation, unsigned error) {
+void Fail(const char *operation, unsigned error, const std::string &detail = std::string()) {
   const bool retryable = error == 2002 || error == 2003 || error == 2006 ||
                          error == 2013 || error == 2055;
   throw ReaderError(std::string("CDC reader: ") + operation +
-                        " (error " + std::to_string(error) + ")",
+                        " (error " + std::to_string(error) +
+                        (detail.empty() ? std::string() : ": " + detail) + ")",
                     error, retryable);
+}
+
+std::string Printable(const char *text) {
+  std::string detail;
+  for (const char *p = text; p && *p && detail.size() < 256; ++p) {
+    const unsigned char c = static_cast<unsigned char>(*p);
+    detail += c >= 32 && c < 127 ? static_cast<char>(c) : '?';
+  }
+  return detail;
 }
 
 uint64_t LittleEndian(const unsigned char *data, unsigned length) {
@@ -209,7 +224,9 @@ void Reader::Open(const std::string &file, uint64_t pos) {
     state.Option(MYSQL_OPT_MAX_ALLOWED_PACKET, &packet_limit);
     const unsigned local_infile = 0;
     state.Option(MYSQL_OPT_LOCAL_INFILE, &local_infile);
-    state.Option(MARIADB_OPT_RESTRICTED_AUTH, "mysql_native_password");
+    state.Option(MARIADB_OPT_RESTRICTED_AUTH, state.config.mysql_source
+                                                  ? "mysql_native_password,caching_sha2_password"
+                                                  : "mysql_native_password");
     state.Option(MYSQL_OPT_SSL_ENFORCE, &yes);
     state.Option(MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &yes);
     const auto &config = state.config;
@@ -231,6 +248,14 @@ void Reader::Open(const std::string &file, uint64_t pos) {
     }
     if (!api.ssl_cipher(state.mysql)) {
       throw std::runtime_error("CDC reader: upstream connection requires TLS");
+    }
+    if (config.mysql_source) {
+      const char *server_version = api.server_info(state.mysql);
+      unsigned long capabilities = 0;
+      api.info(state.mysql, MARIADB_CONNECTION_SERVER_CAPABILITIES, &capabilities);
+      if (!MysqlServer(server_version ? server_version : "", capabilities)) {
+        throw std::runtime_error("CDC reader: source is not MySQL; set duckdb-cdc-source-flavor=mariadb and restart");
+      }
     }
     if (api.query(state.mysql, "SELECT @@global.binlog_format,@@global.binlog_row_image,@@global.binlog_checksum,@@global.lower_case_table_names")) {
       Fail("source settings check failed", api.error_number(state.mysql));
@@ -269,7 +294,10 @@ void Reader::Open(const std::string &file, uint64_t pos) {
         api.rpl_options(state.rpl, MARIADB_RPL_VERIFY_CHECKSUM, uint32_t(1)) ||
         api.rpl_options(state.rpl, MARIADB_RPL_UNCOMPRESS, uint32_t(0)) ||
         api.rpl_open(state.rpl)) {
-      Fail("replication open failed", api.rpl_errno(state.rpl));
+      Fail("replication open failed", api.rpl_errno(state.rpl),
+           config.mysql_source ? Printable(api.rpl_errno(state.rpl) ? api.rpl_error(state.rpl)
+                                                                    : api.error_text(state.mysql))
+                               : std::string());
     }
     state.file = file;
     state.position = pos;
@@ -291,6 +319,10 @@ bool Reader::Next(RawEvent &event) {
   if (!raw) {
     const unsigned rpl_error = api.rpl_errno(state.rpl);
     const unsigned connection_error = api.error_number(state.mysql);
+    std::string detail;
+    if (state.config.mysql_source) {
+      detail = Printable(rpl_error ? api.rpl_error(state.rpl) : api.error_text(state.mysql));
+    }
     Close();
     if (!rpl_error && !connection_error) {
       return false;
@@ -298,7 +330,7 @@ bool Reader::Next(RawEvent &event) {
     if (!rpl_error && connection_error == CR_SERVER_LOST && fetch_errno == ETIMEDOUT) {
       Fail("replication read timed out", connection_error);
     }
-    Fail("replication read failed", rpl_error ? rpl_error : connection_error);
+    Fail("replication read failed", rpl_error ? rpl_error : connection_error, detail);
   }
   std::unique_ptr<MARIADB_RPL_EVENT, decltype(api.free_event)> owned(raw, api.free_event);
   try {

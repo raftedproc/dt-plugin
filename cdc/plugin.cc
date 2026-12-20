@@ -64,6 +64,7 @@ static char *include_tables= nullptr;
 static char *stream= nullptr;
 static char *spool_directory= nullptr;
 static unsigned int source_port= 3306;
+static ulong source_flavor= 0;
 static unsigned int server_id= 0;
 static ulonglong source_position= 4;
 static ulonglong batch_bytes= 4 * 1024 * 1024;
@@ -594,6 +595,7 @@ static void Run()
   config.tls_ca= Value(source_tls_ca);
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
+  config.mysql_source= source_flavor == 1;
   std::atomic<bool> reading{true};
   std::atomic<bool> source_verified{!filtered};
   std::string reader_error;
@@ -805,6 +807,7 @@ static void Run()
           std::string format;
           std::string transaction;
           bool standalone= false;
+          bool after_mysql_gtid= false;
           RawEvent event;
           while (reading.load() && Active())
           {
@@ -824,7 +827,8 @@ static void Run()
               throw std::runtime_error("CDC: upstream incident event is unsupported with table selection");
             if (type == 28 || ((type == 5 || type == 13 || type == 14) && transaction.empty()))
               continue;
-            if (type == 4 || type == 27 || type == 161 || type == 163 || type == 3)
+            if (type == 4 || type == 27 || type == 161 || type == 163 || type == 3 ||
+                (config.mysql_source && type == 35))
             {
               if (!transaction.empty())
                 throw std::runtime_error("CDC: unexpected metadata inside a transaction");
@@ -847,14 +851,28 @@ static void Run()
               standalone= flags & 1;
               transaction= format;
             }
+            const bool mysql_gtid= config.mysql_source && (type == 33 || type == 34);
+            if (mysql_gtid)
+            {
+              if (!transaction.empty() || format.empty())
+                throw std::runtime_error("CDC: invalid GTID boundary");
+              standalone= false;
+              transaction= format;
+            }
             if (transaction.empty())
-              throw std::runtime_error("CDC: upstream transaction has no MariaDB GTID");
+              throw std::runtime_error(config.mysql_source ? "CDC: upstream transaction has no MySQL GTID"
+                                                           : "CDC: upstream transaction has no MariaDB GTID");
             if (event.bytes.size() > max_transaction - transaction.size())
               throw std::runtime_error("CDC: source transaction exceeds 64 MiB MVP limit");
             transaction+= event.bytes;
+            const bool opening= after_mysql_gtid;
+            after_mysql_gtid= mysql_gtid;
             bool finished= type == 16 || (standalone && type == 2);
             if (type == 2 && !standalone)
-              finished= DecodeEffects(format + event.bytes, Value(database)).transaction_end;
+            {
+              auto effects= DecodeEffects(format + event.bytes, Value(database));
+              finished= effects.transaction_end || (opening && !effects.ddl.query.empty());
+            }
             if (finished)
             {
               append(event.file, event.next_position, std::move(transaction));
@@ -1746,6 +1764,11 @@ CDC_STRING(spool_directory, "");
 static MYSQL_SYSVAR_STR(source_password, source_password,
                         PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_NOSYSVAR,
                         "CDC upstream password", nullptr, nullptr, "");
+static const char *source_flavor_names[]= {"mariadb", "mysql", nullptr};
+static TYPELIB source_flavor_typelib= {2, "source_flavor_typelib", source_flavor_names, nullptr};
+static MYSQL_SYSVAR_ENUM(source_flavor, source_flavor, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+                         "CDC source server flavor: mariadb or mysql", nullptr, nullptr, 0,
+                         &source_flavor_typelib);
 static MYSQL_SYSVAR_UINT(source_port, source_port, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
                          "CDC source TCP port", nullptr, nullptr, 3306, 1, 65535, 0);
 static MYSQL_SYSVAR_UINT(server_id, server_id, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
@@ -1823,7 +1846,7 @@ static MYSQL_SYSVAR_ULONGLONG(vacuum_copy_rows_per_sec, vacuum_copy_rows_per_sec
     nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
 
 st_mysql_sys_var *variables[]= {
-    MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(apply_hold), MYSQL_SYSVAR(native_decode), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port),
+    MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(apply_hold), MYSQL_SYSVAR(native_decode), MYSQL_SYSVAR(source_host), MYSQL_SYSVAR(source_port), MYSQL_SYSVAR(source_flavor),
     MYSQL_SYSVAR(source_user), MYSQL_SYSVAR(source_password), MYSQL_SYSVAR(source_tls_ca),
     MYSQL_SYSVAR(source_tls_cert), MYSQL_SYSVAR(source_tls_key), MYSQL_SYSVAR(source_file),
     MYSQL_SYSVAR(source_position), MYSQL_SYSVAR(database), MYSQL_SYSVAR(include_tables), MYSQL_SYSVAR(stream),

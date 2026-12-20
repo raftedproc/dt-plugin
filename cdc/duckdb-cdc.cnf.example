@@ -2,6 +2,7 @@
 plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
 duckdb-cdc-enabled=OFF
 duckdb-cdc-source-host=SOURCE_HOST
+duckdb-cdc-source-flavor=mariadb
 duckdb-cdc-source-port=3306
 duckdb-cdc-source-user=SOURCE_USER
 duckdb-cdc-source-password=SOURCE_PASSWORD

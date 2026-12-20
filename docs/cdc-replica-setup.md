@@ -27,7 +27,7 @@ Engine не содержит CDC descriptor и не зависит от Connecto
 
 ## 2. Подготовить OLTP source
 
-Source должен предоставлять MariaDB binlog с параметрами:
+Source должен предоставлять MariaDB binlog (источник MySQL 8.4 — раздел 9) с параметрами:
 
 ```ini
 [mariadbd]
@@ -62,7 +62,7 @@ GRANT REPLICATION SLAVE ON *.*
   TO 'duckdb_cdc'@'192.0.2.20';
 ```
 
-В текущем reader разрешён именно `mysql_native_password`. Это права для чтения binlog, не для отдельной выгрузки snapshot. Не сохраняйте реальный пароль в общедоступных скриптах, shell history или репозитории.
+В текущем reader разрешён именно `mysql_native_password`. Для источника MySQL 8.4 (`duckdb-cdc-source-flavor=mysql`) разрешён ещё `caching_sha2_password`, подробности — в разделе 9. Это права для чтения binlog, не для отдельной выгрузки snapshot. Не сохраняйте реальный пароль в общедоступных скриптах, shell history или репозитории.
 
 Retention binlog должен покрывать время bootstrap и возможный простой/отставание CDC. Async reader не подтверждает source, что binlog уже можно удалять. Не выполняйте purge необходимых файлов или RESET MASTER при действующем stream.
 
@@ -303,3 +303,31 @@ SET GLOBAL duckdb_cdc_enabled=ON;
 - Доставка в пакетах и успешные smoke tests не означают production readiness или прохождение полного performance gate.
 
 Подробный статус и ограничения: [план реализации CDC](cdc-daemon-plugin-implementation-plan.md).
+
+## 9. Источник MySQL 8.4
+
+Source может быть MySQL 8.4 (проверено на 8.4.13 с настройками по умолчанию: ROW/FULL/CRC32, GTID ON или OFF, `caching_sha2_password`). На target задайте:
+
+```ini
+duckdb-cdc-source-flavor=mysql
+```
+
+Настройка читается только при старте, по умолчанию `mariadb`. Всё, что относится к MySQL, работает только при `mysql`; с MariaDB-источником и настройкой по умолчанию поведение прежнее. При `mysql` reader при подключении проверяет, что источник действительно MySQL (строка версии без `MariaDB` и флаг `CLIENT_MYSQL` в приветствии сервера, который MariaDB 10.2+ не ставит), и иначе останавливается, ничего не применяя. MySQL-источник с настройкой по умолчанию, как и раньше, не проходит аутентификацию (ошибка 5010) или останавливается на первом GTID-событии MySQL.
+
+Требования к MySQL:
+
+- пользователь с `REPLICATION SLAVE` и `REQUIRE SSL`; разрешены `mysql_native_password` и `caching_sha2_password`. Второй Connector/C загружает при подключении из каталога плагинов той библиотеки, с которой собран модуль (для сборки на Debian/Ubuntu это `/usr/lib/x86_64-linux-gnu/libmariadb3/plugin/` из пакета `libmariadb3`), поэтому на target нужен этот пакет той же версии, что при сборке; зависимость пакеты модуля не объявляют;
+- TLS-сертификат, имя в котором совпадает с адресом source в `duckdb-cdc-source-host`. Автоматически созданный сертификат MySQL (`CN=MySQL_Server_<версия>_Auto_Generated_Server_Certificate`, без SAN) проверку не проходит: ошибка 2026. Свой сертификат ставится без перезапуска: `SET PERSIST ssl_ca=…, ssl_cert=…, ssl_key=…` и `ALTER INSTANCE RELOAD TLS`;
+- в MySQL 8.4 нет `SHOW MASTER STATUS`, позиция берётся из `SHOW BINARY LOG STATUS`.
+
+Не поддерживается, поток останавливается без частичного применения:
+
+- колонки `JSON` в выбранных таблицах (`CDC: MySQL JSON columns are unsupported`): MariaDB не применяет двоичный JSON MySQL. Таблицы с JSON можно не включать в `duckdb-cdc-include-tables`; в legacy-режиме одной базы любая таблица с JSON в этой базе останавливает поток;
+- сжатые транзакции (`binlog_transaction_compression=ON`), `binlog_row_value_options=PARTIAL_JSON` и tagged GTID (`gtid_next='AUTOMATIC:<tag>'`): Connector/C не разбирает такие события, чтение останавливается с его ошибкой 5020 или 5021;
+- XA (`CDC: XA is unsupported`);
+- `CREATE TABLE … SELECT`: MySQL пишет его одной транзакцией с `BEGIN`, CDC принимает её в spool и останавливается при применении (`CDC: mixed or non-DDL query with table selection` в режиме allowlist);
+- нетабличные statements (`CREATE USER`, `GRANT` и т. п.) — как и с MariaDB-источником.
+
+Начальный snapshot (`cdc/bootstrap.py`) под MySQL не адаптирован: таблицы и данные на target готовятся вручную, позиция берётся из согласованного dump. Не проверены MySQL 8.0 и 9.x.
+
+Проверено на локальном стенде MySQL 8.4.13 → MariaDB 13.2.1: sysbench `oltp_read_write` с DDL, GTID ON и OFF, пути `BINLOG` и native decode, ротация binlog, перезапуск CDC, секционированные таблицы (HASH и RANGE, для них native decode уходит на путь `BINLOG`); данные совпали с source во всех таблицах.

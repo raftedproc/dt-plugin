@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace myduck
@@ -16,6 +17,9 @@ uint32_t EventLength(const char *p);
 std::vector<std::string> Events(const std::string &payload);
 std::string FormatKey(const std::string &format);
 std::string Base64(const std::string &bytes);
+bool MysqlServerVersion(std::string_view version);
+bool MysqlServer(std::string_view version, unsigned long capabilities);
+bool MysqlFormat(std::string_view format);
 
 struct QueryEvent
 {
