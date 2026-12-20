@@ -180,6 +180,56 @@ def positive():
     c.check('excluded DDL leaves no journal', c.sql('target', JOURNAL), [])
 
 
+def lock_counters():
+    return int(c.status()['duckdb_cdc_apply_lock_waits'])
+
+
+def held_lock_wait(name, seconds=4):
+    deadline = time.monotonic() + 30
+    values = {}
+    while time.monotonic() < deadline:
+        values = c.status()
+        if values['duckdb_cdc_apply_stage'] == 'LOCK_WAIT':
+            break
+        time.sleep(0.05)
+    else:
+        raise TimeoutError(name + ': applier never reported LOCK_WAIT: ' + repr(values))
+    time.sleep(seconds)
+    values = c.status()
+    c.check(name + ' is not ERROR while the lock is held', values['duckdb_cdc_state'] != 'ERROR')
+    c.check(name + ' still waits for the lock', values['duckdb_cdc_apply_stage'], 'LOCK_WAIT')
+
+
+def lock_waits():
+    before = lock_counters()
+    held = Session()
+    held.execute('LOCK TABLES _duckdb_cdc.ddl_recovery WRITE')
+    source('ALTER TABLE crm.clients ADD COLUMN lock_wait INT NOT NULL DEFAULT 5; '
+           'UPDATE crm.clients SET v=v+7 WHERE id=1')
+    held_lock_wait('selected ALTER under journal lock')
+    held.execute('UNLOCK TABLES')
+    held.close()
+    f.drain('selected ALTER under journal lock applies once after release')
+    c.check('selected ALTER under journal lock counts one wait', lock_counters(), before + 1)
+    c.check('selected ALTER under journal lock leaves no journal', c.sql('target', JOURNAL), [])
+    source('ALTER TABLE crm.clients DROP COLUMN lock_wait')
+    f.drain('selected DROP COLUMN after lock wait')
+    for table in ('checkpoints', 'ddl_recovery'):
+        name = table + ' lock at filtered enable'
+        c.disable()
+        source('UPDATE crm.clients SET v=v+11 WHERE id=2; UPDATE cdc_test.t SET v=v+13 WHERE id=1')
+        before = lock_counters()
+        held = Session()
+        held.execute('LOCK TABLES _duckdb_cdc.' + table + ' WRITE')
+        c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+        held_lock_wait(name)
+        held.execute('UNLOCK TABLES')
+        held.close()
+        c.wait_state('RUNNING')
+        f.drain(name + ' applies once after release')
+        c.check(name + ' counts one wait', lock_counters(), before + 1)
+
+
 def recovery(ambiguous=False):
     create_w()
     held = Session()
@@ -328,6 +378,7 @@ def main():
     scenario = sys.argv[1] if len(sys.argv) > 1 else 'primary'
     if scenario == 'primary':
         positive()
+        lock_waits()
         recovery()
     elif scenario == 'ambiguous':
         recovery(ambiguous=True)
