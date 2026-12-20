@@ -725,7 +725,7 @@ struct RowShapeCache::Impl
     auto entry= std::make_unique<Entry>();
     entry->body.assign(body);
     entry->shape= BuildRowShape(event, end);
-    if (selection && entry->shape.known)
+    if (selection && entry->shape.named)
       entry->selected= selection->Matches({entry->shape.database, entry->shape.table});
     const Entry *result= entry.get();
     if (found != entries.end())
@@ -774,13 +774,13 @@ struct RowShapeCache::Impl
     const Entry *entry= nullptr;
     for (const auto &candidate : mapped)
       if (candidate.first == id) { entry= candidate.second; break; }
+    if (entry && !entry->selected)
+      return;
     if (!entry || !entry->shape.known)
     {
       ++counts.unknown;
       return;
     }
-    if (!entry->selected)
-      return;
     CountRowEvent(event, type, offset, end, entry->shape, counts);
   }
 };

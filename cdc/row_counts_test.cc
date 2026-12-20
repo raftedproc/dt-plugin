@@ -299,6 +299,15 @@ static int Run()
   Need(past.unknown == 1 && past.images == 0);
   auto short_extra= bad_extra(0, 0);
   Need(short_extra.unknown == 1 && short_extra.images == 0);
+  for (auto low : {static_cast<unsigned char>(0xFF), static_cast<unsigned char>(0)})
+  {
+    auto event= Rows(30, 7, Row(7, "g"));
+    event[27]= char(low);
+    event[28]= char(low == 0 ? 0 : 0x7F);
+    RowShapeCache shapes;
+    auto single= DecodeEffects(Format() + map + event, "db", nullptr, &shapes).rows;
+    Need(single.unknown == 1 && single.images == 0);
+  }
 
   // An image that leaves a column out of its column bitmap is a partial image the walk cannot step
   // over by the table map, so the event is counted as unknown even when its bytes happen to fit.
