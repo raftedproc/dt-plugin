@@ -101,6 +101,9 @@ int main()
 {
   try
   {
+#if defined(__aarch64__) && defined(__linux__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    Check(myduck::cdc::Crc32HardwareAvailable());
+#endif
     myduck::cdc::SetCrc32Hardware(false);
     Check(!myduck::cdc::Crc32HardwareActive());
     Basics();

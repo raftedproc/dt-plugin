@@ -7,7 +7,7 @@
 #include <string_view>
 #include <zlib.h>
 
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && defined(__linux__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #include <arm_acle.h>
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
@@ -72,7 +72,7 @@ inline uint32_t Crc32Zlib(std::string_view data)
 
 inline std::atomic<bool> crc32_hardware_requested{true};
 
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && defined(__linux__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 __attribute__((target("+crc"))) inline uint32_t Crc32Hardware(std::string_view data)
 {
   uint32_t crc = ~0U;
@@ -138,7 +138,7 @@ inline bool Crc32HardwareActive()
 
 inline uint32_t Crc32(std::string_view data)
 {
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && defined(__linux__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
   if (Crc32HardwareActive()) return Crc32Hardware(data);
 #endif
   return Crc32Zlib(data);

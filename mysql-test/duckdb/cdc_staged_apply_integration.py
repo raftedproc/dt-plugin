@@ -118,9 +118,14 @@ for online_name in ONLINE_NAMES:
 base_start = c.start
 
 
+APPLY_PINS = ['--duckdb-cdc-apply-pipeline=OFF', '--duckdb-cdc-apply-accumulate=OFF',
+              '--duckdb-cdc-native-decode=OFF']
+
+
 def staged_start(node, extra=None):
     if node == 'target' and extra is not None:
-        extra = extra + EXTRA[SCENARIO]
+        named = {flag.split('=', 1)[0] for flag in EXTRA[SCENARIO]}
+        extra = extra + [pin for pin in APPLY_PINS if pin.split('=', 1)[0] not in named] + EXTRA[SCENARIO]
     return base_start(node, extra)
 
 

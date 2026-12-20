@@ -137,8 +137,11 @@ when it starts exactly at the staged sequence and was cut by the byte budget; su
 the same records a synchronous read would, because later appends cannot change a prefix that is
 already full. Anything else (a partial read at the end of a backlog, a batch the applier stopped
 early at a DDL or a format change, a failed read, the switch turned off) is discarded and the batch
-is read on the apply thread as before. Only one read is ever in flight and the apply thread waits
-for it before any other spool read, so two reads of the spool never run at once. `Duckdb_cdc_read_ahead_runs` counts the batches taken from the read-ahead,
+is read on the apply thread as before. Only one read-ahead is ever in flight, and the apply thread
+waits for it before its own next batch read. Other spool calls (the size check that starts the
+read-ahead, the reclaim of applied segments, the reader's appends) run alongside it under the
+spool's mutex; the reclaim drops only segments at or below the checkpoint, which is never past the
+staged sequence, and the read-ahead reads only records after it. `Duckdb_cdc_read_ahead_runs` counts the batches taken from the read-ahead,
 `Duckdb_cdc_read_ahead_discards` the reads thrown away and `Duckdb_cdc_read_ahead_us` the time the
 second thread spent reading. `spool_read_us` stays the time the apply thread spent getting its
 batch, which now includes waiting for the read-ahead.
@@ -186,8 +189,8 @@ figures are the plugin counters divided by the records of the run.
 | all_but_key_arena | 263689 [259234-265918] | +1.7% | 11189 [11070-11222] |
 | all_but_crc32_hw | 266453 [261040-271658] | +0.7% | 11794 [11794-11960] |
 
-Read the third column as "turning the switch off loses this much": `all` is 15.4% faster than
-`all_but_known_once`, which is the same as `all_but_known_once` being 13.4% slower than `all`.
+The third column is how much faster `all` is than the variant: `all` is 15.4% faster than
+`all_but_known_once`, so turning `known_once` off loses 13.4% of the rate.
 
 All switches together: 162988 to 268208 records/s (+64.6%), and CPU per record over the durable
 window from 18.9 to 12.9 us (process CPU over the applied window 17.09 to 11.15 us).
