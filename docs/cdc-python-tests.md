@@ -1,6 +1,6 @@
 # Python-тесты CDC
 
-Описание файлов `mysql-test/duckdb/cdc*.py` для отдельных модулей/пакетов engine `ha_duckdb.so` и daemon `DUCKDB_CDC` в `duckdb_cdc.so`. Оба используют точную версию `2.0.1-2` из `VERSIONS` и должны соответствовать target MariaDB SDK/server. Standalone checkout CDC использует установленный engine SDK через `find_package(duckdb-engine CONFIG REQUIRED)` и не требует исходников engine. Статус реализации и незавершённые release gates — в [плане разделения](cdc-plugin-separation-plan.md). Исторические baseline counts ниже не означают свежий pass split-версии.
+Описание файлов `mysql-test/duckdb/cdc*.py` для отдельных модулей/пакетов engine `ha_duckdb.so` и daemon `DUCKDB_CDC` в `duckdb_cdc.so`. Оба используют точную версию `2.0.1-3` из `VERSIONS` и должны соответствовать target MariaDB SDK/server. Standalone checkout CDC использует установленный engine SDK через `find_package(duckdb-engine CONFIG REQUIRED)` и не требует исходников engine. Статус реализации и незавершённые release gates — в [плане разделения](cdc-plugin-separation-plan.md). Исторические baseline counts ниже не означают свежий pass split-версии.
 
 Набор разделён на unit/mock tests, функциональные integration tests, fault/recovery tests, package smoke и отдельный нагрузочный harness. Это не единый автоматический test runner; Python-файлы запускаются явно.
 
@@ -105,7 +105,7 @@ cmake --build build --target duckdb_cdc_spool_test duckdb_cdc_spool_group_test \
 for test in build/duckdb_cdc_*_test; do "$test" || exit "$?"; done
 ```
 
-Пути SDK и Connector/C выше — пример текущего окружения; замените их путями установленных SDK. Результат — `build/duckdb_cdc.so`. Ни установка на host, ни restart MariaDB для сборки/unit tests не нужны. `DUCKDB_CDC_TEST_HOOKS` по умолчанию OFF. Package metadata сохраняет полный release `2.0.1-2`, хотя MariaDB CMake SDK получает numeric `2.0.1`.
+Пути SDK и Connector/C выше — пример текущего окружения; замените их путями установленных SDK. Результат — `build/duckdb_cdc.so`. Ни установка на host, ни restart MariaDB для сборки/unit tests не нужны. `DUCKDB_CDC_TEST_HOOKS` по умолчанию OFF. Package metadata сохраняет полный release `2.0.1-3`, хотя MariaDB CMake SDK получает numeric `2.0.1`.
 
 Для clangd подключите сгенерированную базу команд к корню checkout:
 `ln -s build/compile_commands.json compile_commands.json` (один раз, если файла
