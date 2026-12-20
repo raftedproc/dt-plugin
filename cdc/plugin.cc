@@ -897,9 +897,9 @@ static void Run()
     statistics.volume.row_events_unknown+= stages.row_events_unknown;
     statistics.volume.row_changes+= stages.row_changes;
     statistics.volume.staged_statement_bytes+= stages.staged_statement_bytes;
-    // One call for the whole block: the engine writes it from the committer thread and from every
-    // worker, so reading the fields one by one could pair halves of two different flushes. An
-    // engine that predates the report leaves the pointer NULL and these stay zero.
+    // One call for the whole block. The engine fills it with separate atomic loads, so it is not a
+    // snapshot of a single flush. An engine of the same API version without the report leaves the
+    // pointer NULL and these stay zero.
     if (const auto *api= EngineApi(); api && api->stage_report)
     {
       duckdb_cdc_stage_report report{};
@@ -1577,7 +1577,7 @@ static MYSQL_SYSVAR_UINT(vacuum_min_dead_percent, vacuum_min_dead_percent,
     nullptr, nullptr, 10, 0, 100, 0);
 static MYSQL_SYSVAR_ULONGLONG(vacuum_max_table_rows, vacuum_max_table_rows,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
-    "With duckdb_cdc_vacuum_swap, never compact a table with more stored rows than this (0 means no limit); a table is also skipped while the free disk space is below twice its estimated size",
+    "With duckdb_cdc_vacuum_swap, never compact a table with more live rows than this (0 means no limit; the copy still scans the whole table, deleted rows included); a table is also skipped while the free disk space is below twice its estimated size",
     nullptr, nullptr, 20000000, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_BOOL(vacuum_online, vacuum_online, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "With duckdb_cdc_vacuum_swap and staged apply, a background thread copies the table in a pinned snapshot and the applier only replays the keys changed since then before the swap; a copy starts after duckdb_cdc_vacuum_every ordinary background checkpoints since the last one",

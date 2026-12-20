@@ -195,7 +195,7 @@ New variables on this branch, with their defaults:
 | `duckdb_cdc_vacuum_swap` | OFF | compact by copying one table and swapping it in; needs `duckdb_cdc_checkpoint_wal_bytes` and `duckdb_cdc_database`, so it cannot be combined with `include_tables` |
 | `duckdb_cdc_vacuum_every` | 0 | compaction cadence in background checkpoints; 0 never, 1 counts as 2; needs `duckdb_cdc_checkpoint_wal_bytes` |
 | `duckdb_cdc_vacuum_min_dead_percent` | 10 | compact only a table whose deleted rows are at least this share; highest share first |
-| `duckdb_cdc_vacuum_max_table_rows` | 20000000 | never compact a larger table (0 no limit); also skipped while free disk is under twice its size |
+| `duckdb_cdc_vacuum_max_table_rows` | 20000000 | never compact a table with more live rows (0 no limit); the copy still scans the deleted rows; also skipped while free disk is under twice its size |
 | `duckdb_cdc_vacuum_online` | OFF | copy the table in a background thread, swap between batches; also needs `duckdb_cdc_vacuum_swap`, `duckdb_cdc_vacuum_every`, `duckdb_cdc_database` and staged apply (`duckdb_cdc_inject_workers` above 1 or `duckdb_cdc_apply_pipeline`), otherwise it logs a warning and compacts by copy-and-swap |
 | `duckdb_cdc_vacuum_copy_rows_per_sec` | 0 | rate limit of the online copy; 0 no limit |
 | `duckdb_cdc_apply_hold` | OFF | receive into the spool without applying |
