@@ -1204,7 +1204,12 @@ static void Run()
             throw std::runtime_error(reader_error);
         }
         if (!source_verified.load()) { Pause(20); continue; }
-        if (apply_hold_now.load(std::memory_order_relaxed) && recovery_ready) { Pause(20); continue; }
+        if (apply_hold_now.load(std::memory_order_relaxed) && recovery_ready)
+        {
+          lock_wait.End(false);
+          Pause(20);
+          continue;
+        }
         if (recovery_ready && background_checkpointer && background_checkpointer->VacuumDue())
         {
           {
@@ -1449,6 +1454,8 @@ static void Run()
       catch (const LockConflict &error)
       {
         if (!reopen(error, filtered && recovery_ready)) break;
+        StatsLock guard;
+        statistics.apply_stage= recovery_ready ? "IDLE" : "RECOVERING";
       }
     }
     // The last flush of a burst can finish after the final publication in the loop, and a flush
@@ -1581,8 +1588,11 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
 {
   bool value= *static_cast<const my_bool *>(save);
   *static_cast<my_bool *>(ptr)= value;
-  requested.store(value);
-  generation.fetch_add(1);
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    requested.store(value);
+    generation.fetch_add(1);
+  }
   wake.notify_all();
 }
 
@@ -1709,8 +1719,11 @@ int Init(void *)
 void Shutdown()
 {
   std::lock_guard<std::mutex> guard(shutdown_lock);
-  terminating.store(true);
-  requested.store(false);
+  {
+    std::lock_guard<std::mutex> wake_guard(lock);
+    terminating.store(true);
+    requested.store(false);
+  }
   wake.notify_all();
   if (worker.joinable())
     worker.join();
