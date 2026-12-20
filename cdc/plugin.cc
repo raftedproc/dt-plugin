@@ -44,8 +44,8 @@ namespace cdc
 static my_bool enabled= false;
 static my_bool apply_hold= false;
 static my_bool native_decode= true;
-// The reader and apply threads read these three while a SQL thread may change them, so the
-// sysvar keeps its plain variable and every update is mirrored into an atomic.
+// The reader and apply threads read these while a SQL thread may change them, so each sysvar
+// keeps its plain variable and every update is mirrored into an atomic.
 static std::atomic<my_bool> apply_hold_now{false};
 static std::atomic<my_bool> native_decode_now{true};
 static std::atomic<ulonglong> reader_max_tps_now{0};
@@ -1193,19 +1193,13 @@ static void Run()
       if (ahead.valid())
       {
         discarded= true;
-        try
+        auto fetched= ahead.get();
+        prefetch_us= fetched.us;
+        if (read_ahead && fetched.full && ahead_after == staged_sequence && !fetched.records.empty())
         {
-          auto fetched= ahead.get();
-          prefetch_us= fetched.us;
-          if (read_ahead && fetched.full && ahead_after == staged_sequence && !fetched.records.empty())
-          {
-            records= std::move(fetched.records);
-            prefetched= true;
-            discarded= false;
-          }
-        }
-        catch (const std::exception &)
-        {
+          records= std::move(fetched.records);
+          prefetched= true;
+          discarded= false;
         }
       }
       if (!prefetched)
@@ -1229,14 +1223,23 @@ static void Run()
       if (next_full)
       {
         ahead_after= records.back().sequence;
-        ahead= std::async(std::launch::async, [&spool, after= ahead_after, budget= uint64_t(batch_bytes)] {
-          Prefetched result;
-          const auto started= std::chrono::steady_clock::now();
-          result.records= spool.ReadAfter(after, budget, &result.full);
-          result.us= static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-              std::chrono::steady_clock::now() - started).count());
-          return result;
-        });
+        try
+        {
+          ahead= std::async(std::launch::async, [&spool, after= ahead_after, budget= uint64_t(batch_bytes)] {
+            Prefetched result;
+            const auto started= std::chrono::steady_clock::now();
+            result.records= spool.ReadAfter(after, budget, &result.full);
+            result.us= static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started).count());
+            return result;
+          });
+        }
+        catch (const std::system_error &e)
+        {
+          sql_print_warning("DuckDB CDC: cannot start the read-ahead thread, the next batch is read on the apply "
+                            "thread: %s",
+                            e.what());
+        }
       }
       {
         StatsLock guard;

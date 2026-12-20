@@ -27,7 +27,7 @@ Measured on AWS in us-east-1 with the 4-row-change mix on 8 tables of 10M rows. 
 | Live load the replica keeps up with | ~5.6k tx/s with documented settings, ~10k tuned | ~80k tx/s, the most the 96 vCPU source could deliver (applied 79.7k while the source delivered 80.1k, no queries, 150 s) |
 | Data age under live load | grows without bound above those rates | mean 0.4-1.3 s, max 2-4 s without queries; with 4 heavy query streams on an 8 vCPU replica from seconds to minutes (Bottlenecks and leads, item 4) |
 | Memory | grows ~6-8 KB per transaction until the server is killed | no leak; DuckDB's block cache grows up to `duckdb_memory_limit`, plus the rows of the flush in progress (see Known limits) |
-| Apply capacity on a stored backlog (8-core replica, fast disk) | ~6.1k tx/s with documented settings, ~10.6k tuned | ~120k tx/s (3M-transaction backlog, fresh tables, no queries); ~52-63k in paced replay on tables full of deleted rows |
+| Apply capacity on a stored backlog (8-core replica, fast disk) | ~6.1k tx/s with documented settings, ~10.6k tuned | ~120k tx/s (r7a.2xlarge replica, the 4-row-change mix, 3M-transaction backlog, fresh tables, no queries, before the switches of `cdc-experiments.md`); ~52-63k in paced replay on tables full of deleted rows. The switches were measured on another stand (m7g.2xlarge, `oltp_write_only`), see the section on them below |
 
 On the slow disk (125 MB/s) a compaction by plain copy and swap (item 6) stops the applier for 15-30 s per 10M-row table. Online compaction (item 8) cuts the longest pause to ~3 s; one 15 s pause was seen in the first 24 online compactions and none in the 97 after them (see Known limits).
 
@@ -314,8 +314,9 @@ It prints microseconds per transaction for `AppendBatch`, `ReadAfter` and `Decod
 
 ### The experimental branch
 
-The `cdc-apply-speed` branches carry the apply-speed mechanisms, each behind its own switch. The
-six that the AWS drain measured as a gain are on by default: the key arena and the fold of repeated
+The `cdc-apply-speed` branches carry the apply-speed mechanisms, each behind its own switch. Six
+are on by default, five because the AWS drain measured a faster drain with them and the hardware
+CRC32 because it took 5.5 % less process CPU at the same rate: the key arena and the fold of repeated
 images within a batch in the engine (`duckdb_cdc_exp_key_arena`, `duckdb_cdc_exp_dedup_batch`), and
 in the CDC plugin the hardware CRC32 (`duckdb_cdc_exp_crc32_hw`), the row counts taken in the decode
 pass (`duckdb_cdc_exp_count_single_pass`), the table check once per table
@@ -335,8 +336,9 @@ comes from the configuration file or the command line, so a copy kept in an atom
 default while `SHOW VARIABLES` reports the given value. The CDC plugin's switches are the
 exception that follows the plugin's other runtime options: their atomic copies are seeded at plugin
 init, before any thread reads them, and the update callbacks keep them current. And a switch being on is not evidence that
-its code ran: every mechanism publishes a counter of its own executions, and the matrix verifies
-that the counter moved for the variants that claim the switch.
+its code ran: every mechanism publishes a counter that moves only when its code runs (for
+`known_once`, a table check the cache answered; for `crc32_hw`, a batch read while the hardware path
+is in use), and the matrix verifies that the counter moved for the variants that claim the switch.
 
 The staged integration suite exercises pause and kill phases through test hooks; it needs the
 `DUCKDB_CDC_TEST_HOOKS=ON` builds of both modules (`build-hooks` in each repository) and silently cannot reach those

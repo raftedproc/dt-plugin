@@ -1,6 +1,7 @@
 #include "crc32.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -101,9 +102,9 @@ int main()
 {
   try
   {
-#if defined(__aarch64__) && defined(__linux__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    Check(myduck::cdc::Crc32HardwareAvailable());
-#endif
+    const char *expect_hardware= std::getenv("CDC_EXPECT_CRC32_HW");
+    if (expect_hardware && std::string(expect_hardware) == "1")
+      Check(myduck::cdc::Crc32HardwareAvailable());
     myduck::cdc::SetCrc32Hardware(false);
     Check(!myduck::cdc::Crc32HardwareActive());
     Basics();

@@ -1023,7 +1023,6 @@ struct Applier::Impl : Link
     RowShapeCache *single_pass = count_single_pass.load(std::memory_order_relaxed) ? &shapes : nullptr;
     if (single_pass) ++timings.count_single_pass_runs;
     const bool once = known_once.load(std::memory_order_relaxed);
-    if (once) ++timings.known_once_runs;
     for (; end < records.size(); ++end)
     {
       const auto &record = records[end];
@@ -1064,6 +1063,7 @@ struct Applier::Impl : Link
         for (const auto &table : effect.tables)
         {
           auto found = checked.find(table);
+          if (found != checked.end()) ++timings.known_once_runs;
           if (found == checked.end())
           {
             auto key = std::make_pair(table.database, table.table);

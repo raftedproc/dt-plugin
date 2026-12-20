@@ -1,8 +1,9 @@
 # CDC apply-speed experiments
 
 This branch carries the apply-speed mechanisms, each behind its own switch and each with a counter
-that proves the path ran. The six boolean switches that the AWS drain below measured as a gain are
-on by default: `key_arena` and `dedup_batch` in the engine, `crc32_hw`, `count_single_pass`,
+that proves the path ran. Six boolean switches are on by default, five because the AWS drain below
+measured a faster drain with them and `crc32_hw` because it took 5.5% less process CPU at the same
+rate: `key_arena` and `dedup_batch` in the engine, `crc32_hw`, `count_single_pass`,
 `known_once` and `read_ahead` in the CDC plugin. `chunk_rows` is still being measured and defaults
 to 0, the growth from 128 rows. A run that needs a switch off sets it off explicitly; a switch left
 out runs at its default. With every switch set off the branch behaves like the pair before the
@@ -122,8 +123,8 @@ forgets its table descriptions only when the applier calls `native_forget`, whic
 of a DDL, where the validated set is cleared too. With the switch on, the applier keeps one map from
 table to "already described", looked up with the table name the decoder produced and without a
 copy, and asks the engine only the first time a table appears after a start or a DDL. The map is
-cleared together with the validated set. `Duckdb_cdc_known_once_runs` counts the batches checked
-this way.
+cleared together with the validated set. `Duckdb_cdc_known_once_runs` counts the table checks the
+map answered without asking the engine or validating the table again.
 
 Expected: the `NativeKnown` and `_Rb_tree` frames leave the profile of the apply thread.
 

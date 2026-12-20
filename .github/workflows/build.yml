@@ -17,6 +17,8 @@ jobs:
   build:
     name: Build and test (MariaDB ${{ matrix.mariadb_version }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    env:
+      CDC_EXPECT_CRC32_HW: ${{ matrix.arch == 'arm64' && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
