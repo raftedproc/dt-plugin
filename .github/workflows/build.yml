@@ -15,12 +15,16 @@ permissions:
 # == MariaDB SDK server version) are satisfied for every matrix entry.
 jobs:
   build:
-    name: Build and test (MariaDB ${{ matrix.mariadb_version }})
-    runs-on: ubuntu-24.04
+    name: Build and test (MariaDB ${{ matrix.mariadb_version }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
         mariadb_version: ["11.4", "11.8", "12.3"]
+        arch: [amd64]
+        include:
+          - mariadb_version: "12.3"
+            arch: arm64
     steps:
       - uses: actions/checkout@v5
 
@@ -95,7 +99,7 @@ jobs:
       - name: Upload CDC artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: duckdb-cdc-mariadb-${{ matrix.mariadb_version }}-ubuntu-24.04-amd64
+          name: duckdb-cdc-mariadb-${{ matrix.mariadb_version }}-ubuntu-24.04-${{ matrix.arch }}
           path: |
             build/*.tar.gz
             build/*.tar.gz.sha256

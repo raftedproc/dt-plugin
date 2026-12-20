@@ -473,3 +473,10 @@ blocked for the reasons in the decision tables above.
 `PERFORMANCE-NEXT.md` and `REVIEW-PERFORMANCE-NEXT.md` in the research repository; the ledger in
 `model/state/ledger.jsonl`; the measurements under `measurements/`; the audit reports in
 `~/.cache/cdc-experiments/audit/`.
+
+The commit hashes in this text are not on this branch. The measured pair (engine `db24fd3`, the
+baseline engine `b45c238`, plugin `e33cfc9` and `4901890`) is on the `cdc-apply-speed` branches of
+the engine and plugin repositories, which stay as the record of what was measured. The per-mechanism
+commits of the inventory and the review fixes are on the `archive/cdc-experiments` branch of the
+research repository. The mechanisms reach the product branches as the squashed commits of these
+pull requests.
