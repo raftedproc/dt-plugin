@@ -266,8 +266,32 @@ SELECT * FROM _duckdb_cdc.checkpoints;
 | `Duckdb_cdc_buffered_records/bytes` | RAM-буфер, ещё не durable spool |
 | `Duckdb_cdc_spool_index_bytes`, `Duckdb_cdc_spool_records` | RAM-индекс spool'а: стоимость одной записи индекса на каждую запись очереди, вне бюджета `duckdb_cdc_spool_bytes`. Не убывает, пока сегмент не ротировался, поэтому может быть высоким при малом `Duckdb_cdc_spool_bytes` |
 | `Duckdb_cdc_apply_lag_seconds` | Приблизительная задержка по известным событиям |
+| `Duckdb_cdc_apply_stage` | Текущая стадия applier-а; `LOCK_WAIT` — применение ждёт блокировку другой сессии (раздел 6.1) |
+| `Duckdb_cdc_apply_lock_waits`, `Duckdb_cdc_apply_lock_retries`, `Duckdb_cdc_apply_lock_wait_us` | Число ожиданий блокировки, число повторных попыток и суммарное время ожидания с запуска сервера |
 
 Lag не гарантирует точную дистанцию до текущего source head; UNKNOWN при отсутствии подключения ожидаем. Равенство received/applied само по себе не доказывает достижение актуального source head.
+
+### 6.1. Ожидание блокировок
+
+Applier ждёт чужие блокировки так же, как штатная MariaDB-реплика. Типичные причины на реплике: бэкап держит `FLUSH TABLES WITH READ LOCK` или `BACKUP STAGE` дольше нескольких секунд, идёт `ALTER` реплицируемой DuckDB-таблицы, администратор выполнил `LOCK TABLES`. Такая блокировка, как и deadlock, не переводит CDC в ERROR (в локальной SQL-сессии applier-а это ошибки 1205 и 1213).
+
+Что происходит:
+
+- applier откатывает открытую транзакцию: batch-и и position не фиксируются частично;
+- `Duckdb_cdc_state` остаётся RUNNING, `Duckdb_cdc_apply_stage` показывает `LOCK_WAIT`, счётчики `Duckdb_cdc_apply_lock_*` растут;
+- те же batch-и повторяются с последнего зафиксированного checkpoint, пока блокировка не снята. Spool хранит их до фиксации, reader продолжает получать binlog: received растёт, applied стоит;
+- каждая попытка ждёт блокировку не дольше 2 с (`lock_wait_timeout` сессии applier-а), пауза между попытками растёт от 0,25 до 4 с. Предела числа попыток нет;
+- в server log пишется warning при начале ожидания, повторный warning раз в 60 с, пока оно длится, и сообщение `the lock wait ended` после первой успешной фиксации.
+
+Гарантии не меняются: batch-и и position фиксируются одной транзакцией, повтор после отката не применяет строки дважды, формат spool тот же.
+
+`SET GLOBAL duckdb_cdc_enabled=OFF`, shutdown сервера и DDL recovery не ждут снятия блокировки: текущая попытка заканчивается не позже чем через 2 с, затем worker останавливается, а незафиксированные batch-и применяются при следующем запуске. Если блокировка держится уже при включении CDC, state остаётся RECOVERING с `apply_stage=LOCK_WAIT`, пока applier не откроет свои таблицы.
+
+С native decode (включён по умолчанию) строки попадают в DuckDB-таблицу в обход табличных блокировок MariaDB. Поэтому `LOCK TABLES` на саму реплицируемую таблицу применение не останавливает; останавливают `FLUSH TABLES WITH READ LOCK`, `BACKUP STAGE BLOCK_COMMIT` и блокировки таблиц `_duckdb_cdc`.
+
+Чтение не останавливает применение. Аналитические SELECT по реплицируемым таблицам, в том числе долгие агрегаты и join-ы нескольких таблиц и открытая транзакция `START TRANSACTION WITH CONSISTENT SNAPSHOT`, видят свой snapshot, а applier продолжает писать: DuckDB-таблицы не берут табличных блокировок, а shared-блокировка метаданных у чтения совместима с записью. Исключение — реплицируемый DDL. `ALTER`, `RENAME`, `TRUNCATE` и `DROP` берут эксклюзивную блокировку метаданных и ждут, пока открытая транзакция, читавшая эту таблицу, не завершится. Так же ведёт себя штатная MariaDB-реплика. Применение в это время стоит в `LOCK_WAIT`. Если ожидание затянулось, завершите или прервите такую транзакцию.
+
+Остальные ошибки SQL по-прежнему останавливают CDC в состоянии ERROR.
 
 ## 7. Остановка и последующий запуск
 
@@ -286,7 +310,7 @@ SET GLOBAL duckdb_cdc_enabled=ON;
 
 После restart продолжение идёт по durable checkpoint/spool. Не меняйте исходные bootstrap file/position на текущий source head, не удаляйте spool и не очищайте checkpoint. С OFF в конфиге после restart потребуется снова включить CDC; автоматический ON на старте настраивайте только после успешной проверки bootstrap.
 
-Если state ERROR, сначала изучите error и server log. OFF/ON повторяет попытку, но не устраняет потерянный binlog, schema mismatch или неоднозначный DDL intent. Не очищайте journal для обхода ошибки.
+Если state ERROR, сначала изучите error и server log. `apply_stage=LOCK_WAIT` при state RUNNING — не ошибка: applier сам продолжит после снятия блокировки (раздел 6.1). OFF/ON повторяет попытку, но не устраняет потерянный binlog, schema mismatch или неоднозначный DDL intent. Не очищайте journal для обхода ошибки.
 
 Замена/удаление модулей поддерживается только через maintenance с restart MariaDB, не горячий UNINSTALL. Для перехода со старого bundled CDC остановите записи source либо зафиксируйте transaction barrier, дождитесь полного drain до него, нулевых buffered/pending и пустого DDL journal. Сохраните config и checkpoint/source coordinates, остановите server, установите согласованную пару и замените старый named load `DUCKDB_CDC=ha_duckdb.so` на `DUCKDB_CDC=duckdb_cdc.so`. Проверьте старые persistent registrations в `mysql.plugin` штатной maintenance-процедурой, без ручного редактирования файлов таблиц. После restart проверьте продолжение без reset spool/checkpoint и без изменения bootstrap file/position. Пакеты не переписывают credentials/config; переход с backlog/journal не входит в эту процедуру.
 

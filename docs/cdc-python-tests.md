@@ -33,7 +33,8 @@
 | [cdc_ddl_recovery_integration.py](../mysql-test/duckdb/cdc_ddl_recovery_integration.py) | Legacy DDL journal/recovery. Удерживает table/checkpoint locks и делает SIGKILL собственного target в контролируемых точках TRUNCATE/ALTER/RENAME; проверяет восстановление либо fail-closed при неоднозначности. | `ddl-recovery-summary.json` |
 | [cdc_spool_group_integration.py](../mysql-test/duckdb/cdc_spool_group_integration.py) | RAM-группа до fsync не видна applier/checkpoint; SIGKILL до flush и повтор из durable cursor; byte/timer triggers, oversized whole transaction, flush завершённой группы при OFF и replay при ON. | `spool-group-summary.json` |
 | [cdc_batch_ready_integration.py](../mysql-test/duckdb/cdc_batch_ready_integration.py) | Regression serialized-size batch budget: полные batches применяются до длинного timer, хотя payload bytes ниже budget; partial tail продолжает ждать, остаётся durable и применяется ровно один раз после restart. | `batch-ready-summary.json` |
-| [cdc_active_shutdown_integration.py](../mysql-test/duckdb/cdc_active_shutdown_integration.py) | Пять SIGTERM/restart циклов при активном SQL applier и удерживаемом checkpoint lock. Проверяет чистый выход и exact source/target rows после resume. | `active-shutdown-summary.json` |
+| [cdc_active_shutdown_integration.py](../mysql-test/duckdb/cdc_active_shutdown_integration.py) | Пять SIGTERM/restart циклов при активном SQL applier и удерживаемом checkpoint lock (applier в APPLYING или LOCK_WAIT). Проверяет чистый выход и exact source/target rows после resume. | `active-shutdown-summary.json` |
+| [cdc_lock_wait_integration.py](../mysql-test/duckdb/cdc_lock_wait_integration.py) | Чужие блокировки на 6–25 с: `LOCK TABLES _duckdb_cdc.checkpoints WRITE`, `FLUSH TABLES WITH READ LOCK`, `BACKUP STAGE BLOCK_COMMIT`, на legacy-пути ещё блокировка самих таблиц. Проверяет LOCK_WAIT при state RUNNING, счётчики `Duckdb_cdc_apply_lock_*`, warning в логе и exact rows после снятия блокировки; OFF и shutdown во время ожидания, блокировку при включении, DDL при блокировке journal и position. Отдельно: долгие аналитические SELECT (агрегат с join, join трёх таблиц, открытый consistent snapshot) во время применения не дают ни одного LOCK_WAIT, и applied растёт; реплицируемый ALTER ждёт открытую читающую транзакцию и применяется после её COMMIT. | `cdc-lock-wait-summary.json` |
 | [cdc_shutdown_order_gdb.py](../mysql-test/duckdb/cdc_shutdown_order_gdb.py) | Детерминированная lifecycle-проверка. Non-stop GDB останавливает `Link::Sql` перед точным DELETE checkpoint-таблицы внутри незавершённой транзакции; фактический SQL дополнительно проверяется. SIGTERM не должен пропустить полный teardown до освобождения worker. Затем проверяются exit 0, restart, данные и checkpoint. | `shutdown-order-gdb-summary.json`, также `gdb-mi.log` |
 | [cdc_api_integration.py](../mysql-test/duckdb/cdc_api_integration.py) | Native C API readiness, bounded caller-owned buffers/sentinels, прежняя N/V snapshot serialization по golden bytes, exact/folded catalog lookup; missing engine, старый короткий info и bad ABI отклоняются до workers; восстановление согласованной пары с сохранёнными данными. Требует отдельно собранные test-only modules, см. ниже. | `api-summary.json` |
 | [cdc_fault_recovery_integration.py](../mysql-test/duckdb/cdc_fault_recovery_integration.py) | Filtered source SIGSTOP/SIGCONT/reconnect; два source SIGKILL с незакоммиченной mixed transaction и проверкой rollback; совместный crash source/target с durable backlog, target-first startup без source, recovery gate и последующий exact replay. | `fault-recovery-summary.json` |
@@ -55,7 +56,7 @@
 ```text
 cdc_plugin_integration.py
     ← batch_ready / spool_group / ddl_recovery
-    ← active_shutdown / shutdown_order_gdb / source_head_test
+    ← active_shutdown / shutdown_order_gdb / source_head_test / lock_wait
     ← cdc_table_filter_integration.py
         ← cdc_table_filter_ddl_integration.py
             ← cdc_fault_recovery_integration.py
@@ -67,7 +68,7 @@ cdc_benchmark.py       ← cdc_benchmark_reuse_test.py (читает AST)
 
 Filtered DDL импортирует и общий fixture напрямую; fault test импортирует общий fixture и оба filtered modules. Все эти siblings должны присутствовать в checkout, а не только локально как untracked files.
 
-**Не импортируйте integration scripts для discovery:** `cdc_active_shutdown_integration.py`, `cdc_spool_group_integration.py`, `cdc_ddl_recovery_integration.py`, `cdc_shutdown_order_gdb.py` выполняют main при импорте. `cdc_benchmark.py` разбирает CLI arguments на верхнем уровне. `--help` используйте только у argparse entry points benchmark/package smoke; остальные scripts не предоставляют универсального help-mode.
+**Не импортируйте integration scripts для discovery:** `cdc_active_shutdown_integration.py`, `cdc_lock_wait_integration.py`, `cdc_spool_group_integration.py`, `cdc_ddl_recovery_integration.py`, `cdc_shutdown_order_gdb.py` выполняют main при импорте. `cdc_benchmark.py` разбирает CLI arguments на верхнем уровне. `--help` используйте только у argparse entry points benchmark/package smoke; остальные scripts не предоставляют универсального help-mode.
 
 ## 3. Окружение и безопасность
 
@@ -161,7 +162,8 @@ for test in \
   cdc_spool_group_integration \
   cdc_active_shutdown_integration \
   cdc_shutdown_order_gdb \
-  cdc_fault_recovery_integration
+  cdc_fault_recovery_integration \
+  cdc_lock_wait_integration
 do
   python3 -B "mysql-test/duckdb/${test}.py" || exit "$?"
 done
