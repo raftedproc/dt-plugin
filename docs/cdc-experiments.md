@@ -129,9 +129,10 @@ Expected: the `NativeKnown` and `_Rb_tree` frames leave the profile of the apply
 
 ### RAHEAD spool read-ahead
 The spool read (pread, the record checksums and the copy of each record out of the range) ran on
-the apply thread before every batch. With the switch on, as soon as a batch is read the plugin
-starts reading the next one on a second thread, from the last sequence of that batch with the same
-byte budget, while the current batch is decoded and applied. The next pass takes the result only
+the apply thread before every batch. With the switch on, once a batch is read and the spool already
+holds a full batch beyond it, the plugin starts reading that next batch on a second thread, from the
+last sequence of the current batch with the same byte budget, while the current batch is decoded
+and applied. At the end of a backlog, when the next batch would be partial, no read is started. The next pass takes the result only
 when it starts exactly at the staged sequence and was cut by the byte budget; such a read returns
 the same records a synchronous read would, because later appends cannot change a prefix that is
 already full. Anything else (a partial read at the end of a backlog, a batch the applier stopped
@@ -143,6 +144,8 @@ second thread spent reading. `spool_read_us` stays the time the apply thread spe
 batch, which now includes waiting for the read-ahead.
 
 Expected: `spool_read_us` falls towards zero on a drain while `read_ahead_us` carries the read.
+The measured build `e33cfc9` started the read after every batch, full or not; on the drain below
+that discarded 1 read of 172.
 Refuted if the drain rate does not move, which would mean the second thread competes with the
 engine's threads for the same cores.
 
@@ -194,7 +197,10 @@ window from 18.9 to 12.9 us (process CPU over the applied window 17.09 to 11.15 
 - `known_once` (KNOWN1): +15.4%. The table check runs once per table until the next DDL instead
   of once per transaction. Apply-thread CPU 3.68 to 3.11 us per record and `apply_us` 3531 to
   2968 ns per record.
-- `count_single_pass` (COUNT1): +16.2%. The row counts come out of the decode pass instead of a
+- `count_single_pass` (COUNT1): +16.2%. Measured on `e33cfc9`, before the row counter read table-map
+  metadata at the right offset (the fix in the parent pull request): that walker counted the
+  sysbench tables as unknown, so the figure compares against a second walk that was not doing the
+  full work. The row counts come out of the decode pass instead of a
   second walk over every payload: `decode_us` 1661 to 1036 ns per record, apply-thread CPU 3.67 to
   3.11 us per record.
 - `read_ahead` (RAHEAD): +16.1%. The next batch is read on a second thread while the current one

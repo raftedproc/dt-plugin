@@ -1223,7 +1223,10 @@ static void Run()
       size_t bytes= 0;
       for (const auto &record : records)
         bytes+= record.payload.size();
+      bool next_full= false;
       if (read_ahead && !records.empty())
+        spool.PendingBytes(records.back().sequence, batch_bytes, &next_full);
+      if (next_full)
       {
         ahead_after= records.back().sequence;
         ahead= std::async(std::launch::async, [&spool, after= ahead_after, budget= uint64_t(batch_bytes)] {
@@ -1707,7 +1710,7 @@ static int ShowExperiments(MYSQL_THD, st_mysql_show_var *var, void *buf,
   auto flag= [](bool value) { return value ? "on" : "off"; };
   std::snprintf(static_cast<char *>(buf), SHOW_VAR_FUNC_BUFF_SIZE,
                 "crc32_hw=%s count_single_pass=%s known_once=%s read_ahead=%s",
-                flag(crc32_hardware_requested.load(std::memory_order_relaxed)),
+                flag(Crc32HardwareActive()),
                 flag(exp_count_single_pass_now.load(std::memory_order_relaxed)),
                 flag(exp_known_once_now.load(std::memory_order_relaxed)),
                 flag(exp_read_ahead_now.load(std::memory_order_relaxed)));
