@@ -93,9 +93,10 @@ def held_scenario(name, statement, seconds=8, release='UNLOCK TABLES'):
     try:
         work(20, 1)
         wait_lock_wait(name)
+        received_before = int(c.status()['duckdb_cdc_received'])
         work(10, 3)
         values, received = hold(name, seconds, applied)
-        c.check(name + ' reader keeps spooling during the wait', received[-1] > applied)
+        c.check(name + ' reader keeps spooling during the wait', received[-1] > received_before)
         during = counters()
         c.check(name + ' counts one wait', during[0], before[0] + 1)
         c.check(name + ' retries while the lock is held', during[1] - before[1] >= 2)
@@ -204,20 +205,30 @@ def ddl_under_lock():
              'ALTER TABLE cdc_test.t ADD COLUMN w INT NOT NULL DEFAULT 5')
     held_ddl('position lock after ALTER', 'LOCK TABLES _duckdb_cdc.checkpoints WRITE',
              'ALTER TABLE cdc_test.u ADD COLUMN w INT NOT NULL DEFAULT 6')
+    held_ddl('rows then ALTER under journal lock', 'LOCK TABLES _duckdb_cdc.ddl_recovery WRITE',
+             'ALTER TABLE cdc_test.t ADD COLUMN x INT NOT NULL DEFAULT 7', rows_first=True)
     c.check('DDL journal removed after lock waits',
             c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery'), ['0'])
 
 
-def held_ddl(name, statement, ddl):
+def held_ddl(name, statement, ddl, rows_first=False):
+    before = counters()
+    rows = 'UPDATE cdc_test.t SET v=v+13 WHERE id=2; UPDATE cdc_test.u SET v=v+17 WHERE id=3'
     holder = Holder(statement)
     try:
-        c.sql('source', ddl + '; UPDATE cdc_test.t SET v=v+13 WHERE id=2; UPDATE cdc_test.u SET v=v+17 WHERE id=3')
+        if rows_first:
+            work(10, 23)
+        c.sql('source', ddl + '; ' + rows)
         wait_lock_wait(name)
         time.sleep(6)
-        c.check(name + ' stays RUNNING', c.status()['duckdb_cdc_state'], 'RUNNING')
+        values = c.status()
+        c.check(name + ' stays RUNNING', values['duckdb_cdc_state'], 'RUNNING')
+        c.check(name + ' still waits for the lock', values['duckdb_cdc_apply_stage'], 'LOCK_WAIT')
+        c.check(name + ' counts one wait while the lock is held', counters()[0], before[0] + 1)
     finally:
         holder.release()
     c.drain(name + ' replays the DDL and rows exactly once')
+    c.check(name + ' counts one wait in all', counters()[0], before[0] + 1)
 
 
 BIG_ROWS = 100000

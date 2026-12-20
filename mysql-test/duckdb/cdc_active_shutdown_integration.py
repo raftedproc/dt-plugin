@@ -39,7 +39,7 @@ def wait_applying():
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         values = c.status()
-        if values['duckdb_cdc_apply_stage'] in ('APPLYING', 'LOCK_WAIT'):
+        if values['duckdb_cdc_apply_stage'] == 'APPLYING':
             return values
         time.sleep(0.02)
     raise AssertionError('applier did not enter active SQL: ' + repr(values))
