@@ -93,7 +93,7 @@ public:
   void Poll();
   // Waits for the work that was already submitted when the plugin stops: the injection that is
   // in flight and the flush the committer is running (its COMMIT and the stage release included).
-  // It starts nothing new, so a staged batch stays staged and is replayed by the next start, and
+  // It starts nothing new, so the records of a staged batch stay in the spool for the next start, and
   // it is idempotent: a second call after a successful one does nothing. Exceptions propagate; the
   // checkpoint stays at the last committed flush when the COMMIT fails.
   void Quiesce();

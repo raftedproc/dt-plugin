@@ -238,7 +238,7 @@ static int Run()
   step= 18;
   const TableSelection only_t("db.t", 0);
   auto excluded_map= TableMap(9, "x", integer + char(140), std::string(1, char(0)));
-  auto filtered= CountRows(Format() + map + excluded_map + Rows(23, 9, Row(5, "e")) + Rows(23, 7, Row(6, "f")),
+  auto filtered= CountRows(Format() + map + excluded_map + Rows(23, 9, Row(5, "e"), false) + Rows(23, 7, Row(6, "f")),
                            &only_t);
   Need(filtered.images == 1 && filtered.changes == 1 && filtered.unknown == 0);
 
@@ -255,6 +255,39 @@ static int Run()
   Need(past.unknown == 1 && past.images == 0);
   auto short_extra= bad_extra(0, 0);
   Need(short_extra.unknown == 1 && short_extra.images == 0);
+
+  // An image that leaves a column out of its column bitmap is a partial image the walk cannot step
+  // over by the table map, so the event is counted as unknown even when its bytes happen to fit.
+  step= 20;
+  auto partial= Rows(23, 7, Row(8, "h"));
+  partial[28]= char(0x01);
+  auto partial_counts= CountRows(Format() + map + partial);
+  Need(partial_counts.unknown == 1 && partial_counts.images == 0);
+
+  // The table maps of one statement end with it: a table id the next statement binds to another
+  // table is looked up in the new map, so an excluded table is not counted under the old one.
+  step= 21;
+  auto rebound_id= CountRows(Format() + map + Rows(23, 7, Row(9, "i")) + TableMap(7, "x", types, metadata) +
+                              Rows(23, 7, Row(10, "j")),
+                          &only_t);
+  Need(rebound_id.images == 1 && rebound_id.changes == 1 && rebound_id.unknown == 0);
+
+  // Many statements on one table followed by many on another stay linear: the maps of each
+  // statement are dropped at its end.
+  step= 22;
+  std::string statements;
+  const int statement_count= 20000;
+  auto other_map= TableMap(8, "u", types, metadata);
+  for (int i= 0; i < statement_count; ++i)
+    statements+= map + Rows(23, 7, Row(i, "k"));
+  for (int i= 0; i < statement_count; ++i)
+    statements+= other_map + Rows(23, 8, Row(i, "l"));
+  const auto many_started= std::chrono::steady_clock::now();
+  auto many= CountRows(Format() + statements);
+  const auto many_ms= std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - many_started).count();
+  Need(many.changes == uint64_t(2 * statement_count) && many.unknown == 0);
+  std::cout << "40000 one-row statements counted in " << many_ms << " ms" << std::endl;
 
   // What the counting pass costs. One INSERT event of 5000 rows is decoded many times over, so the
   // per-row figure is the marginal cost of the walk itself, and it is printed next to the cost of

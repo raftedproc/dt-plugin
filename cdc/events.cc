@@ -494,9 +494,8 @@ RowShape BuildRowShape(std::string_view event, size_t end)
 // event, which is how a wrong geometry shows up.
 //
 // An image is a null bitmap followed by the values of the columns that are not NULL. The walk
-// assumes a FULL image, in which every column is present: a minimal image has a null bitmap only
-// for the columns it carries, the walk then does not end at the end of the event, and the event is
-// counted as unknown.
+// handles a FULL image, in which every column is present; CountRows checks the column bitmaps of
+// the event first and counts an event with a partial image as unknown.
 size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowShape &shape)
 {
   const size_t bitmap= (shape.count + 7) / 8;
@@ -576,6 +575,15 @@ RowCounts CountRows(const std::string &payload, const TableSelection *selection)
       continue;
     size_t offset= 19;
     const uint64_t id= Number(event, offset, end, 6);
+    struct EndOfStatement
+    {
+      std::vector<std::pair<uint64_t, Mapped>> &shapes;
+      bool end;
+      ~EndOfStatement()
+      {
+        if (end) shapes.clear();
+      }
+    } end_of_statement{shapes, (static_cast<unsigned char>(event[offset]) & 1) != 0};
     offset+= 2;
     const Mapped *mapped= nullptr;
     for (const auto &entry : shapes)
@@ -622,11 +630,24 @@ RowCounts CountRows(const std::string &payload, const TableSelection *selection)
     }
     const bool update= type == 24 || type == 31;
     // Each image of the event names the columns it carries in one bitmap before the rows: one for
-    // an INSERT or a DELETE, two for an UPDATE. These bits are what tells a full row image from a
-    // minimal one, and they are not part of any row, so they are stepped over first.
+    // an INSERT or a DELETE, two for an UPDATE. The walk handles only full images, so an event
+    // whose bitmaps leave a column out is counted as unknown.
     const size_t bitmap= (shape.count + 7) / 8;
     const size_t headers= (update ? 2 : 1) * bitmap;
     if (headers > end - cursor)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    bool full= true;
+    for (size_t image= 0; image < (update ? 2u : 1u) && full; ++image)
+      for (uint64_t c= 0; c < shape.count; ++c)
+        if (!(static_cast<unsigned char>(event[cursor + image * bitmap + c / 8]) & (1 << (c % 8))))
+        {
+          full= false;
+          break;
+        }
+    if (!full)
     {
       ++counts.unknown;
       continue;

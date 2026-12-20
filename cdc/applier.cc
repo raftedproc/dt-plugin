@@ -839,7 +839,8 @@ struct Applier::Impl : Link
     Collect();
   }
   // No Launch() and no FinishInject(): the flush of whatever is still open belongs to the next
-  // start, which replays it from the stage. This only waits for work that was already sent.
+  // start, which replays its records from the spool. This only waits for work that was already
+  // sent.
   void Quiesce()
   {
     if (inject_pending) JoinInject();
@@ -1116,7 +1117,7 @@ void Applier::Quiesce()
   catch (...)
   {
     // A failed COMMIT leaves the local transaction open and the position at the last good flush:
-    // the records stay in the stage and are replayed by the next start, but this applier must not
+    // the records stay in the spool and are replayed by the next start, but this applier must not
     // be used for anything else.
     impl_->failed = true;
     mysql_real_query(impl_->mysql, "ROLLBACK", 8);

@@ -202,10 +202,10 @@ struct Statistics
 };
 
 static Statistics statistics;
-// One publication epoch for the status block, advanced under `lock` by the flush and timing
-// publications. Not every writer advances it (the reader's volume, the reclaim, the idle and wait
-// counters, the checkpoint and compaction reports do not), so equal epochs before and after a read
-// show that no such publication ran in between, not that the block is one instant.
+// One publication epoch for the status block, advanced under `lock` by the flush, timing and spool
+// publications. Not every writer advances it (the reader's volume, the idle and wait counters, the
+// checkpoint and compaction reports do not), so equal epochs before and after a read show that no
+// such publication ran in between, not that the block is one instant.
 static StatusEpoch status_epoch;
 static std::mutex lock;
 // How long threads wait to enter the statistics mutex. The lock guards a struct of plain

@@ -188,7 +188,9 @@ New variables on this branch, with their defaults:
 | `duckdb_cdc_inject_workers` | 1 | connections that stage a batch in parallel (1 disables) |
 | `duckdb_cdc_apply_pipeline` | OFF | stage the next batch while the previous one commits |
 | `duckdb_cdc_apply_accumulate` | OFF | commit every batch staged so far in one transaction; needs `duckdb_cdc_apply_pipeline` |
-| `duckdb_cdc_accumulate_bytes` | 512 MiB | staged statement bytes at which staging waits for the running flush |
+| `duckdb_cdc_accumulate_bytes` | 512 MiB | staged statement bytes at which staging waits for the running flush; at most 2 GiB |
+| `duckdb_cdc_batch_bytes` | 4 MiB | spool bytes one batch reads; at most 256 MiB, and CDC refuses to start (state ERROR, reason in `Duckdb_cdc_error`) when four batches do not fit in `duckdb_cdc_spool_bytes` |
+| `duckdb_cdc_batch_timeout_ms` | 100 | how long a partial batch waits for more records; at most 60000 |
 | `duckdb_cdc_native_decode` | OFF | decode row events in the plugin instead of BINLOG statements |
 | `duckdb_cdc_checkpoint_wal_bytes` | 0 | log size at which the background checkpoint runs; 0 leaves checkpoints to DuckDB |
 | `duckdb_cdc_checkpoint_max_interval_ms` | 0 | also checkpoint after this many ms if the log is not empty; 0 is off; needs `duckdb_cdc_checkpoint_wal_bytes` above 0 and is capped at 86400000 (a day) |
