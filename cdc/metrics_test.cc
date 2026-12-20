@@ -215,8 +215,7 @@ int main()
   applied= received;
   Need(BacklogRecords(received, applied) == 0);
 
-  // The publication epoch grows by one per published block and never repeats, which is what lets a
-  // monitor read it before and after a snapshot and tell a torn block from a clean one.
+  // The publication epoch grows by one per published block and never repeats.
   StatusEpoch epoch;
   Need(epoch.Value() == 0);
   for (uint64_t i= 1; i < 1000; ++i)

@@ -202,8 +202,8 @@ inline uint64_t BacklogRecords(uint64_t received, uint64_t applied)
 }
 
 // The publication epoch. One increment per completed publication of the status block, under the
-// same lock that writes the block, so a monitor that reads the epoch before and after a snapshot
-// can tell a torn block (the two differ) from a clean one (they match). It never wraps in practice
+// same lock that writes the block. A monitor that reads it before and after a snapshot sees
+// whether one of the publications that advance it ran in between. It never wraps in practice
 // and it never goes backwards, which is what the monotonicity check of the model needs.
 class StatusEpoch
 {

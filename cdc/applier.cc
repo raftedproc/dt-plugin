@@ -790,9 +790,9 @@ struct Applier::Impl : Link
       committer_checkpoint_us_total+= elapsed_us(flush_started);
       committer_phase = "COMMITTING";
       const auto commit_started = std::chrono::steady_clock::now();
-      CommitHook();
       try
       {
+        CommitHook();
         link.Sql("COMMIT");
       }
       catch (...)

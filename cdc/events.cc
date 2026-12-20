@@ -349,6 +349,7 @@ struct RowShape
   std::vector<ColumnSkip> columns;
   std::string database, table;
   uint64_t count= 0;
+  bool named= false;
   bool known= false;
 };
 
@@ -462,6 +463,7 @@ RowShape BuildRowShape(std::string_view event, size_t end)
     };
     shape.database= name();
     shape.table= name();
+    shape.named= true;
     shape.count= Packed(event, offset, end);
     Require(shape.count && shape.count <= 4096 && shape.count <= end - offset,
             "invalid table-map column count");
@@ -491,9 +493,10 @@ RowShape BuildRowShape(std::string_view event, size_t end)
 // Steps over one row image. Returns the offset just past it, or 0 when the image runs past the
 // event, which is how a wrong geometry shows up.
 //
-// An image is a null bitmap followed by the values the bitmap marked present. A column that is not
-// in the image has its bit set in that same bitmap, so one rule covers both a NULL and a column the
-// source did not send.
+// An image is a null bitmap followed by the values of the columns that are not NULL. The walk
+// assumes a FULL image, in which every column is present: a minimal image has a null bitmap only
+// for the columns it carries, the walk then does not end at the end of the event, and the event is
+// counted as unknown.
 size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowShape &shape)
 {
   const size_t bitmap= (shape.count + 7) / 8;
@@ -564,7 +567,7 @@ RowCounts CountRows(const std::string &payload, const TableSelection *selection)
       Mapped mapped{BuildRowShape(event, end), true};
       // The selection decides what is counted: a row event of an excluded table is material for the
       // spool and for nobody else, and counting it would inflate the change rate.
-      if (selection && mapped.shape.known)
+      if (selection && mapped.shape.named)
         mapped.selected= selection->Matches({mapped.shape.database, mapped.shape.table});
       shapes.emplace_back(id, std::move(mapped));
       continue;
@@ -577,13 +580,13 @@ RowCounts CountRows(const std::string &payload, const TableSelection *selection)
     const Mapped *mapped= nullptr;
     for (const auto &entry : shapes)
       if (entry.first == id) { mapped= &entry.second; break; }
+    if (mapped && !mapped->selected)
+      continue;
     if (!mapped || !mapped->shape.known)
     {
       ++counts.unknown;
       continue;
     }
-    if (!mapped->selected)
-      continue;
     const RowShape &shape= mapped->shape;
     if (type >= 30)
     {
@@ -594,10 +597,24 @@ RowCounts CountRows(const std::string &payload, const TableSelection *selection)
       }
       const size_t extra= size_t(static_cast<unsigned char>(event[offset])) |
                           size_t(static_cast<unsigned char>(event[offset + 1])) << 8;
+      if (extra < 2 || extra > end - offset)
+      {
+        ++counts.unknown;
+        continue;
+      }
       offset+= extra;
     }
     size_t cursor= offset;
-    auto columns= Packed(event, cursor, end);
+    uint64_t columns= 0;
+    try
+    {
+      columns= Packed(event, cursor, end);
+    }
+    catch (const std::runtime_error &)
+    {
+      ++counts.unknown;
+      continue;
+    }
     if (columns != shape.count)
     {
       ++counts.unknown;

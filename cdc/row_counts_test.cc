@@ -1,4 +1,5 @@
 #include "events.h"
+#include "table_filter.h"
 
 #include <chrono>
 #include <iostream>
@@ -231,6 +232,29 @@ static int Run()
                                    "ab",
                                2);
   Need(real_numbers.images == 2 && real_numbers.changes == 2 && real_numbers.unknown == 0);
+
+  // A table the selection excludes is not counted even when its table map has a column type the
+  // walker cannot step over: it is material for the spool only, not an unknown event.
+  step= 18;
+  const TableSelection only_t("db.t", 0);
+  auto excluded_map= TableMap(9, "x", integer + char(140), std::string(1, char(0)));
+  auto filtered= CountRows(Format() + map + excluded_map + Rows(23, 9, Row(5, "e")) + Rows(23, 7, Row(6, "f")),
+                           &only_t);
+  Need(filtered.images == 1 && filtered.changes == 1 && filtered.unknown == 0);
+
+  // A version 2 event whose extra-data length points outside the event, or below its own two
+  // bytes, is counted as unknown instead of being walked or thrown out of the counter.
+  step= 19;
+  auto bad_extra= [&](unsigned char low, unsigned char high) {
+    auto event= Rows(30, 7, Row(7, "g"));
+    event[27]= char(low);
+    event[28]= char(high);
+    return CountRows(Format() + map + event);
+  };
+  auto past= bad_extra(0xFF, 0x7F);
+  Need(past.unknown == 1 && past.images == 0);
+  auto short_extra= bad_extra(0, 0);
+  Need(short_extra.unknown == 1 && short_extra.images == 0);
 
   // What the counting pass costs. One INSERT event of 5000 rows is decoded many times over, so the
   // per-row figure is the marginal cost of the walk itself, and it is printed next to the cost of

@@ -403,8 +403,7 @@ def drain():
             switches[tid] = (name, vol - v0, nonvol - n0)
         top_switches = sorted(switches.values(), key=lambda x: -(x[1] + x[2]))[:6]
         load = os.getloadavg()[0]
-        # the counters are cumulative: the window is the difference, and the epoch
-        # proves both readings describe the same running applier
+        # the counters are cumulative: the window is the difference
         counters1 = status(base)
         stage = {}
         for key in counters1:
