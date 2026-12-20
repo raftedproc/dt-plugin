@@ -145,8 +145,9 @@ struct Statistics
   ulonglong clear_us= 0;
   ulonglong commit_calls= 0;
   ulonglong commit_failures= 0;
-  // The stage path belongs to the engine: it is the only side that sees both halves of the COMMIT
-  // the plugin issues. These are absolute totals read through the engine API, not deltas.
+  // The stage path belongs to the engine: the merge runs inside the checkpoint DELETE and the
+  // stage-table flushes inside the inject workers' statements, where only the engine can time them.
+  // These are absolute totals read through the engine API, not deltas.
   ulonglong flush_only_us= 0;
   ulonglong merge_us= 0;
   ulonglong last_flush_only_us= 0;
