@@ -342,6 +342,20 @@ static int Run()
   Need(many.changes == uint64_t(2 * statement_count) && many.unknown == 0);
   std::cout << "40000 one-row statements counted in " << many_ms << " ms" << std::endl;
 
+  // The single-pass counter follows the same rules.
+  step= 23;
+  {
+    RowShapeCache shapes;
+    auto single_partial= DecodeEffects(Format() + map + partial, "db", nullptr, &shapes).rows;
+    Need(single_partial.unknown == 1 && single_partial.images == 0);
+    const auto single_started= std::chrono::steady_clock::now();
+    auto single_many= DecodeEffects(Format() + statements, "db", nullptr, &shapes).rows;
+    const auto single_ms= std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - single_started).count();
+    Need(single_many.changes == uint64_t(2 * statement_count) && single_many.unknown == 0);
+    std::cout << "40000 one-row statements decoded and counted in one pass in " << single_ms << " ms" << std::endl;
+  }
+
   // What the counting pass costs. One INSERT event of 5000 rows is decoded many times over, so the
   // per-row figure is the marginal cost of the walk itself, and it is printed next to the cost of
   // the decode it rides on and next to the cost of one steady_clock reading pair.
