@@ -1,11 +1,15 @@
 name: Build DuckDB CDC plugin
 
 on:
+  push:
+    tags:
+      - "v*"
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+  packages: write
 
 # CDC builds against the MariaDB plugin SDK and the duckdb-engine SDK. CI runs a
 # matrix over several MariaDB releases; for each one it installs the MariaDB SDK,
@@ -100,3 +104,83 @@ jobs:
             build/*.tar.gz
             build/*.tar.gz.sha256
           if-no-files-found: error
+
+      - name: Fetch duckdb-engine package artifact
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARIADB_SERIES: ${{ matrix.mariadb_version }}
+        run: |
+          set -euo pipefail
+          ENGINE_REPO="${SDK_ENGINE_REPO#https://github.com/}"
+          ENGINE_REPO="${ENGINE_REPO%.git}"
+          ARTIFACT_NAME="mariadb-plugin-${MARIADB_SERIES}"
+          DEST="$RUNNER_TEMP/docker-context"
+          mkdir -p "$DEST"
+
+          RUN_ID=$(
+            python3 - "$ENGINE_REPO" "$SDK_ENGINE_COMMIT" "$ARTIFACT_NAME" <<'PY'
+          import json, subprocess, sys
+          repo, commit, art_name = sys.argv[1], sys.argv[2], sys.argv[3]
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+          for query in (f"head_sha={commit}&status=completed", "branch=foundry&status=completed&per_page=10"):
+              for run in api(f"repos/{repo}/actions/runs?{query}").get("workflow_runs", []):
+                  if run.get("conclusion") != "success":
+                      continue
+                  arts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={art_name}").get("artifacts", [])
+                  if any(not a.get("expired") for a in arts):
+                      print(run["id"])
+                      raise SystemExit(0)
+          raise SystemExit(f"No valid {art_name} artifact found in {repo}")
+          PY
+          )
+          echo "Downloading $ARTIFACT_NAME from $ENGINE_REPO run $RUN_ID"
+          gh run download "$RUN_ID" --repo "$ENGINE_REPO" -n "$ARTIFACT_NAME" -D "$DEST"
+          sha256sum --check -- "$DEST"/mariadb-plugin-duckdb-*.deb.sha256 ||
+            (cd "$DEST" && sha256sum --check -- mariadb-plugin-duckdb-*.deb.sha256)
+          cp build/mariadb-plugin-duckdb-cdc-*.tar.gz "$DEST"/
+          cp Dockerfile "$DEST"/Dockerfile
+
+          DEB_FILE=$(basename "$DEST"/mariadb-plugin-duckdb-*.deb)
+          SERVER_VER=$(sed -n 's/^mariadb-plugin-duckdb-\([0-9.]*\)-.*/\1/p' <<<"$DEB_FILE")
+          PLUGIN_VER=$(sed -n 's/^SET(DUCKDB_PLUGIN_VERSION "\(.*\)")$/\1/p' VERSIONS)
+          echo "DOCKER_CONTEXT=$DEST" >> "$GITHUB_ENV"
+          echo "MARIADB_EXACT_VERSION=$SERVER_VER" >> "$GITHUB_ENV"
+          echo "PLUGIN_VERSION=$PLUGIN_VER" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          MARIADB_SERIES: ${{ matrix.mariadb_version }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(tr '[:upper:]' '[:lower:]' <<<"$GITHUB_REPOSITORY")"
+          TAG_SERIES="${IMAGE}:${MARIADB_SERIES}"
+          TAG_VERSION="${IMAGE}:${MARIADB_EXACT_VERSION}-${PLUGIN_VERSION}"
+
+          docker build \
+            --build-arg "BASE_IMAGE=mariadb:${MARIADB_EXACT_VERSION}" \
+            -t "$TAG_SERIES" \
+            -t "$TAG_VERSION" \
+            "$DOCKER_CONTEXT"
+
+          # Verify that both plugins and the preloaded CDC config are installed in the image
+          docker run --rm --entrypoint bash "$TAG_SERIES" -ec '
+            dpkg-query -W mariadb-server mariadb-plugin-duckdb
+            test -f /usr/lib/mysql/plugin/ha_duckdb.so
+            test -f /usr/lib/mysql/plugin/duckdb_cdc.so
+            test -f /etc/mysql/mariadb.conf.d/duckdb-cdc.cnf
+            mariadbd --verbose --help >/dev/null
+          '
+
+          docker push "$TAG_SERIES"
+          docker push "$TAG_VERSION"
