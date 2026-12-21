@@ -137,15 +137,14 @@ jobs:
           )
           echo "Downloading $ARTIFACT_NAME from $ENGINE_REPO run $RUN_ID"
           gh run download "$RUN_ID" --repo "$ENGINE_REPO" -n "$ARTIFACT_NAME" -D "$DEST"
-          sha256sum --check -- "$DEST"/mariadb-plugin-duckdb-*.deb.sha256 ||
-            (cd "$DEST" && sha256sum --check -- mariadb-plugin-duckdb-*.deb.sha256)
+          (cd "$DEST" && sha256sum --check -- mariadb-plugin-duckdb-*.deb.sha256)
           cp build/mariadb-plugin-duckdb-cdc-*.tar.gz "$DEST"/
           cp Dockerfile "$DEST"/Dockerfile
 
           DEB_FILE=$(basename "$DEST"/mariadb-plugin-duckdb-*.deb)
           SERVER_VER=$(sed -n 's/^mariadb-plugin-duckdb-\([0-9.]*\)-.*/\1/p' <<<"$DEB_FILE")
           PLUGIN_VER=$(sed -n 's/^SET(DUCKDB_PLUGIN_VERSION "\(.*\)")$/\1/p' VERSIONS)
-          echo "DOCKER_CONTEXT=$DEST" >> "$GITHUB_ENV"
+          echo "DOCKER_BUILD_CONTEXT=$DEST" >> "$GITHUB_ENV"
           echo "MARIADB_EXACT_VERSION=$SERVER_VER" >> "$GITHUB_ENV"
           echo "PLUGIN_VERSION=$PLUGIN_VER" >> "$GITHUB_ENV"
 
@@ -171,7 +170,7 @@ jobs:
             --build-arg "BASE_IMAGE=mariadb:${MARIADB_EXACT_VERSION}" \
             -t "$TAG_SERIES" \
             -t "$TAG_VERSION" \
-            "$DOCKER_CONTEXT"
+            "$DOCKER_BUILD_CONTEXT"
 
           # Verify that both plugins and the preloaded CDC config are installed in the image
           docker run --rm --entrypoint bash "$TAG_SERIES" -ec '
