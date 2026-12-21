@@ -7,31 +7,34 @@ on:
 permissions:
   contents: read
 
-# The engine SDK, the CDC plugin and the MariaDB server are an exact release
-# triple. The duckdb-engine package to install is pinned in engine-release.env.
-#
-# NOTE: the shared lefred/mariadb-plugin-ci reusable workflow builds the calling
-# repo with a fixed `cmake -S plugin-source` step and has no hook to install an
-# external engine release package or set duckdb-engine_DIR, so CDC cannot use it
-# directly. This job mirrors that workflow's MariaDB-SDK provisioning and adds
-# the engine-package install step before building CDC against the engine SDK.
+# CDC builds against the MariaDB plugin SDK and the duckdb-engine SDK. CI runs a
+# matrix over several MariaDB releases; for each one it installs the MariaDB SDK,
+# builds the engine SDK from the duckdb-engine commit pinned in SDK_VERSION, and
+# builds CDC against both. The engine SDK is configured against the same MariaDB
+# SDK, so the release-triple checks in CMakeLists.txt (engine SDK server version
+# == MariaDB SDK server version) are satisfied for every matrix entry.
 jobs:
   build:
-    name: Build and test (MariaDB SDK from engine-release.env)
+    name: Build and test (MariaDB ${{ matrix.mariadb_version }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mariadb_version: ["11.4", "11.8", "12.3"]
     steps:
       - uses: actions/checkout@v5
 
-      - name: Load pinned engine release
-        run: grep -E '^[A-Z_]+=' engine-release.env >> "$GITHUB_ENV"
+      - name: Load pinned engine source revision
+        run: grep -E '^[A-Z_]+=' SDK_VERSION >> "$GITHUB_ENV"
 
       - name: Install MariaDB SDK
         run: |
           set -euo pipefail
-          V="$ENGINE_SERVER_VERSION"
-          # Same mirror/archive selection as lefred/mariadb-plugin-ci. An exact
-          # x.y.z pin (required by the engine version check) falls back to the
-          # archive when the mirror only keeps the latest release of a series.
+          V="${{ matrix.mariadb_version }}"
+          # Same mirror/archive selection as lefred/mariadb-plugin-ci. A series
+          # pin (x.y) resolves to the mirror's latest release of that series; an
+          # exact x.y.z pin falls back to the archive when the mirror only keeps
+          # the latest release of a series.
           if [[ "$V" =~ ^[0-9]+\.[0-9]+$ ]]; then
             base="https://mirror.mariadb.org/repo/$V/ubuntu"
           else
@@ -49,25 +52,51 @@ jobs:
           Trusted: yes
           EOF
           sudo apt-get update
-          # Connector/C (PIC OpenSSL static archive), TLS and zlib for the CDC
-          # reader; build toolchain.
+          # libmariadb-dev provides the plugin SDK (share/cmake/mariadb-plugin,
+          # MDEV-40608+) plus Connector/C; TLS and zlib for the CDC reader; the
+          # build toolchain; git + patch for the engine clone and its Quack
+          # patches applied during the engine configure step.
           sudo apt-get install -y libmariadb-dev libssl-dev zlib1g-dev \
-            gcc g++ cmake make file lsb-release
+            gcc g++ cmake make file lsb-release git patch
 
-      - name: Fetch engine SDK from the pinned release
+      - name: Build the engine SDK from the pinned duckdb-engine commit
         run: |
           set -euo pipefail
-          case "$ENGINE_DEB_URL" in
-            *"<owner>"*)
-              echo "::error::Set the duckdb-engine repository owner in engine-release.env (ENGINE_DEB_URL still contains <owner>)"
-              exit 1 ;;
-          esac
-          curl --fail --location --retry 3 -o "$RUNNER_TEMP/duckdb-engine.deb" "$ENGINE_DEB_URL"
-          # The engine package carries the duckdb-sdk component (header + CMake
-          # package) under /usr. CDC links only the header-only engine SDK, so
-          # extract it rather than pulling the engine's runtime/server deps.
-          dpkg-deb -x "$RUNNER_TEMP/duckdb-engine.deb" "$RUNNER_TEMP/engine"
-          test -f "$RUNNER_TEMP/engine/usr/share/cmake/duckdb-engine/duckdb-engine-config.cmake"
+          ENGINE_SRC="$RUNNER_TEMP/duckdb-engine"
+          git clone --filter=blob:none "$SDK_ENGINE_REPO" "$ENGINE_SRC"
+          git -C "$ENGINE_SRC" checkout --detach "$SDK_ENGINE_COMMIT"
+          # The engine configure reads the Quack pin and stages its sources, so
+          # these two submodules must be present. It does not build DuckDB, so a
+          # non-recursive checkout of just these two is enough.
+          git -C "$ENGINE_SRC" submodule update --init \
+            third_parties/duckdb third_parties/duckdb-quack
+          # Configure only (no engine/DuckDB build): the duckdb-sdk component is
+          # the header plus the relocatable CMake package, both generated at
+          # configure time. Install it into the SDK prefix CDC builds against.
+          # Configuring against the same MariaDB SDK stamps the engine SDK with
+          # the server version CMakeLists.txt checks against.
+          cmake -S "$ENGINE_SRC" -B "$RUNNER_TEMP/engine-build" \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=/usr
+          cmake --install "$RUNNER_TEMP/engine-build" \
+            --prefix "$RUNNER_TEMP/engine-sdk" --component duckdb-sdk
+          test -f "$RUNNER_TEMP/engine-sdk/share/cmake/duckdb-engine/duckdb-engine-config.cmake"
 
       - name: Build CDC plugin and run unit tests
-        run: ./build.sh --sdk "$RUNNER_TEMP/engine/usr" --mariadb-prefix /usr -t RelWithDebInfo --run-tests
+        run: ./build.sh --sdk "$RUNNER_TEMP/engine-sdk" --mariadb-prefix /usr -t RelWithDebInfo --run-tests -p tgz
+
+      - name: Checksum CDC packages
+        run: |
+          set -euo pipefail
+          cd build
+          for package in *.tar.gz; do
+            sha256sum -- "$package" > "$package.sha256"
+          done
+
+      - name: Upload CDC artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckdb-cdc-mariadb-${{ matrix.mariadb_version }}-ubuntu-24.04-amd64
+          path: |
+            build/*.tar.gz
+            build/*.tar.gz.sha256
+          if-no-files-found: error

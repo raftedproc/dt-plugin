@@ -1,0 +1,14 @@
+# duckdb-engine source revision the CDC CI builds the engine SDK from.
+#
+# CI (.github/workflows/build.yml) does not install a prebuilt engine package:
+# it clones SDK_ENGINE_REPO, checks out SDK_ENGINE_COMMIT, configures the engine
+# against the MariaDB SDK and installs the header-only duckdb-sdk component
+# (CDC links only that header-only SDK, so the engine itself is never built).
+#
+# The staged SDK still has to match the release triple (enforced in
+# CMakeLists.txt): its plugin version must equal CDC's VERSIONS, and its server
+# version must equal the MariaDB SDK it is configured against. CI configures the
+# engine against each MariaDB release in the build.yml matrix, so the server
+# versions always agree; only the plugin version is pinned here via the commit.
+SDK_ENGINE_REPO=https://github.com/drrtuy/duckdb-engine
+SDK_ENGINE_COMMIT=168611607ba6b6c45e68475c650345ea06917005
