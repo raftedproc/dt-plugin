@@ -4,6 +4,7 @@ import queue
 import random
 import signal
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -240,10 +241,62 @@ def random_kills():
     c.check('random kills: journal cleared', c.sql('target', JOURNAL), [])
 
 
+def other_case_mode():
+    c.enable()
+    c.sql('source', 'USE cdc_test; CREATE TABLE Orders(Id INT PRIMARY KEY, v INT); INSERT INTO Orders VALUES(1,1),(2,2); ALTER TABLE Orders ADD w INT DEFAULT 3; '
+          'UPDATE Orders SET v=v+1; DELETE FROM Orders WHERE Id=2; CREATE TABLE Items(id INT PRIMARY KEY); INSERT INTO Items VALUES(1); '
+          'RENAME TABLE Orders TO Old, Items TO Orders; INSERT INTO Orders VALUES(2); INSERT INTO Old VALUES(3,3,3); DROP TABLE Orders; '
+          'CREATE TABLE P(id INT PRIMARY KEY); CREATE TABLE K(id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES P(id) ON DELETE CASCADE); '
+          'INSERT INTO P VALUES(1),(2); INSERT INTO K VALUES(1,1),(2,2); DELETE FROM P WHERE id=1; INSERT INTO t VALUES(80,80)')
+    c.drain('the source distinguishes letter case', ('t', 'u'))
+    for table in ('Old', 'P', 'K'):
+        rows = f'SELECT * FROM cdc_test.{table} ORDER BY id'
+        c.check('rows of ' + table, c.sql('target', rows), c.sql('source', rows))
+    c.check('the log warns', 'the source distinguishes letter case' in c.log_text())
+    before = c.snapshot('target')
+    c.sql('source', 'CREATE TABLE cdc_test.T(id INT PRIMARY KEY,v INT) ENGINE=InnoDB; INSERT INTO cdc_test.T VALUES(1,1); TRUNCATE TABLE cdc_test.T')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('two names that become one', 'use one spelling' in values['duckdb_cdc_error'])
+    c.check('the first table is not touched', c.snapshot('target'), before)
+
+
+def other_spelling():
+    before = c.snapshot('target')
+    c.sql('source', os.environ['DT_IT_OTHER_SPELLING'])
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('a name in another spelling', 'use one spelling' in values['duckdb_cdc_error'])
+    c.check('no table is touched', c.snapshot('target'), before)
+
+
+def letter_case():
+    for node in ('source', 'target'):
+        c.check(node + ' folds names', c.sql(node, 'SELECT @@lower_case_table_names'), ['1'])
+    steps = [('create', 'CREATE TABLE W1(id INT PRIMARY KEY,v INT) ENGINE=InnoDB; INSERT INTO w1 VALUES(1,1)', 'w1'),
+             ('add a column', 'ALTER TABLE W1 ADD COLUMN z INT DEFAULT 4; INSERT INTO W1 VALUES(2,2,2)', 'w1'),
+             ('truncate', 'TRUNCATE TABLE W1; INSERT INTO w1 VALUES(3,3,3)', 'w1'),
+             ('rename', 'RENAME TABLE w1 TO W2; INSERT INTO w2 VALUES(4,4,4)', 'w2'),
+             ('another case of the database', 'ALTER TABLE CDC_TEST.w2 ADD COLUMN y INT DEFAULT 1', 'w2'),
+             ('swap', 'RENAME TABLE t TO T_old, U TO T, t_OLD TO u; INSERT INTO t VALUES(70,70)', 'w2'),
+             ('drop', 'DROP TABLE W2; INSERT INTO T VALUES(71,71)', None)]
+    for name, query, table in steps:
+        c.sql('source', 'USE cdc_test; ' + query)
+        c.drain('names in different letter case: ' + name, ('t', 'u') + ((table,) if table else ()))
+
+
 def main():
     c.setup()
+    if sys.argv[1:] == ['othercase']:
+        other_case_mode()
+        return
+    if sys.argv[1:] == ['otherspelling']:
+        other_spelling()
+        return
     c.enable()
     c.drain('initial drain')
+    if sys.argv[1:] == ['lettercase']:
+        letter_case()
+        return
     c.sql('source', 'UPDATE cdc_test.t SET v=v+1; UPDATE cdc_test.u SET v=v+1')
     swap_with_rows()
     c.drain('swap between row changes')
@@ -282,4 +335,14 @@ if __name__ == '__main__':
         (c.ROOT / 'rename-swap-summary.json').write_text(json.dumps(c.SUMMARY, indent=2))
         print(json.dumps({'status': c.SUMMARY['status'], 'checks': len(c.SUMMARY['checks']),
                           'artifacts': str(c.ROOT)}))
+    if len(sys.argv) == 1:
+        for scenario, source_mode, query in (
+                ('lettercase', '1', ''), ('othercase', '0', ''),
+                ('otherspelling', '0', 'DROP TABLE IF EXISTS cdc_test.T'),
+                ('otherspelling', '0', 'RENAME TABLE IF EXISTS cdc_test.T TO cdc_test.x'),
+                ('otherspelling', '0', 'CREATE DATABASE CDC_test; DROP DATABASE CDC_test'),
+                ('otherspelling', '0', 'CREATE TABLE cdc_test.T(id INT PRIMARY KEY); DROP TABLE cdc_test.T')):
+            if code == 0:
+                code = subprocess.run([sys.executable, '-B', __file__, scenario], env=dict(
+                    os.environ, CDC_TEST_SOURCE_CASE_MODE=source_mode, CDC_TEST_TARGET_CASE_MODE='1', DT_IT_OTHER_SPELLING=query)).returncode
     raise SystemExit(code)

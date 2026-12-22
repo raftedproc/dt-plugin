@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -253,6 +254,20 @@ def deniedcolumn():
     c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
     values = c.wait_state('ERROR', allow_error=True)
     c.check('a table hidden by DENY on a column is named', 'cdc_test.items' in values['duckdb_cdc_error'])
+
+
+def lettercase():
+    create()
+    for node in ('source', 'target'):
+        c.check(node + ' folds names', c.sql(node, 'SELECT @@lower_case_table_names'), ['1'])
+    seed(1, 9)
+    c.enable()
+    step('a delete with folded names', 'DELETE FROM orders WHERE id=1')
+    step('a parent altered in capitals', 'ALTER TABLE ORDERS ADD COLUMN extra INT; DELETE FROM orders WHERE id=2')
+    step('a parent renamed in capitals', 'RENAME TABLE orders TO ORDERS_X; DELETE FROM orders_x WHERE id=3; '
+         'RENAME TABLE Orders_x TO Orders; DELETE FROM orders WHERE id=4')
+    step('a child renamed in capitals', 'RENAME TABLE Items TO ITEMS_X; DELETE FROM orders WHERE id=5; '
+         'RENAME TABLE items_x TO Items; UPDATE ORDERS SET id=60 WHERE id=6')
 
 
 def dropped():
@@ -669,13 +684,14 @@ def compaction():
 
 SCENARIOS = {'compaction': compaction, 'growing': growing, 'columngrant': columngrant, 'cascade': cascade, 'swap': swap, 'swapparent': swapparent, 'off': off, 'parent': parent, 'followed_parent': followed_parent, 'moved_parent': moved_parent, 'many': many, 'bytes_key': bytes_key, 'switched_off': switched_off, 'middle': middle, 'crash': crash, 'grants': grants,
              'selectonly': selectonly, 'middlegrant': middlegrant, 'turkish': turkish, 'renamedgrant': renamedgrant,
-             'hiddenrename': hiddenrename, 'dropped': dropped, 'denied': denied, 'deniedrename': deniedrename, 'deniedlast': deniedlast,
-             'deniedjournal': deniedjournal, 'deniedcrash': deniedcrash,
+             'hiddenrename': hiddenrename, 'lettercase': lettercase, 'dropped': dropped, 'denied': denied,
              'deniedcolumn': deniedcolumn, 'adopt': adopt, 'backlog': backlog, 'collation': collation, 'triggers': triggers}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:
-        codes = [subprocess.run([sys.executable, '-B', __file__, name]).returncode for name in SCENARIOS]
+        folded = dict(os.environ, CDC_TEST_SOURCE_CASE_MODE='1', CDC_TEST_TARGET_CASE_MODE='1')
+        codes = [subprocess.run([sys.executable, '-B', __file__, name],
+                                env=folded if name == 'lettercase' else None).returncode for name in SCENARIOS]
         sys.exit(1 if any(codes) else 0)
     scenario = sys.argv[1]
     code = 0

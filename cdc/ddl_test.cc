@@ -270,6 +270,14 @@ void Swaps()
   FilteredBad("RENAME TABLE t TO r, x TO t", selection, "app", "crosses table selection boundary");
   FilteredBad("RENAME TABLE app.t TO other.tmp, app.r TO app.t, other.tmp TO app.r", selection, "",
               "cross-schema");
+  plan = PlanDdl("RENAME TABLE T TO Tmp, r TO t, TMP TO APP.R", "app", "app", true);
+  Check(plan.swap_moves == Moves{{0, 1}, {2, 0}, {1, 2}} && plan.sql ==
+        "RENAME TABLE `app`.`T` TO `app`.`Tmp`, `app`.`r` TO `app`.`t`, `app`.`TMP` TO `APP`.`R`", plan.sql);
+  Check(PlanDdl(plan.journal, "", "app", true).journal == plan.journal, "folded swap roundtrip");
+  Check(PlanDdl("DROP TABLE APP.T", "", "app", true).table == "T", "folded database name");
+  bool other = false;
+  try { PlanDdl("DROP TABLE other.t", "", "app", true); } catch (const std::runtime_error &) { other = true; }
+  Check(other, "another database with folded names");
   const TableSelection folded("App.T,App.R", 1);
   plan = PlanFilteredDdl("RENAME TABLE T TO Tmp, r TO t, TMP TO R", "APP", folded);
   Check(plan.selected && plan.swap_moves == Moves{{0, 1}, {2, 0}, {1, 2}}, "folded swap");

@@ -290,6 +290,8 @@ int main()
   Reject("a domain that may have no backlog does not delay the check", [&] { known.Check(); });
   known = SourceTables("0-1-5", "0-1-5", {}, false);
   Need(!plain(known, "RENAME TABLE a TO z"), "no backlog");
+  known = SourceTables("", "0-1-5", {{"db", "A"}}, true);
+  Need(!known.Follow(PlanDdl("RENAME TABLE x TO a", "db", "db", true), all), "folded visible name");
   Reject("a broken position", [&] { SourceTables("", "0-1", {}, false); });
   uint32_t domain = 0;
   uint64_t sequence = 0;

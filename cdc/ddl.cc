@@ -105,6 +105,7 @@ class Parser
   const std::string &context;
   const std::string *allowed;
   const TableSelection *selection;
+  const bool folded;
   std::set<std::string> columns, indexes;
   std::vector<std::string> references;
   bool primary = false;
@@ -135,17 +136,21 @@ class Parser
     ValidName(s);
     return s;
   }
+  bool SameName(const std::string &a, const std::string &b) const
+  {
+    return folded ? Upper(a) == Upper(b) : a == b;
+  }
   TableKey Table()
   {
     std::string first = Identifier();
     if (Take('.'))
     {
       ValidDatabase(first);
-      if (allowed && first != *allowed) Reject();
+      if (allowed && !SameName(first, *allowed)) Reject();
       return {std::move(first), Identifier()};
     }
     ValidDatabase(context);
-    if (allowed && context != *allowed) Reject();
+    if (allowed && !SameName(context, *allowed)) Reject();
     return {context, std::move(first)};
   }
   std::string Target(const TableKey &table) const { return Quote(table.database) + "." + Quote(table.table); }
@@ -339,12 +344,11 @@ class Parser
   }
   bool SameSchema(const TableKey &a, const TableKey &b) const
   {
-    return selection && selection->CaseMode() ? Upper(a.database) == Upper(b.database) :
-                                                a.database == b.database;
+    return SameName(a.database, b.database);
   }
   std::pair<std::string, std::string> Name(const TableKey &table) const
   {
-    if (selection && selection->CaseMode()) return {Upper(table.database), Upper(table.table)};
+    if (folded) return {Upper(table.database), Upper(table.table)};
     return {table.database, table.table};
   }
   std::string RenameSql(const std::vector<std::pair<TableKey, TableKey>> &renames) const
@@ -433,8 +437,8 @@ class Parser
   }
 public:
   Parser(const std::string &query, const std::string &def, const std::string *allowed,
-         const TableSelection *selection)
-      : tokens(Lex(query)), context(def), allowed(allowed), selection(selection) {}
+         const TableSelection *selection, bool folded)
+      : tokens(Lex(query)), context(def), allowed(allowed), selection(selection), folded(folded) {}
   DdlPlan Run()
   {
     if (allowed) ValidDatabase(*allowed);
@@ -503,14 +507,14 @@ public:
 }
 
 DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
-                const std::string &allowed_database)
+                const std::string &allowed_database, bool folded)
 {
-  return Parser(query, default_database, &allowed_database, nullptr).Run();
+  return Parser(query, default_database, &allowed_database, nullptr, folded).Run();
 }
 
 DdlPlan PlanFilteredDdl(const std::string &query, const std::string &default_database,
                         const TableSelection &selection)
 {
-  return Parser(query, default_database, nullptr, &selection).Run();
+  return Parser(query, default_database, nullptr, &selection, selection.CaseMode() != 0).Run();
 }
 }

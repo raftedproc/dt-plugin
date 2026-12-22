@@ -71,7 +71,7 @@ struct DdlPlan
 };
 
 DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
-                const std::string &allowed_database);
+                const std::string &allowed_database, bool folded = false);
 DdlPlan PlanFilteredDdl(const std::string &query, const std::string &default_database,
                         const TableSelection &selection);
 

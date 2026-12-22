@@ -262,6 +262,15 @@ void WarnPositionCompaction(const char *error)
 }
 
 void NoteForeignKeys(const std::string &message, bool warning)
+void WarnOnce(const std::string &message)
+{
+  {
+    std::lock_guard<std::mutex> guard(warned_lock);
+    if (!warned.insert(message).second) return;
+  }
+  sql_print_warning("DuckDB DT: %s", message.c_str());
+}
+
 {
   if (warning)
     sql_print_warning("DuckDB DT: %s", message.c_str());
@@ -592,6 +601,10 @@ static void Run()
     throw std::runtime_error("CDC: duckdb_cdc_vacuum_swap compacts the tables of duckdb_cdc_database and cannot be used with include_tables");
   if (!server_id)
     throw std::runtime_error("CDC: configure a unique nonzero server_id for this reader");
+  {
+    std::lock_guard<std::mutex> guard(warned_lock);
+    warned.clear();
+  }
   std::unique_ptr<TableSelection> selection;
   if (filtered) selection= std::make_unique<TableSelection>(Value(include_tables), lower_case_table_names);
   std::string name= Value(stream);
@@ -713,11 +726,12 @@ static void Run()
   config.user= Value(source_user);
   config.password= Value(source_password);
   config.server_id= server_id;
-  if (filtered) config.expected_lower_case_table_names= lower_case_table_names;
+  const bool same_case= filtered || lower_case_table_names;
+  if (same_case) config.expected_lower_case_table_names= lower_case_table_names;
   config.tls_ca= Value(source_tls_ca);
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
-  std::atomic<bool> source_verified{!filtered};
+  std::atomic<bool> source_verified{!same_case};
   std::atomic<bool> schema_known{!applier->NeedsForeignKeys()};
   std::atomic<bool> schema_wanted{false};
   std::vector<TableKey> transferred;
@@ -924,7 +938,9 @@ static void Run()
             if (!schema_wanted.load()) continue;
             connection.Close();
             source_schema= ReadSourceSchema(config, schema_start.file, schema_start.position, transferred, [&](const TableKey &table) {
-              if (!selection) return table.database == Value(database);
+              if (!selection)
+                return lower_case_table_names ? !strcasecmp(table.database.c_str(), Value(database).c_str()) :
+                                                table.database == Value(database);
               for (const auto &name : {table.database, table.table})
                 for (unsigned char c : name) if (c > 127) return false;
               return selection->Matches(table);

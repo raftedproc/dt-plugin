@@ -10,6 +10,7 @@
 
 #include <mysql/service_sql.h>
 
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -511,6 +512,16 @@ struct Applier::Impl : Link
     }
   }
 
+  static std::string Lower(std::string name)
+  {
+    for (char &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return name;
+  }
+  std::string AnyCaseFilter(const std::string &db, const std::string &table)
+  {
+    if (!folded) return TableFilter(db, table);
+    return "LOWER(TABLE_SCHEMA)=" + Hex(Lower(db)) + " AND LOWER(TABLE_NAME)=" + Hex(Lower(table));
+  }
   std::string TableFilter(const std::string &db, const std::string &table)
   {
     return "TABLE_SCHEMA=" + Hex(db) + " AND TABLE_NAME=" + Hex(table);
@@ -600,7 +611,8 @@ struct Applier::Impl : Link
   }
   bool Transferred(const TableKey &table) const
   {
-    return selection ? selection->Matches(table) : table.database == database;
+    if (selection) return selection->Matches(table);
+    return folded ? strcasecmp(table.database.c_str(), database.c_str()) == 0 : table.database == database;
   }
   void UseForeignKeys(bool enabled, bool fold)
   {
@@ -625,8 +637,9 @@ struct Applier::Impl : Link
     std::vector<TableKey> tables;
     for (size_t offset = 0;; offset += page)
     {
-      auto rows = Sql("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE ENGINE='DUCKDB' AND "
-                      "TABLE_SCHEMA" + (selection ? std::string("<>'_duckdb_cdc'") : "=" + Hex(database)) +
+      auto rows = Sql("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE ENGINE='DUCKDB' AND " +
+                      (selection ? std::string("TABLE_SCHEMA<>'_duckdb_cdc'") :
+                       folded ? "LOWER(TABLE_SCHEMA)=" + Hex(Lower(database)) : "TABLE_SCHEMA=" + Hex(database)) +
                       " ORDER BY TABLE_SCHEMA,TABLE_NAME LIMIT " + std::to_string(page) + " OFFSET " +
                       std::to_string(offset), 2);
       for (auto &row : rows)
@@ -681,8 +694,7 @@ struct Applier::Impl : Link
   }
   std::vector<ReferencedColumn> TargetColumns(const TableKey &table)
   {
-    auto filter = folded ? "LOWER(TABLE_SCHEMA)=LOWER(" + Hex(table.database) + ") AND LOWER(TABLE_NAME)=LOWER(" +
-                           Hex(table.table) + ")" : TableFilter(table.database, table.table);
+    auto filter = AnyCaseFilter(table.database, table.table);
     std::vector<ReferencedColumn> columns;
     for (auto &row : Sql("SELECT COLUMN_NAME,COLUMN_TYPE," + kTextComparison + " FROM "
                          "information_schema.COLUMNS WHERE " + filter + " ORDER BY ORDINAL_POSITION", 3))
@@ -789,13 +801,8 @@ struct Applier::Impl : Link
   std::string Snapshot(const std::string &db, const std::string &table)
   {
     if (table.empty()) return {};
-    const bool folded = selection && selection->CaseMode();
-    auto lookup_db = db, lookup_table = table;
-    if (folded)
-      for (auto *name : {&lookup_db, &lookup_table})
-        for (char &c : *name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    auto filter = folded ? "LOWER(TABLE_SCHEMA)=" + Hex(lookup_db) +
-                          " AND LOWER(TABLE_NAME)=" + Hex(lookup_table) : TableFilter(db, table);
+    const auto lookup_db = folded ? Lower(db) : db, lookup_table = folded ? Lower(table) : table;
+    auto filter = AnyCaseFilter(db, table);
     auto tables = Sql("SELECT TABLE_SCHEMA,TABLE_NAME,ENGINE FROM information_schema.TABLES WHERE " + filter, 3);
     Require(tables.empty() || (tables.size() == 1 && IsDuckdb(tables[0][2])),
             "DDL target table must use DuckDB");
@@ -989,7 +996,7 @@ struct Applier::Impl : Link
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
             record.sequence == checkpoint.sequence + 1 && (row[8] == "0" || row[8] == "1"),
             "DDL journal checkpoint mismatch");
-    auto plan = selection ? PlanFilteredDdl(row[3], "", *selection) : PlanDdl(row[3], database, database);
+    auto plan = selection ? PlanFilteredDdl(row[3], "", *selection) : PlanDdl(row[3], database, database, folded);
     Require(plan.selected, "DDL journal outside table selection");
     Require(plan.journal == row[3], "noncanonical DDL journal");
     if (!plan.swap_moves.empty())
@@ -1016,7 +1023,7 @@ struct Applier::Impl : Link
   {
     Duration duration{timings.ddl_us};
     auto plan = selection ? PlanFilteredDdl(effects.ddl.query, effects.ddl.database, *selection) :
-                            PlanDdl(effects.ddl.query, effects.ddl.database, database);
+                            PlanDdl(effects.ddl.query, effects.ddl.database, database, folded);
     CheckForeignKeysAt(plan, record.payload);
     if (!plan.selected)
     {
