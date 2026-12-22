@@ -292,7 +292,7 @@ uint64_t Spool::Append(const std::string &file, uint64_t pos, const std::string 
   return AppendBatch(records);
 }
 
-uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
+uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records, const std::function<void()> &before_visible)
 {
   auto &s = *impl_;
   std::lock_guard<std::mutex> appender(s.append_mutex);
@@ -360,6 +360,7 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
     }
     flush();
     Sync(s.active.value);
+    if (before_visible) before_visible();
     {
       std::lock_guard<std::mutex> guard(s.mutex);
       for (auto &entry : entries)

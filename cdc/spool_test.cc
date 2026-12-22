@@ -489,6 +489,45 @@ void ConcurrentDiscard()
   Check(spool.Bytes() == DiskBytes(temp));
 }
 
+void OversizedPending()
+{
+  Temp temp;
+  Spool spool(temp.path, "source", 1, LIMIT);
+  constexpr uint64_t BATCH = 16ULL << 10;
+  spool.AppendBatch({{0, "bin.001", 4, std::string(100, 'a')}});
+  spool.AppendBatch({{0, "bin.001", 5, std::string(5 * BATCH, 'b')}});
+  spool.AppendBatch({{0, "bin.001", 6, std::string(100, 'c')}});
+  bool full = false;
+  auto bytes = spool.PendingBytes(1, BATCH, &full);
+  Check(full && bytes > BATCH);
+  auto records = spool.ReadAfter(1, BATCH);
+  Check(records.size() == 1 && records[0].sequence == 2);
+  bytes = spool.PendingBytes(2, BATCH, &full);
+  Check(!full && bytes <= BATCH);
+}
+
+void VisibilityHook()
+{
+  Temp temp;
+  Spool spool(temp.path, "source", 1, LIMIT);
+  spool.AppendBatch({{0, "bin.001", 4, "one"}});
+  uint64_t before_hook = 0, records_in_hook = 0, last_in_hook = 0;
+  bool called = false;
+  auto last = spool.AppendBatch({{0, "bin.001", 5, "two"}, {0, "bin.001", 6, "three"}}, [&] {
+    called = true;
+    records_in_hook = spool.Records();
+    last_in_hook = spool.LastSequence();
+    before_hook = spool.ReadAfter(1, LIMIT).size();
+  });
+  Check(called && last == 3);
+  Check(records_in_hook == 1 && last_in_hook == 1 && before_hook == 0);
+  Check(spool.Records() == 3 && spool.LastSequence() == 3 && spool.ReadAfter(1, LIMIT).size() == 2);
+  Fails([&] {
+    spool.AppendBatch({{0, "bin.001", 7, "four"}}, [] { throw std::runtime_error("hook failed"); });
+  });
+  Fails([&] { spool.ReadAfter(0, LIMIT); });
+}
+
 void ReadAhead()
 {
   Temp temp;
@@ -595,7 +634,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); ReadAhead(); Concurrent();
+    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); ReadAhead(); OversizedPending(); VisibilityHook(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }

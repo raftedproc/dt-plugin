@@ -763,10 +763,10 @@ static void Run()
     times.reserve(receive_group.size());
     for (const auto &record : receive_group) times.push_back(PayloadTimes(record.payload));
     auto started= std::chrono::steady_clock::now();
-    auto last_sequence= spool.AppendBatch(receive_group);
+    std::unique_lock<std::mutex> publication(publication_lock, std::defer_lock);
+    auto last_sequence= spool.AppendBatch(receive_group, [&] { publication.lock(); });
     auto us= std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started).count();
-    std::lock_guard<std::mutex> publication(publication_lock);
     auto figures= spool_figures();
     reader_retained= figures.bytes;
     {
@@ -1294,9 +1294,10 @@ static void Run()
         for (const auto &record : records)
           bytes+= record.payload.size();
         bool next_full= false;
+        uint64_t next_bytes= 0;
         if (!records.empty())
-          spool.PendingBytes(records.back().sequence, batch_limit, &next_full);
-        if (next_full)
+          next_bytes= spool.PendingBytes(records.back().sequence, batch_limit, &next_full);
+        if (next_full && next_bytes <= batch_limit)
         {
           ahead_after= records.back().sequence;
           try
