@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ddl_recovery.h"
 #include "metrics.h"
 #include "spool.h"
 
@@ -117,8 +118,9 @@ public:
           const std::string &identity, const std::string &initial_file,
           uint64_t initial_position, const TableSelection *selection = nullptr,
           unsigned inject_workers = 1, bool pipeline = false, LockRetry lock_retry = {},
-          const std::string &ddl_directory = {});
+          DdlMarkerDirectory ddl_directory = {});
   ~Applier();
+  void UseDdlDirectory(DdlMarkerDirectory directory);
   Checkpoint Current();
   Checkpoint Staged();
   void Settle();

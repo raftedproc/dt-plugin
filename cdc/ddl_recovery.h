@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -50,44 +51,61 @@ inline std::string DdlMarkerText(const std::string &identity, const std::string 
   return out;
 }
 
+struct DdlMarkerDirectory
+{
+  int fd = -1;
+  std::string path;
+};
+
 inline std::string DdlMarkerPath(const std::string &directory)
 {
   return directory + "/" + kDdlMarkerName;
 }
 
-inline bool SyncDirectory(const std::string &directory)
+inline bool SafeMarkerDirectory(int fd)
 {
-  int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (fd < 0) return false;
-  bool ok = fsync(fd) == 0;
-  return close(fd) == 0 && ok;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  if (S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022)) return true;
+  errno = EPERM;
+  return false;
 }
 
-inline bool WriteDdlMarker(const std::string &directory, const std::string &text)
+inline bool SafeMarkerFile(int fd)
 {
-  int fd = open(DdlMarkerPath(directory).c_str(),
-                O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+  struct stat st{};
+  return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+         (st.st_mode & 07777) == 0600 && st.st_nlink == 1;
+}
+
+inline bool WriteDdlMarker(const DdlMarkerDirectory &directory, const std::string &text)
+{
+  if (!SafeMarkerDirectory(directory.fd)) return false;
+  int fd = openat(directory.fd, kDdlMarkerName, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
   if (fd < 0) return false;
   size_t written = 0;
-  while (written < text.size())
+  bool ok = SafeMarkerFile(fd) && ftruncate(fd, 0) == 0;
+  while (ok && written < text.size())
   {
     ssize_t n = write(fd, text.data() + written, text.size() - written);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     written += static_cast<size_t>(n);
   }
-  bool ok = written == text.size() && fsync(fd) == 0;
+  ok = ok && written == text.size() && fsync(fd) == 0;
   ok = close(fd) == 0 && ok;
-  return ok && SyncDirectory(directory);
+  return ok && fsync(directory.fd) == 0;
 }
 
-inline bool DdlMarkerMatches(const std::string &directory, const std::string &text)
+inline bool DdlMarkerMatches(const DdlMarkerDirectory &directory, const std::string &text)
 {
-  int fd = open(DdlMarkerPath(directory).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (!SafeMarkerDirectory(directory.fd)) return false;
+  int fd = openat(directory.fd, kDdlMarkerName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return false;
   std::string found(text.size() + 1, '\0');
   size_t got = 0;
-  while (got < found.size())
+  const bool safe = SafeMarkerFile(fd);
+  while (safe && got < found.size())
   {
     ssize_t n = read(fd, &found[got], found.size() - got);
     if (n < 0 && errno == EINTR) continue;
@@ -95,18 +113,20 @@ inline bool DdlMarkerMatches(const std::string &directory, const std::string &te
     got += static_cast<size_t>(n);
   }
   close(fd);
-  return got == text.size() && found.compare(0, got, text) == 0;
+  return safe && got == text.size() && found.compare(0, got, text) == 0;
 }
 
-inline std::string ClearDdlMarker(const std::string &directory)
+inline std::string ClearDdlMarker(const DdlMarkerDirectory &directory)
 {
-  if (unlink(DdlMarkerPath(directory).c_str()) != 0)
+  if (!SafeMarkerDirectory(directory.fd))
+    return "cannot use " + directory.path + ": " + std::strerror(errno);
+  if (unlinkat(directory.fd, kDdlMarkerName, 0) != 0)
   {
     if (errno == ENOENT) return {};
-    return "cannot remove " + DdlMarkerPath(directory) + ": " + std::strerror(errno);
+    return "cannot remove " + DdlMarkerPath(directory.path) + ": " + std::strerror(errno);
   }
-  if (!SyncDirectory(directory))
-    return "cannot sync " + directory + ": " + std::strerror(errno);
+  if (fsync(directory.fd) != 0)
+    return "cannot sync " + directory.path + ": " + std::strerror(errno);
   return {};
 }
 

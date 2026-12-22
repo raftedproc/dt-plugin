@@ -36,6 +36,7 @@ public:
   uint64_t Bytes() const;
   uint64_t LastSequence() const;
   SpoolRecord Last() const;
+  int DirectoryFd() const;
 
 private:
   struct Impl;

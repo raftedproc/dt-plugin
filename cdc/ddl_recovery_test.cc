@@ -1,11 +1,14 @@
 #include "ddl_recovery.h"
+#include "spool.h"
 
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using namespace myduck::cdc;
 
@@ -52,29 +55,80 @@ int main()
   const char *tmp = std::getenv("TMPDIR");
   std::string pattern = std::string(tmp && *tmp ? tmp : "/tmp") + "/ddl-marker-XXXXXX";
   Need(mkdtemp(&pattern[0]) != nullptr);
-  const std::string dir = pattern;
-  const std::string path = DdlMarkerPath(dir);
-  Need(ClearDdlMarker(dir).empty());
-  Need(!DdlMarkerMatches(dir, text));
-  Need(WriteDdlMarker(dir, text));
-  Need(DdlMarkerMatches(dir, text));
-  Need(!DdlMarkerMatches(dir, DdlMarkerText("id", "s", 8, "f", 4, "ALTER TABLE `t` ADD c INT", "a", "")));
-  std::ofstream(path, std::ios::trunc) << text.substr(0, text.size() - 1);
-  Need(!DdlMarkerMatches(dir, text));
-  std::ofstream(path, std::ios::trunc) << text << "x";
-  Need(!DdlMarkerMatches(dir, text));
-  Need(WriteDdlMarker(dir, text));
-  Need(ClearDdlMarker(dir).empty());
-  Need(!DdlMarkerMatches(dir, text));
-  Need(ClearDdlMarker(dir).empty());
-  Need(mkdir(path.c_str(), 0700) == 0);
-  const std::string error = ClearDdlMarker(dir);
-  Need(error.find("cannot remove " + path + ": ") == 0 && error.size() > path.size() + 16);
-  Need(rmdir(path.c_str()) == 0);
-  Need(rmdir(dir.c_str()) == 0);
-  Need(!WriteDdlMarker(dir, text));
-  Need(!DdlMarkerMatches(dir, text));
-  Need(ClearDdlMarker(dir).empty());
+  const std::string base = pattern;
+  const std::string spool_path = base + "/spool";
+  {
+    auto spool = std::make_unique<Spool>(spool_path, "id", 1, 1 << 20);
+    const DdlMarkerDirectory dir{spool->DirectoryFd(), spool_path};
+    const std::string path = DdlMarkerPath(spool_path);
+    Need(ClearDdlMarker(dir).empty());
+    Need(!DdlMarkerMatches(dir, text));
+    Need(WriteDdlMarker(dir, text));
+    Need(DdlMarkerMatches(dir, text));
+    Need(!DdlMarkerMatches(dir, DdlMarkerText("id", "s", 8, "f", 4, "ALTER TABLE `t` ADD c INT", "a", "")));
+    std::ofstream(path, std::ios::trunc) << text.substr(0, text.size() - 1);
+    Need(!DdlMarkerMatches(dir, text));
+    std::ofstream(path, std::ios::trunc) << text << "x";
+    Need(!DdlMarkerMatches(dir, text));
+    Need(WriteDdlMarker(dir, text));
+    Need(DdlMarkerMatches(dir, text));
+
+    Need(chmod(path.c_str(), 0644) == 0);
+    Need(!DdlMarkerMatches(dir, text));
+    Need(!WriteDdlMarker(dir, text));
+    Need(chmod(path.c_str(), 0600) == 0);
+    const std::string hard = base + "/hard";
+    Need(link(path.c_str(), hard.c_str()) == 0);
+    Need(!DdlMarkerMatches(dir, text));
+    Need(!WriteDdlMarker(dir, "other"));
+    Need(unlink(hard.c_str()) == 0);
+    Need(DdlMarkerMatches(dir, text));
+
+    Need(chmod(spool_path.c_str(), 0777) == 0);
+    Need(!DdlMarkerMatches(dir, text));
+    Need(!WriteDdlMarker(dir, text + "x"));
+    Need(ClearDdlMarker(dir).find("cannot use " + spool_path + ": ") == 0);
+    Need(chmod(spool_path.c_str(), 0700) == 0);
+    Need(DdlMarkerMatches(dir, text));
+
+    Need(ClearDdlMarker(dir).empty());
+    Need(!DdlMarkerMatches(dir, text));
+    Need(ClearDdlMarker(dir).empty());
+    Need(mkdir(path.c_str(), 0700) == 0);
+    const std::string error = ClearDdlMarker(dir);
+    Need(error.find("cannot remove " + path + ": ") == 0 && error.size() > path.size() + 16);
+    Need(rmdir(path.c_str()) == 0);
+    const std::string elsewhere = base + "/elsewhere";
+    std::ofstream(elsewhere) << text;
+    Need(symlink(elsewhere.c_str(), path.c_str()) == 0);
+    Need(!WriteDdlMarker(dir, text));
+    Need(!DdlMarkerMatches(dir, text));
+    Need(ClearDdlMarker(dir).empty());
+    Need(access(elsewhere.c_str(), F_OK) == 0 && unlink(elsewhere.c_str()) == 0);
+
+    const std::string moved = base + "/moved";
+    Need(rename(spool_path.c_str(), moved.c_str()) == 0);
+    Need(mkdir(spool_path.c_str(), 0700) == 0);
+    std::ofstream(path) << text;
+    Need(chmod(path.c_str(), 0600) == 0);
+    Need(!DdlMarkerMatches(dir, text));
+    Need(ClearDdlMarker(dir).empty());
+    Need(access(path.c_str(), F_OK) == 0);
+    Need(unlink(path.c_str()) == 0);
+    Need(WriteDdlMarker(dir, text));
+    Need(DdlMarkerMatches(dir, text));
+    Need(access(path.c_str(), F_OK) != 0 && access(DdlMarkerPath(moved).c_str(), F_OK) == 0);
+    Need(rmdir(spool_path.c_str()) == 0);
+    Need(rename(moved.c_str(), spool_path.c_str()) == 0);
+
+    spool.reset();
+    spool = std::make_unique<Spool>(spool_path, "id", 1, 1 << 20);
+    Need(DdlMarkerMatches({spool->DirectoryFd(), spool_path}, text));
+    Need(ClearDdlMarker({spool->DirectoryFd(), spool_path}).empty());
+  }
+  Need(unlink((spool_path + "/identity").c_str()) == 0);
+  Need(rmdir(spool_path.c_str()) == 0);
+  Need(rmdir(base.c_str()) == 0);
 
   auto schema = " (id int, v varchar(80) DEFAULT ' AUTO_INCREMENT=19') ENGINE=DUCKDB";
   Need(SchemaDefinition(std::string("CREATE TABLE `t`") + schema + " AUTO_INCREMENT=42", "t") == schema);

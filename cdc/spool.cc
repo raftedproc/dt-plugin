@@ -516,6 +516,8 @@ void Spool::DiscardThrough(uint64_t sequence)
   }
 }
 
+int Spool::DirectoryFd() const { return impl_->directory.value; }
+
 uint64_t Spool::Bytes() const
 {
   std::lock_guard<std::mutex> guard(impl_->mutex);

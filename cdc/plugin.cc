@@ -617,6 +617,7 @@ static void Run()
   std::string directory= Value(spool_directory);
   if (directory.empty())
     directory= std::string(mysql_real_data_home) + "/duckdb_cdc";
+  DdlMarkerDirectory ddl_directory;
   std::unique_ptr<Applier> applier;
   auto open_applier= [&](bool recover) {
     while (Active() && reading.load())
@@ -625,7 +626,7 @@ static void Run()
       {
         auto opened= std::make_unique<Applier>(Value(database), name, identity, Value(source_file),
                                                source_position, selection.get(), inject_workers,
-                                               apply_pipeline, lock_retry, directory);
+                                               apply_pipeline, lock_retry, ddl_directory);
         opened->Accumulate(apply_accumulate, accumulate_bytes);
         if (recover) opened->Recover();
         applier= std::move(opened);
@@ -644,6 +645,8 @@ static void Run()
   lock_wait.End(true);
   auto checkpoint= applier->Current();
   Spool spool(directory, identity + "/" + name, checkpoint.sequence + 1, spool_bytes);
+  ddl_directory= {spool.DirectoryFd(), directory};
+  applier->UseDdlDirectory(ddl_directory);
   auto last= spool.Last();
   if (last.sequence && last.sequence < checkpoint.sequence)
     throw std::runtime_error("CDC: spool precedes applied checkpoint; restore the matching spool");
@@ -745,8 +748,8 @@ static void Run()
     statistics.received_commit_timestamp= recovered_commit;
     statistics.applied_commit_timestamp= 0;
     PendingSnapshot(pending_metrics);
-    statistics.metrics_ready= filtered ? 0 : 1;
-    statistics.apply_stage= filtered ? "RECOVERING" : "IDLE";
+    statistics.metrics_ready= 0;
+    statistics.apply_stage= "RECOVERING";
     statistics.backlog_records= BacklogRecords(statistics.received, statistics.applied);
     publish_spool(spool_figures());
     statistics.buffered_records= 0;
@@ -1139,7 +1142,7 @@ static void Run()
     };
     std::future<Prefetched> ahead;
     uint64_t ahead_after= 0;
-    bool recovery_ready= !filtered;
+    bool recovery_ready= false;
     bool pending= false;
     while (Active())
     {
@@ -1369,7 +1372,7 @@ static void Run()
       }
       catch (const LockConflict &error)
       {
-        if (!reopen(error, filtered && recovery_ready)) break;
+        if (!reopen(error, recovery_ready)) break;
         StatsLock guard;
         statistics.apply_stage= recovery_ready ? "IDLE" : "RECOVERING";
       }

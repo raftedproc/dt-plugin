@@ -444,7 +444,8 @@ std::atomic<uint64_t> commit_failures_total{0};
 
 struct Applier::Impl : Link
 {
-  std::string database, stream, identity, predicate, ddl_directory;
+  std::string database, stream, identity, predicate;
+  DdlMarkerDirectory ddl_directory;
   Checkpoint checkpoint;
   ApplyTimings timings;
   std::set<std::pair<std::string, std::string>> validated;
@@ -576,7 +577,6 @@ struct Applier::Impl : Link
     pipeline = pipeline_requested;
     staged = checkpoint;
     if (inject_count > 1 || pipeline) ClearStage();
-    if (!selection) { Recover(); recovered = true; }
   }
   void CheckBinlog(const std::string &bytes)
   {
@@ -734,15 +734,15 @@ struct Applier::Impl : Link
   }
   void ClearMarker()
   {
-    if (ddl_directory.empty()) return;
+    if (ddl_directory.fd < 0) return;
     const std::string error = ClearDdlMarker(ddl_directory);
     if (!error.empty()) WarnDdlMarkerClear(error.c_str());
   }
   void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record, const std::string &marker)
   {
     Sql(plan.sql);
-    if (!ddl_directory.empty() && !WriteDdlMarker(ddl_directory, marker))
-      WarnDdlMarker(ddl_directory.c_str());
+    if (ddl_directory.fd >= 0 && !WriteDdlMarker(ddl_directory, marker))
+      WarnDdlMarker(ddl_directory.path.c_str());
     CompleteDdl(plan, record);
   }
   void CompleteDdl(const DdlPlan &plan, const SpoolRecord &record)
@@ -780,7 +780,7 @@ struct Applier::Impl : Link
     auto current = Snapshot(plan.database, plan.table);
     auto current_new = Snapshot(plan.new_database, plan.new_table);
     auto marker = MarkerText(record, row[3], row[4], row[5]);
-    const bool ran = row[8] == "0" && !ddl_directory.empty() &&
+    const bool ran = row[8] == "0" && ddl_directory.fd >= 0 &&
                      DdlMarkerMatches(ddl_directory, marker);
     auto action = RecoveryAction(plan.operation, row[8] == "1", row[4], row[5],
                                  row[6], row[7], current, current_new, ran);
@@ -1217,15 +1217,16 @@ Applier::Applier(const std::string &database, const std::string &stream,
                  const std::string &identity, const std::string &initial_file,
                  uint64_t initial_position, const TableSelection *selection,
                  unsigned inject_workers, bool pipeline, LockRetry lock_retry,
-                 const std::string &ddl_directory)
+                 DdlMarkerDirectory ddl_directory)
     : impl_(std::make_unique<Impl>())
 {
   impl_->lock_retry = std::move(lock_retry);
-  impl_->ddl_directory = ddl_directory;
+  impl_->ddl_directory = std::move(ddl_directory);
   impl_->Init(database, stream, identity, initial_file, initial_position, selection,
               inject_workers ? inject_workers : 1, pipeline);
 }
 Applier::~Applier() = default;
+void Applier::UseDdlDirectory(DdlMarkerDirectory directory) { impl_->ddl_directory = std::move(directory); }
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
