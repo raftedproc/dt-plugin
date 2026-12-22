@@ -10,13 +10,20 @@
 
 #include <mysql/service_sql.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <ctime>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -43,10 +50,99 @@ struct Duration
         std::chrono::steady_clock::now() - start).count();
   }
 };
+bool LockFailure(const std::exception_ptr &failure)
+{
+  try { std::rethrow_exception(failure); }
+  catch (const LockConflict &) { return true; }
+  catch (...) { return false; }
+}
+void KeepFailure(std::exception_ptr &failure, const std::exception_ptr &error)
+{
+  if (error && (!failure || (LockFailure(failure) && !LockFailure(error)))) failure = error;
+}
 void Require(bool ok, const char *message)
 {
   if (!ok) throw std::runtime_error(std::string("CDC applier: ") + message);
 }
+uint64_t ThreadCpuUs()
+{
+  timespec now{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) return 0;
+  return uint64_t(now.tv_sec) * 1000000 + uint64_t(now.tv_nsec) / 1000;
+}
+uint64_t UsSince(std::chrono::steady_clock::time_point since)
+{
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - since).count());
+}
+#ifdef DUCKDB_CDC_TEST_HOOKS
+void CommitHook()
+{
+  static const std::string marker = [] {
+    const char *value = std::getenv("DUCKDB_DT_TEST_COMMIT_FAIL");
+    return value ? std::string(value) : std::string();
+  }();
+  static const uint64_t sleep_us = [] {
+    const char *value = std::getenv("DUCKDB_DT_TEST_COMMIT_SLEEP_US");
+    return value ? std::strtoull(value, nullptr, 10) : 0;
+  }();
+  if (sleep_us)
+    std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+  if (marker.empty())
+    return;
+  struct stat info
+  {
+  };
+  if (stat(marker.c_str(), &info) != 0)
+    return;
+  unlink(marker.c_str());
+  throw std::runtime_error("CDC applier: injected COMMIT failure (DUCKDB_DT_TEST_COMMIT_FAIL)");
+}
+void ApplyHook()
+{
+  const char *value = std::getenv("DUCKDB_DT_TEST_APPLY_SLEEP");
+  if (!value || !*value) return;
+  FILE *file = fopen(value, "r");
+  if (!file) return;
+  unsigned long long micros = 0;
+  if (fscanf(file, "%llu", &micros) != 1) micros = 0;
+  fclose(file);
+  unlink(value);
+  std::this_thread::sleep_for(std::chrono::microseconds(micros));
+}
+void InjectHook()
+{
+  const char *value = std::getenv("DUCKDB_DT_TEST_INJECT_SLEEP");
+  if (!value || !*value) return;
+  FILE *file = fopen(value, "r");
+  if (!file) return;
+  unsigned long long micros = 0;
+  char mode[8] = {};
+  if (fscanf(file, "%llu %7s", &micros, mode) < 1) micros = 0;
+  fclose(file);
+  unlink(value);
+  std::this_thread::sleep_for(std::chrono::microseconds(micros));
+  if (std::string(mode) == "fail")
+    throw std::runtime_error("CDC applier: injected injection failure (DUCKDB_DT_TEST_INJECT_SLEEP)");
+}
+bool ClearHook(std::string &error)
+{
+  const char *value = std::getenv("DUCKDB_DT_TEST_CLEAR_FAIL");
+  if (!value || !*value) return false;
+  struct stat info
+  {
+  };
+  if (stat(value, &info) != 0) return false;
+  unlink(value);
+  error = "injected stage cleanup failure (DUCKDB_DT_TEST_CLEAR_FAIL)";
+  return true;
+}
+#else
+void CommitHook() {}
+void InjectHook() {}
+void ApplyHook() {}
+bool ClearHook(std::string &) { return false; }
+#endif
 std::string Hex(const std::string &s)
 {
   static const char digits[] = "0123456789ABCDEF";
@@ -89,9 +185,38 @@ void Cell(std::string &out, const std::string &value)
 {
   out += std::to_string(value.size()) + ":" + value;
 }
+std::string TableNames(const std::vector<Effects> &effects, size_t first, size_t last)
+{
+  std::set<std::string> names;
+  for (size_t i = first; i < last; ++i)
+    for (const auto &table : effects[i].tables) names.insert(table.database + "." + table.table);
+  std::string out;
+  size_t listed = 0;
+  for (const auto &name : names)
+  {
+    if (listed++ == 8) return out + ", ...";
+    out += (out.empty() ? "" : ", ") + name;
+  }
+  return out;
+}
+void AddRows(RowCounts &to, const RowCounts &from)
+{
+  to.images += from.images;
+  to.changes += from.changes;
+  to.unknown += from.unknown;
+}
 }
 
-static std::atomic<bool> native_decode{false};
+static std::atomic<bool> native_decode{true};
+
+struct TableKeyLess
+{
+  bool operator()(const TableKey &a, const TableKey &b) const
+  {
+    const int database = a.database.compare(b.database);
+    return database ? database < 0 : a.table < b.table;
+  }
+};
 static std::atomic<uint64_t> native_batches{0}, native_fallbacks{0};
 static std::atomic<uint64_t> position_compactions{0}, position_compaction_skips{0}, position_compaction_failures{0};
 constexpr uint64_t kPositionCompactWrites = 1024;
@@ -115,6 +240,7 @@ struct Link
 {
   MYSQL *mysql = nullptr;
   bool connected = false;
+  std::string tables;
   uint64_t packet = std::numeric_limits<unsigned long>::max();
 
   Link() = default;
@@ -142,8 +268,12 @@ struct Link
     Require(sql.size() < packet && sql.size() <= std::numeric_limits<unsigned long>::max(),
             "statement exceeds target max_allowed_packet");
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))
-      throw std::runtime_error("CDC applier: local SQL failed (errno " +
-                               std::to_string(mysql_errno(mysql)) + ")");
+    {
+      const unsigned code = mysql_errno(mysql);
+      const std::string message = SqlFailureMessage(code, sql, tables);
+      if (IsLockConflict(code)) throw LockConflict(code, message);
+      throw std::runtime_error(message);
+    }
     MYSQL_RES *raw = mysql_store_result(mysql);
     std::unique_ptr<MYSQL_RES, void (*)(MYSQL_RES *)> result(raw,
         [](MYSQL_RES *r) { if (r) mysql_free_result(r); });
@@ -210,11 +340,11 @@ public:
       job_ = std::move(work);
       pending_ = true;
       idle_ = false;
-      error_.clear();
+      error_ = nullptr;
     }
     wake_.notify_all();
   }
-  std::string Wait()
+  std::exception_ptr Wait()
   {
     std::unique_lock<std::mutex> guard(mutex_);
     finished_.wait(guard, [this] { return idle_; });
@@ -224,6 +354,21 @@ public:
   {
     std::lock_guard<std::mutex> guard(mutex_);
     return !idle_;
+  }
+  uint64_t LastBusyUs()
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return last_busy_us_;
+  }
+  uint64_t LastCpuUs()
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return last_cpu_us_;
+  }
+  std::chrono::steady_clock::time_point LastFinished()
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return last_finished_;
   }
 
 private:
@@ -242,7 +387,9 @@ private:
         work = std::move(job_);
         pending_ = false;
       }
-      std::string failure;
+      std::exception_ptr failure;
+      const auto started = std::chrono::steady_clock::now();
+      const uint64_t cpu_started = ThreadCpuUs();
       try
       {
         Require(ready, "cannot initialize worker thread");
@@ -253,15 +400,21 @@ private:
         }
         work(link);
       }
-      catch (const std::exception &error) { failure = error.what(); }
-      catch (...) { failure = "unexpected worker failure"; }
-      if (!failure.empty() && opened)
+      catch (...) { failure = std::current_exception(); }
+      const auto finished_at = std::chrono::steady_clock::now();
+      const uint64_t busy_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+          finished_at - started).count());
+      const uint64_t cpu_end = ThreadCpuUs();
+      if (failure && opened)
       {
         try { link.Sql("ROLLBACK"); } catch (...) {}
       }
       {
         std::lock_guard<std::mutex> guard(mutex_);
         error_ = failure;
+        last_busy_us_ = busy_us;
+        last_finished_ = finished_at;
+        last_cpu_us_ = cpu_end - cpu_started;
         idle_ = true;
       }
       finished_.notify_all();
@@ -274,33 +427,52 @@ private:
   std::mutex mutex_;
   std::condition_variable wake_, finished_;
   std::function<void(Link &)> job_;
-  std::string error_;
+  std::exception_ptr error_;
+  uint64_t last_busy_us_ = 0, last_cpu_us_ = 0;
+  std::chrono::steady_clock::time_point last_finished_{};
   bool pending_ = false, stopping_ = false, idle_ = true;
 };
 
 std::atomic<const char *> committer_phase{"IDLE"};
 std::atomic<uint64_t> committer_batches{0};
 std::atomic<uint64_t> committer_target{0};
+std::atomic<uint64_t> committer_checkpoint_us_total{0};
+std::atomic<uint64_t> committer_commit_us_total{0};
+std::atomic<uint64_t> committer_clear_us_total{0};
+std::atomic<uint64_t> commit_calls_total{0};
+std::atomic<uint64_t> commit_failures_total{0};
 
 struct Applier::Impl : Link
 {
   std::string database, stream, identity, predicate;
+  DdlMarkerDirectory ddl_directory;
   Checkpoint checkpoint;
   ApplyTimings timings;
   std::set<std::pair<std::string, std::string>> validated;
+  std::map<TableKey, bool, TableKeyLess> checked;
   NativeBatch native;
+  RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
+  LockRetry lock_retry;
   bool recovered = false;
   bool failed = false;
   unsigned inject_count = 1;
   bool pipeline = false;
   bool commit_pending = false;
+  std::shared_ptr<std::atomic<bool>> commit_done;
   bool accumulate = false;
   uint64_t accumulate_bytes = 0;
   uint64_t generation = 0;
   uint64_t open_first = 0, open_batches = 0, open_bytes = 0;
+  uint64_t pending_batches = 0;
+  RowCounts inflight_rows, open_rows, pending_rows;
   Checkpoint staged, pending_checkpoint, open_target;
   std::atomic<uint64_t> position_writes{PositionCompactWrites() - 1};
+  uint64_t published_committer_checkpoint_us = committer_checkpoint_us_total.load();
+  uint64_t published_committer_commit_us = committer_commit_us_total.load();
+  uint64_t published_committer_clear_us = committer_clear_us_total.load();
+  uint64_t published_commits = commit_calls_total.load();
+  uint64_t published_commit_failures = commit_failures_total.load();
   FlushCounters flushes;
   std::unique_ptr<Worker> committer;
   std::vector<std::unique_ptr<Worker>> workers;
@@ -405,7 +577,6 @@ struct Applier::Impl : Link
     pipeline = pipeline_requested;
     staged = checkpoint;
     if (inject_count > 1 || pipeline) ClearStage();
-    if (!selection) { Recover(); recovered = true; }
   }
   void CheckBinlog(const std::string &bytes)
   {
@@ -530,7 +701,16 @@ struct Applier::Impl : Link
   void Commit()
   {
     Duration duration{timings.commit_us};
-    Sql("COMMIT");
+    try
+    {
+      Sql("COMMIT");
+    }
+    catch (...)
+    {
+      commit_failures_total.fetch_add(1, std::memory_order_relaxed);
+      throw;
+    }
+    commit_calls_total.fetch_add(1, std::memory_order_relaxed);
   }
   void FinishDdl(const SpoolRecord &record)
   {
@@ -542,17 +722,39 @@ struct Applier::Impl : Link
     checkpoint = {record.sequence, record.source_file, record.source_position};
     staged = checkpoint;
     validated.clear();
+    checked.clear();
     native.Forget();
+    ClearMarker();
   }
-  void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record)
+  std::string MarkerText(const SpoolRecord &record, const std::string &sql,
+                         const std::string &before, const std::string &before_new) const
+  {
+    return DdlMarkerText(identity, stream, record.sequence, record.source_file,
+                         record.source_position, sql, before, before_new);
+  }
+  void ClearMarker()
+  {
+    if (ddl_directory.fd < 0) return;
+    const std::string error = ClearDdlMarker(ddl_directory);
+    if (!error.empty()) WarnDdlMarkerClear(error.c_str());
+  }
+  void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record, const std::string &marker)
   {
     Sql(plan.sql);
-    auto after = Snapshot(plan.database, plan.table);
-    auto after_new = Snapshot(plan.new_database, plan.new_table);
-    VerifyDdl(plan, after, after_new);
-    Sql(std::string("UPDATE ") + JOURNAL + " SET `after_table`=" + Hex(after) +
-        ",`after_new`=" + Hex(after_new) + ",`done`=1" + predicate);
-    Require(mysql_affected_rows(mysql) == 1, "DDL journal row changed or disappeared");
+    if (ddl_directory.fd >= 0 && !WriteDdlMarker(ddl_directory, marker))
+      WarnDdlMarker(ddl_directory.path.c_str());
+    CompleteDdl(plan, record);
+  }
+  void CompleteDdl(const DdlPlan &plan, const SpoolRecord &record)
+  {
+    RetryLockConflicts(lock_retry, [&] {
+      auto after = Snapshot(plan.database, plan.table);
+      auto after_new = Snapshot(plan.new_database, plan.new_table);
+      VerifyDdl(plan, after, after_new);
+      Sql(std::string("UPDATE ") + JOURNAL + " SET `after_table`=" + Hex(after) +
+          ",`after_new`=" + Hex(after_new) + ",`done`=1" + predicate);
+      Require(mysql_affected_rows(mysql) == 1, "DDL journal row changed or disappeared");
+    });
     FinishDdl(record);
   }
   void Recover()
@@ -562,7 +764,11 @@ struct Applier::Impl : Link
             "DDL journal belongs to another stream");
     auto rows = Sql(std::string("SELECT `sequence`,`file`,`position`,`ddl`,`before_table`,"
         "`before_new`,`after_table`,`after_new`,`done` FROM ") + JOURNAL + predicate, 9);
-    if (rows.empty()) return;
+    if (rows.empty())
+    {
+      ClearMarker();
+      return;
+    }
     const auto &row = rows.front();
     SpoolRecord record{Number(row[0]), row[1], Number(row[2]), {}};
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
@@ -573,9 +779,13 @@ struct Applier::Impl : Link
     Require(plan.sql == row[3], "noncanonical DDL journal");
     auto current = Snapshot(plan.database, plan.table);
     auto current_new = Snapshot(plan.new_database, plan.new_table);
+    auto marker = MarkerText(record, row[3], row[4], row[5]);
+    const bool ran = row[8] == "0" && ddl_directory.fd >= 0 &&
+                     DdlMarkerMatches(ddl_directory, marker);
     auto action = RecoveryAction(plan.operation, row[8] == "1", row[4], row[5],
-                                 row[6], row[7], current, current_new);
-    if (action == DdlRecoveryAction::Execute) ExecuteDdl(plan, record);
+                                 row[6], row[7], current, current_new, ran);
+    if (action == DdlRecoveryAction::Execute) ExecuteDdl(plan, record, marker);
+    else if (action == DdlRecoveryAction::Finish) CompleteDdl(plan, record);
     else
     {
       VerifyDdl(plan, current, current_new);
@@ -602,11 +812,12 @@ struct Applier::Impl : Link
     if (plan.operation != "CREATE" && plan.operation != "DROP")
       Require(!before.empty(), "DDL target table is missing");
     Require(before_new.empty(), "DDL destination already exists");
+    ClearMarker();
     Sql(std::string("INSERT INTO ") + JOURNAL + " VALUES (" + Hex(stream) + "," +
         std::to_string(record.sequence) + "," + Hex(record.source_file) + "," +
         std::to_string(record.source_position) + "," + Hex(plan.sql) + "," + Hex(before) +
         "," + Hex(before_new) + ",X'',X'',0)");
-    ExecuteDdl(plan, record);
+    ExecuteDdl(plan, record, MarkerText(record, plan.sql, before, before_new));
   }
   void DescribeNative(const std::string &db, const std::string &table)
   {
@@ -639,10 +850,29 @@ struct Applier::Impl : Link
   void Collect()
   {
     if (!commit_pending) return;
-    auto failure = committer->Wait();
+    std::exception_ptr failure;
+    {
+      Duration duration{timings.wait_committer_us};
+      failure = committer->Wait();
+    }
     commit_pending = false;
-    if (!failure.empty()) throw std::runtime_error(failure);
+    const bool committed = commit_done && commit_done->load();
+    commit_done.reset();
+    if (failure && !committed)
+    {
+      flushes.Fail();
+      std::rethrow_exception(failure);
+    }
+    flushes.Commit(pending_batches);
+    Applied(pending_rows);
     checkpoint = pending_checkpoint;
+    if (failure) std::rethrow_exception(failure);
+  }
+  void CollectAfter(const std::exception_ptr &error)
+  {
+    if (!commit_pending || LockFailure(error)) return;
+    try { Collect(); }
+    catch (...) {}
   }
   void Launch()
   {
@@ -651,13 +881,16 @@ struct Applier::Impl : Link
     const std::string row = PositionRow(open_target);
     const uint64_t batches = open_batches, target = open_target.sequence;
     auto *writes = &position_writes;
-    auto finish = [erase, row, first, last, batches, target, writes](Link &link) {
+    commit_done = std::make_shared<std::atomic<bool>>(false);
+    auto done = commit_done;
+    auto finish = [erase, row, first, last, batches, target, writes, done](Link &link) {
       struct PhaseReset
       {
         ~PhaseReset() { committer_phase = "IDLE"; }
       } phase_reset;
       committer_batches = batches;
       committer_target = target;
+      const auto flush_started = std::chrono::steady_clock::now();
       committer_phase = "FLUSHING";
       CompactPosition(*writes);
       link.Sql("BEGIN");
@@ -668,21 +901,41 @@ struct Applier::Impl : Link
       }
       catch (...)
       {
+        committer_checkpoint_us_total+= UsSince(flush_started);
         uint64_t ignored_first, ignored_last;
         EngineStage::TakeMerge(ignored_first, ignored_last);
         throw;
       }
+      committer_checkpoint_us_total+= UsSince(flush_started);
       committer_phase = "COMMITTING";
-      link.Sql("COMMIT");
+      const auto commit_started = std::chrono::steady_clock::now();
+      try
+      {
+        CommitHook();
+        link.Sql("COMMIT");
+      }
+      catch (...)
+      {
+        commit_failures_total.fetch_add(1, std::memory_order_relaxed);
+        uint64_t ignored_first, ignored_last;
+        EngineStage::TakeMerge(ignored_first, ignored_last);
+        throw;
+      }
+      done->store(true);
+      commit_calls_total.fetch_add(1, std::memory_order_relaxed);
+      committer_commit_us_total+= UsSince(commit_started);
       committer_phase = "CLEARING";
       std::string error;
-      bool failed = EngineStage::Clear(first, last, error);
+      const auto clear_started = std::chrono::steady_clock::now();
+      bool failed = ClearHook(error) || EngineStage::Clear(first, last, error);
+      committer_clear_us_total+= UsSince(clear_started);
       if (failed)
         throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
     };
-    ++flushes.flushes;
-    flushes.batches += open_batches;
-    flushes.max_batches = std::max(flushes.max_batches, open_batches);
+    flushes.Submit(open_batches);
+    pending_batches = open_batches;
+    pending_rows = open_rows;
+    open_rows = {};
     pending_checkpoint = open_target;
     open_batches = 0;
     open_bytes = 0;
@@ -693,8 +946,9 @@ struct Applier::Impl : Link
   {
     if (inject_pending && !InjectBusy()) JoinInject();
     if (inject_pending) return;
-    if (!open_batches || (commit_pending && committer->Busy())) return;
+    if (commit_pending && committer->Busy()) return;
     Collect();
+    if (!open_batches) return;
     Launch();
     if (!pipeline) Collect();
   }
@@ -706,6 +960,21 @@ struct Applier::Impl : Link
     Launch();
     Collect();
   }
+  void Quiesce()
+  {
+    std::exception_ptr failure;
+    if (inject_pending)
+    {
+      try { JoinInject(); }
+      catch (...) { failure = std::current_exception(); }
+    }
+    if (commit_pending)
+    {
+      try { Collect(); }
+      catch (...) { KeepFailure(failure, std::current_exception()); }
+    }
+    if (failure) std::rethrow_exception(failure);
+  }
   bool InjectBusy()
   {
     for (size_t w = 0; w < inflight_slices.size(); ++w)
@@ -715,21 +984,28 @@ struct Applier::Impl : Link
   void JoinInject()
   {
     inject_pending = false;
-    timings.injection_us += std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - inflight_submitted).count();
+    const auto wait_started = std::chrono::steady_clock::now();
     {
-      std::string failure;
+      std::exception_ptr failure;
+      for (size_t w = 0; w < inflight_slices.size(); ++w) KeepFailure(failure, workers[w]->Wait());
+      std::vector<InjectionWorker> measured;
+      std::vector<std::chrono::steady_clock::time_point> finished;
+      measured.reserve(inflight_slices.size());
+      finished.reserve(inflight_slices.size());
       for (size_t w = 0; w < inflight_slices.size(); ++w)
       {
-        auto error = workers[w]->Wait();
-        if (failure.empty()) failure = error;
+        measured.push_back({workers[w]->LastBusyUs(), workers[w]->LastCpuUs()});
+        finished.push_back(workers[w]->LastFinished());
       }
-      if (!failure.empty()) throw std::runtime_error(failure);
+      const auto span = InjectionSpanFromFinish(inflight_submitted, wait_started, finished);
+      timings.AddInjection(InjectionFromWorkers(span.wall_us, span.wait_us, measured));
+      if (failure) std::rethrow_exception(failure);
     }
     if (!committer) committer = std::make_unique<Worker>();
     if (!open_batches) open_first = inflight_batch;
     ++open_batches;
     open_bytes += inflight_total;
+    AddRows(open_rows, inflight_rows);
     open_target = inflight_target;
     inflight_effects.clear();
     inflight_slices.clear();
@@ -741,16 +1017,19 @@ struct Applier::Impl : Link
     if (accumulate && pipeline && commit_pending && committer->Busy() && open_bytes < accumulate_bytes) return;
     Collect();
     Launch();
-    if (!pipeline)
-    {
-      Duration duration{timings.checkpoint_us};
-      Collect();
-    }
+    if (!pipeline) Collect();
+  }
+  void Applied(const RowCounts &rows)
+  {
+    timings.row_events+= rows.images;
+    timings.row_changes+= rows.changes;
+    timings.row_events_unknown+= rows.unknown;
   }
   void ApplyStaged(const std::vector<SpoolRecord> &records, size_t end,
-                   std::vector<Effects> &&batch_effects)
+                   std::vector<Effects> &&batch_effects, const RowCounts &rows)
   {
     FinishInject();
+    inflight_rows = rows;
     inflight_effects = std::move(batch_effects);
     const auto &effects = inflight_effects;
     const std::string &format = effects.front().format;
@@ -759,6 +1038,7 @@ struct Applier::Impl : Link
     uint64_t total = 0;
     for (const auto &effect : effects)
       for (const auto &statement : effect.statements) total += statement.size();
+    timings.staged_statement_bytes+= total;
     while (workers.size() < inject_count) workers.push_back(std::make_unique<Worker>());
     auto &slices = inflight_slices;
     slices.clear();
@@ -797,6 +1077,7 @@ struct Applier::Impl : Link
     {
       for (size_t w = 0; w < slices.size(); ++w)
         workers[w]->Submit([this, &effects, &format, &slices, budget, batch, w](Link &link) {
+          InjectHook();
           const unsigned char *native_flags = inflight_native.data() + inflight_offsets[slices[w].first];
           bool any_native = false, any_fallback = false;
           for (size_t i = 0; i < inflight_offsets[slices[w].second] - inflight_offsets[slices[w].first]; ++i)
@@ -810,6 +1091,7 @@ struct Applier::Impl : Link
             ~StageScope() { EngineStage::SetWorker(false, 0, 0, 0); }
           } scope;
           EngineStage::SetWorker(true, static_cast<unsigned>(w), (uint64_t(w) + 1) << 40, batch);
+          link.tables = TableNames(effects, slices[w].first, slices[w].second);
           link.SendBinlog(format);
           link.Sql("BEGIN");
           std::string chunk;
@@ -844,6 +1126,7 @@ struct Applier::Impl : Link
     std::vector<Effects> effects;
     std::string format;
     size_t end = begin;
+    RowCounts rows;
     for (; end < records.size(); ++end)
     {
       const auto &record = records[end];
@@ -851,7 +1134,11 @@ struct Applier::Impl : Link
               "nonconsecutive spool sequence");
       Require(record.source_file.size() <= 4096 && record.source_position >= 4,
               "invalid checkpoint coordinates");
-      auto effect = DecodeEffects(record.payload, database, selection.get());
+      Effects effect;
+      {
+        Duration duration{timings.decode_us};
+        effect = DecodeEffects(record.payload, database, selection.get(), &shapes);
+      }
       Require(!selection || effect.transaction_end || record.payload == effect.format,
               "incomplete filtered transaction payload");
       Require(!selection || static_cast<unsigned char>(effect.format[effect.format.size() - 5]) == 1,
@@ -868,25 +1155,36 @@ struct Applier::Impl : Link
       }
       auto key = FormatKey(effect.format);
       if (!effects.empty() && key != format) break;
+      if (!effect.rollback) AddRows(rows, effect.rows);
       format = std::move(key);
       CheckBinlog(effect.format);
       for (const auto &statement : effect.statements) CheckBinlog(statement);
+      const bool native_on = native_decode.load(std::memory_order_relaxed);
       for (const auto &table : effect.tables)
       {
-        auto key = std::make_pair(table.database, table.table);
-        if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
-        if (native_decode.load(std::memory_order_relaxed) && !native.Known(table.database, table.table))
-          DescribeNative(table.database, table.table);
+        auto found = checked.find(table);
+        if (found == checked.end())
+        {
+          auto key = std::make_pair(table.database, table.table);
+          if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
+          found = checked.emplace(table, false).first;
+        }
+        if (native_on && !found->second)
+        {
+          if (!native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
+          found->second = true;
+        }
       }
       effects.push_back(std::move(effect));
       next = record.sequence;
     }
     if (inject_count > 1 || pipeline)
     {
-      ApplyStaged(records, end, std::move(effects));
+      ApplyStaged(records, end, std::move(effects), rows);
       return end;
     }
     CompactPosition(position_writes);
+    tables = TableNames(effects, 0, effects.size());
     Binlog(effects.front().format);
     Sql("BEGIN");
     std::string chunk;
@@ -895,6 +1193,7 @@ struct Applier::Impl : Link
     {
       for (const auto &statement : effect.statements)
       {
+        timings.staged_statement_bytes+= statement.size();
         if (statement.size() > budget - chunk.size())
         {
           Binlog(chunk);
@@ -906,6 +1205,8 @@ struct Applier::Impl : Link
     if (!chunk.empty()) Binlog(chunk);
     Save(records[end - 1]);
     Commit();
+    tables.clear();
+    Applied(rows);
     checkpoint = {records[end - 1].sequence, records[end - 1].source_file,
                   records[end - 1].source_position};
     return end;
@@ -915,12 +1216,17 @@ struct Applier::Impl : Link
 Applier::Applier(const std::string &database, const std::string &stream,
                  const std::string &identity, const std::string &initial_file,
                  uint64_t initial_position, const TableSelection *selection,
-                 unsigned inject_workers, bool pipeline) : impl_(std::make_unique<Impl>())
+                 unsigned inject_workers, bool pipeline, LockRetry lock_retry,
+                 DdlMarkerDirectory ddl_directory)
+    : impl_(std::make_unique<Impl>())
 {
+  impl_->lock_retry = std::move(lock_retry);
+  impl_->ddl_directory = std::move(ddl_directory);
   impl_->Init(database, stream, identity, initial_file, initial_position, selection,
               inject_workers ? inject_workers : 1, pipeline);
 }
 Applier::~Applier() = default;
+void Applier::UseDdlDirectory(DdlMarkerDirectory directory) { impl_->ddl_directory = std::move(directory); }
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
@@ -938,6 +1244,7 @@ void Applier::Settle()
   catch (...)
   {
     impl_->failed = true;
+    impl_->CollectAfter(std::current_exception());
     throw;
   }
 }
@@ -947,6 +1254,17 @@ void Applier::Poll()
   catch (...)
   {
     impl_->failed = true;
+    impl_->CollectAfter(std::current_exception());
+    throw;
+  }
+}
+void Applier::Quiesce()
+{
+  try { impl_->Quiesce(); }
+  catch (...)
+  {
+    impl_->failed = true;
+    mysql_real_query(impl_->mysql, "ROLLBACK", 8);
     throw;
   }
 }
@@ -964,6 +1282,21 @@ ApplyTimings Applier::Timings()
 {
   auto timings = impl_->timings;
   impl_->timings = {};
+  const auto flush_total = committer_checkpoint_us_total.load();
+  const auto commit_total = committer_commit_us_total.load();
+  const auto clear_total = committer_clear_us_total.load();
+  const auto commits_total = commit_calls_total.load();
+  const auto failures_total = commit_failures_total.load();
+  timings.committer_checkpoint_us = flush_total - impl_->published_committer_checkpoint_us;
+  timings.committer_commit_us = commit_total - impl_->published_committer_commit_us;
+  timings.committer_clear_us = clear_total - impl_->published_committer_clear_us;
+  timings.commits = commits_total - impl_->published_commits;
+  timings.commit_failures = failures_total - impl_->published_commit_failures;
+  impl_->published_committer_checkpoint_us = flush_total;
+  impl_->published_committer_commit_us = commit_total;
+  impl_->published_committer_clear_us = clear_total;
+  impl_->published_commits = commits_total;
+  impl_->published_commit_failures = failures_total;
   return timings;
 }
 void Applier::Recover()
@@ -984,10 +1317,16 @@ void Applier::Recover()
 }
 size_t Applier::Apply(const std::vector<SpoolRecord> &records)
 {
-  try { return impl_->Apply(records); }
+  try
+  {
+    const size_t applied = impl_->Apply(records);
+    ApplyHook();
+    return applied;
+  }
   catch (...)
   {
     impl_->failed = true;
+    impl_->CollectAfter(std::current_exception());
     mysql_real_query(impl_->mysql, "ROLLBACK", 8);
     throw;
   }

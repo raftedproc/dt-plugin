@@ -5,7 +5,7 @@
 #include <unistd.h>
 using namespace duckdb;
 int main(int argc,char**argv){
-  std::string path="/tmp/opencode/walb/r.db";
+  std::string path="walreplay.db";
   if(!strcmp(argv[1],"write")){
     std::filesystem::remove(path); std::filesystem::remove(path+".wal");
     DuckDB db(path); Connection con(db);

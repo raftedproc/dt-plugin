@@ -143,7 +143,13 @@ struct Spool::Impl
   std::vector<SegmentInfo> segments;
   std::deque<Entry> entries;
   uint64_t bytes = 0, last = 0, limit = 0;
+  uint64_t index_bytes = 0;
   bool failed = false;
+
+  static uint64_t EntryBytes(const Entry &entry)
+  {
+    return sizeof(entry) + 32 + entry.segment.capacity() + 1;
+  }
 
   struct Parsed { uint64_t sequence, position, file, payload; uint32_t body_crc; };
 
@@ -253,6 +259,7 @@ struct Spool::Impl
         Require(record.sequence > 0 && (!have_record || (last != UINT64_MAX && record.sequence == last + 1)), "nonmonotonic sequence");
         Require(offset != 0 || names[i] == SegmentName(record.sequence), "segment sequence mismatch");
         entries.push_back({record.sequence, offset, size, names[i]});
+        index_bytes+= EntryBytes(entries.back());
         have_record = true;
         last = segments.back().last = record.sequence;
         offset += size;
@@ -285,7 +292,7 @@ uint64_t Spool::Append(const std::string &file, uint64_t pos, const std::string 
   return AppendBatch(records);
 }
 
-uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
+uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records, const std::function<void()> &before_visible)
 {
   auto &s = *impl_;
   std::lock_guard<std::mutex> appender(s.append_mutex);
@@ -353,9 +360,14 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records)
     }
     flush();
     Sync(s.active.value);
+    if (before_visible) before_visible();
     {
       std::lock_guard<std::mutex> guard(s.mutex);
-      for (auto &entry : entries) s.entries.push_back(std::move(entry));
+      for (auto &entry : entries)
+      {
+        s.index_bytes+= Impl::EntryBytes(entry);
+        s.entries.push_back(std::move(entry));
+      }
       size_t first_new = 0;
       if (had_segment) { s.segments.back() = segments.front(); first_new = 1; }
       for (size_t i = first_new; i < segments.size(); ++i) s.segments.push_back(std::move(segments[i]));
@@ -429,6 +441,20 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
   return result;
 }
 
+uint64_t Spool::IndexBytes() const
+{
+  auto &s = *impl_;
+  std::lock_guard<std::mutex> guard(s.mutex);
+  return s.index_bytes;
+}
+
+uint64_t Spool::Records() const
+{
+  auto &s = *impl_;
+  std::lock_guard<std::mutex> guard(s.mutex);
+  return s.entries.size();
+}
+
 uint64_t Spool::PendingBytes(uint64_t sequence, uint64_t max_bytes, bool *full) const
 {
   auto &s = *impl_;
@@ -464,8 +490,11 @@ void Spool::DiscardThrough(uint64_t sequence)
     {
       const auto segment = s.segments.front();
       s.bytes -= segment.bytes;
-      s.entries.erase(s.entries.begin(), std::find_if(s.entries.begin(), s.entries.end(),
-          [&](const Impl::Entry &entry) { return entry.segment != segment.name; }));
+      auto last = std::find_if(s.entries.begin(), s.entries.end(),
+          [&](const Impl::Entry &entry) { return entry.segment != segment.name; });
+      for (auto entry = s.entries.begin(); entry != last; ++entry)
+        s.index_bytes-= Impl::EntryBytes(*entry);
+      s.entries.erase(s.entries.begin(), last);
       s.segments.erase(s.segments.begin());
       dropped.push_back(segment);
     }
@@ -486,6 +515,8 @@ void Spool::DiscardThrough(uint64_t sequence)
     throw;
   }
 }
+
+int Spool::DirectoryFd() const { return impl_->directory.value; }
 
 uint64_t Spool::Bytes() const
 {

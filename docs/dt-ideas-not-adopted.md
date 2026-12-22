@@ -1,6 +1,6 @@
 # Ideas that were measured and not adopted
 
-Ideas for the CDC replica's apply speed that were tried, measured or priced and then left out. Each entry keeps the measurement, the reason and what would bring it back. What the branch does adopt, and the list of measured bottlenecks, is in `docs/cdc-apply-speed-changes.md` (section Bottlenecks and leads).
+Ideas for the DT apply speed that were tried, measured or priced and then left out. Each entry keeps the measurement, the reason and what would bring it back. What the branch does adopt, and the list of measured bottlenecks, is in `docs/dt-apply-speed-changes.md` (section Bottlenecks and leads).
 
 ## Delete replaced rows by DuckDB row id instead of scanning the table
 
@@ -98,6 +98,11 @@ How to bring it back: send it to DuckDB as a pull request and take it with a ver
 - **CRC32C for the spool checksum.** About twice the zlib CRC32 speed in the microbenchmark, but the checksum is not the limit (the zlib switch showed no effect on drain or live), and it changes the spool format, which needs a migration of existing spools.
 - **Early spool group flush.** Sync and publish a group as soon as the previous sync finished, instead of waiting for `duckdb_cdc_spool_group_timeout_ms` (default 1000 ms). Lowers data age at low load only, and changes what the setting means. Not measured.
 - **Tables of a flush in reverse alphabetical order.** Cut the time the applier lost to a checkpoint in two of three runs of a standalone test; the commit still waited. Evidence thin, not measured on a replica.
+- **Spread the merge of a flush over several connections** (`DUCKDB_DT_MERGE_WORKERS`). The merge per flush went from 53.1 to 191.6 ms over three interleaved pairs: four connections, each with its own sixteen-thread pool, contend for writes to one database, while the microbenchmark that promised 3.2 times ran bare DELETEs with one thread per connection. It also splits the one transaction of a flush, so a failure between tables leaves a target that a restart cannot reconcile with the spool. Removed.
+- **Keep the staged keys of a table in one buffer** instead of one string per row. Faster only in a local microtest with keys longer than 15 bytes (shorter keys need no allocation); on the AWS drain with integer keys +1.7 %, inside the noise. Removed.
+- **Start the stage chunk larger** than 128 rows. 512 and 2048 rows were not faster; only the number of allocations changed. Removed.
+- **Seed the pending counters from the spool index at startup** instead of reading the backlog. Reverted: `PendingBytes(checkpoint, 0)` returns zero for a zero budget, so the seeded bytes were always zero, and the seed was dropped only when the applied sequence reached its end, so applying all records but the last still published the whole backlog as pending. A follow-up that fixed the units and skipped service records stopped its head scan at the first non-zero timestamp, which is not the oldest one, and its 64-record tail window could miss the last commit. The startup scan is exact and stays until a decay that is exact too.
+- **Publish the spool figures from mirrors, without waiting for an append.** Reverted: the premise did not hold, since `AppendBatch` holds the spool mutex only around the reads before the write and the splice after it, and the group fsync runs under the append mutex alone, so the status readers never waited for a sync. The mirrors were also never seeded at startup, so after a restart on a drained spool the spool status variables read zero.
 
 ## Ideas that cost something
 

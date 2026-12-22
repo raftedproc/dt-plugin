@@ -1,0 +1,415 @@
+# Enabling DT on a MariaDB target with DuckDB
+
+Instructions for the current implementation of the separate engine/plugin version `2.0.1-3` (plugin API 10). Both descriptors have maturity STABLE; this does not lift the limitations listed below and does not mean full release/SDK acceptance. The plugin is not a built-in MariaDB applier.
+
+## 1. What must be installed
+
+The target needs two separate packages: the DuckDB engine (`ha_duckdb.so`) and the data transfer plugin (DT, `duckdb_cdc.so`), of exactly the same version and built for the matching MariaDB plugin SDK/server version. The current shared version is `2.0.1-3` from `VERSIONS`. Native DEB/RPM dependencies require the exact engine pair; for TGZ, check the installed `duckdb-cdc-pair.txt` and the server/SDK match by hand.
+
+The engine contains no DT descriptor and does not depend on Connector/C. By default `build.sh` builds both projects independently (`--cdc OFF` or `DUCKDB_CDC=OFF` builds only the engine). A direct engine build does not build DT; the root `-DDUCKDB_CDC=OFF` only turns off the extra DT packaging through CPack. Separate DT build: `cmake -S cdc -B build-cdc` and `cmake --build build-cdc -j 4`, without DuckDB backend dependencies.
+
+The standard packaged `duckdb.cnf` loads the engine and the SQL functions by name, but not DT; `run_in_duckdb()` stays OFF. The file does not set `plugin-maturity` and does not relax the server policy. The engine and DT are declared `stable`; the operator config below explicitly uses the `stable` policy. The DT package installs only the inactive `duckdb-cdc.cnf.example`: installing both packages does not turn on the daemon or the runtime. Loading requires the separate protected operator config below.
+
+DT does not need `CHANGE MASTER` or `START SLAVE`. Do not run the built-in MariaDB applier and DT writing to the same target tables at the same time.
+
+The examples below use these placeholder values:
+
+| Parameter | Example |
+|---|---|
+| Source hostname | `oltp-primary.example.net` |
+| Source TCP port | `3306` |
+| Target address as seen by the source | `192.0.2.20` |
+| Transferred database | `app` |
+| DT stream | `app-main` |
+| Unique server ID of the reader | `112405` |
+
+Replace the addresses, names, paths and all placeholders with your own values.
+
+## 2. Prepare the OLTP source
+
+The source must provide a MariaDB binary log with these settings:
+
+```ini
+[mariadbd]
+server-id=101
+log-bin=source-bin
+binlog-format=ROW
+binlog-row-image=FULL
+binlog-checksum=CRC32
+```
+
+Apply changes on the source with its usual administrative procedure. Make sure the writing sessions also use the required format: changing global defaults does not automatically reconfigure all existing sessions.
+
+To check:
+
+```sql
+SELECT @@global.log_bin, @@global.server_id,
+       @@global.binlog_format, @@global.binlog_row_image,
+       @@global.binlog_checksum;
+```
+
+TLS must be configured on the source. The name `oltp-primary.example.net` must match the server certificate; the CA must be trusted by the target. Do not turn off certificate verification: the reader requires TLS, certificate verification and an established TLS cipher.
+
+Create a separate account limited to the real address of the target:
+
+```sql
+CREATE USER 'duckdb_cdc'@'192.0.2.20'
+  IDENTIFIED VIA mysql_native_password
+  USING PASSWORD('REPLACE_WITH_STRONG_PASSWORD')
+  REQUIRE SSL;
+
+GRANT REPLICATION SLAVE ON *.*
+  TO 'duckdb_cdc'@'192.0.2.20';
+```
+
+The current reader allows exactly `mysql_native_password`. These are privileges for reading the binary log, not for a separate snapshot export. Do not store the real password in shared scripts, shell history or the repository.
+
+Binary log retention must cover the bootstrap time and any possible DT downtime or lag. The async reader does not tell the source that the binary log can already be deleted. Do not purge needed files or run RESET MASTER while a stream is active.
+
+## 3. Prepare the initial snapshot — required before enabling
+
+There is no built-in initial load inside the daemon. The external `cdc/bootstrap.py` runs a consistent mydumper dump and a data-only myloader restore; instructions and limitations for sysbench are in the [initial snapshot runbook](dt-sysbench-bootstrap.md). It does not restart the server, does not enable the data transfer and does not reset an old stream. The manual workflow without Python for any supported database/set of tables is in the [mydumper snapshot runbook](dt-mydumper-snapshot.md). The bootstrap procedure must provide:
+
+1. A consistent initial schema and rows on the target.
+2. User tables on the target with `ENGINE=DuckDB` and a PRIMARY KEY.
+3. The source file/position that match exactly this snapshot.
+
+You cannot take the current `SHOW MASTER STATUS` after an arbitrary data copy and treat it as the starting position: changes between the copy and that position can be lost or applied twice.
+
+Database/table names and column definitions must match the supported DT mapping source → DuckDB. Do not blindly replace ENGINE as text in arbitrary source DDL.
+
+The target must have no independent writers and no DDL on the transferred tables. For now this is an operating contract and a matter of access rights, not a separate engine-level lock. Give analytical users only the read privileges they need.
+
+## 4. Add a protected config on the target
+
+Keep the standard packaged `duckdb.cnf`. Create an additional file that is read after it, for example:
+
+- DEB: `/etc/mysql/mariadb.conf.d/z90-duckdb-cdc.cnf`;
+- RPM: `/etc/my.cnf.d/z90-duckdb-cdc.cnf`;
+- TGZ: in the `etc/my.cnf.d` that the installed server prefix actually includes.
+
+Check that the chosen directory is included in the server configuration. The file with the password must be readable only by the administrator and the MariaDB service, for example root/the service group with mode `0640`. The CA and the client private key must also have correct permissions.
+
+The template below must not be used without replacing the placeholders. In particular, `SOURCE_SNAPSHOT_POSITION` must become the integer obtained from the bootstrap, not an arbitrarily chosen position.
+
+```ini
+[mariadbd]
+plugin-maturity=stable
+plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
+
+duckdb-dml-in-batch=ON
+duckdb-ignore-pk=ON
+duckdb-cdc-enabled=OFF
+
+duckdb-cdc-source-host=oltp-primary.example.net
+duckdb-cdc-source-port=3306
+duckdb-cdc-source-user=duckdb_cdc
+duckdb-cdc-source-password="REPLACE_IN_PROTECTED_CONFIG"
+duckdb-cdc-source-tls-ca=/etc/mysql/tls/source-ca.pem
+
+duckdb-cdc-server-id=112405
+duckdb-cdc-database=app
+duckdb-cdc-stream=app-main
+
+duckdb-cdc-source-file=SOURCE_SNAPSHOT_BINLOG_FILE
+duckdb-cdc-source-position=SOURCE_SNAPSHOT_POSITION
+
+duckdb-cdc-spool-directory=/var/lib/mysql/duckdb_cdc
+duckdb-cdc-spool-bytes=1073741824
+duckdb-cdc-spool-group-timeout-ms=1000
+duckdb-cdc-spool-group-bytes=4194304
+
+duckdb-cdc-batch-timeout-ms=1000
+duckdb-cdc-batch-bytes=4194304
+```
+
+`duckdb-ignore-pk=ON` makes the engine create target tables without a primary key index in DuckDB; the tables still declare their PRIMARY KEY in MariaDB, which DT requires. Set it before the target tables are created: it does not change existing tables. With the engine default (OFF) uniqueness is checked again on the target, and by other rules than on the source: for a case- or accent-insensitive key such as `utf8mb4_spanish_ci`, `n` and `ñ` count as one key, so the data transfer stops with ERROR on rows that the source accepts. The index also slows down applying. Both compaction modes skip tables with separate indexes, including the unique expression index on collated primary keys.
+
+In the current branch the engine and DT descriptors are marked `stable`, so loading them does not require relaxing the policy to `gamma` or `experimental`. This does not replace functional and release checks. `plugin-maturity` is a server-wide policy, not an exception for a single plugin.
+
+Do not add the named load `DUCKDB=ha_duckdb.so` a second time: the standard config already loads the engine. DT uses its own named load, not a repeated auto-load of all descriptors in the library.
+
+`duckdb-cdc-server-id` is required and must differ from the source server ID and from the IDs of all other readers connected to the source. The spool directory must belong to the MariaDB service, have restricted permissions and enough free space. Use the actual datadir/path of your target; do not share one spool between several streams.
+
+If the source requires a client certificate, also set:
+
+```ini
+[mariadbd]
+duckdb-cdc-source-tls-cert=/etc/mysql/tls/cdc-client-cert.pem
+duckdb-cdc-source-tls-key=/etc/mysql/tls/cdc-client-key.pem
+```
+
+The password is not exposed as an SQL system variable. Connection settings, starting coordinates and the spool are set at startup; they cannot be replaced with an arbitrary SET GLOBAL while running.
+
+### 4.1. Filtering by databases and tables
+
+The main template above uses the legacy single-database mode. **When you first set up a stream**, to turn on filtering remove `duckdb-cdc-database=app` and add `duckdb-cdc-include-tables` to the same protected target config. The other connection settings are set as above; the snapshot and its coordinates must match the chosen tables.
+
+An already active legacy stream cannot be switched to filtered mode by simply replacing this line: its checkpoint/spool have a different binding, and there is no automatic migration.
+
+Compaction is not available in filtered mode: `duckdb-cdc-vacuum-swap` compacts the tables of the `duckdb-cdc-database` database, which does not exist in this mode. If `vacuum-swap`, `vacuum-every` and `checkpoint-wal-bytes` are set above zero together with `include_tables`, the plugin loads, but when the data transfer is enabled the state goes straight to ERROR with the message "compacts the tables of duckdb_cdc_database and cannot be used with include_tables"; if `checkpoint-wal-bytes` is zero, compaction simply does not start and the plugin writes a warning to the error log.
+
+Choose **one** of the following options. These are alternative settings of one stream, not several readers running at the same time.
+
+#### All tables of one database
+
+```ini
+[mariadbd]
+duckdb-cdc-include-tables=app.*
+```
+
+All tables of `app` are selected; DML of other databases is skipped and the checkpoint advances. This differs from `duckdb-cdc-database=app`: the legacy mode does not filter other databases but stops applying on their TABLE_MAP events.
+
+#### All tables of several databases
+
+```ini
+[mariadbd]
+duckdb-cdc-include-tables=app.*,crm.*
+```
+
+All tables of `app` and `crm` are selected; DML of the other databases is not applied on the target. Both selected databases need a consistent bootstrap with one starting file/position.
+
+#### Only the listed tables
+
+```ini
+[mariadbd]
+duckdb-cdc-include-tables=app.orders,app.customers,crm.contacts
+```
+
+Only these three tables are selected. For example, DML on `app.audit_log` and `crm.history` is skipped even if these tables exist on the target.
+
+#### Mixed allowlist: single tables and a whole database
+
+```ini
+[mariadbd]
+duckdb-cdc-include-tables=app.orders,app.customers,crm.*
+```
+
+For this option:
+
+| Source table | DML on the target |
+|---|---|
+| `app.orders` | Applied |
+| `app.customers` | Applied |
+| `app.audit_log` | Skipped |
+| `crm.contacts` | Applied |
+| `crm.history` | Applied |
+| `other.orders` | Skipped |
+
+Names are kept: `app.orders` on the source is applied to `app.orders` on the target, with no remapping of the database or table. If one source transaction changes `app.orders`, `app.audit_log` and `crm.contacts`, the selected changes to `app.orders` and `crm.contacts` are committed together with the checkpoint; `app.audit_log` on the target does not change. If all changes are excluded, only the checkpoint advances.
+
+**This table describes DML, not permission to silently ignore arbitrary DDL.** The DDL and rename rules are below: unsupported SQL can stop the stream even outside the allowlist.
+
+#### General rules and limitations
+
+Do not set `duckdb-cdc-database` and `duckdb-cdc-include-tables` together. If include_tables is absent, the old single-database mode is kept; an explicit empty or whitespace-only value is an error, not a way to turn off the filter.
+
+- `app.orders` selects one table, `crm.*` selects all tables of a database. New tables under `crm.*` are selected too, but their creation must go through the supported DDL path. There is no regex, exclude, column/row filtering or separate source → target name mapping. `*.*`, `app.order_*` and `app.%` are not supported.
+- Rule components are unquoted ASCII `[A-Za-z0-9_$]`, 1..64 bytes. Spaces are allowed around CSV items, not inside names; `%` and partial `*` are forbidden, `_` is an ordinary character.
+- Before enabling, load a consistent snapshot of all selected tables with the original names, column order/types and PK. The selected tables of snapshot P0 must be created on the target in advance as DuckDB tables; new ones after P0 can be created with supported CREATE TABLE. Target databases must be prepared in advance; CREATE DATABASE is not transferred. Excluded tables may be missing.
+- The source and the target must have the same actual `lower_case_table_names`. The reader checks it before the first filtered apply and before replaying the pending DDL journal, so the source must be reachable at start/restart even when a local backlog exists. Until journal recovery finishes, metrics_ready=0 and apply_stage=RECOVERING. Unicode case folding is not implemented; an ambiguous comparison ends with an error.
+- In a mixed transaction the selected changes are committed together with the checkpoint; a fully excluded transaction advances the checkpoint with no user writes. The applied/lag counters describe the processed source cursor, including skipped changes, not the number of written rows.
+- DDL is first fully parsed by the existing whitelist: CREATE/DROP TABLE, TRUNCATE, a single RENAME and ALTER ADD/DROP COLUMN. Selected objects go through the barrier/journal; for objects proven excluded, only the checkpoint is written, without changing the target catalog. An explicit `db.table` takes precedence over the default database of the Query event.
+- **Unsupported or ambiguous SQL stops the stream even for an excluded table**: for example MODIFY, CREATE SELECT/LIKE, database-wide DDL, multi-table statements, DEFAULT expressions other than literals, FK/UNIQUE/generated and arbitrary ALTER. This is not a universal SQL classifier.
+- RENAME across the filter boundary is forbidden in both directions: an incoming rename does not replace a snapshot of the existing rows. Two selected names are allowed only within one database; the engine does not support cross-schema rename. Two excluded names may be in different databases.
+- The pending DDL journal holds qualified canonical SQL and is checked again against the same filter during recovery. An ambiguous CREATE/ALTER that ran but has no durable completion marker stays in ERROR; manual reconciliation of the catalogs is not replaced by automatic replay. CREATE IF NOT EXISTS does not fix schemas that already diverged; a PK and a consistent bootstrap remain required.
+- The list is immutable for a stream. Reordering, duplicates and exact rules under an already given `db.*` are allowed, but a change in the actual selected set blocks resume with an identity mismatch. Do not work around it by deleting metadata/spool or by a new stream without a consistent bootstrap.
+- The new scope is bound by SHA256 to the checkpoint/spool; the legacy column `source_database` is empty in a filtered checkpoint. There is no automatic migration of an old single-database stream.
+- Filtering happens after durable capture: the raw spool also contains excluded data. It does not reduce upstream traffic and is not a security boundary.
+
+Keep the DT runtime OFF until the bootstrap and the settings are checked.
+
+## 5. Restart the target and check loading
+
+After preparing the config, schedule a restart of the target in the usual way for this installation. DT is left OFF so that the bootstrap and the settings can be checked first.
+
+```sql
+SELECT @@plugin_maturity;
+
+SELECT PLUGIN_NAME, PLUGIN_TYPE, PLUGIN_STATUS, PLUGIN_MATURITY
+FROM information_schema.PLUGINS
+WHERE PLUGIN_NAME IN ('DUCKDB', 'DUCKDB_CDC');
+
+SELECT @@global.duckdb_cdc_enabled;
+SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_state';
+SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_error';
+```
+
+Expected:
+
+- server policy `stable` from the operator config above;
+- DUCKDB is an ACTIVE storage engine with maturity Stable;
+- DUCKDB_CDC is an ACTIVE daemon with maturity Stable;
+- `duckdb_cdc_enabled=0`, state STOPPED, empty error.
+
+ACTIVE in information_schema.PLUGINS means the plugin is loaded, not that the data transfer is running. Before the first enable, `_duckdb_cdc.checkpoints` may not exist yet.
+
+## 6. Enable applying
+
+Only after checking the snapshot and its matching coordinates:
+
+```sql
+SET GLOBAL duckdb_cdc_enabled=ON;
+
+SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%';
+SELECT * FROM _duckdb_cdc.checkpoints;
+```
+
+Check again later, not right after SET: initialization and connection run asynchronously, and the checkpoint appears after the applier initializes.
+
+Main indicators:
+
+| Indicator | Meaning |
+|---|---|
+| `Duckdb_cdc_state`, `Duckdb_cdc_error` | State and reason for stopping |
+| `Duckdb_cdc_source_connected` | Whether a source connection is open |
+| `Duckdb_cdc_received_file/position` | Durable received coordinates |
+| `Duckdb_cdc_applied_file/position` | Applied coordinates |
+| `Duckdb_cdc_pending_records/bytes` | Known unapplied queue |
+| `Duckdb_cdc_buffered_records/bytes` | RAM buffer, not yet in the durable spool |
+| `Duckdb_cdc_spool_index_bytes`, `Duckdb_cdc_spool_records` | In-RAM spool index: the cost of one index entry for each queue record, outside the `duckdb_cdc_spool_bytes` budget. It does not shrink until the segment rotates, so it can be high when `Duckdb_cdc_spool_bytes` is small |
+| `Duckdb_cdc_apply_lag_seconds` | Approximate delay based on known events |
+| `Duckdb_cdc_apply_stage` | Current applier stage; `LOCK_WAIT` means applying waits for a lock held by another session (section 6.2) |
+| `Duckdb_cdc_apply_lock_waits`, `Duckdb_cdc_apply_lock_retries`, `Duckdb_cdc_apply_lock_wait_us` | Number of lock waits, number of failed attempts (including the first) and total wait time since server start |
+
+Lag does not guarantee the exact distance to the current source head; UNKNOWN is expected when there is no connection. Equal received/applied values alone do not prove that the current source head has been reached.
+
+### 6.1. Data path and apply speed
+
+```
+ source MariaDB: binary log (ROW, FULL, CRC32)
+      |  TLS
+      v
+ reader -> group in RAM -> fsync -> spool (files in spool-directory)
+                                      |
+      read-ahead: a second thread reads and checks the CRC32 of
+      the next full batch in advance while the current one is applied
+                                      |
+                                      v
+ applier: decodes row events, counts rows, puts them into the stage
+          (in memory; a table is checked once until the next DDL;
+           a table with an unsupported column type goes through BINLOG)
+                                      |
+                                      v
+ committer: BEGIN, merge stage into tables, position, COMMIT
+            (meanwhile the applier already prepares the stage of the
+             next batch; the engine gives the plugin a stage report:
+             merge, flush and clear times and the row count)
+                                      |
+                                      v
+ DuckDB: transferred tables + _duckdb_cdc.checkpoints
+```
+
+The stage is the rows of a batch that the engine holds until the merge. The merge moves them into the tables inside the committer's transaction.
+
+The applier sees only records already flushed to the spool on disk. The batch rows and the position are committed in one DuckDB transaction, so after a crash or rollback everything after the last position is repeated from the spool and is not applied twice.
+
+When the target catches up with a backlog, the bottleneck is the single applier thread. In this version part of its work is taken off it:
+
+- the next full batch is read from the spool by a second thread while the current one is applied; this uses up to another batch of memory (`duckdb_cdc_batch_bytes`, at most a quarter of `duckdb_cdc_spool_bytes`). A transaction larger than that limit is applied alone and is read on the apply thread without read-ahead, so it does not add a second copy of itself in memory;
+- rows for the counters are counted while the events are decoded, without a second pass;
+- on arm64 Linux the CRC32 of the spool and of the source events is computed with CPU instructions; the result is the same as zlib, so the spool format does not change;
+- a table is checked against the native decoder once until the next DDL, not in every transaction;
+- in the engine, a staged row with the same key as the row staged just before it is folded into it.
+
+These have no settings.
+
+Three earlier settings are now ON by default (previously OFF): `duckdb_cdc_apply_pipeline`, `duckdb_cdc_apply_accumulate` and `duckdb_cdc_native_decode`. A config that does not set them works like this after the upgrade:
+
+- the next batch is prepared during the COMMIT of the previous one (pipeline);
+- accumulated batches commit together. The applier checks `duckdb_cdc_accumulate_bytes` (512 MiB) after each batch, so the last batch can take the total above the threshold;
+- the plugin decodes row events itself.
+
+Tables that take part in a FOREIGN KEY, as child or as parent, are not accepted by the staged apply (`duckdb-cdc-apply-pipeline=ON` or `duckdb-cdc-inject-workers` above 1), with native decode on or off: the data transfer stops with ERROR before any row of the batch is written, and the server log names the table. To transfer such tables set `duckdb-cdc-apply-pipeline=OFF` and `duckdb-cdc-inject-workers=1` and restart the server.
+
+To restore the old behavior, set `duckdb-cdc-apply-pipeline=OFF`, `duckdb-cdc-apply-accumulate=OFF` and `duckdb-cdc-native-decode=OFF` in the config and restart the server. Pipeline and accumulate can be changed only this way. `duckdb_cdc_native_decode` can also be turned off at runtime with `SET GLOBAL`.
+
+`duckdb_cdc_batch_bytes` is at most 256 MiB and at most a quarter of `duckdb_cdc_spool_bytes`. A larger value is reduced to a quarter and a warning is written to the error log.
+
+Measurement on AWS Graviton (backlog drain, three runs each): these changes together gave 268 thousand records/s against 163 thousand without them; see `docs/dt-apply-speed-changes.md`, "Apply thread".
+
+Counters. The plugin of this version works only with an engine of plugin API 10 (package `2.0.1-3`). The engine gives the plugin a stage report, and the plugin publishes it together with its own counters in `SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_%'`. The meaning and limits of each counter are in the implementation plan, sections ["flushes and injection"](dt-daemon-plugin-implementation-plan.md#show-status-counters-flushes-and-injection) and ["stage time, volume and consistency"](dt-daemon-plugin-implementation-plan.md#show-status-counters-stage-time-volume-and-consistency).
+
+Limitations. If the read-ahead ends with an error (for example, a damaged spool record), the plugin goes to ERROR, as with a normal read. Only if the second thread could not be started is the batch read in the main thread. Integration tests use the old path by default (pipeline, accumulate and native decode off). So the new defaults are covered by automatic tests less than the old ones.
+
+### 6.2. Lock waits
+
+The applier session waits for another session's lock for at most 2 s (`lock_wait_timeout=2`). Previously error 1205 (lock not acquired) or 1213 (deadlock) in this session stopped the data transfer in ERROR until a manual OFF/ON. Now the applier rolls back the transaction, shows `apply_stage=LOCK_WAIT` and retries until the lock is released. Nothing needs to be enabled.
+
+```
+ state RUNNING, apply_stage IDLE / APPLYING
+        |
+        | 1205: lock not acquired within 2 s
+        | 1213: deadlock, immediately
+        v
+ state RUNNING, apply_stage LOCK_WAIT
+   rollback; pause 0.25 -> 0.5 -> 1 -> 2 -> 4 s, then every 4 s;
+   batches after the last position are read again from the spool
+        |                        |
+        | commit succeeded       | OFF or shutdown
+        v                        v
+ state RUNNING,                  state STOPPED; batches
+ apply_stage IDLE / APPLYING;    are applied on the next
+ log says `the lock wait ended`  enable
+
+ On enable: state RECOVERING, apply_stage LOCK_WAIT
+ until the applier opens its tables; then the same.
+
+ Still ERROR: any other SQL error, including 1296
+ (a write conflict inside DuckDB itself).
+```
+
+Where locks on the target come from: a backup holds `FLUSH TABLES WITH READ LOCK` or `BACKUP STAGE`; an administrator ran `LOCK TABLES`; an `ALTER`, `RENAME`, `TRUNCATE` or `DROP` that came from the source waits for an open transaction that read this table.
+
+What you see during the wait:
+
+- `Duckdb_cdc_state` stays RUNNING; `Duckdb_cdc_apply_lock_waits`, `_lock_retries` and `_lock_wait_us` grow. An attempt interrupted by a lock can also increase `Duckdb_cdc_flush_failures`, `Duckdb_cdc_commit_failures` and `Duckdb_cdc_apply_calls`;
+- the reader keeps receiving the binary log: received grows, applied stays. If the spool fills up, the state goes to BACKPRESSURE until space is freed;
+- each attempt prepares the stage of the same batches again, so a long wait wastes CPU;
+- row counters (`Duckdb_cdc_row_changes` and others) are not increased by attempts: they count only applied rows;
+- the server log gets a warning at the start of the wait, then once every 60 s, and the message `the lock wait ended` when the applier moves again.
+
+`SET GLOBAL duckdb_cdc_enabled=OFF` and shutdown do not wait for the lock to be released. The pause is interrupted at once. The current attempt and the wait for an already submitted commit each last at most 2 s.
+
+The DDL journal is the table `_duckdb_cdc.ddl_recovery`: the applier marks started and completed DDL in it. Its recovery runs after the spool directory has been checked (stream identity) and locked, so a start with a wrong identity or a directory held by another instance does not touch the journal or the `ddl-done` file. Journal recovery at startup waits for a lock in the same way. If a lock arrives right after transferred DDL, when the applier marks it as completed, only this mark is repeated. Previously such a case ended with ERROR "ambiguous DDL recovery".
+
+Right after DDL the applier saves a small `ddl-done` file in the spool directory. If during this wait the data transfer is turned off, the server is stopped or the process crashes, the next start uses this file to finish the mark; the file is written, read and removed only in the directory that the spool opened, checked and locked at start (owned by the server user, not writable by others, not a symbolic link), even if another directory takes its path later. The file itself must be a regular file of the server user with mode 0600. CREATE, ALTER, DROP and RENAME are not run a second time; TRUNCATE runs again, and that is safe: no rows have been applied after it yet. ERROR "ambiguous DDL recovery" remains only for CREATE and ALTER: if the process crashed between the end of the DDL and writing the file to disk, or if the spool directory was replaced.
+
+With native decode (the default) rows are written to the DuckDB table bypassing MariaDB table locks, so `LOCK TABLES` on a transferred table usually does not interfere. It is waited for by events that go through `BINLOG` SQL and by the first access to the table after start or DDL. Applying is always stopped by FTWRL, by `BACKUP STAGE` starting from `FLUSH`, and by locks on the `_duckdb_cdc` tables: the DuckDB engine does not declare online backup support, so any write to its tables waits for the backup already at the `FLUSH` stage.
+
+Reads do not stop applying: SELECT, including long aggregates, joins and an open `START TRANSACTION WITH CONSISTENT SNAPSHOT`, see their own snapshot while the applier keeps writing. The exception is DDL from the source: it waits until the open transaction that read the table ends. During each attempt the applier queues for up to 2 s for the table's exclusive metadata lock, and new queries on it wait behind it. If the wait drags on, end such a transaction.
+
+## 7. Stopping and starting again
+
+```sql
+SET GLOBAL duckdb_cdc_enabled=OFF;
+SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_state';
+```
+
+Wait for STOPPED: setting OFF does not mean the current batch ends instantly. Do not forcibly cancel the worker for a normal stop.
+
+To resume with an unchanged configuration:
+
+```sql
+SET GLOBAL duckdb_cdc_enabled=ON;
+```
+
+After a restart, work continues from the durable checkpoint/spool. Do not change the original bootstrap file/position to the current source head, do not delete the spool and do not clear the checkpoint. With OFF in the config, DT must be enabled again after a restart; set up automatic ON at startup only after a successful bootstrap check.
+
+If the state is ERROR, first study the error and the server log. `apply_stage=LOCK_WAIT` with state RUNNING, BACKPRESSURE or RECOVERING is not an error: the applier continues by itself after the lock is released (section 6.2). OFF/ON retries, but does not fix a lost binary log, a schema mismatch or an ambiguous DDL intent. Do not clear the journal to get around an error.
+
+Replacing/removing modules is supported only through maintenance with a MariaDB restart, not hot UNINSTALL. To move from the old bundled DT, stop writes on the source or fix a transaction barrier, wait for a full drain up to it, zero buffered/pending and an empty DDL journal. Save the config and the checkpoint/source coordinates, stop the server, install the matching pair and replace the old named load `DUCKDB_CDC=ha_duckdb.so` with `DUCKDB_CDC=duckdb_cdc.so`. Check old persistent registrations in `mysql.plugin` with the standard maintenance procedure, without editing table files by hand. After the restart check that work continues without resetting the spool/checkpoint and without changing the bootstrap file/position. The packages do not rewrite credentials/config; moving with a backlog/journal is not part of this procedure.
+
+## 8. MVP limitations
+
+Apply speed, measured bottlenecks and speedup ideas: `docs/dt-apply-speed-changes.md`, section Bottlenecks and leads.
+
+- One source and one ordered applier. The legacy mode is limited to one database and blocks events outside it; the allowlist supports DML and whitelisted DDL of selected tables in several databases. Unrecognized DDL is not skipped based only on the name of an excluded table.
+- ROW/FULL/CRC32; MINIMAL, NOBLOB and FULL_NODUP are not supported modes of this MVP.
+- A source transaction is limited to 64 MiB; an oversized transaction cannot be worked around by increasing the apply batch size.
+- Compressed/encrypted event formats are not supported. Do not relax source security requirements for compatibility without separate agreement.
+- A limited DDL whitelist; unsupported or ambiguous DDL stops the stream and keeps the backlog.
+- No automatic bootstrap/resnapshot, failover or XA.
+- Delivery in packages and passing smoke tests do not mean production readiness or passing the full performance gate.
+
+Detailed status and limitations: [implementation plan](dt-daemon-plugin-implementation-plan.md).

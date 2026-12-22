@@ -5,7 +5,7 @@
 #include <filesystem>
 using namespace duckdb;
 int main(int argc,char**argv){
-  std::string path="/tmp/opencode/walb/t.db"; std::filesystem::remove(path); std::filesystem::remove(path+".wal");
+  std::string path="walbench.db"; std::filesystem::remove(path); std::filesystem::remove(path+".wal");
   DuckDB db(path); Connection con(db);
   con.Query("SET checkpoint_threshold='64GB'"); con.Query("SET threads=8");
   con.Query("CREATE TABLE t(id BIGINT PRIMARY KEY, k INT, c VARCHAR)");

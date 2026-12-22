@@ -4,7 +4,7 @@ This runbook copies an initial sysbench `oltp_read_write` dataset from an InnoDB
 
 The external helper, [`cdc/bootstrap.py`](../cdc/bootstrap.py), has two commands: **`dump` and `load`**. It does not install software, restart MariaDB, enable CDC, delete existing data, or reset checkpoints or spool files.
 
-Python is not required for snapshot creation. For a manual procedure covering complete databases or selected tables, see [Create a mydumper snapshot for CDC](cdc-mydumper-snapshot.md). This runbook describes the optional helper-based sysbench workflow.
+Python is not required for snapshot creation. For a manual procedure covering complete databases or selected tables, see [Create a mydumper snapshot for data transfer](dt-mydumper-snapshot.md). This runbook describes the optional helper-based sysbench workflow.
 
 The consistency rule is:
 
@@ -33,7 +33,7 @@ The source must:
 - have the same `lower_case_table_names` as the target;
 - retain all required binlogs throughout **dump, load, and catch-up**, with additional headroom.
 
-The target must already have a matching engine/CDC pair loaded. `DUCKDB_CDC` must be ACTIVE as a plugin, but **`duckdb_cdc_enabled=OFF` and CDC state STOPPED**. ACTIVE does not mean replication is running. See [CDC replica setup](cdc-replica-setup.md).
+The target must already have a matching engine/plugin pair loaded. `DUCKDB_CDC` must be ACTIVE as a plugin, but **`duckdb_cdc_enabled=OFF` and the plugin state STOPPED**. ACTIVE does not mean data transfer is running. See [Target setup](dt-target-setup.md).
 
 Use a **new stream and a separate empty spool directory on the target**. Existing checkpoints, DDL intents, or recovery state require manual reconciliation. The target database must be absent or contain only matching empty DuckDB tables. Do not run independent writers, DDL, or a native MariaDB replication applier against those target tables.
 
@@ -123,6 +123,7 @@ Prepare a protected target server configuration that is read before the generate
 plugin-maturity=stable
 plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
 duckdb-dml-in-batch=ON
+duckdb-ignore-pk=ON
 duckdb-cdc-enabled=OFF
 duckdb-cdc-source-user=duckdb_cdc
 duckdb-cdc-source-password="REPLACE_IN_PROTECTED_SERVER_CONFIG"
@@ -329,11 +330,11 @@ CDC_TEST_PORT_BASE=25491 \
 python3 -B mysql-test/duckdb/cdc_bootstrap_integration.py
 ```
 
-Provide matching module/server paths and free adjacent test ports. The integration script manages its own processes and datadirs and retains artifacts; it does not operate the system service. See the [CDC test guide](cdc-python-tests.md) for maintained test entry points; recorded bootstrap coverage and remaining limits are listed below.
+Provide matching module/server paths and free adjacent test ports. The integration script manages its own processes and datadirs and retains artifacts; it does not operate the system service. See the [test guide](dt-python-tests.md) for maintained test entry points; recorded bootstrap coverage and remaining limits are listed below.
 
 ### Recorded validation and limits
 
-Local validation on **2026-12-06, MariaDB 13.2.2 / Linux x86_64** passed **29 unit tests and 145 integration checks**. Results: `/tmp/cdc-plugin-3p5tz5h6/summary.json`.
+Local validation on **2026-12-06, MariaDB 13.2.2 / Linux x86_64** passed **29 unit tests and 145 integration checks**.
 
 The integration run covered:
 

@@ -1,17 +1,27 @@
 #pragma once
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
 namespace myduck::cdc
 {
 
-enum class DdlRecoveryAction { Execute, Confirm };
+enum class DdlRecoveryAction { Execute, Confirm, Finish };
+
+constexpr const char *kDdlMarkerName = "ddl-done";
 
 inline DdlRecoveryAction RecoveryAction(const std::string &operation, bool done,
     const std::string &before, const std::string &before_new,
     const std::string &after, const std::string &after_new,
-    const std::string &current, const std::string &current_new)
+    const std::string &current, const std::string &current_new, bool ran = false)
 {
   if (done && current == after && current_new == after_new)
     return DdlRecoveryAction::Confirm;
@@ -24,8 +34,100 @@ inline DdlRecoveryAction RecoveryAction(const std::string &operation, bool done,
       return DdlRecoveryAction::Confirm;
     if (current == before && current_new == before_new)
       return DdlRecoveryAction::Execute;
+    if (ran)
+      return DdlRecoveryAction::Finish;
   }
   throw std::runtime_error("CDC applier: ambiguous DDL recovery; manual catalog reconciliation required");
+}
+
+inline std::string DdlMarkerText(const std::string &identity, const std::string &stream,
+    uint64_t sequence, const std::string &file, uint64_t position, const std::string &ddl,
+    const std::string &before, const std::string &before_new)
+{
+  std::string out = "DDLDONE1";
+  for (const std::string &cell : {identity, stream, std::to_string(sequence), file,
+                                  std::to_string(position), ddl, before, before_new})
+    out += std::to_string(cell.size()) + ":" + cell;
+  return out;
+}
+
+struct DdlMarkerDirectory
+{
+  int fd = -1;
+  std::string path;
+};
+
+inline std::string DdlMarkerPath(const std::string &directory)
+{
+  return directory + "/" + kDdlMarkerName;
+}
+
+inline bool SafeMarkerDirectory(int fd)
+{
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  if (S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022)) return true;
+  errno = EPERM;
+  return false;
+}
+
+inline bool SafeMarkerFile(int fd)
+{
+  struct stat st{};
+  return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+         (st.st_mode & 07777) == 0600 && st.st_nlink == 1;
+}
+
+inline bool WriteDdlMarker(const DdlMarkerDirectory &directory, const std::string &text)
+{
+  if (!SafeMarkerDirectory(directory.fd)) return false;
+  int fd = openat(directory.fd, kDdlMarkerName, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+  if (fd < 0) return false;
+  size_t written = 0;
+  bool ok = SafeMarkerFile(fd) && ftruncate(fd, 0) == 0;
+  while (ok && written < text.size())
+  {
+    ssize_t n = write(fd, text.data() + written, text.size() - written);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    written += static_cast<size_t>(n);
+  }
+  ok = ok && written == text.size() && fsync(fd) == 0;
+  ok = close(fd) == 0 && ok;
+  return ok && fsync(directory.fd) == 0;
+}
+
+inline bool DdlMarkerMatches(const DdlMarkerDirectory &directory, const std::string &text)
+{
+  if (!SafeMarkerDirectory(directory.fd)) return false;
+  int fd = openat(directory.fd, kDdlMarkerName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return false;
+  std::string found(text.size() + 1, '\0');
+  size_t got = 0;
+  const bool safe = SafeMarkerFile(fd);
+  while (safe && got < found.size())
+  {
+    ssize_t n = read(fd, &found[got], found.size() - got);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    got += static_cast<size_t>(n);
+  }
+  close(fd);
+  return safe && got == text.size() && found.compare(0, got, text) == 0;
+}
+
+inline std::string ClearDdlMarker(const DdlMarkerDirectory &directory)
+{
+  if (!SafeMarkerDirectory(directory.fd))
+    return "cannot use " + directory.path + ": " + std::strerror(errno);
+  if (unlinkat(directory.fd, kDdlMarkerName, 0) != 0)
+  {
+    if (errno == ENOENT) return {};
+    return "cannot remove " + DdlMarkerPath(directory.path) + ": " + std::strerror(errno);
+  }
+  if (fsync(directory.fd) != 0)
+    return "cannot sync " + directory.path + ": " + std::strerror(errno);
+  return {};
 }
 
 inline std::string SchemaDefinition(const std::string &sql, const std::string &table)

@@ -1,10 +1,13 @@
+import fcntl
 import json
+import os
 import queue
 import signal
 import subprocess
 import threading
 import time
 import traceback
+import zlib
 
 import cdc_plugin_integration as c
 
@@ -52,11 +55,65 @@ def wait_query(query, expected):
     raise AssertionError('query did not reach ' + repr(expected) + ': ' + query)
 
 
+MARKER = c.ROOT / 'spool' / 'ddl-done'
+
+
+def wait_marker():
+    deadline = time.monotonic() + 15
+    while not MARKER.exists():
+        if time.monotonic() > deadline:
+            raise AssertionError('finished DDL marker was not written')
+        time.sleep(0.02)
+
+
 def crash():
     process = c.SERVERS.pop('target')
     process.kill()
     process.wait(timeout=10)
     c.check('owned target killed', process.returncode, -signal.SIGKILL)
+
+
+def journal_rows():
+    return c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery')
+
+
+def refused_start(label, message):
+    c.start('target')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check(label + ': start is refused', message in values['duckdb_cdc_error'], True)
+    c.check(label + ': finished DDL marker kept', MARKER.exists(), True)
+    c.check(label + ': DDL journal kept', journal_rows(), ['1'])
+    c.stop('target')
+
+
+def spool_identity_file():
+    return c.ROOT / 'spool' / 'identity'
+
+
+def tampered_identity():
+    path = spool_identity_file()
+    original = path.read_bytes()
+    body = b'CDCI0001other-stream'
+    path.write_bytes(body + (zlib.crc32(body) & 0xffffffff).to_bytes(4, 'little'))
+    return original
+
+
+def spool_guard_scenarios():
+    original = tampered_identity()
+    refused_start('foreign spool identity', 'identity mismatch')
+    spool_identity_file().write_bytes(original)
+    handle = os.open(str(spool_identity_file()), os.O_RDWR)
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        refused_start('busy spool directory', 'directory already in use')
+    finally:
+        os.close(handle)
+    os.chmod(str(c.ROOT / 'spool'), 0o777)
+    try:
+        refused_start('unsafe spool directory', 'unsafe directory')
+    finally:
+        os.chmod(str(c.ROOT / 'spool'), 0o700)
 
 
 def restart():
@@ -91,6 +148,7 @@ def main():
     restart()
     c.drain('completed ALTER confirmed without duplicate ADD')
     c.check('ALTER journal removed', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery'), ['0'])
+    c.check('ALTER marker removed', MARKER.exists(), False)
 
     c.sql('source', 'CREATE TABLE cdc_test.w(id INT PRIMARY KEY,v INT) ENGINE=InnoDB; '
           'INSERT INTO cdc_test.w VALUES(1,20)')
@@ -113,6 +171,24 @@ def main():
     c.check('RENAME journal removed', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery'), ['0'])
     c.sql('source', 'INSERT INTO cdc_test.x VALUES(2,30)')
     c.drain('DML resumes after RENAME recovery', ('t', 'u', 'x'))
+    held = Session()
+    sessions.append(held)
+    held.execute('START TRANSACTION; SELECT id FROM cdc_test.t LIMIT 1')
+    c.sql('source', 'ALTER TABLE cdc_test.t ADD COLUMN marked INT DEFAULT 9')
+    wait_query('SELECT done FROM _duckdb_cdc.ddl_recovery', ['0'])
+    journal = Session()
+    sessions.append(journal)
+    journal.execute('LOCK TABLES _duckdb_cdc.ddl_recovery WRITE')
+    held.execute('ROLLBACK')
+    wait_marker()
+    crash()
+    held.close()
+    journal.close()
+    spool_guard_scenarios()
+    restart()
+    c.drain('marked ALTER finished without a second ADD', ('t', 'u', 'x'))
+    c.check('marked ALTER journal removed', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery'), ['0'])
+    c.check('marked ALTER marker removed', MARKER.exists(), False)
     before = c.sql('target', 'SELECT sequence,file,position FROM _duckdb_cdc.checkpoints')
     held = Session()
     sessions.append(held)
@@ -125,7 +201,9 @@ def main():
     held.execute('ROLLBACK')
     wait_query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='cdc_test' "
                "AND TABLE_NAME='t' AND COLUMN_NAME='unconfirmed'", ['1'])
+    wait_marker()
     crash()
+    MARKER.unlink()
     held.close()
     journal.close()
     c.start('target')

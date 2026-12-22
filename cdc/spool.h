@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,13 +26,17 @@ public:
         uint64_t next_sequence, uint64_t max_bytes);
   ~Spool();
   uint64_t Append(const std::string &file, uint64_t pos, const std::string &payload);
-  uint64_t AppendBatch(const std::vector<SpoolRecord> &records);
+  uint64_t AppendBatch(const std::vector<SpoolRecord> &records,
+                       const std::function<void()> &before_visible = {});
   std::vector<SpoolRecord> ReadAfter(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr);
   uint64_t PendingBytes(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr) const;
+  uint64_t IndexBytes() const;
+  uint64_t Records() const;
   void DiscardThrough(uint64_t sequence);
   uint64_t Bytes() const;
   uint64_t LastSequence() const;
   SpoolRecord Last() const;
+  int DirectoryFd() const;
 
 private:
   struct Impl;

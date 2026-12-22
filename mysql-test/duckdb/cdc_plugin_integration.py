@@ -22,6 +22,11 @@ COMMANDS = {}
 HANDLES = []
 PORT_BASE = int(os.environ.get('CDC_TEST_PORT_BASE', '24491'))
 SUMMARY = {'artifacts': str(ROOT), 'status': 'running', 'checks': [], 'commands': [], 'states': []}
+APPLY_PATH = os.environ.get('DT_IT_APPLY_PATH', 'legacy')
+if APPLY_PATH not in ('legacy', 'defaults'):
+    raise SystemExit('DT_IT_APPLY_PATH must be legacy or defaults, not ' + repr(APPLY_PATH))
+LEGACY_APPLY = ['--duckdb-cdc-apply-pipeline=OFF', '--duckdb-cdc-apply-accumulate=OFF',
+                '--duckdb-cdc-native-decode=OFF'] if APPLY_PATH == 'legacy' else []
 
 
 def run(command):
@@ -116,7 +121,7 @@ def wait_state(expected, allow_error=False):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         values = status(allow_error)
-        if values.get('duckdb_cdc_state') == expected:
+        if values.get('duckdb_cdc_state') == expected and (expected != 'ERROR' or values.get('duckdb_cdc_error')):
             return values
         time.sleep(0.1)
     raise TimeoutError('waiting for CDC ' + expected + ': ' + repr(values))
@@ -151,10 +156,10 @@ def source_head():
     return [filename, str(max(floor, boundary))]
 
 
-def drain(name, tables=('t', 'u')):
+def drain(name, tables=('t', 'u'), timeout=30):
     expected = snapshot('source', tables)
     head = source_head()
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         values = status()
         if (values.get('duckdb_cdc_state') == 'RUNNING' and
@@ -208,7 +213,7 @@ def setup():
     start('target', ['--plugin-dir=' + str(plugin_dir), '--plugin-maturity=gamma',
                      '--plugin-load-add=ha_duckdb.so', '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
                      '--duckdb-memory-limit=536870912',
-                     '--duckdb-dml-in-batch=ON', '--duckdb-cdc-source-host=localhost',
+                     '--duckdb-dml-in-batch=ON', '--duckdb-ignore-pk=ON', '--duckdb-cdc-source-host=localhost',
                      '--duckdb-cdc-source-port=' + str(PORT_BASE), '--duckdb-cdc-source-user=cdc',
                      '--duckdb-cdc-server-id=' + str(PORT_BASE + 2),
                      '--duckdb-cdc-source-password=' + PASSWORD,
@@ -217,12 +222,15 @@ def setup():
                      '--duckdb-cdc-source-position=' + position,
                      '--duckdb-cdc-database=cdc_test',
                      '--duckdb-cdc-spool-directory=' + str(ROOT / 'spool'),
-                     '--duckdb-cdc-batch-bytes=65536', '--duckdb-cdc-batch-timeout-ms=100',
-                     '--max-allowed-packet=16384'])
+                     '--duckdb-cdc-batch-bytes=65536', '--duckdb-cdc-batch-timeout-ms=100']
+          + LEGACY_APPLY + ['--max-allowed-packet=16384'])
     for node in ('source', 'target'):
         version = sql(node, 'SELECT VERSION()')[0]
         SUMMARY.setdefault('versions', {})[node] = version
         check(node + ' is MariaDB', 'MariaDB' in version)
+    SUMMARY['apply_path'] = APPLY_PATH
+    SUMMARY['apply_switches'] = sql('target', 'SELECT @@global.duckdb_cdc_apply_pipeline, '
+                                    '@@global.duckdb_cdc_apply_accumulate, @@global.duckdb_cdc_native_decode')[0]
     check('source TLS available', sql('source', "SHOW VARIABLES LIKE 'have_ssl'")[0], 'have_ssl\tYES')
     check('CDC default disabled', sql('target', 'SELECT @@global.duckdb_cdc_enabled'), ['0'])
     check('CDC initial state', status()['duckdb_cdc_state'], 'STOPPED')
@@ -257,6 +265,9 @@ def main():
     check('injection duration measured', int(values['duckdb_cdc_last_injection_us']) > 0)
     check('checkpoint duration measured', int(values['duckdb_cdc_last_checkpoint_us']) > 0)
     check('commit duration measured', int(values['duckdb_cdc_last_commit_us']) > 0)
+    check('row changes counted', values['duckdb_cdc_row_changes'], '500')
+    check('row images counted', values['duckdb_cdc_row_events'], '700')
+    check('no unknown row events', values['duckdb_cdc_row_events_unknown'], '0')
     disable()
     before = snapshot('target')
     sql('source', 'UPDATE cdc_test.t SET v=v+500 WHERE id=1')
@@ -273,6 +284,17 @@ def main():
     check('restart stays disabled', sql('target', 'SELECT @@global.duckdb_cdc_enabled'), ['0'])
     enable()
     drain('graceful restart resumes original configuration without skips')
+    runs = int(status()['duckdb_cdc_read_ahead_runs'])
+    sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=ON')
+    sql('source', 'USE cdc_test;' + 'UPDATE t SET v=v+1 WHERE id=2;' * 2000)
+    deadline = time.monotonic() + 30
+    values = status()
+    while int(values['duckdb_cdc_received']) - int(values['duckdb_cdc_applied']) < 2000 and time.monotonic() < deadline:
+        time.sleep(0.1)
+        values = status()
+    sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=OFF')
+    values = drain('held backlog of full batches applies once')
+    check('read-ahead serves a backlog of full batches', int(values['duckdb_cdc_read_ahead_runs']) > runs)
     pending = False
     for transactions in (1000, 5000):
         disable()

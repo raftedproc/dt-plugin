@@ -1,14 +1,64 @@
 #pragma once
 
+#include "ddl_recovery.h"
+#include "metrics.h"
 #include "spool.h"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <stdexcept>
+#include <string>
 
 namespace myduck::cdc
 {
 
 class TableSelection;
+
+class LockConflict : public std::runtime_error
+{
+public:
+  LockConflict(unsigned errno_value, const std::string &message)
+      : std::runtime_error(message), code(errno_value) {}
+  unsigned code;
+};
+
+inline bool IsLockConflict(unsigned errno_value)
+{
+  return errno_value == 1205 || errno_value == 1213;
+}
+
+inline std::string SqlFailureMessage(unsigned errno_value, const std::string &sql, const std::string &tables)
+{
+  std::string operation;
+  size_t begin = sql.find_first_not_of(" \t\r\n");
+  while (begin != std::string::npos && begin < sql.size() && operation.size() < 16 &&
+         ((sql[begin] >= 'A' && sql[begin] <= 'Z') || (sql[begin] >= 'a' && sql[begin] <= 'z')))
+    operation += static_cast<char>(sql[begin++] & ~0x20);
+  std::string message = "CDC applier: local SQL failed (errno " + std::to_string(errno_value);
+  if (!operation.empty()) message += ", " + operation;
+  message += tables.empty() ? ")" : ") on " + tables;
+  return message;
+}
+
+using LockRetry = std::function<bool(const std::string &)>;
+
+template <class Step>
+void RetryLockConflicts(const LockRetry &wait, Step &&step)
+{
+  for (;;)
+  {
+    try
+    {
+      step();
+      return;
+    }
+    catch (const LockConflict &error)
+    {
+      if (!wait || !wait(error.what())) throw;
+    }
+  }
+}
 
 struct Checkpoint
 {
@@ -20,16 +70,37 @@ struct Checkpoint
 struct ApplyTimings
 {
   uint64_t injection_us = 0;
+  uint64_t injection_wait_us = 0;
+  uint64_t injection_cpu_us = 0;
+  uint64_t injection_busy_us = 0;
+  uint64_t injection_slowest_worker_us = 0;
+  uint64_t injection_slices = 0;
   uint64_t checkpoint_us = 0;
   uint64_t commit_us = 0;
+  uint64_t clear_us = 0;
+  uint64_t commits = 0;
+  uint64_t commit_failures = 0;
+  uint64_t committer_checkpoint_us = 0;
+  uint64_t committer_commit_us = 0;
+  uint64_t committer_clear_us = 0;
   uint64_t ddl_us = 0;
-};
+  uint64_t decode_us = 0;
+  uint64_t wait_committer_us = 0;
+  uint64_t row_events = 0;
+  uint64_t row_events_unknown = 0;
+  uint64_t row_changes = 0;
+  uint64_t staged_statement_bytes = 0;
 
-struct FlushCounters
-{
-  uint64_t flushes = 0;
-  uint64_t batches = 0;
-  uint64_t max_batches = 0;
+  void AddInjection(const InjectionPhase &phase)
+  {
+    injection_us += phase.wall_us;
+    injection_wait_us += phase.wait_us;
+    injection_cpu_us += phase.cpu_us;
+    injection_busy_us += phase.busy_us;
+    injection_slices += phase.slices;
+    if (phase.slowest_us > injection_slowest_worker_us)
+      injection_slowest_worker_us = phase.slowest_us;
+  }
 };
 
 struct CommitterState
@@ -46,12 +117,15 @@ public:
   Applier(const std::string &database, const std::string &stream,
           const std::string &identity, const std::string &initial_file,
           uint64_t initial_position, const TableSelection *selection = nullptr,
-          unsigned inject_workers = 1, bool pipeline = false);
+          unsigned inject_workers = 1, bool pipeline = false, LockRetry lock_retry = {},
+          DdlMarkerDirectory ddl_directory = {});
   ~Applier();
+  void UseDdlDirectory(DdlMarkerDirectory directory);
   Checkpoint Current();
   Checkpoint Staged();
   void Settle();
   void Poll();
+  void Quiesce();
   void Accumulate(bool enabled, uint64_t bytes);
   FlushCounters Flushes() const;
   ApplyTimings Timings();

@@ -12,10 +12,11 @@
 #include "spool.h"
 #include "events.h"
 #include "applier.h"
+#include "lock_wait.h"
+#include "crc32.h"
 #include "metrics.h"
 #include "table_filter.h"
 #include "server_build.h"
-
 #include <openssl/sha.h>
 #include <dlfcn.h>
 
@@ -23,12 +24,18 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+
+#include <pthread.h>
+#include <sys/resource.h>
 
 namespace myduck
 {
@@ -37,7 +44,10 @@ namespace cdc
 
 static my_bool enabled= false;
 static my_bool apply_hold= false;
-static my_bool native_decode= false;
+static my_bool native_decode= true;
+static std::atomic<my_bool> apply_hold_now{false};
+static std::atomic<my_bool> native_decode_now{true};
+static std::atomic<ulonglong> reader_max_tps_now{0};
 static char *source_host= nullptr;
 static char *source_user= nullptr;
 static char *source_password= nullptr;
@@ -66,9 +76,9 @@ static ulonglong vacuum_max_table_rows= 20000000;
 static my_bool vacuum_online= false;
 static ulonglong vacuum_copy_rows_per_sec= 0;
 static unsigned int inject_workers= 1;
-static my_bool apply_pipeline= false;
+static my_bool apply_pipeline= true;
 static ulonglong reader_max_tps= 0;
-static my_bool apply_accumulate= false;
+static my_bool apply_accumulate= true;
 static ulonglong accumulate_bytes= 512ULL * 1024 * 1024;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
@@ -101,14 +111,72 @@ struct Statistics
   ulonglong batch_payload_bytes= 0;
   ulonglong last_apply_us= 0;
   ulonglong apply_us= 0;
+  ulonglong wait_batch_us= 0;
+  ulonglong reclaim_us= 0;
+  ulonglong first_flush_offset_us= 0;
+  ulonglong last_flush_offset_us= 0;
+  bool flush_span_started= false;
+  ulonglong idle_wait_us= 0;
+  ulonglong idle_calls= 0;
+  ulonglong reclaim_calls= 0;
+  ulonglong wait_batch_calls= 0;
+  ulonglong spool_read_us= 0;
+  ulonglong read_ahead_runs= 0;
+  ulonglong read_ahead_discards= 0;
+  ulonglong read_ahead_us= 0;
+  ulonglong decode_us= 0;
+  ulonglong wait_committer_us= 0;
   ulonglong apply_calls= 0;
   ulonglong last_injection_us= 0;
+  ulonglong last_injection_wait_us= 0;
+  ulonglong last_injection_cpu_us= 0;
+  ulonglong last_injection_workers_us= 0;
+  ulonglong last_injection_slowest_worker_us= 0;
+  ulonglong last_injection_slices= 0;
   ulonglong last_checkpoint_us= 0;
   ulonglong last_commit_us= 0;
   ulonglong last_ddl_us= 0;
   ulonglong injection_us= 0;
+  ulonglong injection_wait_us= 0;
+  ulonglong injection_cpu_us= 0;
+  ulonglong injection_workers_us= 0;
+  ulonglong injection_slices= 0;
   ulonglong flush_us= 0;
   ulonglong commit_us= 0;
+  ulonglong last_clear_us= 0;
+  ulonglong clear_us= 0;
+  ulonglong commit_calls= 0;
+  ulonglong commit_failures= 0;
+  ulonglong flush_only_us= 0;
+  ulonglong merge_us= 0;
+  ulonglong last_flush_only_us= 0;
+  ulonglong last_merge_us= 0;
+  ulonglong stage_rows= 0;
+  ulonglong rows_deleted= 0;
+  ulonglong rows_inserted= 0;
+  ulonglong rows_deleted_unknown= 0;
+  ulonglong merge_rows_targets= 0;
+  ulonglong merge_table_targets= 0;
+  ulonglong merge_cpu_us= 0;
+  ulonglong last_merge_cpu_us= 0;
+  ulonglong selection_us= 0;
+  ulonglong keys_create_us= 0;
+  ulonglong keys_drop_us= 0;
+  ulonglong keys_fill_us= 0;
+  ulonglong materialize_us= 0;
+  ulonglong retention_materialize_us= 0;
+  ulonglong delete_us= 0;
+  ulonglong insert_us= 0;
+  ulonglong stage_rows_in= 0;
+  ulonglong dedup_cross_hits= 0;
+  ulonglong stage_chunk_allocs= 0;
+  ulonglong stage_chunk_rows= 0;
+  ulonglong stage_rows_folded= 0;
+  ulonglong flush_stage_rows= 0;
+  ulonglong flush_keys= 0;
+  ulonglong flush_keys_total= 0;
+  ulonglong backlog_records= 0;
+  VolumeCounters volume;
   ulonglong buffered_records= 0;
   ulonglong buffered_bytes= 0;
   ulonglong spool_groups= 0;
@@ -118,6 +186,11 @@ struct Statistics
   ulonglong flushes= 0;
   ulonglong flushed_batches= 0;
   ulonglong max_flush_batches= 0;
+  ulonglong flushes_submitted= 0;
+  ulonglong flush_failures= 0;
+  ulonglong flush_batches_submitted= 0;
+  ulonglong spool_index_bytes= 0;
+  ulonglong spool_records= 0;
   ulonglong background_checkpoints= 0;
   ulonglong vacuum_checkpoints= 0;
   ulonglong vacuum_checkpoint_failures= 0;
@@ -134,10 +207,33 @@ struct Statistics
   ulonglong background_checkpoint_failures= 0;
   ulonglong last_background_checkpoint_us= 0;
   ulonglong max_background_checkpoint_us= 0;
+  ulonglong apply_lock_waits= 0;
+  ulonglong apply_lock_retries= 0;
+  ulonglong apply_lock_wait_us= 0;
+  bool apply_lock_waiting= false;
 };
 
 static Statistics statistics;
+static StatusEpoch status_epoch;
 static std::mutex lock;
+static std::atomic<ulonglong> stats_lock_wait_us(0);
+static std::atomic<ulonglong> stats_lock_calls(0);
+
+struct StatsLock
+{
+  StatsLock()
+  {
+    auto started= std::chrono::steady_clock::now();
+    lock.lock();
+    stats_lock_wait_us.fetch_add(
+        static_cast<ulonglong>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+    stats_lock_calls.fetch_add(1, std::memory_order_relaxed);
+  }
+  ~StatsLock() { lock.unlock(); }
+  StatsLock(const StatsLock &)= delete;
+  StatsLock &operator=(const StatsLock &)= delete;
+};
 static std::condition_variable wake;
 static std::thread worker;
 static std::atomic<bool> terminating{false};
@@ -161,6 +257,19 @@ void WarnPositionCompaction(const char *error)
   if (before != 0 && now - before < 60) return;
   if (!last.compare_exchange_strong(before, now)) return;
   sql_print_warning("DuckDB CDC: compaction of the CDC position table failed: %s", error);
+}
+
+void WarnDdlMarker(const char *directory)
+{
+  sql_print_warning("DuckDB CDC: cannot record the finished DDL statement in %s; if the applier "
+                    "stops before the DDL journal row is updated and the statement was a CREATE or "
+                    "an ALTER that changed the table, the next start reports ambiguous DDL recovery",
+                    directory);
+}
+
+void WarnDdlMarkerClear(const char *error)
+{
+  sql_print_warning("DuckDB CDC: the record of the finished DDL statement is left in place: %s", error);
 }
 
 static bool EngineComplete(const duckdb_engine_api_v1 *api)
@@ -192,13 +301,14 @@ static std::string FilterHash(const TableSelection &selection)
 
 static void State(const std::string &value)
 {
-  std::lock_guard<std::mutex> guard(lock);
+  StatsLock guard;
   statistics.state= value;
   if (value == "STOPPED")
   {
     statistics.source_connected= 0;
     statistics.apply_stage= "STOPPED";
   }
+  status_epoch.Publish();
 }
 
 static bool Active()
@@ -210,6 +320,125 @@ static void Pause(unsigned milliseconds)
 {
   std::unique_lock<std::mutex> guard(lock);
   wake.wait_for(guard, std::chrono::milliseconds(milliseconds));
+}
+
+static void PauseWhileActive(std::chrono::milliseconds total, const std::atomic<bool> &running)
+{
+  const auto deadline= std::chrono::steady_clock::now() + total;
+  std::unique_lock<std::mutex> guard(lock);
+  while (Active() && running.load() && std::chrono::steady_clock::now() < deadline)
+    wake.wait_until(guard, deadline);
+}
+
+class LockWait
+{
+public:
+  void Conflict(const std::string &error, const char *retry)
+  {
+    const auto now= std::chrono::steady_clock::now();
+    const bool started= !active_;
+    bool remind= false;
+    if (started)
+    {
+      active_= true;
+      since_= now;
+      mark_= now;
+      reminded_= now;
+      attempts_= 0;
+    }
+    else if (now - reminded_ >= std::chrono::seconds(60))
+    {
+      remind= true;
+      reminded_= now;
+    }
+    ++attempts_;
+    {
+      StatsLock guard;
+      if (started) ++statistics.apply_lock_waits;
+      ++statistics.apply_lock_retries;
+      statistics.apply_lock_wait_us+= Micros(now - mark_);
+      statistics.apply_lock_waiting= true;
+      status_epoch.Publish();
+    }
+    mark_= now;
+    if (started)
+      sql_print_warning("DuckDB CDC: a lock held by another session blocks the applier; %s "
+                        "until the lock is released: %s", retry, error.c_str());
+    else if (remind)
+      sql_print_warning("DuckDB CDC: the applier has been waiting for a lock for %llu s "
+                        "(%llu attempts): %s", static_cast<ulonglong>(Micros(now - since_) / 1000000),
+                        static_cast<ulonglong>(attempts_), error.c_str());
+  }
+  void End(bool resumed)
+  {
+    if (!active_) return;
+    const auto now= std::chrono::steady_clock::now();
+    active_= false;
+    {
+      StatsLock guard;
+      statistics.apply_lock_wait_us+= Micros(now - mark_);
+      statistics.apply_lock_waiting= false;
+      status_epoch.Publish();
+    }
+    if (resumed)
+      sql_print_information("DuckDB CDC: the lock wait ended after %llu ms and %llu attempts; "
+                            "the applier resumed", static_cast<ulonglong>(Micros(now - since_) / 1000),
+                            static_cast<ulonglong>(attempts_));
+  }
+  std::chrono::milliseconds Backoff() const { return LockWaitBackoff(attempts_); }
+
+private:
+  static uint64_t Micros(std::chrono::steady_clock::duration span)
+  {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(span).count());
+  }
+  bool active_= false;
+  uint64_t attempts_= 0;
+  std::chrono::steady_clock::time_point since_, mark_, reminded_;
+};
+
+static ulonglong ClockMicros(clockid_t clock)
+{
+  timespec now{};
+  if (clock_gettime(clock, &now) != 0) return 0;
+  return ulonglong(now.tv_sec) * 1000000 + ulonglong(now.tv_nsec) / 1000;
+}
+
+static std::mutex apply_clock_lock;
+static clockid_t apply_clock{};
+static bool apply_clock_live= false;
+static ulonglong apply_cpu_final= 0;
+
+struct ApplyClock
+{
+  ApplyClock()
+  {
+    clockid_t clock;
+    if (pthread_getcpuclockid(pthread_self(), &clock) != 0) return;
+    std::lock_guard<std::mutex> guard(apply_clock_lock);
+    apply_clock= clock;
+    apply_clock_live= true;
+  }
+  ~ApplyClock()
+  {
+    std::lock_guard<std::mutex> guard(apply_clock_lock);
+    if (apply_clock_live) apply_cpu_final= ClockMicros(CLOCK_THREAD_CPUTIME_ID);
+    apply_clock_live= false;
+  }
+};
+
+static ulonglong ApplyThreadCpuNow()
+{
+  std::lock_guard<std::mutex> guard(apply_clock_lock);
+  return apply_clock_live ? ClockMicros(apply_clock) : apply_cpu_final;
+}
+
+static ulonglong ProcessCpuNow()
+{
+  rusage usage{};
+  if (getrusage(RUSAGE_SELF, &usage) != 0) return 0;
+  return ulonglong(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000 +
+         ulonglong(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec);
 }
 
 static bool ServerReady()
@@ -234,54 +463,62 @@ static void PendingSnapshot(const PendingMetrics &pending)
 
 static void ReportVacuum(void *, const duckdb_checkpoint_report *result)
 {
-  std::lock_guard<std::mutex> guard(lock);
-  ++statistics.vacuum_checkpoints;
-  statistics.last_vacuum_checkpoint_us= result->microseconds;
-  if (result->microseconds > statistics.max_vacuum_checkpoint_us)
-    statistics.max_vacuum_checkpoint_us= result->microseconds;
-  if (result->failed)
+  bool failed= false;
   {
-    ++statistics.vacuum_checkpoint_failures;
+    StatsLock guard;
+    ++statistics.vacuum_checkpoints;
+    statistics.last_vacuum_checkpoint_us= result->microseconds;
+    if (result->microseconds > statistics.max_vacuum_checkpoint_us)
+      statistics.max_vacuum_checkpoint_us= result->microseconds;
+    failed= result->failed != 0;
+    if (failed) ++statistics.vacuum_checkpoint_failures;
+  }
+  if (failed)
     sql_print_warning("DuckDB CDC: vacuum checkpoint failed: %s",
                       result->error ? result->error : "");
-  }
 }
 
 static void ReportCheckpoint(void *, const duckdb_checkpoint_report *result)
 {
-  std::lock_guard<std::mutex> guard(lock);
-  ++statistics.background_checkpoints;
-  statistics.last_background_checkpoint_us= result->microseconds;
-  if (result->microseconds > statistics.max_background_checkpoint_us)
-    statistics.max_background_checkpoint_us= result->microseconds;
-  if (result->failed)
+  bool failed= false;
   {
-    ++statistics.background_checkpoint_failures;
+    StatsLock guard;
+    ++statistics.background_checkpoints;
+    statistics.last_background_checkpoint_us= result->microseconds;
+    if (result->microseconds > statistics.max_background_checkpoint_us)
+      statistics.max_background_checkpoint_us= result->microseconds;
+    failed= result->failed != 0;
+    if (failed) ++statistics.background_checkpoint_failures;
+  }
+  if (failed)
     sql_print_warning("DuckDB CDC: background checkpoint failed: %s",
                       result->error ? result->error : "");
-  }
 }
 
 static void ReportCompaction(void *, const duckdb_compaction_report *result)
 {
-  std::lock_guard<std::mutex> guard(lock);
-  statistics.compaction_phase= result->phase;
-  if (!result->finished)
-    return;
-  statistics.last_compaction_copy_us= result->copy_us;
-  statistics.compaction_rounds+= result->rounds;
-  if (result->failed)
+  bool failed= false;
   {
-    ++statistics.compaction_failures;
+    StatsLock guard;
+    statistics.compaction_phase= result->phase;
+    if (!result->finished) return;
+    statistics.last_compaction_copy_us= result->copy_us;
+    statistics.compaction_rounds+= result->rounds;
+    failed= result->failed != 0;
+    if (failed)
+      ++statistics.compaction_failures;
+    else
+    {
+      ++statistics.compactions;
+      statistics.last_compaction_swap_us= result->swap_us;
+      statistics.last_compaction_keys= result->keys;
+      if (result->swap_us > statistics.max_compaction_swap_us)
+        statistics.max_compaction_swap_us= result->swap_us;
+    }
+  }
+  if (failed)
     sql_print_warning("DuckDB CDC: online compaction failed: %s",
                       result->error ? result->error : "");
-    return;
-  }
-  ++statistics.compactions;
-  statistics.last_compaction_swap_us= result->swap_us;
-  statistics.last_compaction_keys= result->keys;
-  if (result->swap_us > statistics.max_compaction_swap_us)
-    statistics.max_compaction_swap_us= result->swap_us;
 }
 
 class BackgroundCheckpointer
@@ -318,8 +555,13 @@ private:
 
 static void Run()
 {
+  const ulonglong batch_limit= std::min<ulonglong>(batch_bytes, spool_bytes / 4);
+  if (batch_limit < batch_bytes)
+    sql_print_warning("DuckDB CDC: duckdb_cdc_batch_bytes (%llu) exceeds a quarter of "
+                      "duckdb_cdc_spool_bytes; batches are limited to %llu bytes",
+                      batch_bytes, batch_limit);
   {
-    std::lock_guard<std::mutex> guard(lock);
+    StatsLock guard;
     statistics.metrics_ready= 0;
     statistics.source_connected= 0;
     statistics.state= "RECOVERING";
@@ -341,14 +583,70 @@ static void Run()
                         Value(database) + "/" + Value(source_file) + ":" +
                         std::to_string(source_position);
   if (filtered) identity= "CDC_FILTER_V1:" + identity + ":" + FilterHash(*selection);
-  Applier applier(Value(database), name, identity, Value(source_file), source_position, selection.get(),
-                  inject_workers, apply_pipeline);
-  applier.Accumulate(apply_accumulate, accumulate_bytes);
-  auto checkpoint= applier.Current();
+  std::atomic<bool> reading{true};
+  std::atomic<bool> reader_done{false};
+  std::string reader_error;
+  std::mutex reader_lock;
+  auto reader_failure= [&] {
+    std::lock_guard<std::mutex> guard(reader_lock);
+    if (!reader_error.empty())
+      throw std::runtime_error(reader_error);
+  };
+  auto PublishReaderFailure= [&](const std::string &message) {
+    {
+      std::lock_guard<std::mutex> guard(reader_lock);
+      reader_error= message;
+    }
+    {
+      StatsLock guard;
+      statistics.error= message;
+    }
+    sql_print_error("DuckDB CDC: the source reader stopped: %s", message.c_str());
+  };
+  LockWait lock_wait;
+  struct LockWaitScope
+  {
+    LockWait &wait;
+    ~LockWaitScope() { wait.End(false); }
+  } lock_wait_scope{lock_wait};
+  auto lock_retry= [&lock_wait, &reading](const std::string &error) {
+    lock_wait.Conflict(error, "the blocked statement is retried in place without a rollback");
+    PauseWhileActive(lock_wait.Backoff(), reading);
+    return Active() && reading.load();
+  };
   std::string directory= Value(spool_directory);
   if (directory.empty())
     directory= std::string(mysql_real_data_home) + "/duckdb_cdc";
+  DdlMarkerDirectory ddl_directory;
+  std::unique_ptr<Applier> applier;
+  auto open_applier= [&](bool recover) {
+    while (Active() && reading.load())
+    {
+      try
+      {
+        auto opened= std::make_unique<Applier>(Value(database), name, identity, Value(source_file),
+                                               source_position, selection.get(), inject_workers,
+                                               apply_pipeline, lock_retry, ddl_directory);
+        opened->Accumulate(apply_accumulate, accumulate_bytes);
+        if (recover) opened->Recover();
+        applier= std::move(opened);
+        return true;
+      }
+      catch (const LockConflict &error)
+      {
+        lock_wait.Conflict(error.what(), "opening the applier is retried");
+      }
+      PauseWhileActive(lock_wait.Backoff(), reading);
+    }
+    return false;
+  };
+  if (!open_applier(false))
+    return;
+  lock_wait.End(true);
+  auto checkpoint= applier->Current();
   Spool spool(directory, identity + "/" + name, checkpoint.sequence + 1, spool_bytes);
+  ddl_directory= {spool.DirectoryFd(), directory};
+  applier->UseDdlDirectory(ddl_directory);
   auto last= spool.Last();
   if (last.sequence && last.sequence < checkpoint.sequence)
     throw std::runtime_error("CDC: spool precedes applied checkpoint; restore the matching spool");
@@ -358,6 +656,13 @@ static void Run()
     if (pending.empty() || pending.front().sequence != checkpoint.sequence + 1)
       throw std::runtime_error("CDC: gap between spool and checkpoint");
   }
+  if (!checkpoint_wal_bytes && (vacuum_every || vacuum_swap || vacuum_online))
+    sql_print_warning("DuckDB CDC: duckdb_cdc_vacuum_every, duckdb_cdc_vacuum_swap and "
+                      "duckdb_cdc_vacuum_online act only inside the background checkpoint; "
+                      "set duckdb_cdc_checkpoint_wal_bytes above 0 to enable them");
+  if (!apply_pipeline && apply_accumulate)
+    sql_print_warning("DuckDB CDC: duckdb_cdc_apply_accumulate needs duckdb_cdc_apply_pipeline; "
+                      "the applier commits every batch");
   std::unique_ptr<BackgroundCheckpointer> background_checkpointer;
   if (checkpoint_wal_bytes)
   {
@@ -373,7 +678,7 @@ static void Run()
   uint64_t recovered_commit= 0;
   for (uint64_t sequence= checkpoint.sequence; sequence < last.sequence;)
   {
-    auto records= spool.ReadAfter(sequence, batch_bytes);
+    auto records= spool.ReadAfter(sequence, batch_limit);
     if (records.empty())
       throw std::runtime_error("CDC: missing replay backlog");
     for (const auto &record : records)
@@ -395,11 +700,35 @@ static void Run()
   config.tls_ca= Value(source_tls_ca);
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
-  std::atomic<bool> reading{true};
   std::atomic<bool> source_verified{!filtered};
-  std::string reader_error;
-  std::mutex reader_lock;
+  auto reader_failure_drained= [&] {
+    {
+      std::lock_guard<std::mutex> guard(reader_lock);
+      if (reader_error.empty()) return;
+    }
+    if (source_verified.load())
+    {
+      StatsLock guard;
+      if (statistics.received > statistics.applied) return;
+    }
+    reader_failure();
+  };
   std::mutex publication_lock;
+  struct SpoolFigures
+  {
+    uint64_t bytes;
+    uint64_t index_bytes;
+    uint64_t records;
+  };
+  auto spool_figures= [&] {
+    return SpoolFigures{spool.Bytes(), spool.IndexBytes(), spool.Records()};
+  };
+  auto publish_spool= [&](const SpoolFigures &figures) {
+    statistics.retained= figures.bytes;
+    statistics.spool_index_bytes= figures.index_bytes;
+    statistics.spool_records= figures.records;
+    status_epoch.Publish();
+  };
   auto retained= spool.Bytes();
   uint64_t reader_retained= retained;
   const uint64_t reader_reserve= max_transaction + spool_group_bytes + 1024 * 1024;
@@ -409,7 +738,7 @@ static void Run()
     return reader_retained + reader_reserve >= spool_bytes;
   };
   {
-    std::lock_guard<std::mutex> guard(lock);
+    StatsLock guard;
     statistics.received= last.sequence ? last.sequence : checkpoint.sequence;
     statistics.applied= checkpoint.sequence;
     statistics.received_file= last.sequence ? last.source_file : checkpoint.file;
@@ -419,9 +748,10 @@ static void Run()
     statistics.received_commit_timestamp= recovered_commit;
     statistics.applied_commit_timestamp= 0;
     PendingSnapshot(pending_metrics);
-    statistics.metrics_ready= filtered ? 0 : 1;
-    statistics.apply_stage= filtered ? "RECOVERING" : "IDLE";
-    statistics.retained= retained;
+    statistics.metrics_ready= 0;
+    statistics.apply_stage= "RECOVERING";
+    statistics.backlog_records= BacklogRecords(statistics.received, statistics.applied);
+    publish_spool(spool_figures());
     statistics.buffered_records= 0;
     statistics.buffered_bytes= 0;
     statistics.error.clear();
@@ -435,26 +765,31 @@ static void Run()
     std::vector<EventTimes> times;
     times.reserve(receive_group.size());
     for (const auto &record : receive_group) times.push_back(PayloadTimes(record.payload));
-    std::lock_guard<std::mutex> publication(publication_lock);
     auto started= std::chrono::steady_clock::now();
-    auto last_sequence= spool.AppendBatch(receive_group);
+    std::unique_lock<std::mutex> publication(publication_lock, std::defer_lock);
+    auto last_sequence= spool.AppendBatch(receive_group, [&] { publication.lock(); });
     auto us= std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started).count();
-    auto bytes= spool.Bytes();
-    reader_retained= bytes;
+    auto figures= spool_figures();
+    reader_retained= figures.bytes;
     {
-      std::lock_guard<std::mutex> guard(lock);
+      StatsLock guard;
       uint64_t sequence= last_sequence - receive_group.size() + 1;
-      for (size_t i= 0; i < receive_group.size(); ++i)
+      for (size_t i= 0; i < receive_group.size(); ++i, ++sequence)
       {
-        pending_metrics.Add(sequence++, receive_group[i].payload.size(), times[i]);
+        pending_metrics.Add(sequence, receive_group[i].payload.size(), times[i]);
         if (times[i].commit) statistics.received_commit_timestamp= times[i].commit;
       }
-      statistics.received= last_sequence;
+      const uint64_t commit= pending_metrics.AppliedThrough(statistics.applied);
+      if (commit) statistics.applied_commit_timestamp= commit;
+      statistics.received=
+          std::max<ulonglong>(statistics.received, std::max<ulonglong>(statistics.applied, last_sequence));
       statistics.received_file= receive_group.back().source_file;
       statistics.received_position= receive_group.back().source_position;
       PendingSnapshot(pending_metrics);
-      statistics.retained= bytes;
+      publish_spool(figures);
+      statistics.backlog_records= BacklogRecords(statistics.received, statistics.applied);
+      status_epoch.Publish();
       statistics.buffered_records= 0;
       statistics.buffered_bytes= 0;
       ++statistics.spool_groups;
@@ -476,7 +811,7 @@ static void Run()
   uint64_t throttled= 0;
   ulonglong throttle_rate= 0;
   auto throttle= [&] {
-    const ulonglong rate= reader_max_tps;
+    const ulonglong rate= reader_max_tps_now.load(std::memory_order_relaxed);
     if (!rate)
     {
       throttle_rate= 0;
@@ -509,25 +844,31 @@ static void Run()
     if (!receive_group.empty() && size > spool_group_bytes - receive_group_bytes)
       flush_group();
     if (receive_group.empty()) group_started= std::chrono::steady_clock::now();
+    const uint64_t payload_bytes= payload.size();
     receive_group.push_back({0, file, position, std::move(payload)});
     receive_group_bytes+= size;
     {
-      std::lock_guard<std::mutex> guard(lock);
+      StatsLock guard;
       statistics.buffered_records= receive_group.size();
       statistics.buffered_bytes= receive_group_bytes;
+      statistics.volume.Receive(payload_bytes, size);
     }
     if (receive_group_bytes >= spool_group_bytes) flush_group();
   };
   auto publish_applied= [&] {
     std::lock_guard<std::mutex> publication(publication_lock);
-    std::lock_guard<std::mutex> guard(lock);
+    StatsLock guard;
     statistics.applied= checkpoint.sequence;
     statistics.applied_file= checkpoint.file;
     statistics.applied_position= checkpoint.position;
+    statistics.received=
+        std::max<ulonglong>(statistics.received, std::max<ulonglong>(statistics.applied, 0));
     auto commit= pending_metrics.AppliedThrough(checkpoint.sequence);
     if (commit)
       statistics.applied_commit_timestamp= commit;
     PendingSnapshot(pending_metrics);
+    statistics.backlog_records= BacklogRecords(statistics.received, statistics.applied);
+    status_epoch.Publish();
   };
   const std::string resume_file= last.sequence ? last.source_file : checkpoint.file;
   const uint64_t resume_position= last.sequence ? last.source_position : checkpoint.position;
@@ -539,7 +880,7 @@ static void Run()
       while (reading.load() && Active())
       {
         flush_due();
-        if (backpressure())
+        if (source_verified.load() && backpressure())
         {
           flush_group();
           State("BACKPRESSURE");
@@ -551,12 +892,17 @@ static void Run()
           Reader connection(config);
           connection.Open(file, position);
           source_verified.store(true);
+          const bool full= backpressure();
           {
-            std::lock_guard<std::mutex> guard(lock);
-            statistics.state= "RUNNING";
-            statistics.source_connected= 1;
+            StatsLock guard;
             statistics.error.clear();
+            if (!full)
+            {
+              statistics.state= "RUNNING";
+              statistics.source_connected= 1;
+            }
           }
+          if (full) continue;
           std::string format;
           std::string transaction;
           bool standalone= false;
@@ -617,7 +963,7 @@ static void Run()
               position= event.next_position;
               transaction.clear();
               {
-                std::lock_guard<std::mutex> guard(lock);
+                StatsLock guard;
                 if (statistics.state == "CONNECTING" || statistics.state == "BACKPRESSURE")
                   statistics.state= "RUNNING";
               }
@@ -626,7 +972,7 @@ static void Run()
             }
           }
           {
-            std::lock_guard<std::mutex> guard(lock);
+            StatsLock guard;
             statistics.source_connected= 0;
           }
         }
@@ -634,7 +980,7 @@ static void Run()
         {
           if (!error.retryable)
             throw;
-          std::lock_guard<std::mutex> guard(lock);
+          StatsLock guard;
           statistics.state= "CONNECTING";
           statistics.source_connected= 0;
           statistics.error= error.what();
@@ -647,187 +993,450 @@ static void Run()
     }
     catch (const std::exception &error)
     {
-      std::lock_guard<std::mutex> guard(reader_lock);
-      reader_error= error.what();
+      std::string message= *error.what() ? error.what() : "CDC: unexpected reader failure";
+      try { flush_group(); } catch (...) {}
+      PublishReaderFailure(message);
     }
     catch (...)
     {
-      std::lock_guard<std::mutex> guard(reader_lock);
-      reader_error= "CDC: unexpected reader failure";
+      try { flush_group(); } catch (...) {}
+      PublishReaderFailure("CDC: unexpected reader failure");
     }
     {
-      std::lock_guard<std::mutex> guard(lock);
+      StatsLock guard;
       statistics.source_connected= 0;
       statistics.buffered_records= 0;
       statistics.buffered_bytes= 0;
+      reader_done.store(true);
     }
-    reading.store(false);
     wake.notify_all();
   });
+  FlushCounters published_flushes;
+  auto publish_flushes= [&] {
+    if (!applier) return;
+    auto counters= applier->Flushes();
+    statistics.flushes+= counters.flushes - published_flushes.flushes;
+    {
+      static const auto origin= std::chrono::steady_clock::now();
+      auto now_us= static_cast<ulonglong>(std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - origin).count());
+      if (counters.flushes != published_flushes.flushes)
+      {
+        if (!statistics.flush_span_started) { statistics.first_flush_offset_us= now_us; statistics.flush_span_started= true; }
+        statistics.last_flush_offset_us= now_us;
+      }
+    }
+    statistics.flushed_batches+= counters.batches - published_flushes.batches;
+    statistics.max_flush_batches=
+        std::max<ulonglong>(statistics.max_flush_batches, counters.max_batches);
+    statistics.flushes_submitted+= counters.submitted - published_flushes.submitted;
+    statistics.flush_batches_submitted+= counters.submitted_batches -
+                                         published_flushes.submitted_batches;
+    statistics.flush_failures+= counters.failed - published_flushes.failed;
+    published_flushes= counters;
+  };
+  auto publish_timings= [&]() {
+    if (!applier) return;
+    auto stages= applier->Timings();
+    const uint64_t checkpoint= stages.checkpoint_us + stages.committer_checkpoint_us;
+    const uint64_t commit= stages.commit_us + stages.committer_commit_us;
+    StatsLock guard;
+    if (stages.injection_us)
+    {
+      statistics.last_injection_us= stages.injection_us;
+      statistics.last_injection_wait_us= stages.injection_wait_us;
+      statistics.last_injection_cpu_us= stages.injection_cpu_us;
+      statistics.last_injection_workers_us= stages.injection_busy_us;
+      statistics.last_injection_slowest_worker_us= stages.injection_slowest_worker_us;
+      statistics.last_injection_slices= stages.injection_slices;
+    }
+    const uint64_t clear= stages.clear_us + stages.committer_clear_us;
+    if (checkpoint) statistics.last_checkpoint_us= checkpoint;
+    if (commit) statistics.last_commit_us= commit;
+    if (clear) statistics.last_clear_us= clear;
+    if (stages.ddl_us) statistics.last_ddl_us= stages.ddl_us;
+    statistics.clear_us+= clear;
+    statistics.commit_calls+= stages.commits;
+    statistics.commit_failures+= stages.commit_failures;
+    statistics.volume.Decode({stages.row_events, stages.row_changes, stages.row_events_unknown});
+    statistics.volume.Stage(stages.staged_statement_bytes);
+    if (const auto *api= EngineApi(); api && api->stage_report)
+    {
+      duckdb_dt_stage_report report{};
+      api->stage_report(&report, sizeof(report));
+      statistics.flush_only_us= report.flush_only_us;
+      statistics.merge_us= report.merge_us;
+      statistics.last_flush_only_us= report.last_flush_only_us;
+      statistics.last_merge_us= report.last_merge_us;
+      statistics.stage_rows= report.stage_rows;
+      statistics.rows_deleted= report.rows_deleted;
+      statistics.rows_inserted= report.rows_inserted;
+      statistics.rows_deleted_unknown= report.rows_deleted_unknown;
+      statistics.flush_stage_rows= report.flush_stage_rows;
+      statistics.flush_keys= report.flush_keys;
+      statistics.flush_keys_total= report.flush_keys_total;
+      statistics.merge_rows_targets= report.merge_rows_targets;
+      statistics.merge_table_targets= report.merge_table_targets;
+      statistics.merge_cpu_us= report.merge_cpu_us;
+      statistics.last_merge_cpu_us= report.last_merge_cpu_us;
+      statistics.selection_us= report.selection_us;
+      statistics.keys_create_us= report.keys_create_us;
+      statistics.keys_drop_us= report.keys_drop_us;
+      statistics.keys_fill_us= report.keys_fill_us;
+      statistics.materialize_us= report.materialize_us;
+      statistics.retention_materialize_us= report.retention_materialize_us;
+      statistics.delete_us= report.delete_us;
+      statistics.insert_us= report.insert_us;
+      statistics.stage_rows_in= report.stage_rows_in;
+      statistics.dedup_cross_hits= report.dedup_cross_hits;
+      statistics.stage_chunk_allocs= report.stage_chunk_allocs;
+      statistics.stage_chunk_rows= report.stage_chunk_rows;
+      statistics.stage_rows_folded= report.stage_rows_folded;
+    }
+    statistics.injection_us+= stages.injection_us;
+    statistics.injection_wait_us+= stages.injection_wait_us;
+    statistics.injection_cpu_us+= stages.injection_cpu_us;
+    statistics.injection_workers_us+= stages.injection_busy_us;
+    statistics.injection_slices+= stages.injection_slices;
+    statistics.decode_us+= stages.decode_us;
+    statistics.wait_committer_us+= stages.wait_committer_us;
+    statistics.flush_us+= checkpoint;
+    statistics.commit_us+= commit;
+    statistics.native_batches= Applier::NativeBatches();
+    statistics.native_fallbacks= Applier::NativeFallbacks();
+    statistics.position_compactions= Applier::PositionCompactions();
+    statistics.position_compaction_skips= Applier::PositionCompactionSkips();
+    statistics.position_compaction_failures= Applier::PositionCompactionFailures();
+    status_epoch.Publish();
+  };
+  auto advance= [&](auto &&locked) {
+    checkpoint= applier->Current();
+    publish_applied();
+    spool.DiscardThrough(checkpoint.sequence);
+    std::lock_guard<std::mutex> publication(publication_lock);
+    auto figures= spool_figures();
+    StatsLock guard;
+    publish_spool(figures);
+    locked();
+  };
+  auto reopen= [&](const LockConflict &error, bool recover) {
+    lock_wait.Conflict(error.what(), "the applier is reopened and resumes from the last committed position");
+    try { applier->Quiesce(); } catch (const LockConflict &) {}
+    try { publish_timings(); } catch (...) {}
+    {
+      StatsLock guard;
+      publish_flushes();
+    }
+    applier.reset();
+    published_flushes= FlushCounters();
+    PauseWhileActive(lock_wait.Backoff(), reading);
+    if (!open_applier(recover))
+      return false;
+    if (applier->Current().sequence != checkpoint.sequence)
+      advance([] {});
+    return true;
+  };
   try
   {
     auto pending_since= std::chrono::steady_clock::now();
-    bool recovery_ready= !filtered;
+    struct Prefetched
+    {
+      std::vector<SpoolRecord> records;
+      bool full= false;
+      uint64_t us= 0;
+    };
+    std::future<Prefetched> ahead;
+    uint64_t ahead_after= 0;
+    bool recovery_ready= false;
     bool pending= false;
     while (Active())
     {
-      {
-        std::lock_guard<std::mutex> guard(reader_lock);
-        if (!reader_error.empty())
-          throw std::runtime_error(reader_error);
-      }
-      if (!source_verified.load()) { Pause(20); continue; }
-      if (apply_hold && recovery_ready) { Pause(20); continue; }
-      if (recovery_ready && background_checkpointer && background_checkpointer->VacuumDue())
-      {
-        {
-          std::lock_guard<std::mutex> guard(lock);
-          statistics.apply_stage= "VACUUM";
-        }
-        applier.Settle();
-        background_checkpointer->RunVacuum();
-        {
-          std::lock_guard<std::mutex> guard(lock);
-          statistics.apply_stage= "IDLE";
-        }
-        continue;
-      }
-      if (!recovery_ready)
-      {
-        {
-          std::lock_guard<std::mutex> guard(lock);
-          statistics.apply_stage= "RECOVERING";
-        }
-        applier.Recover();
-        checkpoint= applier.Current();
-        publish_applied();
-        spool.DiscardThrough(checkpoint.sequence);
-        {
-          std::lock_guard<std::mutex> publication(publication_lock);
-          auto bytes= spool.Bytes();
-          std::lock_guard<std::mutex> guard(lock);
-          statistics.retained= bytes;
-          statistics.metrics_ready= 1;
-          statistics.apply_stage= "IDLE";
-        }
-        recovery_ready= true;
-        wake.notify_all();
-      }
-      bool batch_full= false;
-      auto pending_bytes= spool.PendingBytes(applier.Staged().sequence, batch_bytes, &batch_full);
-      auto reclaim= [&] {
-        auto counters= applier.Flushes();
-        {
-          std::lock_guard<std::mutex> guard(lock);
-          statistics.flushes= counters.flushes;
-          statistics.flushed_batches= counters.batches;
-          statistics.max_flush_batches= counters.max_batches;
-        }
-        if (applier.Current().sequence == checkpoint.sequence) return;
-        checkpoint= applier.Current();
-        publish_applied();
-        spool.DiscardThrough(checkpoint.sequence);
-        std::lock_guard<std::mutex> publication(publication_lock);
-        auto retained= spool.Bytes();
-        std::lock_guard<std::mutex> guard(lock);
-        statistics.retained= retained;
-      };
-      if (!pending_bytes)
-      {
-        applier.Settle();
-        reclaim();
-        pending= false;
-        Pause(20);
-        continue;
-      }
-      auto now= std::chrono::steady_clock::now();
-      if (!pending)
-      {
-        pending= true;
-        pending_since= now;
-      }
-      auto elapsed= std::chrono::duration_cast<std::chrono::milliseconds>(now - pending_since).count();
-      if (!batch_full && uint64_t(elapsed) < batch_timeout_ms && reading.load())
-      {
-        applier.Poll();
-        reclaim();
-        {
-          std::lock_guard<std::mutex> guard(lock);
-          statistics.apply_stage= "BATCH_WAIT";
-        }
-        Pause(10);
-        continue;
-      }
-      auto records= spool.ReadAfter(applier.Staged().sequence, batch_bytes);
-      size_t bytes= 0;
-      for (const auto &record : records)
-        bytes+= record.payload.size();
-      {
-        std::lock_guard<std::mutex> guard(lock);
-        statistics.batch_records= records.size();
-        statistics.batch_payload_bytes= bytes;
-        statistics.apply_stage= "APPLYING";
-      }
-      auto apply_started= std::chrono::steady_clock::now();
-      auto finish_apply= [&](const char *stage) {
-        auto us= std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - apply_started).count();
-        auto stages= applier.Timings();
-        std::lock_guard<std::mutex> guard(lock);
-        statistics.last_injection_us= stages.injection_us;
-        statistics.last_checkpoint_us= stages.checkpoint_us;
-        statistics.last_commit_us= stages.commit_us;
-        statistics.last_ddl_us= stages.ddl_us;
-        statistics.injection_us+= stages.injection_us;
-        statistics.flush_us+= stages.checkpoint_us;
-        statistics.commit_us+= stages.commit_us;
-        statistics.last_apply_us= us;
-        statistics.apply_us+= us;
-        ++statistics.apply_calls;
-        statistics.native_batches= Applier::NativeBatches();
-        statistics.native_fallbacks= Applier::NativeFallbacks();
-        statistics.position_compactions= Applier::PositionCompactions();
-        statistics.position_compaction_skips= Applier::PositionCompactionSkips();
-        statistics.position_compaction_failures= Applier::PositionCompactionFailures();
-        statistics.apply_stage= stage;
-      };
-      size_t count;
       try
       {
-        Applier::SetNativeDecode(native_decode);
-        count= applier.Apply(records);
+        reader_failure_drained();
+        if (!source_verified.load()) { Pause(20); continue; }
+        if (apply_hold_now.load(std::memory_order_relaxed) && recovery_ready)
+        {
+          lock_wait.End(false);
+          Pause(20);
+          continue;
+        }
+        if (recovery_ready && background_checkpointer && background_checkpointer->VacuumDue())
+        {
+          {
+            StatsLock guard;
+            statistics.apply_stage= "VACUUM";
+          }
+          applier->Settle();
+          publish_timings();
+          background_checkpointer->RunVacuum();
+          {
+            StatsLock guard;
+            statistics.apply_stage= "IDLE";
+          }
+          continue;
+        }
+        if (!recovery_ready)
+        {
+          {
+            StatsLock guard;
+            statistics.apply_stage= "RECOVERING";
+          }
+          applier->Recover();
+          advance([] {
+            statistics.metrics_ready= 1;
+            statistics.apply_stage= "IDLE";
+          });
+          recovery_ready= true;
+          wake.notify_all();
+        }
+        bool batch_full= false;
+        auto pending_bytes= spool.PendingBytes(applier->Staged().sequence, batch_limit, &batch_full);
+        auto reclaim= [&] {
+          auto reclaim_started= std::chrono::steady_clock::now();
+          auto reclaim_done= [&] {
+            auto us= std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - reclaim_started).count();
+            StatsLock guard;
+            statistics.reclaim_us+= static_cast<ulonglong>(us);
+            ++statistics.reclaim_calls;
+          };
+          {
+            StatsLock guard;
+            publish_flushes();
+          }
+          if (applier->Current().sequence == checkpoint.sequence)
+          {
+            reclaim_done();
+            return;
+          }
+          lock_wait.End(true);
+          advance([] {});
+          reclaim_done();
+        };
+        if (!pending_bytes)
+        {
+          auto idle_started= std::chrono::steady_clock::now();
+          const bool settling= applier->Staged().sequence != applier->Current().sequence;
+          if (settling)
+          {
+            StatsLock guard;
+            statistics.apply_stage= "APPLYING";
+          }
+          applier->Settle();
+          publish_timings();
+          reclaim();
+          lock_wait.End(true);
+          if (settling)
+          {
+            StatsLock guard;
+            statistics.apply_stage= "IDLE";
+          }
+          pending= false;
+          Pause(20);
+          {
+            auto us= std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - idle_started).count();
+            std::lock_guard<std::mutex> guard(lock);
+            ++statistics.idle_calls;
+            statistics.idle_wait_us+= static_cast<ulonglong>(us);
+          }
+          continue;
+        }
+        auto now= std::chrono::steady_clock::now();
+        if (!pending)
+        {
+          pending= true;
+          pending_since= now;
+        }
+        auto elapsed= std::chrono::duration_cast<std::chrono::milliseconds>(now - pending_since).count();
+        if (!batch_full && uint64_t(elapsed) < batch_timeout_ms && !reader_done.load())
+        {
+          applier->Poll();
+          publish_timings();
+          reclaim();
+          {
+            StatsLock guard;
+            statistics.apply_stage= "BATCH_WAIT";
+          }
+          {
+            auto paused= std::chrono::steady_clock::now();
+            Pause(10);
+            auto waited= std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - paused).count();
+            StatsLock guard;
+            statistics.wait_batch_us+= static_cast<ulonglong>(waited);
+            ++statistics.wait_batch_calls;
+          }
+          continue;
+        }
+        auto read_started= std::chrono::steady_clock::now();
+        const uint64_t staged_sequence= applier->Staged().sequence;
+        std::vector<SpoolRecord> records;
+        bool prefetched= false, discarded= false;
+        uint64_t prefetch_us= 0;
+        if (ahead.valid())
+        {
+          discarded= true;
+          auto fetched= ahead.get();
+          prefetch_us= fetched.us;
+          if (fetched.full && ahead_after == staged_sequence && !fetched.records.empty())
+          {
+            records= std::move(fetched.records);
+            prefetched= true;
+            discarded= false;
+          }
+        }
+        if (!prefetched)
+          records= spool.ReadAfter(staged_sequence, batch_limit);
+        {
+          auto read_us= std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - read_started).count();
+          StatsLock guard;
+          statistics.spool_read_us+= static_cast<ulonglong>(read_us);
+          statistics.read_ahead_us+= prefetch_us;
+          if (prefetched) ++statistics.read_ahead_runs;
+          if (discarded) ++statistics.read_ahead_discards;
+        }
+        size_t bytes= 0;
+        for (const auto &record : records)
+          bytes+= record.payload.size();
+        bool next_full= false;
+        uint64_t next_bytes= 0;
+        if (!records.empty())
+          next_bytes= spool.PendingBytes(records.back().sequence, batch_limit, &next_full);
+        if (next_full && next_bytes <= batch_limit)
+        {
+          ahead_after= records.back().sequence;
+          try
+          {
+            ahead= std::async(std::launch::async, [&spool, after= ahead_after, budget= uint64_t(batch_limit)] {
+              Prefetched result;
+              const auto started= std::chrono::steady_clock::now();
+              result.records= spool.ReadAfter(after, budget, &result.full);
+              result.us= static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - started).count());
+              return result;
+            });
+          }
+          catch (const std::system_error &e)
+          {
+            sql_print_warning("DuckDB CDC: cannot start the read-ahead thread, the next batch is read on the apply "
+                              "thread: %s",
+                              e.what());
+          }
+        }
+        {
+          StatsLock guard;
+          statistics.batch_records= records.size();
+          statistics.batch_payload_bytes= bytes;
+          statistics.apply_stage= "APPLYING";
+        }
+        auto apply_started= std::chrono::steady_clock::now();
+        auto finish_apply= [&](const char *stage) {
+          auto us= std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - apply_started).count();
+          publish_timings();
+          StatsLock guard;
+          publish_flushes();
+          statistics.last_apply_us= us;
+          statistics.apply_us+= us;
+          ++statistics.apply_calls;
+          statistics.apply_stage= stage;
+        };
+        size_t count;
+        try
+        {
+          Applier::SetNativeDecode(native_decode_now.load(std::memory_order_relaxed) != 0);
+          count= applier->Apply(records);
+        }
+        catch (const LockConflict &)
+        {
+          finish_apply("LOCK_WAIT");
+          throw;
+        }
+        catch (...)
+        {
+          finish_apply("ERROR");
+          checkpoint= applier->Current();
+          publish_applied();
+          throw;
+        }
+        finish_apply("RECLAIMING");
+        if (!count)
+          throw std::runtime_error("CDC: applier made no progress");
+        if (applier->Current().sequence != checkpoint.sequence)
+          lock_wait.End(true);
+        advance([&] {
+          statistics.apply_stage= "IDLE";
+          ++statistics.batches;
+          publish_flushes();
+        });
+        pending= false;
+        wake.notify_all();
       }
-      catch (...)
+      catch (const LockConflict &error)
       {
-        finish_apply("ERROR");
-        checkpoint= applier.Current();
-        publish_applied();
-        throw;
+        if (!reopen(error, recovery_ready)) break;
+        StatsLock guard;
+        statistics.apply_stage= recovery_ready ? "IDLE" : "RECOVERING";
       }
-      finish_apply("RECLAIMING");
-      if (!count)
-        throw std::runtime_error("CDC: applier made no progress");
-      checkpoint= applier.Current();
-      publish_applied();
-      spool.DiscardThrough(checkpoint.sequence);
-      pending= false;
-      {
-        std::lock_guard<std::mutex> publication(publication_lock);
-        auto bytes= spool.Bytes();
-        std::lock_guard<std::mutex> guard(lock);
-        statistics.retained= bytes;
-        statistics.apply_stage= "IDLE";
-        ++statistics.batches;
-        auto counters= applier.Flushes();
-        statistics.flushes= counters.flushes;
-        statistics.flushed_batches= counters.batches;
-        statistics.max_flush_batches= counters.max_batches;
-      }
-      wake.notify_all();
     }
+    bool quiesced= true;
+    bool quiesce_lock= false;
+    std::string quiesce_error;
+    try
+    {
+      if (applier) applier->Quiesce();
+    }
+    catch (const LockConflict &error)
+    {
+      quiesced= false;
+      quiesce_lock= true;
+      quiesce_error= error.what();
+    }
+    catch (const std::exception &error)
+    {
+      quiesced= false;
+      quiesce_error= error.what();
+    }
+    if (applier)
+    {
+      checkpoint= applier->Current();
+      publish_applied();
+    }
+    publish_timings();
+    {
+      StatsLock guard;
+      publish_flushes();
+      if (!quiesced && !quiesce_lock)
+        statistics.error= quiesce_error;
+    }
+    if (quiesce_lock)
+      sql_print_warning("DuckDB CDC: the last flush waited for a lock at shutdown and was rolled "
+                        "back; the next start replays it: %s", quiesce_error.c_str());
+    else if (!quiesced)
+      sql_print_error("DuckDB CDC: the last flush did not commit before shutdown: %s",
+                      quiesce_error.c_str());
+    reader_failure();
   }
   catch (...)
   {
+    if (applier)
+    {
+      try { applier->Quiesce(); } catch (...) {}
+      try
+      {
+        checkpoint= applier->Current();
+        publish_applied();
+      }
+      catch (...) {}
+    }
+    try { publish_timings(); } catch (...) {}
+    {
+      StatsLock guard;
+      publish_flushes();
+    }
     reading.store(false);
     wake.notify_all();
     reader.join();
@@ -842,12 +1451,13 @@ static void Loop()
 {
   if (my_thread_init())
   {
-    std::lock_guard<std::mutex> guard(lock);
+    StatsLock guard;
     statistics.state= "ERROR";
     statistics.apply_stage= "ERROR";
     statistics.error= "CDC: thread initialization failed";
     return;
   }
+  ApplyClock apply_clock_scope;
   uint64_t attempted= 0;
   while (!terminating.load())
   {
@@ -876,15 +1486,18 @@ static void Loop()
     }
     catch (const std::exception &error)
     {
-      std::lock_guard<std::mutex> guard(lock);
-      statistics.state= "ERROR";
-      statistics.apply_stage= "ERROR";
-      statistics.error= error.what();
-      sql_print_error("DuckDB CDC: %s", statistics.error.c_str());
+      std::string message= error.what();
+      {
+        StatsLock guard;
+        statistics.state= "ERROR";
+        statistics.apply_stage= "ERROR";
+        statistics.error= message;
+      }
+      sql_print_error("DuckDB CDC: %s", message.c_str());
     }
     catch (...)
     {
-      std::lock_guard<std::mutex> guard(lock);
+      StatsLock guard;
       statistics.state= "ERROR";
       statistics.apply_stage= "ERROR";
       statistics.error= "CDC: unexpected worker failure";
@@ -900,8 +1513,35 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
 {
   bool value= *static_cast<const my_bool *>(save);
   *static_cast<my_bool *>(ptr)= value;
-  requested.store(value);
-  generation.fetch_add(1);
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    requested.store(value);
+    generation.fetch_add(1);
+  }
+  wake.notify_all();
+}
+
+static void UpdateApplyHold(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const my_bool value= *static_cast<const my_bool *>(save);
+  *static_cast<my_bool *>(ptr)= value;
+  apply_hold_now.store(value, std::memory_order_relaxed);
+  wake.notify_all();
+}
+
+static void UpdateNativeDecode(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const my_bool value= *static_cast<const my_bool *>(save);
+  *static_cast<my_bool *>(ptr)= value;
+  native_decode_now.store(value, std::memory_order_relaxed);
+  wake.notify_all();
+}
+
+static void UpdateReaderMaxTps(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const ulonglong value= *static_cast<const ulonglong *>(save);
+  *static_cast<ulonglong *>(ptr)= value;
+  reader_max_tps_now.store(value, std::memory_order_relaxed);
   wake.notify_all();
 }
 
@@ -962,6 +1602,9 @@ int Init(void *)
     return 1;
   }
   engine_api= api;
+  apply_hold_now.store(apply_hold, std::memory_order_relaxed);
+  native_decode_now.store(native_decode, std::memory_order_relaxed);
+  reader_max_tps_now.store(reader_max_tps, std::memory_order_relaxed);
   terminating.store(false);
   requested.store(enabled);
   generation.store(1);
@@ -983,8 +1626,11 @@ int Init(void *)
 void Shutdown()
 {
   std::lock_guard<std::mutex> guard(shutdown_lock);
-  terminating.store(true);
-  requested.store(false);
+  {
+    std::lock_guard<std::mutex> wake_guard(lock);
+    terminating.store(true);
+    requested.store(false);
+  }
   wake.notify_all();
   if (worker.joinable())
     worker.join();
@@ -1016,8 +1662,21 @@ static int ShowString(MYSQL_THD, st_mysql_show_var *var, void *buf,
 {
   std::string value;
   {
-    std::lock_guard<std::mutex> guard(lock);
+    StatsLock guard;
     value= statistics.*member;
+  }
+  return ShowText(var, buf, value);
+}
+
+static int ShowApplyStage(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                          system_status_var *, enum_var_type)
+{
+  std::string value;
+  {
+    StatsLock guard;
+    value= statistics.apply_stage;
+    if (statistics.apply_lock_waiting && value != "STOPPED" && value != "ERROR")
+      value= "LOCK_WAIT";
   }
   return ShowText(var, buf, value);
 }
@@ -1039,13 +1698,27 @@ static int ShowCommitter(MYSQL_THD, st_mysql_show_var *var, void *buf,
   return 0;
 }
 
+static int ShowEpoch(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                     system_status_var *, enum_var_type)
+{
+  ulonglong value;
+  {
+    StatsLock guard;
+    value= status_epoch.Value();
+  }
+  std::memcpy(buf, &value, sizeof(value));
+  var->type= SHOW_LONGLONG;
+  var->value= static_cast<char *>(buf);
+  return 0;
+}
+
 template <bool lag>
 static int ShowAge(MYSQL_THD, st_mysql_show_var *var, void *buf,
                    system_status_var *, enum_var_type)
 {
   ulonglong records, oldest, connected, ready;
   {
-    std::lock_guard<std::mutex> guard(lock);
+    StatsLock guard;
     records= statistics.pending_records;
     oldest= statistics.oldest_pending_timestamp;
     connected= statistics.source_connected;
@@ -1058,13 +1731,51 @@ static int ShowAge(MYSQL_THD, st_mysql_show_var *var, void *buf,
       (lag ? ApplyLag(connected, records, oldest, now) : PendingAge(records, oldest, now)));
 }
 
+template <uint64_t VolumeCounters::*member>
+static int ShowVolume(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                      system_status_var *, enum_var_type)
+{
+  ulonglong value;
+  {
+    StatsLock guard;
+    value= statistics.volume.*member;
+  }
+  static_assert(sizeof(value) <= SHOW_VAR_FUNC_BUFF_SIZE, "CDC status buffer too small");
+  std::memcpy(buf, &value, sizeof(value));
+  var->type= SHOW_LONGLONG;
+  var->value= static_cast<char *>(buf);
+  return 0;
+}
+
+static int ShowAtomic(MYSQL_THD, st_mysql_show_var *var, void *buf, system_status_var *,
+                      enum_var_type, const std::atomic<ulonglong> *value)
+{
+  ulonglong copy= value->load(std::memory_order_relaxed);
+  std::memcpy(buf, &copy, sizeof(copy));
+  var->type= SHOW_LONGLONG;
+  var->value= static_cast<char *>(buf);
+  return 0;
+}
+
+static int ShowStatsLockWait(MYSQL_THD thd, st_mysql_show_var *var, void *buf,
+                             system_status_var *status, enum_var_type type)
+{
+  return ShowAtomic(thd, var, buf, status, type, &stats_lock_wait_us);
+}
+
+static int ShowStatsLockCalls(MYSQL_THD thd, st_mysql_show_var *var, void *buf,
+                              system_status_var *status, enum_var_type type)
+{
+  return ShowAtomic(thd, var, buf, status, type, &stats_lock_calls);
+}
+
 template <ulonglong Statistics::*member>
 static int ShowCounter(MYSQL_THD, st_mysql_show_var *var, void *buf,
                        system_status_var *, enum_var_type)
 {
   ulonglong value;
   {
-    std::lock_guard<std::mutex> guard(lock);
+    StatsLock guard;
     value= statistics.*member;
   }
   static_assert(sizeof(value) <= SHOW_VAR_FUNC_BUFF_SIZE, "CDC status buffer too small");
@@ -1074,14 +1785,35 @@ static int ShowCounter(MYSQL_THD, st_mysql_show_var *var, void *buf,
   return 0;
 }
 
+static int ShowNumber(st_mysql_show_var *var, void *buf, ulonglong value)
+{
+  static_assert(sizeof(value) <= SHOW_VAR_FUNC_BUFF_SIZE, "CDC status buffer too small");
+  std::memcpy(buf, &value, sizeof(value));
+  var->type= SHOW_LONGLONG;
+  var->value= static_cast<char *>(buf);
+  return 0;
+}
+
+static int ShowApplyThreadCpu(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                              system_status_var *, enum_var_type)
+{
+  return ShowNumber(var, buf, ApplyThreadCpuNow());
+}
+
+static int ShowProcessCpu(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                          system_status_var *, enum_var_type)
+{
+  return ShowNumber(var, buf, ProcessCpuNow());
+}
+
 static MYSQL_SYSVAR_BOOL(enabled, enabled, PLUGIN_VAR_OPCMDARG,
                          "Enable the DuckDB CDC worker", nullptr, UpdateEnabled, false);
 static MYSQL_SYSVAR_BOOL(native_decode, native_decode, PLUGIN_VAR_OPCMDARG,
-                         "Decode row events in the plugin into the stage tables when every column type of the batch is supported (staged modes only)",
-                         nullptr, nullptr, false);
+                         "Decode row events in the plugin into in-memory per-table buffers instead of BINLOG statements when every column type of the batch is supported (staged modes only)",
+                         nullptr, UpdateNativeDecode, true);
 static MYSQL_SYSVAR_BOOL(apply_hold, apply_hold, PLUGIN_VAR_OPCMDARG,
                          "Keep receiving into the spool but do not apply (for drain tests)",
-                         nullptr, nullptr, false);
+                         nullptr, UpdateApplyHold, false);
 #define CDC_STRING(name, def) \
   static MYSQL_SYSVAR_STR(name, name, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, \
                           "CDC " #name, nullptr, nullptr, def)
@@ -1106,8 +1838,14 @@ static MYSQL_SYSVAR_UINT(server_id, server_id, PLUGIN_VAR_READONLY | PLUGIN_VAR_
   static MYSQL_SYSVAR_ULONGLONG(name, name, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, \
                                 "CDC " #name, nullptr, nullptr, def, min, ULONGLONG_MAX, 0)
 CDC_NUMBER(source_position, 4, 4);
-CDC_NUMBER(batch_bytes, 4 * 1024 * 1024, 1024);
-CDC_NUMBER(batch_timeout_ms, 100, 1);
+static MYSQL_SYSVAR_ULONGLONG(batch_bytes, batch_bytes,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "CDC reads spool records into memory up to this many bytes per batch; the batch and the statements staged from it are charged to the process, so the maximum is 256 MiB",
+    nullptr, nullptr, 4 * 1024 * 1024, 1024, 256ULL * 1024 * 1024, 0);
+static MYSQL_SYSVAR_ULONGLONG(batch_timeout_ms, batch_timeout_ms,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "CDC waits this many milliseconds for a batch that did not reach duckdb_cdc_batch_bytes before applying it; it is the only trigger for a partial batch, so it is capped at 60000 like duckdb_cdc_spool_group_timeout_ms",
+    nullptr, nullptr, 100, 1, 60000, 0);
 CDC_NUMBER(spool_bytes, 1024ULL * 1024 * 1024, 256 * 1024 * 1024);
 static MYSQL_SYSVAR_ULONGLONG(spool_group_bytes, spool_group_bytes,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, "CDC durable spool group byte budget",
@@ -1118,14 +1856,14 @@ static MYSQL_SYSVAR_ULONGLONG(spool_group_timeout_ms, spool_group_timeout_ms,
 static MYSQL_SYSVAR_UINT(inject_workers, inject_workers, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "CDC connections that stage a batch in parallel before one ordered flush (1 disables)", nullptr, nullptr, 1, 1, 64, 0);
 static MYSQL_SYSVAR_BOOL(apply_pipeline, apply_pipeline, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
-    "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, false);
+    "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, true);
 static MYSQL_SYSVAR_BOOL(apply_accumulate, apply_accumulate, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
-    "CDC pipeline flushes every batch staged so far in one transaction when the previous flush ends", nullptr, nullptr, false);
+    "CDC pipeline flushes every batch staged so far in one transaction when the previous flush ends", nullptr, nullptr, true);
 static MYSQL_SYSVAR_ULONGLONG(accumulate_bytes, accumulate_bytes, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
-    "CDC staged statement bytes at which staging waits for the running flush", nullptr, nullptr,
-    512ULL * 1024 * 1024, 1024, ULONGLONG_MAX, 0);
+    "CDC staged statement bytes at which staging waits for the running flush; staged statements live in memory, so the maximum is 2 GiB", nullptr, nullptr,
+    512ULL * 1024 * 1024, 1024, 2ULL * 1024 * 1024 * 1024, 0);
 static MYSQL_SYSVAR_ULONGLONG(reader_max_tps, reader_max_tps, PLUGIN_VAR_OPCMDARG,
-    "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
+    "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, UpdateReaderMaxTps, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "DuckDB WAL size at which a background thread checkpoints while CDC runs; 0 leaves checkpoints to DuckDB",
@@ -1146,7 +1884,7 @@ static MYSQL_SYSVAR_UINT(vacuum_min_dead_percent, vacuum_min_dead_percent,
     nullptr, nullptr, 10, 0, 100, 0);
 static MYSQL_SYSVAR_ULONGLONG(vacuum_max_table_rows, vacuum_max_table_rows,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
-    "With duckdb_cdc_vacuum_swap, never compact a table with more stored rows than this (0 means no limit); a table is also skipped while the free disk space is below twice its estimated size",
+    "With duckdb_cdc_vacuum_swap, never compact a table with more stored rows than this (0 means no limit); also skip tables with separate indexes or insufficient space for the estimated copy and WAL",
     nullptr, nullptr, 20000000, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_BOOL(vacuum_online, vacuum_online, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "With duckdb_cdc_vacuum_swap and staged apply, a background thread copies the table in a pinned snapshot and the applier only replays the keys changed since then before the swap; a copy starts after duckdb_cdc_vacuum_every ordinary background checkpoints since the last one",
@@ -1172,7 +1910,10 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_error", reinterpret_cast<char *>(ShowString<&Statistics::error>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_file", reinterpret_cast<char *>(ShowString<&Statistics::received_file>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_file", reinterpret_cast<char *>(ShowString<&Statistics::applied_file>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_apply_stage", reinterpret_cast<char *>(ShowString<&Statistics::apply_stage>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_stage", reinterpret_cast<char *>(ShowApplyStage), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_lock_waits", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_waits>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_lock_retries", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_retries>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_lock_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_wait_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_position", reinterpret_cast<char *>(ShowCounter<&Statistics::received_position>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_position", reinterpret_cast<char *>(ShowCounter<&Statistics::applied_position>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_pending_records", reinterpret_cast<char *>(ShowCounter<&Statistics::pending_records>), SHOW_SIMPLE_FUNC},
@@ -1182,23 +1923,93 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_applied_commit_timestamp", reinterpret_cast<char *>(ShowCounter<&Statistics::applied_commit_timestamp>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_source_connected", reinterpret_cast<char *>(ShowCounter<&Statistics::source_connected>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_metrics_ready", reinterpret_cast<char *>(ShowCounter<&Statistics::metrics_ready>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_status_epoch", reinterpret_cast<char *>(ShowEpoch), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_backlog_records", reinterpret_cast<char *>(ShowCounter<&Statistics::backlog_records>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_batch_records", reinterpret_cast<char *>(ShowCounter<&Statistics::batch_records>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_batch_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::batch_payload_bytes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_apply_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_apply_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_injection_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_wait_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_cpu_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_workers_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_workers_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_slowest_worker_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_slowest_worker_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_injection_slices", reinterpret_cast<char *>(ShowCounter<&Statistics::last_injection_slices>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_checkpoint_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_checkpoint_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_commit_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_commit_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_last_ddl_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_ddl_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_wait_batch_us", reinterpret_cast<char *>(ShowCounter<&Statistics::wait_batch_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_wait_batch_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::wait_batch_calls>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_spool_read_us", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_read_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_read_ahead_runs", reinterpret_cast<char *>(ShowCounter<&Statistics::read_ahead_runs>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_read_ahead_discards", reinterpret_cast<char *>(ShowCounter<&Statistics::read_ahead_discards>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_read_ahead_us", reinterpret_cast<char *>(ShowCounter<&Statistics::read_ahead_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_decode_us", reinterpret_cast<char *>(ShowCounter<&Statistics::decode_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_wait_committer_us", reinterpret_cast<char *>(ShowCounter<&Statistics::wait_committer_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_thread_cpu_us", reinterpret_cast<char *>(ShowApplyThreadCpu), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_process_cpu_us", reinterpret_cast<char *>(ShowProcessCpu), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_reclaim_us", reinterpret_cast<char *>(ShowCounter<&Statistics::reclaim_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_reclaim_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::reclaim_calls>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_stats_lock_wait_us", reinterpret_cast<char *>(ShowStatsLockWait), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_stats_lock_calls", reinterpret_cast<char *>(ShowStatsLockCalls), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_first_flush_offset_us", reinterpret_cast<char *>(ShowCounter<&Statistics::first_flush_offset_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_flush_offset_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_flush_offset_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_idle_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::idle_wait_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_idle_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::idle_calls>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_injection_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_wait_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_cpu_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_workers_us", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_workers_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_injection_slices", reinterpret_cast<char *>(ShowCounter<&Statistics::injection_slices>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_flush_us", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_commit_us", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_only_us", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_only_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_merge_us", reinterpret_cast<char *>(ShowCounter<&Statistics::merge_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_merge_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::merge_cpu_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_merge_cpu_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_merge_cpu_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_selection_us", reinterpret_cast<char *>(ShowCounter<&Statistics::selection_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_keys_create_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_create_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_keys_drop_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_drop_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_keys_fill_us", reinterpret_cast<char *>(ShowCounter<&Statistics::keys_fill_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_materialize_us", reinterpret_cast<char *>(ShowCounter<&Statistics::materialize_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_retention_materialize_us", reinterpret_cast<char *>(ShowCounter<&Statistics::retention_materialize_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_delete_us", reinterpret_cast<char *>(ShowCounter<&Statistics::delete_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_insert_us", reinterpret_cast<char *>(ShowCounter<&Statistics::insert_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_stage_rows_in", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_rows_in>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_dedup_cross_hits", reinterpret_cast<char *>(ShowCounter<&Statistics::dedup_cross_hits>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_stage_chunk_allocs", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_chunk_allocs>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_stage_chunk_rows", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_chunk_rows>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_stage_rows_folded", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_rows_folded>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_flush_only_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_flush_only_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_merge_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_merge_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_last_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_clear_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::clear_us>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_commit_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_calls>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_commit_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_failures>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_src_transactions", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::transactions>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_row_events", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::row_events>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_row_events_unknown", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::row_events_unknown>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_row_changes", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::row_changes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_payload_bytes", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::payload_bytes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_framed_bytes", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::framed_bytes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_staged_statement_bytes", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::staged_statement_bytes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_stage_rows", reinterpret_cast<char *>(ShowCounter<&Statistics::stage_rows>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_rows_deleted", reinterpret_cast<char *>(ShowCounter<&Statistics::rows_deleted>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_rows_inserted", reinterpret_cast<char *>(ShowCounter<&Statistics::rows_inserted>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_rows_deleted_unknown", reinterpret_cast<char *>(ShowCounter<&Statistics::rows_deleted_unknown>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_merge_rows_targets", reinterpret_cast<char *>(ShowCounter<&Statistics::merge_rows_targets>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_merge_table_targets", reinterpret_cast<char *>(ShowCounter<&Statistics::merge_table_targets>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_stage_rows", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_stage_rows>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_keys", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_keys>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_keys_total", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_keys_total>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_calls>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_pending_age_seconds", reinterpret_cast<char *>(ShowAge<false>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lag_seconds", reinterpret_cast<char *>(ShowAge<true>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received", reinterpret_cast<char *>(ShowCounter<&Statistics::received>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied", reinterpret_cast<char *>(ShowCounter<&Statistics::applied>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::retained>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_spool_index_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_index_bytes>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_spool_records", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_records>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_buffered_records", reinterpret_cast<char *>(ShowCounter<&Statistics::buffered_records>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_buffered_bytes", reinterpret_cast<char *>(ShowCounter<&Statistics::buffered_bytes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_spool_groups", reinterpret_cast<char *>(ShowCounter<&Statistics::spool_groups>), SHOW_SIMPLE_FUNC},
@@ -1212,6 +2023,9 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_flushes", reinterpret_cast<char *>(ShowCounter<&Statistics::flushes>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_flushed_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::flushed_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_max_flush_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::max_flush_batches>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flushes_submitted", reinterpret_cast<char *>(ShowCounter<&Statistics::flushes_submitted>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_failures>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_flush_batches_submitted", reinterpret_cast<char *>(ShowCounter<&Statistics::flush_batches_submitted>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_native_batches", reinterpret_cast<char *>(ShowCounter<&Statistics::native_batches>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_native_fallbacks", reinterpret_cast<char *>(ShowCounter<&Statistics::native_fallbacks>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_position_compactions", reinterpret_cast<char *>(ShowCounter<&Statistics::position_compactions>), SHOW_SIMPLE_FUNC},

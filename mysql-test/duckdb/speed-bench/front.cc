@@ -80,8 +80,8 @@ int main(int argc, char **argv)
     a = Clock::now(); uint64_t c = 0; for (int r = 0; r < 5; ++r) { uint64_t h = 0; const char *p = blob.data(); for (size_t i = 0; i + 8 <= blob.size(); i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = __builtin_ia32_crc32di(h, w); } c ^= h; }
     us = Us(a); printf("CRC32C instruction    %7.2f GB/s  (%lu)\n", blob.size() * 5 / us / 1000, (unsigned long)c);
   }
-  system("rm -rf /tmp/opencode/bench/front/spool");
-  Spool spool("/tmp/opencode/bench/front/spool", "id", 1, 1ULL << 40);
+  system("rm -rf front-spool");
+  Spool spool("front-spool", "id", 1, 1ULL << 40);
   {
     auto a = Clock::now();
     std::vector<SpoolRecord> group; size_t group_bytes = 0;

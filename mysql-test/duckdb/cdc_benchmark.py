@@ -477,14 +477,16 @@ end
         boot(node, a.target_server, port,
              ['--plugin-dir=' + str(plugin_dir), '--plugin-maturity=gamma', '--plugin-load-add=ha_duckdb.so',
               '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
-              '--duckdb-memory-limit=1073741824', '--duckdb-dml-in-batch=ON', '--duckdb-cdc-source-host=localhost',
+              '--duckdb-memory-limit=1073741824', '--duckdb-dml-in-batch=ON', '--duckdb-ignore-pk=ON', '--duckdb-cdc-source-host=localhost',
               '--duckdb-cdc-source-port=24591', '--duckdb-cdc-source-user=cdc', '--duckdb-cdc-source-password=' + password,
               '--duckdb-cdc-source-tls-ca=' + str(tls / 'cacert.pem'), '--duckdb-cdc-server-id=' + str(reader),
               '--duckdb-cdc-source-file=' + initial[0], '--duckdb-cdc-source-position=' + initial[1],
               '--duckdb-cdc-include-tables=cdc_bench.*' if a.table_filter else '--duckdb-cdc-database=cdc_bench',
               '--duckdb-cdc-spool-directory=' + str(root / (node + '-spool')),
               '--duckdb-cdc-batch-bytes=' + str(size),
-              '--duckdb-cdc-batch-timeout-ms=' + str(a.batch_timeout_ms if node == 'batched' else 100)] + group_options)
+              '--duckdb-cdc-batch-timeout-ms=' + str(a.batch_timeout_ms if node == 'batched' else 100),
+              '--duckdb-cdc-apply-pipeline=OFF', '--duckdb-cdc-apply-accumulate=OFF',
+              '--duckdb-cdc-native-decode=OFF'] + group_options)
         sql(node, 'CREATE DATABASE cdc_bench')
         for n in range(1, a.tables + 1):
             ddl = sql('source', f'SHOW CREATE TABLE cdc_bench.sbtest{n}').split('\t', 1)[1]
