@@ -484,7 +484,9 @@ end
               '--duckdb-cdc-include-tables=cdc_bench.*' if a.table_filter else '--duckdb-cdc-database=cdc_bench',
               '--duckdb-cdc-spool-directory=' + str(root / (node + '-spool')),
               '--duckdb-cdc-batch-bytes=' + str(size),
-              '--duckdb-cdc-batch-timeout-ms=' + str(a.batch_timeout_ms if node == 'batched' else 100)] + group_options)
+              '--duckdb-cdc-batch-timeout-ms=' + str(a.batch_timeout_ms if node == 'batched' else 100),
+              '--duckdb-cdc-apply-pipeline=OFF', '--duckdb-cdc-apply-accumulate=OFF',
+              '--duckdb-cdc-native-decode=OFF'] + group_options)
         sql(node, 'CREATE DATABASE cdc_bench')
         for n in range(1, a.tables + 1):
             ddl = sql('source', f'SHOW CREATE TABLE cdc_bench.sbtest{n}').split('\t', 1)[1]

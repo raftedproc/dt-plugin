@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -449,6 +450,7 @@ void ConcurrentDiscard()
   Spool spool(temp.path, "source", 1, LIMIT);
   const std::string payload(1ULL << 20, 'd');
   constexpr int RECORDS = 60;
+  std::atomic<int> finished{0};
   std::atomic<bool> done{false};
   std::atomic<uint64_t> read{0};
   std::thread writer([&] {
@@ -457,10 +459,11 @@ void ConcurrentDiscard()
       std::vector<SpoolRecord> batch(3, SpoolRecord{0, "bin.001", uint64_t(i), payload});
       spool.AppendBatch(batch);
     }
-    done = true;
+    if (++finished == 2) done = true;
   });
   std::thread second([&] {
-    while (!done) spool.Append("bin.002", 1, "x");
+    for (int i = 0; i < RECORDS; ++i) spool.Append("bin.002", uint64_t(i), "x");
+    if (++finished == 2) done = true;
   });
   uint64_t sequence = 0;
   auto drain = [&](bool wait) {
@@ -484,6 +487,82 @@ void ConcurrentDiscard()
   drain(false);
   Check(read == spool.LastSequence() && sequence == spool.LastSequence());
   Check(spool.Bytes() == DiskBytes(temp));
+}
+
+void ReadAhead()
+{
+  Temp temp;
+  Spool spool(temp.path, "source", 1, LIMIT);
+  constexpr uint64_t RECORDS = 600, BATCH = 64ULL << 10;
+  auto size = [](uint64_t i) { return 1000 + (i * 7919) % 5000; };
+  auto append = [&](uint64_t from, uint64_t to) {
+    for (uint64_t i = from; i < to;)
+    {
+      std::vector<SpoolRecord> batch;
+      for (int k = 0; k < 7 && i < to; ++k, ++i)
+        batch.push_back({0, "bin.001", i + 4, std::string(size(i), char('a' + i % 26))});
+      spool.AppendBatch(batch);
+    }
+  };
+  append(0, RECORDS / 2);
+  std::thread writer([&] { append(RECORDS / 2, RECORDS); });
+  struct Prefetched
+  {
+    std::vector<SpoolRecord> records;
+    bool full = false;
+  };
+  std::future<Prefetched> ahead;
+  uint64_t ahead_after = 0, staged = 0, used = 0, rounds = 0;
+  try
+  {
+    while (staged < RECORDS)
+    {
+      std::vector<SpoolRecord> records;
+      bool prefetched = false;
+      if (ahead.valid())
+      {
+        auto fetched = ahead.get();
+        if (fetched.full && ahead_after == staged && !fetched.records.empty())
+        {
+          records = std::move(fetched.records);
+          prefetched = true;
+          ++used;
+        }
+      }
+      if (!prefetched) records = spool.ReadAfter(staged, BATCH);
+      if (records.empty())
+      {
+        std::this_thread::yield();
+        continue;
+      }
+      for (const auto &record : records)
+      {
+        Check(record.sequence == ++staged);
+        Check(record.payload == std::string(size(staged - 1), char('a' + (staged - 1) % 26)));
+      }
+      bool next_full = false;
+      spool.PendingBytes(records.back().sequence, BATCH, &next_full);
+      if (next_full)
+      {
+        ahead_after = records.back().sequence;
+        ahead = std::async(std::launch::async, [&spool, after = ahead_after] {
+          Prefetched result;
+          result.records = spool.ReadAfter(after, BATCH, &result.full);
+          return result;
+        });
+      }
+      spool.DiscardThrough(rounds++ % 3 == 0 ? staged - records.size() / 2 : staged);
+    }
+  }
+  catch (...)
+  {
+    if (ahead.valid()) ahead.wait();
+    writer.join();
+    throw;
+  }
+  if (ahead.valid()) ahead.wait();
+  writer.join();
+  Check(used > 0 && staged == spool.LastSequence());
 }
 
 void Concurrent()
@@ -516,7 +595,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
+    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); ReadAhead(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }

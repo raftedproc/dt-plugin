@@ -35,6 +35,8 @@ struct ApplyTimings
   uint64_t committer_commit_us = 0;
   uint64_t committer_clear_us = 0;
   uint64_t ddl_us = 0;
+  uint64_t decode_us = 0;
+  uint64_t wait_committer_us = 0;
   uint64_t row_events = 0;
   uint64_t row_events_unknown = 0;
   uint64_t row_changes = 0;

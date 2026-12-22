@@ -17,6 +17,16 @@ static void Reject(const std::function<void()> &f)
   throw std::runtime_error("CDC filter event test expected rejection");
 }
 
+static bool Same(const Effects &a, const Effects &b)
+{
+  if (a.tables.size() != b.tables.size()) return false;
+  for (size_t i= 0; i < a.tables.size(); ++i)
+    if (a.tables[i].database != b.tables[i].database || a.tables[i].table != b.tables[i].table) return false;
+  return a.format == b.format && a.statements == b.statements && a.ddl.database == b.ddl.database &&
+         a.ddl.query == b.ddl.query && a.rows.images == b.rows.images && a.rows.changes == b.rows.changes &&
+         a.rows.unknown == b.rows.unknown && a.rollback == b.rollback && a.transaction_end == b.transaction_end;
+}
+
 static void Put(std::string &bytes, size_t offset, uint64_t value, unsigned length)
 {
   for (unsigned i= 0; i < length; ++i) bytes[offset + i]= (value >> (8 * i)) & 255;
@@ -114,7 +124,21 @@ int main()
 {
   Need(Oracle("123456789") == 0xcbf43926);
   TableSelection selection("db.t,second.*", 0);
-  auto decode= [&](const std::string &payload) { return DecodeEffects(payload, "", &selection); };
+  RowShapeCache shapes;
+  auto decode= [&](const std::string &payload) {
+    Effects plain;
+    try
+    {
+      plain= DecodeEffects(payload, "", &selection);
+    }
+    catch (const std::runtime_error &)
+    {
+      Reject([&] { DecodeEffects(payload, "", &selection, &shapes); });
+      throw;
+    }
+    Need(Same(plain, DecodeEffects(payload, "", &selection, &shapes)));
+    return plain;
+  };
   auto format= Format();
   auto selected= Map(1, "db", "t");
   auto excluded= Map(2, "db", "other");
