@@ -69,7 +69,7 @@ Do not dump only two tables and then configure `app.*` if other existing tables 
 
 Do not use mydumper `--where`, `--updated-since`, or partition-only selection for this bootstrap: CDC has no corresponding row/partition predicate. An explicit inventory of selected tables should be retained with the dump.
 
-In a source transaction touching selected and excluded tables, CDC applies the selected changes together with its checkpoint. Filtering happens **after capture**: raw spool files can contain excluded data, so they are not a security boundary. Unsupported or ambiguous DDL may stop the stream even outside the allowlist; see [CDC replica setup](cdc-replica-setup.md).
+In a source transaction touching selected and excluded tables, the plugin applies the selected changes together with its checkpoint. Filtering happens **after capture**: raw spool files can contain excluded data, so they are not a security boundary. Unsupported or ambiguous DDL may stop the stream even outside the allowlist; see [target setup](dt-target-setup.md).
 
 ## 3. Obtain the pinned tools
 
@@ -329,6 +329,7 @@ Use a protected target server option file. The following is for **case D**; repl
 plugin-maturity=stable
 plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
 duckdb-dml-in-batch=ON
+duckdb-ignore-pk=ON
 duckdb-cdc-enabled=OFF
 
 duckdb-cdc-source-host=oltp-primary.example.net
@@ -396,18 +397,18 @@ For a deterministic final comparison:
 4. Compare counts, PRIMARY KEYs, and every selected row using stable PK ordering and type-appropriate normalization/hashes.
 5. Test another source transaction and a scheduled restart without re-importing the snapshot; only then complete acceptance and release the DDL freeze within the supported DDL contract.
 
-`received=applied`, lag=0, or completed staging alone does not prove durable catch-up. Unselected tables are not expected to match. The [sysbench snapshot runbook](cdc-sysbench-bootstrap.md) contains a full-row hash example for its specific schema; other schemas need explicit handling of NULL, binary, decimal, temporal, charset, and CHAR-padding behavior.
+`received=applied`, lag=0, or completed staging alone does not prove durable catch-up. Unselected tables are not expected to match. The [sysbench snapshot runbook](dt-sysbench-bootstrap.md) contains a full-row hash example for its specific schema; other schemas need explicit handling of NULL, binary, decimal, temporal, charset, and CHAR-padding behavior.
 
 This workflow does not require Python. It also does not provide the helper's automatic preflight, integrity manifest generation, schema transformation/validation, or state/rerun guards: the operator is responsible for every check above.
 
 ## Validation scope
 
-Direct commands using the pinned package were checked locally on MariaDB 13.2.2 / Linux x86_64: **26 checks passed** for all four selection alternatives, exact selected table metadata, completed dump coordinates, direct data-only myloader restore, and filtered CDC replay across `app`/`crm` including an excluded table in the same source transaction. Results: `/tmp/cdc-plugin-c6lpwxcc/manual-dump-summary.json`.
+Direct commands using the pinned package were checked locally on MariaDB 13.2.2 / Linux x86_64: **26 checks passed** for all four selection alternatives, exact selected table metadata, completed dump coordinates, direct data-only myloader restore, and filtered CDC replay across `app`/`crm` including an excluded table in the same source transaction.
 
-The bootstrap helper was not used in that check; an isolated test fixture orchestrated the tool/server processes. The runner is a retained temporary script (`/tmp/cdc_manual_dump_check.StbcKI/check.py`), not a permanent regression target in this repository. Tables in this particular check used INT/VARCHAR with PRIMARY KEYs. This is not certification of arbitrary MariaDB DDL, large datasets, minimal grants, RPM packages, or every SDK/OS combination.
+The bootstrap helper was not used in that check; an isolated test fixture orchestrated the tool/server processes. It is not a permanent regression test in this repository. Tables in this particular check used INT/VARCHAR with PRIMARY KEYs. This is not certification of arbitrary MariaDB DDL, large datasets, minimal grants, RPM packages, or every SDK/OS combination.
 
 Related documents:
 
-- [CDC replica configuration and filtering rules](cdc-replica-setup.md).
-- [Helper-based sysbench initial snapshot](cdc-sysbench-bootstrap.md).
-- [CDC test entry points and validation limits](cdc-python-tests.md).
+- [Target configuration and filtering rules](dt-target-setup.md).
+- [Helper-based sysbench initial snapshot](dt-sysbench-bootstrap.md).
+- [Test entry points and validation limits](dt-python-tests.md).

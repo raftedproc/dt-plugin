@@ -1,16 +1,16 @@
 # CDC apply speed: work plan
 
-Retained historical work plan and measurement record for the local speed-up work. Current results, later AWS/DBTrail benchmarks, bottlenecks and tuning are in [CDC apply speed changes](cdc-apply-speed-changes.md); rejected ideas are in [Ideas not adopted](cdc-ideas-not-adopted.md). Current startup and snapshot procedures are in [replica setup](cdc-replica-setup.md). Historical results below are not fresh validation of the current ABI 9/STABLE pair, and old pending-work lists may be superseded by the later benchmark record.
+Retained historical work plan and measurement record for the local speed-up work. Current results, later AWS/DBTrail benchmarks, bottlenecks and tuning are in [Apply speed changes](dt-apply-speed-changes.md); rejected ideas are in [Ideas not adopted](dt-ideas-not-adopted.md). Current startup and snapshot procedures are in [target setup](dt-target-setup.md). Historical results below are not fresh validation of the current ABI 10/STABLE pair, and old pending-work lists may be superseded by the later benchmark record.
 
 The original plan referred to `docs/cdc-speed-research.md` (now consolidated into the pages above); idea names like P2 refer to that historical research's section 6. The branch, commit and execution rules below describe that work, not instructions to switch the current integration checkout or rerun completed steps.
 
-If explicitly asked to resume an unfinished step, confirm its current status first; the original sequence was one commit per step, with stops at the points marked **STOP**.
+The original sequence was one commit per step.
 
 ## Rules for the whole plan
 
 1. **Branch.** All code is on `origin/cdc-apply-speed`. Work there; do not work on `repl`.
 2. **One step, one commit.** Finish a step (code, tests, measurement, progress line) before starting the next.
-3. **Do not break these** (from `docs/cdc-apply-speed-changes.md`):
+3. **Do not break these** (from `docs/dt-apply-speed-changes.md`):
    - the flush of all batches and the position write are one DuckDB transaction;
    - the position is never written with UPDATE;
    - a spool record is visible to the applier only after it is durable;
@@ -29,13 +29,13 @@ If explicitly asked to resume an unfinished step, confirm its current status fir
 2. Run the unit tests that cover the code this plan touches and record that they pass: `duckdb_cdc_spool_test`, `duckdb_cdc_spool_group_test`, `duckdb_cdc_events_test`, `duckdb_cdc_filter_events_test`, `duckdb_cdc_table_filter_test`.
 3. Build the front benchmark and record its output as the baseline:
 
-       mkdir -p /tmp/opencode/bench/front && cd /tmp/opencode/bench/front
+       cd "$(mktemp -d)"
        cp <repo>/mysql-test/duckdb/speed-bench/front.cc .
        S=<repo>/cdc; g++ -O2 -std=c++17 -msse4.2 -I$S front.cc $S/spool.cc $S/events.cc $S/table_filter.cc -lz -o front
        ./front 300000
 
-   It prints microseconds per transaction for `AppendBatch`, `ReadAfter` and `DecodeEffects`, and checksum speeds. Reference values from the research session: 3.54, 3.25, 3.13 (filtered), 0.56 (legacy).
-4. If the build or a test fails before any change, **STOP** and report.
+   It prints microseconds per transaction for `AppendBatch`, `ReadAfter` and `DecodeEffects`, and checksum speeds. Reference values: 3.54, 3.25, 3.13 (filtered), 0.56 (legacy).
+4. The build and these tests must pass before any change.
 
 Steps 1 to 6 are measured with this benchmark. Steps that it cannot measure say how to check them.
 
@@ -53,7 +53,7 @@ Steps 1 to 6 are measured with this benchmark. Steps that it cannot measure say 
 ## Step 2. Faster checksum without a format change (P3 item 2, first half)
 
 - **Files:** `cdc/crc32.h`, `cdc/CMakeLists.txt` only if zlib is not already linked into every target that includes the header.
-- **Change:** make `Crc32()` call zlib `crc32()`. The research session checked that both give the same value.
+- **Change:** make `Crc32()` call zlib `crc32()`. Both give the same value.
 - **Tests:** all unit tests of step 0. They contain golden checksums; they must pass unchanged.
 - **Measure:** `front` prints both speeds; after the change `Crc32 (cdc/crc32.h)` should be near the zlib line (reference: 2.36 to 5.38 GB/s).
 - **Do not** change the spool's checksum algorithm here. That is a format change.
@@ -101,15 +101,15 @@ Steps 1 to 6 are measured with this benchmark. Steps that it cannot measure say 
   - a DDL record still ends a batch and still runs `Settle()` first, which now must also collect a submitted batch;
   - the `effects` vector of batch N must stay alive until its workers finish (they hold pointers into it);
   - on any error, behaviour is as now: the applier is marked failed and the stage is cleared on reopen.
-- **Tests:** `python3 -B mysql-test/duckdb/cdc_staged_apply_integration.py` and `cdc_plugin_integration.py` (see `docs/cdc-python-tests.md` for the environment variables). These need a server. If none is available, **STOP** after writing the code and report that the step is untested.
+- **Tests:** `python3 -B mysql-test/duckdb/cdc_staged_apply_integration.py` and `cdc_plugin_integration.py` (see `docs/dt-python-tests.md` for the environment variables). These need a server.
 - **Measure:** on a replica, apply rate on a stored backlog onto fresh tables, before and after, with `duckdb_cdc_apply_hold`. This cannot be measured with `front`.
 
 ## Step 7. Document the thread limit
 
-- **File:** `docs/cdc-apply-speed-changes.md`, section "Recommended settings".
-- **Change:** add `duckdb_max_threads` with the rule from section 10 of the research file: leave 1 core below about 50k tx/s and 2 cores near 100k tx/s, as a number of threads, not a share of cores. Mark it as an estimate that experiment 11 of the research file must confirm.
+- **File:** `docs/dt-apply-speed-changes.md`, section "Recommended settings".
+- **Change:** add `duckdb_max_threads` with this rule: leave 1 core below about 50k tx/s and 2 cores near 100k tx/s, as a number of threads, not a share of cores. Mark it as an estimate that experiment 11 below must confirm.
 
-**STOP here and report.** Steps 8 to 11 need decisions by the owner.
+Steps 8 to 11 were separate decisions.
 
 ## Step 8. Fall back per table (P8)
 
@@ -240,7 +240,7 @@ Reading: step 1 lowers the live CPU by 23 % and has no effect on a drain; steps 
 
 ## Decisions taken
 
-- A local DuckDB patch is not wanted. The patch that combines write-ahead log delete records is recorded as an idea with its measurements (`docs/cdc-ideas-not-adopted.md`) and kept under `mysql-test/duckdb/speed-bench/`; the build is unpatched.
+- A local DuckDB patch is not wanted. The patch that combines write-ahead log delete records is recorded as an idea with its measurements (`docs/dt-ideas-not-adopted.md`) and kept under `mysql-test/duckdb/speed-bench/`; the build is unpatched.
 - The key-to-row-id locator (P5) and the leaner scan (P5b) are rejected: a wrong row id is a silent wrong delete and the owner does not accept that risk.
 - Changes without a measurable effect and with a risk are not in the branch: `duckdb_cdc_skip_insert_deletes` (step 9) and the asynchronous stage drop (the first part of step 10) were implemented, measured and dropped before the branch was finished.
 - Step 2 (zlib CRC32) and step 4 (spool mutex out of fsync and reads) show no effect here but stay for now: the effect may depend on the machine (a slower disk, more cores). They must be measured on AWS, and if there is no effect there either they are removed, without a further decision: same code, no gain, only risk. How to measure: build the commit before and after each step ("perf(cdc): compute CRC32 with zlib for inputs of 256 bytes or more" and the commit before it; "perf(cdc): keep the spool mutex out of fsync and file reads" and the commit before it), run `drain.py drain` on the standard fixture and `drain.py live` at 15,000 tx/s, at least 5 runs each in interleaved order, and compare drain tx/s and CPU microseconds per transaction; the step is kept only if it beats the noise of the same code (about 10 % here).
