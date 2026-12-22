@@ -192,6 +192,8 @@ def rows():
               ' ORDER BY id DESC; COMMIT')
         c.enable()
         c.drain('insert then update or delete of the same keys in one slice, round ' + str(round))
+    c.stop('target')
+    c.check('target memory accounting at shutdown', 'Internal memory accounting error' not in c.log_text())
 
 
 def ddl():
