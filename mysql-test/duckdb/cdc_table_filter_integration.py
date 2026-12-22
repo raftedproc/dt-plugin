@@ -159,8 +159,96 @@ def blocked_ddl(table):
     c.wait_state('STOPPED', allow_error=True)
 
 
+def wait_status(name, ready, seconds=60):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        values = c.status()
+        if ready(values):
+            return values
+        time.sleep(0.1)
+    raise TimeoutError(name + ': ' + repr(values))
+
+
+def restart_source(case_mode):
+    c.stop('source')
+    c.COMMANDS['source'] = [arg for arg in c.COMMANDS['source'] if not arg.startswith('--lower-case-table-names=')]
+    c.COMMANDS['source'].append('--lower-case-table-names=' + case_mode)
+    c.start('source')
+
+
+def full_spool():
+    wide = 'CREATE TABLE crm.wide(id INT PRIMARY KEY, v MEDIUMTEXT NOT NULL) ENGINE='
+    c.sql('source', 'SET SESSION sql_log_bin=0; ' + wide + 'InnoDB')
+    c.sql('target', wide + 'DuckDB')
+    configure(extra=['--duckdb-cdc-spool-bytes=268435456', '--max-allowed-packet=67108864'])
+    c.enable()
+    drain('before the backlog')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=ON')
+    before_rows, before_checkpoint = rows('target'), checkpoint()
+    c.sql('source', 'BEGIN; UPDATE cdc_test.t SET v=v+7 WHERE id=1; UPDATE cdc_test.u SET v=v+7 WHERE id=1; '
+          'UPDATE crm.clients SET v=v+7 WHERE id=1; COMMIT')
+    for first in range(1, 60):
+        c.sql('source', 'USE crm; INSERT INTO wide SELECT seq + ' + str(first * 100) +
+              ", REPEAT(ELT(seq, 'a', 'b', 'c', 'd'), 1000000) FROM seq_1_to_4; UPDATE cdc_test.t SET v=v+1 WHERE id=2")
+    values = wait_status('the spool did not fill', lambda v: v['duckdb_cdc_state'] == 'BACKPRESSURE')
+    retained = int(values['duckdb_cdc_spool_bytes'])
+    c.check('the retained backlog leaves no room for a transaction', retained + (64 + 4 + 1) * 1048576 >= 268435456)
+    c.check('part of the source is not received yet',
+            [values['duckdb_cdc_received_file'], values['duckdb_cdc_received_position']] != head())
+    received = values['duckdb_cdc_received']
+    c.disable()
+    c.stop('target')
+    c.start('target')
+
+    restart_source('1')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('full spool: the case mismatch is reported', 'lower_case_table_names' in values['duckdb_cdc_error'])
+    c.check('full spool: the case mismatch applies nothing', rows('target'), before_rows)
+    c.check('full spool: the case mismatch keeps the checkpoint', checkpoint(), before_checkpoint)
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=OFF')
+    c.wait_state('STOPPED', allow_error=True)
+
+    c.stop('source')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    values = wait_status('the unavailable source is not reported',
+                         lambda v: v['duckdb_cdc_state'] == 'CONNECTING' and v['duckdb_cdc_error'])
+    time.sleep(1)
+    c.check('unavailable source: nothing is applied', rows('target'), before_rows)
+    c.check('unavailable source: the checkpoint is kept', checkpoint(), before_checkpoint)
+    started = time.monotonic()
+    c.disable()
+    c.check('unavailable source: OFF does not wait for it', time.monotonic() - started < 10)
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    wait_status('the source is retried', lambda v: v['duckdb_cdc_state'] == 'CONNECTING')
+    c.COMMANDS['source'][-1] = '--lower-case-table-names=0'
+    c.start('source')
+
+    limit = 268435456
+    peak = 0
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        values = c.status()
+        peak = max(peak, int(values['duckdb_cdc_spool_bytes']))
+        if (values['duckdb_cdc_state'] == 'RUNNING' and values['duckdb_cdc_received'] == values['duckdb_cdc_applied']
+                and [values['duckdb_cdc_applied_file'], values['duckdb_cdc_applied_position']] == head()):
+            break
+        time.sleep(0.05)
+    else:
+        raise TimeoutError('the full spool was not applied: ' + repr(values))
+    c.check('the spool stayed within its limit', peak <= limit)
+    c.check('the reader resumed after the backlog', int(values['duckdb_cdc_received']) > int(received))
+    c.check('the backlog was released', int(values['duckdb_cdc_spool_bytes']) < retained)
+    drain('the full spool')
+    digest = 'SELECT id, LENGTH(v), MD5(v) FROM crm.wide ORDER BY id'
+    c.check('every wide row equals the source', c.sql('target', digest), c.sql('source', digest))
+
+
 def main():
     setup()
+    if '--full-spool' in sys.argv:
+        full_spool()
+        return
     if '--case-folded' in sys.argv:
         for node in ('source', 'target'):
             c.check(node + ' folded case mode', c.sql(node, 'SELECT @@lower_case_table_names'), ['1'])
@@ -341,7 +429,7 @@ if __name__ == '__main__':
         for handle in c.HANDLES:
             handle.close()
     if code == 0 and len(sys.argv) == 1:
-        for scenario in ('--case-mismatch', '--case-folded', '--ddl-selected', '--minimal-image'):
+        for scenario in ('--case-mismatch', '--case-folded', '--ddl-selected', '--minimal-image', '--full-spool'):
             env = dict(os.environ)
             env['CDC_TEST_SOURCE_CASE_MODE'] = '1' if scenario in ('--case-mismatch', '--case-folded') else '0'
             env['CDC_TEST_TARGET_CASE_MODE'] = '1' if scenario == '--case-folded' else '0'

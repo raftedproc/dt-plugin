@@ -880,7 +880,7 @@ static void Run()
       while (reading.load() && Active())
       {
         flush_due();
-        if (backpressure())
+        if (source_verified.load() && backpressure())
         {
           flush_group();
           State("BACKPRESSURE");
@@ -892,12 +892,17 @@ static void Run()
           Reader connection(config);
           connection.Open(file, position);
           source_verified.store(true);
+          const bool full= backpressure();
           {
             StatsLock guard;
-            statistics.state= "RUNNING";
-            statistics.source_connected= 1;
             statistics.error.clear();
+            if (!full)
+            {
+              statistics.state= "RUNNING";
+              statistics.source_connected= 1;
+            }
           }
+          if (full) continue;
           std::string format;
           std::string transaction;
           bool standalone= false;
@@ -1879,7 +1884,7 @@ static MYSQL_SYSVAR_UINT(vacuum_min_dead_percent, vacuum_min_dead_percent,
     nullptr, nullptr, 10, 0, 100, 0);
 static MYSQL_SYSVAR_ULONGLONG(vacuum_max_table_rows, vacuum_max_table_rows,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
-    "With duckdb_cdc_vacuum_swap, never compact a table with more stored rows than this (0 means no limit); a table is also skipped while the free disk space is below twice its estimated size",
+    "With duckdb_cdc_vacuum_swap, never compact a table with more stored rows than this (0 means no limit); also skip tables with separate indexes or insufficient space for the estimated copy and WAL",
     nullptr, nullptr, 20000000, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_BOOL(vacuum_online, vacuum_online, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "With duckdb_cdc_vacuum_swap and staged apply, a background thread copies the table in a pinned snapshot and the applier only replays the keys changed since then before the swap; a copy starts after duckdb_cdc_vacuum_every ordinary background checkpoints since the last one",
