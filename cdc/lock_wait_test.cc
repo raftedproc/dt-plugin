@@ -27,6 +27,15 @@ int main()
   Need(LockWaitBackoff(6).count() == 4000, "backoff stays at the cap");
   Need(LockWaitBackoff(1000000).count() == 4000, "backoff after many attempts");
 
+  const std::string leak = "INSERT INTO `d`.`t` VALUES ('secret literal')";
+  const std::string described = SqlFailureMessage(1062, leak, "d.t");
+  Need(described.find("secret") == std::string::npos && described.find("VALUES") == std::string::npos,
+       "a failure message carries no SQL text");
+  Need(described == "CDC applier: local SQL failed (errno 1062, INSERT) on d.t", "a failure message keeps the errno, the operation and the tables");
+  Need(SqlFailureMessage(1205, "  alter table x add y", "") == "CDC applier: local SQL failed (errno 1205, ALTER)",
+       "a failure message without tables");
+  Need(SqlFailureMessage(1, "'x", "") == "CDC applier: local SQL failed (errno 1)", "a failure message without a keyword");
+
   int runs = 0, waits = 0;
   RetryLockConflicts([&](const std::string &) { ++waits; return true; }, [&] {
     if (++runs < 3) throw LockConflict(1205, "journal update timed out");

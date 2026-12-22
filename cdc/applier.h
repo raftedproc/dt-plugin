@@ -27,6 +27,19 @@ inline bool IsLockConflict(unsigned errno_value)
   return errno_value == 1205 || errno_value == 1213;
 }
 
+inline std::string SqlFailureMessage(unsigned errno_value, const std::string &sql, const std::string &tables)
+{
+  std::string operation;
+  size_t begin = sql.find_first_not_of(" \t\r\n");
+  while (begin != std::string::npos && begin < sql.size() && operation.size() < 16 &&
+         ((sql[begin] >= 'A' && sql[begin] <= 'Z') || (sql[begin] >= 'a' && sql[begin] <= 'z')))
+    operation += static_cast<char>(sql[begin++] & ~0x20);
+  std::string message = "CDC applier: local SQL failed (errno " + std::to_string(errno_value);
+  if (!operation.empty()) message += ", " + operation;
+  message += tables.empty() ? ")" : ") on " + tables;
+  return message;
+}
+
 using LockRetry = std::function<bool(const std::string &)>;
 
 template <class Step>

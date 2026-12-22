@@ -227,11 +227,7 @@ struct Link
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))
     {
       const unsigned code = mysql_errno(mysql);
-      std::string message = "CDC applier: local SQL failed (errno " + std::to_string(code);
-      if (sql.rfind("BINLOG ", 0) == 0 || sql == "COMMIT")
-        message += tables.empty() ? ")" : ") on " + tables;
-      else
-        message += std::string(": ") + mysql_error(mysql) + ") while running: " + sql.substr(0, 300);
+      const std::string message = SqlFailureMessage(code, sql, tables);
       if (IsLockConflict(code)) throw LockConflict(code, message);
       throw std::runtime_error(message);
     }
