@@ -1392,7 +1392,7 @@ static void Run()
       quiesced= false;
       quiesce_error= error.what();
     }
-    if (quiesced && applier)
+    if (applier)
     {
       checkpoint= applier->Current();
       publish_applied();
@@ -1416,9 +1416,9 @@ static void Run()
   {
     if (applier)
     {
+      try { applier->Quiesce(); } catch (...) {}
       try
       {
-        applier->Quiesce();
         checkpoint= applier->Current();
         publish_applied();
       }

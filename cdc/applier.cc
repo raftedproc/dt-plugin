@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <ctime>
@@ -97,8 +98,50 @@ void CommitHook()
   unlink(marker.c_str());
   throw std::runtime_error("CDC applier: injected COMMIT failure (DUCKDB_DT_TEST_COMMIT_FAIL)");
 }
+void ApplyHook()
+{
+  const char *value = std::getenv("DUCKDB_DT_TEST_APPLY_SLEEP");
+  if (!value || !*value) return;
+  FILE *file = fopen(value, "r");
+  if (!file) return;
+  unsigned long long micros = 0;
+  if (fscanf(file, "%llu", &micros) != 1) micros = 0;
+  fclose(file);
+  unlink(value);
+  std::this_thread::sleep_for(std::chrono::microseconds(micros));
+}
+void InjectHook()
+{
+  const char *value = std::getenv("DUCKDB_DT_TEST_INJECT_SLEEP");
+  if (!value || !*value) return;
+  FILE *file = fopen(value, "r");
+  if (!file) return;
+  unsigned long long micros = 0;
+  char mode[8] = {};
+  if (fscanf(file, "%llu %7s", &micros, mode) < 1) micros = 0;
+  fclose(file);
+  unlink(value);
+  std::this_thread::sleep_for(std::chrono::microseconds(micros));
+  if (std::string(mode) == "fail")
+    throw std::runtime_error("CDC applier: injected injection failure (DUCKDB_DT_TEST_INJECT_SLEEP)");
+}
+bool ClearHook(std::string &error)
+{
+  const char *value = std::getenv("DUCKDB_DT_TEST_CLEAR_FAIL");
+  if (!value || !*value) return false;
+  struct stat info
+  {
+  };
+  if (stat(value, &info) != 0) return false;
+  unlink(value);
+  error = "injected stage cleanup failure (DUCKDB_DT_TEST_CLEAR_FAIL)";
+  return true;
+}
 #else
 void CommitHook() {}
+void InjectHook() {}
+void ApplyHook() {}
+bool ClearHook(std::string &) { return false; }
 #endif
 std::string Hex(const std::string &s)
 {
@@ -415,6 +458,7 @@ struct Applier::Impl : Link
   unsigned inject_count = 1;
   bool pipeline = false;
   bool commit_pending = false;
+  std::shared_ptr<std::atomic<bool>> commit_done;
   bool accumulate = false;
   uint64_t accumulate_bytes = 0;
   uint64_t generation = 0;
@@ -812,7 +856,9 @@ struct Applier::Impl : Link
       failure = committer->Wait();
     }
     commit_pending = false;
-    if (failure)
+    const bool committed = commit_done && commit_done->load();
+    commit_done.reset();
+    if (failure && !committed)
     {
       flushes.Fail();
       std::rethrow_exception(failure);
@@ -820,6 +866,7 @@ struct Applier::Impl : Link
     flushes.Commit(pending_batches);
     Applied(pending_rows);
     checkpoint = pending_checkpoint;
+    if (failure) std::rethrow_exception(failure);
   }
   void CollectAfter(const std::exception_ptr &error)
   {
@@ -834,7 +881,9 @@ struct Applier::Impl : Link
     const std::string row = PositionRow(open_target);
     const uint64_t batches = open_batches, target = open_target.sequence;
     auto *writes = &position_writes;
-    auto finish = [erase, row, first, last, batches, target, writes](Link &link) {
+    commit_done = std::make_shared<std::atomic<bool>>(false);
+    auto done = commit_done;
+    auto finish = [erase, row, first, last, batches, target, writes, done](Link &link) {
       struct PhaseReset
       {
         ~PhaseReset() { committer_phase = "IDLE"; }
@@ -872,12 +921,13 @@ struct Applier::Impl : Link
         EngineStage::TakeMerge(ignored_first, ignored_last);
         throw;
       }
+      done->store(true);
       commit_calls_total.fetch_add(1, std::memory_order_relaxed);
       committer_commit_us_total+= UsSince(commit_started);
       committer_phase = "CLEARING";
       std::string error;
       const auto clear_started = std::chrono::steady_clock::now();
-      bool failed = EngineStage::Clear(first, last, error);
+      bool failed = ClearHook(error) || EngineStage::Clear(first, last, error);
       committer_clear_us_total+= UsSince(clear_started);
       if (failed)
         throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
@@ -1027,6 +1077,7 @@ struct Applier::Impl : Link
     {
       for (size_t w = 0; w < slices.size(); ++w)
         workers[w]->Submit([this, &effects, &format, &slices, budget, batch, w](Link &link) {
+          InjectHook();
           const unsigned char *native_flags = inflight_native.data() + inflight_offsets[slices[w].first];
           bool any_native = false, any_fallback = false;
           for (size_t i = 0; i < inflight_offsets[slices[w].second] - inflight_offsets[slices[w].first]; ++i)
@@ -1265,7 +1316,12 @@ void Applier::Recover()
 }
 size_t Applier::Apply(const std::vector<SpoolRecord> &records)
 {
-  try { return impl_->Apply(records); }
+  try
+  {
+    const size_t applied = impl_->Apply(records);
+    ApplyHook();
+    return applied;
+  }
   catch (...)
   {
     impl_->failed = true;
