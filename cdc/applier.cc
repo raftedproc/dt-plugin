@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <exception>
 #include <ctime>
 #include <functional>
 #include <limits>
@@ -48,6 +49,16 @@ struct Duration
         std::chrono::steady_clock::now() - start).count();
   }
 };
+bool LockFailure(const std::exception_ptr &failure)
+{
+  try { std::rethrow_exception(failure); }
+  catch (const LockConflict &) { return true; }
+  catch (...) { return false; }
+}
+void KeepFailure(std::exception_ptr &failure, const std::exception_ptr &error)
+{
+  if (error && (!failure || (LockFailure(failure) && !LockFailure(error)))) failure = error;
+}
 void Require(bool ok, const char *message)
 {
   if (!ok) throw std::runtime_error(std::string("CDC applier: ") + message);
@@ -131,6 +142,26 @@ void Cell(std::string &out, const std::string &value)
 {
   out += std::to_string(value.size()) + ":" + value;
 }
+std::string TableNames(const std::vector<Effects> &effects, size_t first, size_t last)
+{
+  std::set<std::string> names;
+  for (size_t i = first; i < last; ++i)
+    for (const auto &table : effects[i].tables) names.insert(table.database + "." + table.table);
+  std::string out;
+  size_t listed = 0;
+  for (const auto &name : names)
+  {
+    if (listed++ == 8) return out + ", ...";
+    out += (out.empty() ? "" : ", ") + name;
+  }
+  return out;
+}
+void AddRows(RowCounts &to, const RowCounts &from)
+{
+  to.images += from.images;
+  to.changes += from.changes;
+  to.unknown += from.unknown;
+}
 }
 
 static std::atomic<bool> native_decode{true};
@@ -166,6 +197,7 @@ struct Link
 {
   MYSQL *mysql = nullptr;
   bool connected = false;
+  std::string tables;
   uint64_t packet = std::numeric_limits<unsigned long>::max();
 
   Link() = default;
@@ -193,9 +225,16 @@ struct Link
     Require(sql.size() < packet && sql.size() <= std::numeric_limits<unsigned long>::max(),
             "statement exceeds target max_allowed_packet");
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))
-      throw std::runtime_error("CDC applier: local SQL failed (errno " +
-                               std::to_string(mysql_errno(mysql)) + ": " + mysql_error(mysql) +
-                               ") while running: " + sql.substr(0, 300));
+    {
+      const unsigned code = mysql_errno(mysql);
+      std::string message = "CDC applier: local SQL failed (errno " + std::to_string(code);
+      if (sql.rfind("BINLOG ", 0) == 0 || sql == "COMMIT")
+        message += tables.empty() ? ")" : ") on " + tables;
+      else
+        message += std::string(": ") + mysql_error(mysql) + ") while running: " + sql.substr(0, 300);
+      if (IsLockConflict(code)) throw LockConflict(code, message);
+      throw std::runtime_error(message);
+    }
     MYSQL_RES *raw = mysql_store_result(mysql);
     std::unique_ptr<MYSQL_RES, void (*)(MYSQL_RES *)> result(raw,
         [](MYSQL_RES *r) { if (r) mysql_free_result(r); });
@@ -262,11 +301,11 @@ public:
       job_ = std::move(work);
       pending_ = true;
       idle_ = false;
-      error_.clear();
+      error_ = nullptr;
     }
     wake_.notify_all();
   }
-  std::string Wait()
+  std::exception_ptr Wait()
   {
     std::unique_lock<std::mutex> guard(mutex_);
     finished_.wait(guard, [this] { return idle_; });
@@ -304,7 +343,7 @@ private:
         work = std::move(job_);
         pending_ = false;
       }
-      std::string failure;
+      std::exception_ptr failure;
       const auto started = std::chrono::steady_clock::now();
       const uint64_t cpu_started = ThreadCpuUs();
       try
@@ -317,11 +356,10 @@ private:
         }
         work(link);
       }
-      catch (const std::exception &error) { failure = error.what(); }
-      catch (...) { failure = "unexpected worker failure"; }
+      catch (...) { failure = std::current_exception(); }
       const uint64_t busy_us = UsSince(started);
       const uint64_t cpu_end = ThreadCpuUs();
-      if (!failure.empty() && opened)
+      if (failure && opened)
       {
         try { link.Sql("ROLLBACK"); } catch (...) {}
       }
@@ -342,7 +380,7 @@ private:
   std::mutex mutex_;
   std::condition_variable wake_, finished_;
   std::function<void(Link &)> job_;
-  std::string error_;
+  std::exception_ptr error_;
   uint64_t last_busy_us_ = 0, last_cpu_us_ = 0;
   bool pending_ = false, stopping_ = false, idle_ = true;
 };
@@ -358,7 +396,7 @@ std::atomic<uint64_t> commit_failures_total{0};
 
 struct Applier::Impl : Link
 {
-  std::string database, stream, identity, predicate;
+  std::string database, stream, identity, predicate, ddl_directory;
   Checkpoint checkpoint;
   ApplyTimings timings;
   std::set<std::pair<std::string, std::string>> validated;
@@ -366,6 +404,7 @@ struct Applier::Impl : Link
   NativeBatch native;
   RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
+  LockRetry lock_retry;
   bool recovered = false;
   bool failed = false;
   unsigned inject_count = 1;
@@ -376,6 +415,7 @@ struct Applier::Impl : Link
   uint64_t generation = 0;
   uint64_t open_first = 0, open_batches = 0, open_bytes = 0;
   uint64_t pending_batches = 0;
+  RowCounts inflight_rows, open_rows, pending_rows;
   Checkpoint staged, pending_checkpoint, open_target;
   std::atomic<uint64_t> position_writes{PositionCompactWrites() - 1};
   uint64_t published_committer_checkpoint_us = committer_checkpoint_us_total.load();
@@ -635,16 +675,37 @@ struct Applier::Impl : Link
     validated.clear();
     checked.clear();
     native.Forget();
+    ClearMarker();
   }
-  void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record)
+  std::string MarkerText(const SpoolRecord &record, const std::string &sql,
+                         const std::string &before, const std::string &before_new) const
+  {
+    return DdlMarkerText(identity, stream, record.sequence, record.source_file,
+                         record.source_position, sql, before, before_new);
+  }
+  void ClearMarker()
+  {
+    if (ddl_directory.empty()) return;
+    const std::string error = ClearDdlMarker(ddl_directory);
+    if (!error.empty()) WarnDdlMarkerClear(error.c_str());
+  }
+  void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record, const std::string &marker)
   {
     Sql(plan.sql);
-    auto after = Snapshot(plan.database, plan.table);
-    auto after_new = Snapshot(plan.new_database, plan.new_table);
-    VerifyDdl(plan, after, after_new);
-    Sql(std::string("UPDATE ") + JOURNAL + " SET `after_table`=" + Hex(after) +
-        ",`after_new`=" + Hex(after_new) + ",`done`=1" + predicate);
-    Require(mysql_affected_rows(mysql) == 1, "DDL journal row changed or disappeared");
+    if (!ddl_directory.empty() && !WriteDdlMarker(ddl_directory, marker))
+      WarnDdlMarker(ddl_directory.c_str());
+    CompleteDdl(plan, record);
+  }
+  void CompleteDdl(const DdlPlan &plan, const SpoolRecord &record)
+  {
+    RetryLockConflicts(lock_retry, [&] {
+      auto after = Snapshot(plan.database, plan.table);
+      auto after_new = Snapshot(plan.new_database, plan.new_table);
+      VerifyDdl(plan, after, after_new);
+      Sql(std::string("UPDATE ") + JOURNAL + " SET `after_table`=" + Hex(after) +
+          ",`after_new`=" + Hex(after_new) + ",`done`=1" + predicate);
+      Require(mysql_affected_rows(mysql) == 1, "DDL journal row changed or disappeared");
+    });
     FinishDdl(record);
   }
   void Recover()
@@ -654,7 +715,11 @@ struct Applier::Impl : Link
             "DDL journal belongs to another stream");
     auto rows = Sql(std::string("SELECT `sequence`,`file`,`position`,`ddl`,`before_table`,"
         "`before_new`,`after_table`,`after_new`,`done` FROM ") + JOURNAL + predicate, 9);
-    if (rows.empty()) return;
+    if (rows.empty())
+    {
+      ClearMarker();
+      return;
+    }
     const auto &row = rows.front();
     SpoolRecord record{Number(row[0]), row[1], Number(row[2]), {}};
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
@@ -665,9 +730,13 @@ struct Applier::Impl : Link
     Require(plan.sql == row[3], "noncanonical DDL journal");
     auto current = Snapshot(plan.database, plan.table);
     auto current_new = Snapshot(plan.new_database, plan.new_table);
+    auto marker = MarkerText(record, row[3], row[4], row[5]);
+    const bool ran = row[8] == "0" && !ddl_directory.empty() &&
+                     DdlMarkerMatches(ddl_directory, marker);
     auto action = RecoveryAction(plan.operation, row[8] == "1", row[4], row[5],
-                                 row[6], row[7], current, current_new);
-    if (action == DdlRecoveryAction::Execute) ExecuteDdl(plan, record);
+                                 row[6], row[7], current, current_new, ran);
+    if (action == DdlRecoveryAction::Execute) ExecuteDdl(plan, record, marker);
+    else if (action == DdlRecoveryAction::Finish) CompleteDdl(plan, record);
     else
     {
       VerifyDdl(plan, current, current_new);
@@ -694,11 +763,12 @@ struct Applier::Impl : Link
     if (plan.operation != "CREATE" && plan.operation != "DROP")
       Require(!before.empty(), "DDL target table is missing");
     Require(before_new.empty(), "DDL destination already exists");
+    ClearMarker();
     Sql(std::string("INSERT INTO ") + JOURNAL + " VALUES (" + Hex(stream) + "," +
         std::to_string(record.sequence) + "," + Hex(record.source_file) + "," +
         std::to_string(record.source_position) + "," + Hex(plan.sql) + "," + Hex(before) +
         "," + Hex(before_new) + ",X'',X'',0)");
-    ExecuteDdl(plan, record);
+    ExecuteDdl(plan, record, MarkerText(record, plan.sql, before, before_new));
   }
   void DescribeNative(const std::string &db, const std::string &table)
   {
@@ -731,23 +801,24 @@ struct Applier::Impl : Link
   void Collect()
   {
     if (!commit_pending) return;
-    std::string failure;
+    std::exception_ptr failure;
     {
       Duration duration{timings.wait_committer_us};
       failure = committer->Wait();
     }
     commit_pending = false;
-    if (!failure.empty())
+    if (failure)
     {
       flushes.Fail();
-      throw std::runtime_error(failure);
+      std::rethrow_exception(failure);
     }
     flushes.Commit(pending_batches);
+    Applied(pending_rows);
     checkpoint = pending_checkpoint;
   }
   void CollectAfter(const std::exception_ptr &error)
   {
-    if (!commit_pending) return;
+    if (!commit_pending || LockFailure(error)) return;
     try { Collect(); }
     catch (...) {}
   }
@@ -792,6 +863,8 @@ struct Applier::Impl : Link
       catch (...)
       {
         commit_failures_total.fetch_add(1, std::memory_order_relaxed);
+        uint64_t ignored_first, ignored_last;
+        EngineStage::TakeMerge(ignored_first, ignored_last);
         throw;
       }
       commit_calls_total.fetch_add(1, std::memory_order_relaxed);
@@ -806,6 +879,8 @@ struct Applier::Impl : Link
     };
     flushes.Submit(open_batches);
     pending_batches = open_batches;
+    pending_rows = open_rows;
+    open_rows = {};
     pending_checkpoint = open_target;
     open_batches = 0;
     open_bytes = 0;
@@ -832,8 +907,18 @@ struct Applier::Impl : Link
   }
   void Quiesce()
   {
-    if (inject_pending) JoinInject();
-    if (commit_pending) Collect();
+    std::exception_ptr failure;
+    if (inject_pending)
+    {
+      try { JoinInject(); }
+      catch (...) { failure = std::current_exception(); }
+    }
+    if (commit_pending)
+    {
+      try { Collect(); }
+      catch (...) { KeepFailure(failure, std::current_exception()); }
+    }
+    if (failure) std::rethrow_exception(failure);
   }
   bool InjectBusy()
   {
@@ -846,12 +931,8 @@ struct Applier::Impl : Link
     inject_pending = false;
     const auto wait_started = std::chrono::steady_clock::now();
     {
-      std::string failure;
-      for (size_t w = 0; w < inflight_slices.size(); ++w)
-      {
-        auto error = workers[w]->Wait();
-        if (failure.empty()) failure = error;
-      }
+      std::exception_ptr failure;
+      for (size_t w = 0; w < inflight_slices.size(); ++w) KeepFailure(failure, workers[w]->Wait());
       std::vector<InjectionWorker> measured;
       measured.reserve(inflight_slices.size());
       for (size_t w = 0; w < inflight_slices.size(); ++w)
@@ -863,12 +944,13 @@ struct Applier::Impl : Link
           uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
               done - wait_started).count()),
           measured));
-      if (!failure.empty()) throw std::runtime_error(failure);
+      if (failure) std::rethrow_exception(failure);
     }
     if (!committer) committer = std::make_unique<Worker>();
     if (!open_batches) open_first = inflight_batch;
     ++open_batches;
     open_bytes += inflight_total;
+    AddRows(open_rows, inflight_rows);
     open_target = inflight_target;
     inflight_effects.clear();
     inflight_slices.clear();
@@ -882,10 +964,17 @@ struct Applier::Impl : Link
     Launch();
     if (!pipeline) Collect();
   }
+  void Applied(const RowCounts &rows)
+  {
+    timings.row_events+= rows.images;
+    timings.row_changes+= rows.changes;
+    timings.row_events_unknown+= rows.unknown;
+  }
   void ApplyStaged(const std::vector<SpoolRecord> &records, size_t end,
-                   std::vector<Effects> &&batch_effects)
+                   std::vector<Effects> &&batch_effects, const RowCounts &rows)
   {
     FinishInject();
+    inflight_rows = rows;
     inflight_effects = std::move(batch_effects);
     const auto &effects = inflight_effects;
     const std::string &format = effects.front().format;
@@ -946,6 +1035,7 @@ struct Applier::Impl : Link
             ~StageScope() { EngineStage::SetWorker(false, 0, 0, 0); }
           } scope;
           EngineStage::SetWorker(true, static_cast<unsigned>(w), (uint64_t(w) + 1) << 40, batch);
+          link.tables = TableNames(effects, slices[w].first, slices[w].second);
           link.SendBinlog(format);
           link.Sql("BEGIN");
           std::string chunk;
@@ -980,6 +1070,7 @@ struct Applier::Impl : Link
     std::vector<Effects> effects;
     std::string format;
     size_t end = begin;
+    RowCounts rows;
     for (; end < records.size(); ++end)
     {
       const auto &record = records[end];
@@ -1008,9 +1099,7 @@ struct Applier::Impl : Link
       }
       auto key = FormatKey(effect.format);
       if (!effects.empty() && key != format) break;
-      timings.row_events+= effect.rows.images;
-      timings.row_changes+= effect.rows.changes;
-      timings.row_events_unknown+= effect.rows.unknown;
+      if (!effect.rollback) AddRows(rows, effect.rows);
       format = std::move(key);
       CheckBinlog(effect.format);
       for (const auto &statement : effect.statements) CheckBinlog(statement);
@@ -1035,10 +1124,11 @@ struct Applier::Impl : Link
     }
     if (inject_count > 1 || pipeline)
     {
-      ApplyStaged(records, end, std::move(effects));
+      ApplyStaged(records, end, std::move(effects), rows);
       return end;
     }
     CompactPosition(position_writes);
+    tables = TableNames(effects, 0, effects.size());
     Binlog(effects.front().format);
     Sql("BEGIN");
     std::string chunk;
@@ -1059,6 +1149,8 @@ struct Applier::Impl : Link
     if (!chunk.empty()) Binlog(chunk);
     Save(records[end - 1]);
     Commit();
+    tables.clear();
+    Applied(rows);
     checkpoint = {records[end - 1].sequence, records[end - 1].source_file,
                   records[end - 1].source_position};
     return end;
@@ -1068,8 +1160,12 @@ struct Applier::Impl : Link
 Applier::Applier(const std::string &database, const std::string &stream,
                  const std::string &identity, const std::string &initial_file,
                  uint64_t initial_position, const TableSelection *selection,
-                 unsigned inject_workers, bool pipeline) : impl_(std::make_unique<Impl>())
+                 unsigned inject_workers, bool pipeline, LockRetry lock_retry,
+                 const std::string &ddl_directory)
+    : impl_(std::make_unique<Impl>())
 {
+  impl_->lock_retry = std::move(lock_retry);
+  impl_->ddl_directory = ddl_directory;
   impl_->Init(database, stream, identity, initial_file, initial_position, selection,
               inject_workers ? inject_workers : 1, pipeline);
 }

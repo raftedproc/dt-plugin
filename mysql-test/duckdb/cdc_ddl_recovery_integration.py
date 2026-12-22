@@ -52,6 +52,17 @@ def wait_query(query, expected):
     raise AssertionError('query did not reach ' + repr(expected) + ': ' + query)
 
 
+MARKER = c.ROOT / 'spool' / 'ddl-done'
+
+
+def wait_marker():
+    deadline = time.monotonic() + 15
+    while not MARKER.exists():
+        if time.monotonic() > deadline:
+            raise AssertionError('finished DDL marker was not written')
+        time.sleep(0.02)
+
+
 def crash():
     process = c.SERVERS.pop('target')
     process.kill()
@@ -91,6 +102,7 @@ def main():
     restart()
     c.drain('completed ALTER confirmed without duplicate ADD')
     c.check('ALTER journal removed', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery'), ['0'])
+    c.check('ALTER marker removed', MARKER.exists(), False)
 
     c.sql('source', 'CREATE TABLE cdc_test.w(id INT PRIMARY KEY,v INT) ENGINE=InnoDB; '
           'INSERT INTO cdc_test.w VALUES(1,20)')
@@ -113,6 +125,23 @@ def main():
     c.check('RENAME journal removed', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery'), ['0'])
     c.sql('source', 'INSERT INTO cdc_test.x VALUES(2,30)')
     c.drain('DML resumes after RENAME recovery', ('t', 'u', 'x'))
+    held = Session()
+    sessions.append(held)
+    held.execute('START TRANSACTION; SELECT id FROM cdc_test.t LIMIT 1')
+    c.sql('source', 'ALTER TABLE cdc_test.t ADD COLUMN marked INT DEFAULT 9')
+    wait_query('SELECT done FROM _duckdb_cdc.ddl_recovery', ['0'])
+    journal = Session()
+    sessions.append(journal)
+    journal.execute('LOCK TABLES _duckdb_cdc.ddl_recovery WRITE')
+    held.execute('ROLLBACK')
+    wait_marker()
+    crash()
+    held.close()
+    journal.close()
+    restart()
+    c.drain('marked ALTER finished without a second ADD', ('t', 'u', 'x'))
+    c.check('marked ALTER journal removed', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery'), ['0'])
+    c.check('marked ALTER marker removed', MARKER.exists(), False)
     before = c.sql('target', 'SELECT sequence,file,position FROM _duckdb_cdc.checkpoints')
     held = Session()
     sessions.append(held)
@@ -125,7 +154,9 @@ def main():
     held.execute('ROLLBACK')
     wait_query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='cdc_test' "
                "AND TABLE_NAME='t' AND COLUMN_NAME='unconfirmed'", ['1'])
+    wait_marker()
     crash()
+    MARKER.unlink()
     held.close()
     journal.close()
     c.start('target')

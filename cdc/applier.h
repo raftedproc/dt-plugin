@@ -4,12 +4,47 @@
 #include "spool.h"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <stdexcept>
+#include <string>
 
 namespace myduck::cdc
 {
 
 class TableSelection;
+
+class LockConflict : public std::runtime_error
+{
+public:
+  LockConflict(unsigned errno_value, const std::string &message)
+      : std::runtime_error(message), code(errno_value) {}
+  unsigned code;
+};
+
+inline bool IsLockConflict(unsigned errno_value)
+{
+  return errno_value == 1205 || errno_value == 1213;
+}
+
+using LockRetry = std::function<bool(const std::string &)>;
+
+template <class Step>
+void RetryLockConflicts(const LockRetry &wait, Step &&step)
+{
+  for (;;)
+  {
+    try
+    {
+      step();
+      return;
+    }
+    catch (const LockConflict &error)
+    {
+      if (!wait || !wait(error.what())) throw;
+    }
+  }
+}
 
 struct Checkpoint
 {
@@ -68,7 +103,8 @@ public:
   Applier(const std::string &database, const std::string &stream,
           const std::string &identity, const std::string &initial_file,
           uint64_t initial_position, const TableSelection *selection = nullptr,
-          unsigned inject_workers = 1, bool pipeline = false);
+          unsigned inject_workers = 1, bool pipeline = false, LockRetry lock_retry = {},
+          const std::string &ddl_directory = {});
   ~Applier();
   Checkpoint Current();
   Checkpoint Staged();

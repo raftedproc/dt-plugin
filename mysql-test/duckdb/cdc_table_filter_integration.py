@@ -122,8 +122,16 @@ def crash_replay():
             time.sleep(0.02)
         else:
             raise TimeoutError('applier did not reach locked checkpoint')
-        time.sleep(0.1)
-        c.check('applier still active before crash', c.status()['duckdb_cdc_apply_stage'], 'APPLYING')
+        previous = stage = 'APPLYING'
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            stage = c.status()['duckdb_cdc_apply_stage']
+            if stage == previous == 'APPLYING':
+                break
+            previous = stage
+        c.SUMMARY['crash_replay_stage_at_kill'] = stage
+        c.check('applier still active before crash', stage, 'APPLYING')
         c.SERVERS['target'].kill()
         c.SERVERS['target'].wait(timeout=20)
         c.check('owned target killed for recovery test', c.SERVERS['target'].returncode, -signal.SIGKILL)

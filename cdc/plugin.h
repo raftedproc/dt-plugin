@@ -13,6 +13,8 @@ int Init(void *);
 int Deinit(void *);
 void Shutdown();
 void WarnPositionCompaction(const char *error);
+void WarnDdlMarker(const char *directory);
+void WarnDdlMarkerClear(const char *error);
 const duckdb_engine_api_v1 *EngineApi();
 extern duckdb_cdc_api_v1 daemon;
 extern st_mysql_sys_var *variables[];
