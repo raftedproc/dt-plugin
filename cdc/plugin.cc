@@ -38,6 +38,9 @@ namespace cdc
 static my_bool enabled= false;
 static my_bool apply_hold= false;
 static my_bool native_decode= false;
+static std::atomic<my_bool> apply_hold_now{false};
+static std::atomic<my_bool> native_decode_now{false};
+static std::atomic<ulonglong> reader_max_tps_now{0};
 static char *source_host= nullptr;
 static char *source_user= nullptr;
 static char *source_password= nullptr;
@@ -234,54 +237,62 @@ static void PendingSnapshot(const PendingMetrics &pending)
 
 static void ReportVacuum(void *, const duckdb_checkpoint_report *result)
 {
-  std::lock_guard<std::mutex> guard(lock);
-  ++statistics.vacuum_checkpoints;
-  statistics.last_vacuum_checkpoint_us= result->microseconds;
-  if (result->microseconds > statistics.max_vacuum_checkpoint_us)
-    statistics.max_vacuum_checkpoint_us= result->microseconds;
-  if (result->failed)
+  bool failed= false;
   {
-    ++statistics.vacuum_checkpoint_failures;
+    std::lock_guard<std::mutex> guard(lock);
+    ++statistics.vacuum_checkpoints;
+    statistics.last_vacuum_checkpoint_us= result->microseconds;
+    if (result->microseconds > statistics.max_vacuum_checkpoint_us)
+      statistics.max_vacuum_checkpoint_us= result->microseconds;
+    failed= result->failed != 0;
+    if (failed) ++statistics.vacuum_checkpoint_failures;
+  }
+  if (failed)
     sql_print_warning("DuckDB CDC: vacuum checkpoint failed: %s",
                       result->error ? result->error : "");
-  }
 }
 
 static void ReportCheckpoint(void *, const duckdb_checkpoint_report *result)
 {
-  std::lock_guard<std::mutex> guard(lock);
-  ++statistics.background_checkpoints;
-  statistics.last_background_checkpoint_us= result->microseconds;
-  if (result->microseconds > statistics.max_background_checkpoint_us)
-    statistics.max_background_checkpoint_us= result->microseconds;
-  if (result->failed)
+  bool failed= false;
   {
-    ++statistics.background_checkpoint_failures;
+    std::lock_guard<std::mutex> guard(lock);
+    ++statistics.background_checkpoints;
+    statistics.last_background_checkpoint_us= result->microseconds;
+    if (result->microseconds > statistics.max_background_checkpoint_us)
+      statistics.max_background_checkpoint_us= result->microseconds;
+    failed= result->failed != 0;
+    if (failed) ++statistics.background_checkpoint_failures;
+  }
+  if (failed)
     sql_print_warning("DuckDB CDC: background checkpoint failed: %s",
                       result->error ? result->error : "");
-  }
 }
 
 static void ReportCompaction(void *, const duckdb_compaction_report *result)
 {
-  std::lock_guard<std::mutex> guard(lock);
-  statistics.compaction_phase= result->phase;
-  if (!result->finished)
-    return;
-  statistics.last_compaction_copy_us= result->copy_us;
-  statistics.compaction_rounds+= result->rounds;
-  if (result->failed)
+  bool failed= false;
   {
-    ++statistics.compaction_failures;
+    std::lock_guard<std::mutex> guard(lock);
+    statistics.compaction_phase= result->phase;
+    if (!result->finished) return;
+    statistics.last_compaction_copy_us= result->copy_us;
+    statistics.compaction_rounds+= result->rounds;
+    failed= result->failed != 0;
+    if (failed)
+      ++statistics.compaction_failures;
+    else
+    {
+      ++statistics.compactions;
+      statistics.last_compaction_swap_us= result->swap_us;
+      statistics.last_compaction_keys= result->keys;
+      if (result->swap_us > statistics.max_compaction_swap_us)
+        statistics.max_compaction_swap_us= result->swap_us;
+    }
+  }
+  if (failed)
     sql_print_warning("DuckDB CDC: online compaction failed: %s",
                       result->error ? result->error : "");
-    return;
-  }
-  ++statistics.compactions;
-  statistics.last_compaction_swap_us= result->swap_us;
-  statistics.last_compaction_keys= result->keys;
-  if (result->swap_us > statistics.max_compaction_swap_us)
-    statistics.max_compaction_swap_us= result->swap_us;
 }
 
 class BackgroundCheckpointer
@@ -318,6 +329,14 @@ private:
 
 static void Run()
 {
+  apply_hold_now.store(apply_hold, std::memory_order_relaxed);
+  native_decode_now.store(native_decode, std::memory_order_relaxed);
+  reader_max_tps_now.store(reader_max_tps, std::memory_order_relaxed);
+  const ulonglong batch_limit= std::min<ulonglong>(batch_bytes, spool_bytes / 4);
+  if (batch_limit < batch_bytes)
+    sql_print_warning("DuckDB CDC: duckdb_cdc_batch_bytes (%llu) exceeds a quarter of "
+                      "duckdb_cdc_spool_bytes; batches are limited to %llu bytes",
+                      batch_bytes, batch_limit);
   {
     std::lock_guard<std::mutex> guard(lock);
     statistics.metrics_ready= 0;
@@ -358,6 +377,13 @@ static void Run()
     if (pending.empty() || pending.front().sequence != checkpoint.sequence + 1)
       throw std::runtime_error("CDC: gap between spool and checkpoint");
   }
+  if (!checkpoint_wal_bytes && (vacuum_every || vacuum_swap || vacuum_online))
+    sql_print_warning("DuckDB CDC: duckdb_cdc_vacuum_every, duckdb_cdc_vacuum_swap and "
+                      "duckdb_cdc_vacuum_online act only inside the background checkpoint; "
+                      "set duckdb_cdc_checkpoint_wal_bytes above 0 to enable them");
+  if (!apply_pipeline && apply_accumulate)
+    sql_print_warning("DuckDB CDC: duckdb_cdc_apply_accumulate needs duckdb_cdc_apply_pipeline; "
+                      "the applier commits every batch");
   std::unique_ptr<BackgroundCheckpointer> background_checkpointer;
   if (checkpoint_wal_bytes)
   {
@@ -373,7 +399,7 @@ static void Run()
   uint64_t recovered_commit= 0;
   for (uint64_t sequence= checkpoint.sequence; sequence < last.sequence;)
   {
-    auto records= spool.ReadAfter(sequence, batch_bytes);
+    auto records= spool.ReadAfter(sequence, batch_limit);
     if (records.empty())
       throw std::runtime_error("CDC: missing replay backlog");
     for (const auto &record : records)
@@ -435,19 +461,21 @@ static void Run()
     std::vector<EventTimes> times;
     times.reserve(receive_group.size());
     for (const auto &record : receive_group) times.push_back(PayloadTimes(record.payload));
-    std::lock_guard<std::mutex> publication(publication_lock);
     auto started= std::chrono::steady_clock::now();
     auto last_sequence= spool.AppendBatch(receive_group);
     auto us= std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started).count();
     auto bytes= spool.Bytes();
     reader_retained= bytes;
+    std::lock_guard<std::mutex> publication(publication_lock);
     {
       std::lock_guard<std::mutex> guard(lock);
+      uint64_t applied= statistics.applied;
       uint64_t sequence= last_sequence - receive_group.size() + 1;
-      for (size_t i= 0; i < receive_group.size(); ++i)
+      for (size_t i= 0; i < receive_group.size(); ++i, ++sequence)
       {
-        pending_metrics.Add(sequence++, receive_group[i].payload.size(), times[i]);
+        if (sequence > applied)
+          pending_metrics.Add(sequence, receive_group[i].payload.size(), times[i]);
         if (times[i].commit) statistics.received_commit_timestamp= times[i].commit;
       }
       statistics.received= last_sequence;
@@ -476,7 +504,7 @@ static void Run()
   uint64_t throttled= 0;
   ulonglong throttle_rate= 0;
   auto throttle= [&] {
-    const ulonglong rate= reader_max_tps;
+    const ulonglong rate= reader_max_tps_now.load(std::memory_order_relaxed);
     if (!rate)
     {
       throttle_rate= 0;
@@ -677,7 +705,7 @@ static void Run()
           throw std::runtime_error(reader_error);
       }
       if (!source_verified.load()) { Pause(20); continue; }
-      if (apply_hold && recovery_ready) { Pause(20); continue; }
+      if (apply_hold_now.load(std::memory_order_relaxed) && recovery_ready) { Pause(20); continue; }
       if (recovery_ready && background_checkpointer && background_checkpointer->VacuumDue())
       {
         {
@@ -714,14 +742,20 @@ static void Run()
         wake.notify_all();
       }
       bool batch_full= false;
-      auto pending_bytes= spool.PendingBytes(applier.Staged().sequence, batch_bytes, &batch_full);
-      auto reclaim= [&] {
+      auto pending_bytes= spool.PendingBytes(applier.Staged().sequence, batch_limit, &batch_full);
+      FlushCounters published_flushes;
+      auto publish_flushes= [&] {
         auto counters= applier.Flushes();
+        statistics.flushes+= counters.flushes - published_flushes.flushes;
+        statistics.flushed_batches+= counters.batches - published_flushes.batches;
+        statistics.max_flush_batches=
+            std::max<ulonglong>(statistics.max_flush_batches, counters.max_batches);
+        published_flushes= counters;
+      };
+      auto reclaim= [&] {
         {
           std::lock_guard<std::mutex> guard(lock);
-          statistics.flushes= counters.flushes;
-          statistics.flushed_batches= counters.batches;
-          statistics.max_flush_batches= counters.max_batches;
+          publish_flushes();
         }
         if (applier.Current().sequence == checkpoint.sequence) return;
         checkpoint= applier.Current();
@@ -758,7 +792,7 @@ static void Run()
         Pause(10);
         continue;
       }
-      auto records= spool.ReadAfter(applier.Staged().sequence, batch_bytes);
+      auto records= spool.ReadAfter(applier.Staged().sequence, batch_limit);
       size_t bytes= 0;
       for (const auto &record : records)
         bytes+= record.payload.size();
@@ -775,12 +809,12 @@ static void Run()
         auto stages= applier.Timings();
         std::lock_guard<std::mutex> guard(lock);
         statistics.last_injection_us= stages.injection_us;
-        statistics.last_checkpoint_us= stages.checkpoint_us;
-        statistics.last_commit_us= stages.commit_us;
+        statistics.last_checkpoint_us= stages.checkpoint_us + stages.committer_checkpoint_us;
+        statistics.last_commit_us= stages.commit_us + stages.committer_commit_us;
         statistics.last_ddl_us= stages.ddl_us;
         statistics.injection_us+= stages.injection_us;
-        statistics.flush_us+= stages.checkpoint_us;
-        statistics.commit_us+= stages.commit_us;
+        statistics.flush_us+= stages.checkpoint_us + stages.committer_checkpoint_us;
+        statistics.commit_us+= stages.commit_us + stages.committer_commit_us;
         statistics.last_apply_us= us;
         statistics.apply_us+= us;
         ++statistics.apply_calls;
@@ -794,7 +828,7 @@ static void Run()
       size_t count;
       try
       {
-        Applier::SetNativeDecode(native_decode);
+        Applier::SetNativeDecode(native_decode_now.load(std::memory_order_relaxed) != 0);
         count= applier.Apply(records);
       }
       catch (...)
@@ -818,10 +852,7 @@ static void Run()
         statistics.retained= bytes;
         statistics.apply_stage= "IDLE";
         ++statistics.batches;
-        auto counters= applier.Flushes();
-        statistics.flushes= counters.flushes;
-        statistics.flushed_batches= counters.batches;
-        statistics.max_flush_batches= counters.max_batches;
+        publish_flushes();
       }
       wake.notify_all();
     }
@@ -876,11 +907,14 @@ static void Loop()
     }
     catch (const std::exception &error)
     {
-      std::lock_guard<std::mutex> guard(lock);
-      statistics.state= "ERROR";
-      statistics.apply_stage= "ERROR";
-      statistics.error= error.what();
-      sql_print_error("DuckDB CDC: %s", statistics.error.c_str());
+      std::string message= error.what();
+      {
+        std::lock_guard<std::mutex> guard(lock);
+        statistics.state= "ERROR";
+        statistics.apply_stage= "ERROR";
+        statistics.error= message;
+      }
+      sql_print_error("DuckDB CDC: %s", message.c_str());
     }
     catch (...)
     {
@@ -902,6 +936,30 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
   *static_cast<my_bool *>(ptr)= value;
   requested.store(value);
   generation.fetch_add(1);
+  wake.notify_all();
+}
+
+static void UpdateApplyHold(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const my_bool value= *static_cast<const my_bool *>(save);
+  *static_cast<my_bool *>(ptr)= value;
+  apply_hold_now.store(value, std::memory_order_relaxed);
+  wake.notify_all();
+}
+
+static void UpdateNativeDecode(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const my_bool value= *static_cast<const my_bool *>(save);
+  *static_cast<my_bool *>(ptr)= value;
+  native_decode_now.store(value, std::memory_order_relaxed);
+  wake.notify_all();
+}
+
+static void UpdateReaderMaxTps(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *save)
+{
+  const ulonglong value= *static_cast<const ulonglong *>(save);
+  *static_cast<ulonglong *>(ptr)= value;
+  reader_max_tps_now.store(value, std::memory_order_relaxed);
   wake.notify_all();
 }
 
@@ -1077,11 +1135,11 @@ static int ShowCounter(MYSQL_THD, st_mysql_show_var *var, void *buf,
 static MYSQL_SYSVAR_BOOL(enabled, enabled, PLUGIN_VAR_OPCMDARG,
                          "Enable the DuckDB CDC worker", nullptr, UpdateEnabled, false);
 static MYSQL_SYSVAR_BOOL(native_decode, native_decode, PLUGIN_VAR_OPCMDARG,
-                         "Decode row events in the plugin into the stage tables when every column type of the batch is supported (staged modes only)",
-                         nullptr, nullptr, false);
+                         "Decode row events in the plugin into in-memory per-table buffers instead of BINLOG statements when every column type of the batch is supported (staged modes only)",
+                         nullptr, UpdateNativeDecode, false);
 static MYSQL_SYSVAR_BOOL(apply_hold, apply_hold, PLUGIN_VAR_OPCMDARG,
                          "Keep receiving into the spool but do not apply (for drain tests)",
-                         nullptr, nullptr, false);
+                         nullptr, UpdateApplyHold, false);
 #define CDC_STRING(name, def) \
   static MYSQL_SYSVAR_STR(name, name, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, \
                           "CDC " #name, nullptr, nullptr, def)
@@ -1106,8 +1164,14 @@ static MYSQL_SYSVAR_UINT(server_id, server_id, PLUGIN_VAR_READONLY | PLUGIN_VAR_
   static MYSQL_SYSVAR_ULONGLONG(name, name, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, \
                                 "CDC " #name, nullptr, nullptr, def, min, ULONGLONG_MAX, 0)
 CDC_NUMBER(source_position, 4, 4);
-CDC_NUMBER(batch_bytes, 4 * 1024 * 1024, 1024);
-CDC_NUMBER(batch_timeout_ms, 100, 1);
+static MYSQL_SYSVAR_ULONGLONG(batch_bytes, batch_bytes,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "CDC reads spool records into memory up to this many bytes per batch; the batch and the statements staged from it are charged to the process, so the maximum is 256 MiB",
+    nullptr, nullptr, 4 * 1024 * 1024, 1024, 256ULL * 1024 * 1024, 0);
+static MYSQL_SYSVAR_ULONGLONG(batch_timeout_ms, batch_timeout_ms,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "CDC waits this many milliseconds for a batch that did not reach duckdb_cdc_batch_bytes before applying it; it is the only trigger for a partial batch, so it is capped at 60000 like duckdb_cdc_spool_group_timeout_ms",
+    nullptr, nullptr, 100, 1, 60000, 0);
 CDC_NUMBER(spool_bytes, 1024ULL * 1024 * 1024, 256 * 1024 * 1024);
 static MYSQL_SYSVAR_ULONGLONG(spool_group_bytes, spool_group_bytes,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, "CDC durable spool group byte budget",
@@ -1122,10 +1186,10 @@ static MYSQL_SYSVAR_BOOL(apply_pipeline, apply_pipeline, PLUGIN_VAR_READONLY | P
 static MYSQL_SYSVAR_BOOL(apply_accumulate, apply_accumulate, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "CDC pipeline flushes every batch staged so far in one transaction when the previous flush ends", nullptr, nullptr, false);
 static MYSQL_SYSVAR_ULONGLONG(accumulate_bytes, accumulate_bytes, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
-    "CDC staged statement bytes at which staging waits for the running flush", nullptr, nullptr,
-    512ULL * 1024 * 1024, 1024, ULONGLONG_MAX, 0);
+    "CDC staged statement bytes at which staging waits for the running flush; staged statements live in memory, so the maximum is 2 GiB", nullptr, nullptr,
+    512ULL * 1024 * 1024, 1024, 2ULL * 1024 * 1024 * 1024, 0);
 static MYSQL_SYSVAR_ULONGLONG(reader_max_tps, reader_max_tps, PLUGIN_VAR_OPCMDARG,
-    "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, nullptr, 0, 0, ULONGLONG_MAX, 0);
+    "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, UpdateReaderMaxTps, 0, 0, ULONGLONG_MAX, 0);
 static MYSQL_SYSVAR_ULONGLONG(checkpoint_wal_bytes, checkpoint_wal_bytes,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "DuckDB WAL size at which a background thread checkpoints while CDC runs; 0 leaves checkpoints to DuckDB",
