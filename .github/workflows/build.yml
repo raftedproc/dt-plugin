@@ -19,12 +19,18 @@ permissions:
 # == MariaDB SDK server version) are satisfied for every matrix entry.
 jobs:
   build:
-    name: Build and test (MariaDB ${{ matrix.mariadb_version }})
-    runs-on: ubuntu-24.04
+    name: Build and test (MariaDB ${{ matrix.mariadb_version }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    env:
+      DT_EXPECT_CRC32_HW: ${{ matrix.arch == 'arm64' && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
         mariadb_version: ["11.4", "11.8", "12.3"]
+        arch: [amd64]
+        include:
+          - mariadb_version: "12.3"
+            arch: arm64
     steps:
       - uses: actions/checkout@v5
 
@@ -99,14 +105,14 @@ jobs:
       - name: Upload CDC artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: duckdb-cdc-mariadb-${{ matrix.mariadb_version }}-ubuntu-24.04-amd64
+          name: duckdb-cdc-mariadb-${{ matrix.mariadb_version }}-ubuntu-24.04-${{ matrix.arch }}
           path: |
             build/*.tar.gz
             build/*.tar.gz.sha256
           if-no-files-found: error
 
       - name: Fetch duckdb-engine package artifact
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        if: matrix.arch == 'amd64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
         env:
           GH_TOKEN: ${{ github.token }}
           MARIADB_SERIES: ${{ matrix.mariadb_version }}
@@ -124,14 +130,14 @@ jobs:
           repo, commit, art_name = sys.argv[1], sys.argv[2], sys.argv[3]
           def api(path):
               return json.loads(subprocess.check_output(["gh", "api", path], text=True))
-          for query in (f"head_sha={commit}&status=completed", "branch=foundry&status=completed&per_page=10"):
-              for run in api(f"repos/{repo}/actions/runs?{query}").get("workflow_runs", []):
-                  if run.get("conclusion") != "success":
-                      continue
-                  arts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={art_name}").get("artifacts", [])
-                  if any(not a.get("expired") for a in arts):
-                      print(run["id"])
-                      raise SystemExit(0)
+          query = f"head_sha={commit}&status=completed"
+          for run in api(f"repos/{repo}/actions/runs?{query}").get("workflow_runs", []):
+              if run.get("conclusion") != "success":
+                  continue
+              arts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={art_name}").get("artifacts", [])
+              if any(not a.get("expired") for a in arts):
+                  print(run["id"])
+                  raise SystemExit(0)
           raise SystemExit(f"No valid {art_name} artifact found in {repo}")
           PY
           )
@@ -144,12 +150,14 @@ jobs:
           DEB_FILE=$(basename "$DEST"/mariadb-plugin-duckdb-*.deb)
           SERVER_VER=$(sed -n 's/^mariadb-plugin-duckdb-\([0-9.]*\)-.*/\1/p' <<<"$DEB_FILE")
           PLUGIN_VER=$(sed -n 's/^SET(DUCKDB_PLUGIN_VERSION "\(.*\)")$/\1/p' VERSIONS)
+          test "$(dpkg-deb -f "$DEST/$DEB_FILE" Architecture)" = "${{ matrix.arch }}"
+          [[ "$DEB_FILE" == "mariadb-plugin-duckdb-${SERVER_VER}-${PLUGIN_VER}+"*.deb ]]
           echo "DOCKER_BUILD_CONTEXT=$DEST" >> "$GITHUB_ENV"
           echo "MARIADB_EXACT_VERSION=$SERVER_VER" >> "$GITHUB_ENV"
           echo "PLUGIN_VERSION=$PLUGIN_VER" >> "$GITHUB_ENV"
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        if: matrix.arch == 'amd64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -157,7 +165,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Docker image
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        if: matrix.arch == 'amd64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
         env:
           MARIADB_SERIES: ${{ matrix.mariadb_version }}
         run: |
@@ -178,7 +186,18 @@ jobs:
             test -f /usr/lib/mysql/plugin/ha_duckdb.so
             test -f /usr/lib/mysql/plugin/duckdb_cdc.so
             test -f /etc/mysql/mariadb.conf.d/duckdb-cdc.cnf
-            mariadbd --verbose --help >/dev/null
+            mariadb-install-db --no-defaults --user=mysql --datadir=/tmp/check --skip-test-db
+            mariadbd --user=mysql --datadir=/tmp/check --skip-networking --socket=/tmp/check/mysql.sock --pid-file=/tmp/check/mysql.pid &
+            pid=$!
+            for attempt in {1..60}; do
+              kill -0 "$pid"
+              mariadb-admin --no-defaults --socket=/tmp/check/mysql.sock ping >/dev/null 2>&1 && break
+              sleep 1
+            done
+            active=$(mariadb --no-defaults --socket=/tmp/check/mysql.sock -NBe "SELECT COUNT(*) FROM information_schema.PLUGINS WHERE PLUGIN_NAME IN (\"DUCKDB\", \"DUCKDB_CDC\") AND PLUGIN_STATUS=\"ACTIVE\"")
+            test "$active" = 2
+            mariadb-admin --no-defaults --socket=/tmp/check/mysql.sock shutdown
+            wait "$pid"
           '
 
           docker push "$TAG_SERIES"
