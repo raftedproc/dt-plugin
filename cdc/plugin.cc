@@ -584,12 +584,24 @@ static void Run()
                         std::to_string(source_position);
   if (filtered) identity= "CDC_FILTER_V1:" + identity + ":" + FilterHash(*selection);
   std::atomic<bool> reading{true};
+  std::atomic<bool> reader_done{false};
   std::string reader_error;
   std::mutex reader_lock;
   auto reader_failure= [&] {
     std::lock_guard<std::mutex> guard(reader_lock);
     if (!reader_error.empty())
       throw std::runtime_error(reader_error);
+  };
+  auto PublishReaderFailure= [&](const std::string &message) {
+    {
+      std::lock_guard<std::mutex> guard(reader_lock);
+      reader_error= message;
+    }
+    {
+      StatsLock guard;
+      statistics.error= message;
+    }
+    sql_print_error("DuckDB CDC: the source reader stopped: %s", message.c_str());
   };
   LockWait lock_wait;
   struct LockWaitScope
@@ -686,6 +698,18 @@ static void Run()
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
   std::atomic<bool> source_verified{!filtered};
+  auto reader_failure_drained= [&] {
+    {
+      std::lock_guard<std::mutex> guard(reader_lock);
+      if (reader_error.empty()) return;
+    }
+    if (source_verified.load())
+    {
+      StatsLock guard;
+      if (statistics.received > statistics.applied) return;
+    }
+    reader_failure();
+  };
   std::mutex publication_lock;
   struct SpoolFigures
   {
@@ -961,20 +985,21 @@ static void Run()
     }
     catch (const std::exception &error)
     {
-      std::lock_guard<std::mutex> guard(reader_lock);
-      reader_error= *error.what() ? error.what() : "CDC: unexpected reader failure";
+      std::string message= *error.what() ? error.what() : "CDC: unexpected reader failure";
+      try { flush_group(); } catch (...) {}
+      PublishReaderFailure(message);
     }
     catch (...)
     {
-      std::lock_guard<std::mutex> guard(reader_lock);
-      reader_error= "CDC: unexpected reader failure";
+      try { flush_group(); } catch (...) {}
+      PublishReaderFailure("CDC: unexpected reader failure");
     }
     {
       StatsLock guard;
       statistics.source_connected= 0;
       statistics.buffered_records= 0;
       statistics.buffered_bytes= 0;
-      reading.store(false);
+      reader_done.store(true);
     }
     wake.notify_all();
   });
@@ -1120,7 +1145,7 @@ static void Run()
     {
       try
       {
-        reader_failure();
+        reader_failure_drained();
         if (!source_verified.load()) { Pause(20); continue; }
         if (apply_hold_now.load(std::memory_order_relaxed) && recovery_ready)
         {
@@ -1217,7 +1242,7 @@ static void Run()
           pending_since= now;
         }
         auto elapsed= std::chrono::duration_cast<std::chrono::milliseconds>(now - pending_since).count();
-        if (!batch_full && uint64_t(elapsed) < batch_timeout_ms && reading.load())
+        if (!batch_full && uint64_t(elapsed) < batch_timeout_ms && !reader_done.load())
         {
           applier->Poll();
           publish_timings();
