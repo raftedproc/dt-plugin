@@ -116,7 +116,7 @@ def wait_state(expected, allow_error=False):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         values = status(allow_error)
-        if values.get('duckdb_cdc_state') == expected:
+        if values.get('duckdb_cdc_state') == expected and (expected != 'ERROR' or values.get('duckdb_cdc_error')):
             return values
         time.sleep(0.1)
     raise TimeoutError('waiting for CDC ' + expected + ': ' + repr(values))
@@ -257,6 +257,9 @@ def main():
     check('injection duration measured', int(values['duckdb_cdc_last_injection_us']) > 0)
     check('checkpoint duration measured', int(values['duckdb_cdc_last_checkpoint_us']) > 0)
     check('commit duration measured', int(values['duckdb_cdc_last_commit_us']) > 0)
+    check('row changes counted', values['duckdb_cdc_row_changes'], '500')
+    check('row images counted', values['duckdb_cdc_row_events'], '700')
+    check('no unknown row events', values['duckdb_cdc_row_events_unknown'], '0')
     disable()
     before = snapshot('target')
     sql('source', 'UPDATE cdc_test.t SET v=v+500 WHERE id=1')

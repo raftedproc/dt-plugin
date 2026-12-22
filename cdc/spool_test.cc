@@ -209,6 +209,32 @@ void Layouts()
   }
 }
 
+void IndexBytes()
+{
+  Temp temp;
+  uint64_t after_two = 0;
+  {
+  Spool spool(temp.path, "source", 1, LIMIT);
+  Check(spool.IndexBytes() == 0 && spool.Records() == 0);
+  spool.Append("bin.001", 10, std::string(64, 'x'));
+  const uint64_t one = spool.IndexBytes();
+  Check(one > 0 && spool.Records() == 1);
+  spool.Append("bin.001", 20, std::string(4096, 'x'));
+  const uint64_t two = spool.IndexBytes();
+  Check(two > one && spool.Records() == 2);
+  spool.DiscardThrough(1);
+  Check(spool.Records() == 2 && spool.IndexBytes() == two);
+  spool.DiscardThrough(2);
+  Check(spool.Records() == 2 && spool.IndexBytes() == two);
+  after_two = two;
+  }
+  {
+    Spool reopened(temp.path, "source", 3, LIMIT);
+    Check(reopened.Records() == 2);
+    Check(reopened.IndexBytes() == after_two);
+  }
+}
+
 void PendingBytes()
 {
   Temp temp;
@@ -326,6 +352,7 @@ void Collection()
 {
   Temp temp;
   const std::string large(9ULL << 20, 'x');
+  uint64_t after_discard = 0;
   {
     Spool spool(temp.path, "source", 1, LIMIT);
     spool.Append("f", 1, "small");
@@ -333,16 +360,24 @@ void Collection()
     spool.Append("f", 3, large);
     spool.Append("f", 4, large);
     Check(temp.Segments().size() == 3);
+    const uint64_t index_before = spool.IndexBytes();
     spool.DiscardThrough(1);
     Check(temp.Segments().size() == 3);
+    Check(spool.IndexBytes() == index_before);
     spool.DiscardThrough(2);
     Check(temp.Segments().size() == 2 && spool.ReadAfter(0, LIMIT)[0].sequence == 3);
+    Check(spool.IndexBytes() < index_before);
     spool.DiscardThrough(100);
     Check(temp.Segments().size() == 1 && spool.Bytes() == 48 + 1 + large.size());
+    Check(spool.Records() == 1);
+    after_discard = spool.IndexBytes();
   }
   {
     Spool spool(temp.path, "source", 2, LIMIT);
-    Check(spool.LastSequence() == 4 && spool.Append("f", 5, "small") == 5);
+    Check(spool.LastSequence() == 4);
+    Check(spool.Records() == 1 && spool.IndexBytes() == after_discard);
+    Check(spool.Append("f", 5, "small") == 5);
+    Check(spool.IndexBytes() > after_discard);
   }
   auto file = temp.Segments()[0];
   Check(rename(file.c_str(), (temp.path + "/spool-00000000000000000002.log").c_str()) == 0);
@@ -481,7 +516,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
+    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }

@@ -22,18 +22,28 @@ struct QueryEvent
   std::string query;
 };
 
+struct RowCounts
+{
+  uint64_t images= 0;
+  uint64_t changes= 0;
+  uint64_t unknown= 0;
+};
+
 struct Effects
 {
   std::string format;
   std::vector<std::string> statements;
   std::vector<TableKey> tables;
   QueryEvent ddl;
+  RowCounts rows;
   bool rollback= false;
   bool transaction_end= false;
 };
 
 Effects DecodeEffects(const std::string &payload, const std::string &legacy_database,
                       const TableSelection *selection= nullptr);
+
+RowCounts CountRows(const std::string &payload, const TableSelection *selection= nullptr);
 
 }
 }

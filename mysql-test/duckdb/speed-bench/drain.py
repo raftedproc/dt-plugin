@@ -31,6 +31,10 @@ p.add_argument('--rate', type=int, default=20000)
 p.add_argument('--seconds', type=int, default=60)
 p.add_argument('--duckdb-threads', type=int, default=0)
 p.add_argument('--extra', action='append', default=[])
+p.add_argument('--sysbench-extra', action='append', default=[])
+p.add_argument('--target-sql', action='append', default=[])
+p.add_argument('--poll-ms', type=float, default=10.0)
+p.add_argument('--delete-inserts', type=int, choices=[0, 1], default=1)
 p.add_argument('--workload', choices=['write', 'insert'], default='write')
 p.add_argument('--decimal-table', action='store_true')
 p.add_argument('--cpus', default='')
@@ -171,7 +175,7 @@ def sysbench(base, extra, name, timeout=None):
            '--mysql-user=bench', '--mysql-password=' + PASSWORD, '--mysql-db=sbtest', '--mysql-storage-engine=innodb',
            '--auto-inc=off', '--tables=' + str(a.tables), '--table-size=' + str(a.rows),
            '--point-selects=0', '--range-selects=off', '--index-updates=1', '--non-index-updates=1',
-           '--delete-inserts=1', '--mysql-ignore-errors=1213,1020,1205,1062', '--report-interval=10'] + extra
+           '--delete-inserts=' + str(a.delete_inserts), '--mysql-ignore-errors=1213,1020,1205,1062'] + a.sysbench_extra + ['--report-interval=10'] + extra
     r = run(cmd, timeout=timeout)
     (base / (name + '.out')).write_text(r.stdout + r.stderr)
     if 'FATAL' in r.stdout + r.stderr:
@@ -282,6 +286,25 @@ def thread_cpu(pid):
     return out
 
 
+def ctxt_switches(pid):
+    out = {}
+    for task in Path(f'/proc/{pid}/task').iterdir():
+        try:
+            status = (task / 'status').read_text()
+            name = (task / 'comm').read_text().strip()
+        except FileNotFoundError:
+            continue
+        values = {}
+        for line in status.splitlines():
+            key, _, value = line.partition(':')
+            if key in ('voluntary_ctxt_switches', 'nonvoluntary_ctxt_switches'):
+                values[key] = int(value.strip())
+        if values:
+            out[task.name] = (name, values.get('voluntary_ctxt_switches', 0),
+                              values.get('nonvoluntary_ctxt_switches', 0))
+    return out
+
+
 def restore(paths):
     if WORK.exists():
         shutil.rmtree(WORK)
@@ -298,6 +321,16 @@ def restore(paths):
             shutil.copy(FIX / f, WORK / f)
 
 
+def _stage_share(samples):
+    shares = {}
+    for i in range(1, len(samples)):
+        gap = samples[i][0] - samples[i - 1][0]
+        stage = samples[i][2] or 'unknown'
+        shares[stage] = shares.get(stage, 0.0) + gap
+    total = sum(shares.values()) or 1.0
+    return {k: round(100.0 * v / total, 1) for k, v in sorted(shares.items(), key=lambda kv: -kv[1])}
+
+
 def drain():
     meta = json.loads((FIX / 'meta.json').read_text())
     variants = a.variants.split(',')
@@ -309,32 +342,71 @@ def drain():
         start(base, 'source', source_extra(base))
         expected = table_hash(base, 'source')
         start(base, 'target', target_extra(base, variant, meta['position'], True))
+        for statement in a.target_sql:
+            sql(base, 'target', statement)
         s = wait_received(base, meta['head'], meta['received'])
         received = int(s['duckdb_cdc_received'])
         pid = SERVERS['target'].pid
         c0, th0, t0 = cpu_seconds(pid), thread_cpu(pid), time.monotonic()
+        sw0 = ctxt_switches(pid)
+        counters0 = status(base)
         sql(base, 'target', 'SET GLOBAL duckdb_cdc_apply_hold=OFF')
         samples = []
+        prev = (time.monotonic(), int(status(base)['duckdb_cdc_applied']))
         while True:
             s = status(base)
             if s.get('duckdb_cdc_state') == 'ERROR':
                 raise RuntimeError(s.get('duckdb_cdc_error'))
+            now = time.monotonic()
             applied = int(s['duckdb_cdc_applied'])
-            samples.append((round(time.monotonic() - t0, 3), applied))
+            samples.append((round(now - t0, 4), applied, s.get('duckdb_cdc_apply_stage', '')))
             if applied >= received:
+                t_prev, a_prev = prev
+                if applied > a_prev:
+                    frac = (received - a_prev) / float(applied - a_prev)
+                    t_done = t_prev + max(0.0, min(1.0, frac)) * (now - t_prev)
+                else:
+                    t_done = now
                 break
-            time.sleep(0.25)
-        t1, c1, th1 = time.monotonic(), cpu_seconds(pid), thread_cpu(pid)
+            prev = (now, applied)
+            time.sleep(a.poll_ms / 1000.0)
+        t1, c1, th1 = t_done, cpu_seconds(pid), thread_cpu(pid)
+        sw1 = ctxt_switches(pid)
         txns = received - meta['applied_before']
         threads = {}
         for tid, (name, cpu, wait) in th1.items():
             n0 = th0.get(tid, (name, 0.0, 0.0))
             threads[tid] = (name, round(cpu - n0[1], 2), round(wait - n0[2], 2))
         busiest = sorted(threads.values(), key=lambda x: -x[1])[:8]
+        switches = {}
+        for tid, (name, vol, nonvol) in sw1.items():
+            v0, n0 = sw0.get(tid, (name, vol, nonvol))[1:]
+            switches[tid] = (name, vol - v0, nonvol - n0)
+        top_switches = sorted(switches.values(), key=lambda x: -(x[1] + x[2]))[:6]
         load = os.getloadavg()[0]
-        r = {'variant': variant, 'run': i, 'seconds': round(t1 - t0, 2), 'tx_per_s': round(txns / (t1 - t0)),
+        counters1 = status(base)
+        stage = {}
+        for key in counters1:
+            if not key.startswith('duckdb_cdc_'):
+                continue
+            try:
+                a0, a1 = int(counters0.get(key, 0)), int(counters1[key])
+            except (TypeError, ValueError):
+                continue
+            if a1 - a0:
+                stage[key] = a1 - a0
+        r = {'variant': variant, 'run': i, 'seconds': round(t1 - t0, 4),
+             'stage_counters': stage,
+             'epoch_before': counters0.get('duckdb_cdc_status_epoch'),
+             'epoch_after': counters1.get('duckdb_cdc_status_epoch'),
+             'poll_resolution_s': round((samples[-1][0] - samples[-2][0]) if len(samples) > 1 else 0.0, 4),
+             'apply_stages': _stage_share(samples),
+             'tx_per_s': round(txns / (t1 - t0)),
              'cpu_us_per_tx': round((c1 - c0) / txns * 1e6, 1), 'busiest_threads_cpu_wait_s': busiest,
-             'loadavg': load, 'flushes': s.get('duckdb_cdc_flushes'), 'samples': samples}
+             'loadavg': load,
+             'ctxt_switches': top_switches,
+             'voluntary_switches': sum(v for _, v, _ in switches.values()),
+             'involuntary_switches': sum(n for _, _, n in switches.values()), 'flushes': s.get('duckdb_cdc_flushes'), 'samples': samples}
         r['hash_ok'] = table_hash(base, 'target') == expected
         if not r['hash_ok']:
             raise RuntimeError('target table hashes differ from the source after ' + variant + ' run ' + str(i))
@@ -412,7 +484,7 @@ def threads():
                    '--mysql-user=bench', '--mysql-password=' + PASSWORD, '--mysql-db=sbtest', '--auto-inc=off',
                    '--tables=' + str(a.tables), '--table-size=' + str(a.rows), '--point-selects=0', '--range-selects=off',
                    '--index-updates=1', '--non-index-updates=1', '--delete-inserts=1',
-                   '--mysql-ignore-errors=1213,1020,1205,1062', '--threads=32', '--rate=' + str(a.rate),
+                   '--mysql-ignore-errors=1213,1020,1205,1062'] + a.sysbench_extra + ['--threads=' + str(a.load_threads), '--rate=' + str(a.rate),
                    '--time=' + str(a.seconds), '--rand-seed=' + str(2000 + i), 'run']
             c0, th0 = cpu_seconds(pid), thread_cpu(pid)
             sb = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -495,7 +567,7 @@ def live():
                    '--mysql-user=bench', '--mysql-password=' + PASSWORD, '--mysql-db=sbtest', '--auto-inc=off',
                    '--tables=' + str(a.tables), '--table-size=' + str(a.rows), '--point-selects=0', '--range-selects=off',
                    '--index-updates=1', '--non-index-updates=1', '--delete-inserts=1',
-                   '--mysql-ignore-errors=1213,1020,1205,1062', '--threads=32', '--rate=' + str(a.rate),
+                   '--mysql-ignore-errors=1213,1020,1205,1062'] + a.sysbench_extra + ['--threads=' + str(a.load_threads), '--rate=' + str(a.rate),
                    '--time=' + str(a.seconds), '--rand-seed=' + str(1000 + i), 'run']
             sb = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             ages, failed = [], ''

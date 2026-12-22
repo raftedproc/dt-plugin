@@ -315,6 +315,344 @@ static void CheckRow(std::string_view event, unsigned type, size_t end, uint64_t
   Require(minimum <= end - offset, "truncated row image");
 }
 
+
+namespace
+{
+enum class Skip : uint8_t
+{
+  Fixed,
+  Length,
+  Decimal,
+  Unsupported
+};
+
+struct ColumnSkip
+{
+  Skip kind= Skip::Unsupported;
+  uint8_t width= 0;
+  uint8_t precision= 0;
+  uint8_t scale= 0;
+};
+
+struct RowShape
+{
+  std::vector<ColumnSkip> columns;
+  std::string database, table;
+  uint64_t count= 0;
+  bool named= false;
+  bool known= false;
+};
+
+uint8_t DecimalWidth(uint8_t precision, uint8_t scale)
+{
+  static const uint8_t digits[]= {0, 1, 1, 2, 2, 3, 3, 4, 4};
+  const unsigned whole= precision > scale ? unsigned(precision - scale) : 0;
+  const unsigned fraction= scale <= precision ? scale : precision;
+  return uint8_t(whole / 9 * 4 + digits[whole % 9] + fraction / 9 * 4 + digits[fraction % 9]);
+}
+
+bool ColumnFromMap(uint8_t type, std::string_view event, size_t &offset, size_t end, ColumnSkip &out)
+{
+  size_t start= offset;
+  auto metadata= [&](unsigned length) {
+    if (length > end - offset) return false;
+    start= offset;
+    offset+= length;
+    return true;
+  };
+  auto byte= [&](unsigned at) { return static_cast<unsigned char>(event[start + at]); };
+  switch (type)
+  {
+  case 1: out.kind= Skip::Fixed; out.width= 1; return true;
+  case 2: out.kind= Skip::Fixed; out.width= 2; return true;
+  case 3: out.kind= Skip::Fixed; out.width= 4; return true;
+  case 8: out.kind= Skip::Fixed; out.width= 8; return true;
+  case 9: out.kind= Skip::Fixed; out.width= 3; return true;
+  case 6: out.kind= Skip::Fixed; out.width= 0; return true;
+  case 7: out.kind= Skip::Fixed; out.width= 4; return true;
+  case 10: case 11: case 14:
+    out.kind= Skip::Fixed; out.width= 3; return true;
+  case 12: out.kind= Skip::Fixed; out.width= 8; return true;
+  case 13: out.kind= Skip::Fixed; out.width= 1; return true;
+  case 4: case 5:
+    if (!metadata(1)) return false;
+    out.kind= Skip::Fixed; out.width= byte(0); return true;
+  case 15: case 253:
+  {
+    if (!metadata(2)) return false;
+    const unsigned length= byte(0) | byte(1) << 8;
+    out.kind= Skip::Length; out.width= length > 255 ? 2 : 1; return true;
+  }
+  case 252:
+    if (!metadata(1)) return false;
+    out.kind= Skip::Length; out.width= byte(0); return true;
+  case 255:
+    if (!metadata(1)) return false;
+    out.kind= Skip::Length; out.width= 4; return true;
+  case 254:
+  {
+    if (!metadata(2)) return false;
+    unsigned real= byte(0), max_length= byte(1);
+    if ((real & 0x30) != 0x30) { max_length= (((real & 0x30) ^ 0x30) << 4) | max_length; real= real | 0x30; }
+    if (real == 254)
+    {
+      out.kind= Skip::Length; out.width= max_length > 255 ? 2 : 1; return true;
+    }
+    out.kind= Skip::Fixed; out.width= uint8_t(max_length); return true;
+  }
+  case 16:
+    if (!metadata(2)) return false;
+    out.kind= Skip::Fixed;
+    out.width= uint8_t(unsigned(byte(1)) + (byte(0) ? 1 : 0));
+    return true;
+  case 17: case 18: case 19:
+  {
+    if (!metadata(1)) return false;
+    if (byte(0) > 6) return false;
+    const unsigned base= type == 17 ? 4 : type == 18 ? 5 : 3;
+    out.kind= Skip::Fixed; out.width= uint8_t(base + (byte(0) + 1) / 2); return true;
+  }
+  case 245:
+    if (!metadata(1)) return false;
+    out.kind= Skip::Length; out.width= byte(0); return true;
+  case 0:
+    return false;
+  case 246:
+    if (!metadata(2)) return false;
+    out.kind= Skip::Decimal; out.precision= byte(0); out.scale= byte(1); return true;
+  case 247: case 248:
+    if (!metadata(1)) return false;
+    out.kind= Skip::Fixed; out.width= byte(0); return true;
+  default:
+    return false;
+  }
+}
+
+RowShape BuildRowShape(std::string_view event, size_t end)
+{
+  RowShape shape;
+  try
+  {
+    size_t offset= 19;
+    Number(event, offset, end, 6);
+    Number(event, offset, end, 2);
+    auto name= [&] {
+      auto length= Number(event, offset, end, 1);
+      Require(length && size_t(length) < end - offset, "invalid table-map name");
+      std::string out(event.substr(offset, size_t(length)));
+      offset+= size_t(length) + 1;
+      return out;
+    };
+    shape.database= name();
+    shape.table= name();
+    shape.named= true;
+    shape.count= Packed(event, offset, end);
+    Require(shape.count && shape.count <= 4096 && shape.count <= end - offset,
+            "invalid table-map column count");
+    std::vector<uint8_t> types(event.begin() + offset, event.begin() + offset + shape.count);
+    offset+= shape.count;
+    auto metadata= Packed(event, offset, end);
+    Require(metadata <= end - offset, "invalid table-map metadata");
+    const size_t metadata_end= offset + metadata;
+    shape.columns.reserve(shape.count);
+    for (uint8_t type : types)
+    {
+      ColumnSkip column;
+      if (!ColumnFromMap(type, event, offset, metadata_end, column))
+        return shape;
+      shape.columns.push_back(column);
+    }
+    Require(offset == metadata_end, "table-map metadata length mismatch");
+    shape.known= true;
+  }
+  catch (const std::runtime_error &)
+  {
+    shape.known= false;
+  }
+  return shape;
+}
+
+size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowShape &shape)
+{
+  const size_t bitmap= (shape.count + 7) / 8;
+  if (bitmap > end - offset)
+    return 0;
+  const size_t nulls= offset;
+  offset+= bitmap;
+  for (size_t c= 0; c < shape.count; ++c)
+  {
+    if (static_cast<unsigned char>(event[nulls + c / 8]) & (1 << (c % 8)))
+      continue;
+    const auto &column= shape.columns[c];
+    size_t width= 0;
+    switch (column.kind)
+    {
+    case Skip::Fixed: width= column.width; break;
+    case Skip::Decimal: width= DecimalWidth(column.precision, column.scale); break;
+    case Skip::Length:
+    {
+      if (column.width < 1 || column.width > 4 || column.width > end - offset)
+        return 0;
+      width= 0;
+      for (unsigned i= 0; i < column.width; ++i)
+        width|= size_t(static_cast<unsigned char>(event[offset + i])) << (8 * i);
+      offset+= column.width;
+      break;
+    }
+    case Skip::Unsupported: return 0;
+    }
+    if (width > end - offset)
+      return 0;
+    offset+= width;
+  }
+  return offset;
+}
+}
+
+RowCounts CountRows(const std::string &payload, const TableSelection *selection)
+{
+  struct Mapped
+  {
+    RowShape shape;
+    bool selected;
+  };
+  RowCounts counts;
+  std::vector<std::pair<uint64_t, Mapped>> shapes;
+  bool checksum= false, format_seen= false;
+  for (auto event : EventRange(payload))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    if (type == 15)
+    {
+      format_seen= true;
+      checksum= event.size() >= 24 && static_cast<unsigned char>(event[event.size() - 5]) == 1;
+      continue;
+    }
+    if (!format_seen || event.size() < 27 + (checksum ? 4u : 0u))
+      continue;
+    const size_t end= event.size() - (checksum ? 4 : 0);
+    if (type == 19)
+    {
+      size_t offset= 19;
+      auto id= Number(event, offset, end, 6);
+      Mapped mapped{BuildRowShape(event, end), true};
+      if (selection && mapped.shape.named)
+        mapped.selected= selection->Matches({mapped.shape.database, mapped.shape.table});
+      shapes.emplace_back(id, std::move(mapped));
+      continue;
+    }
+    if (type != 23 && type != 24 && type != 25 && type != 30 && type != 31 && type != 32)
+      continue;
+    size_t offset= 19;
+    const uint64_t id= Number(event, offset, end, 6);
+    struct EndOfStatement
+    {
+      std::vector<std::pair<uint64_t, Mapped>> &shapes;
+      bool end;
+      ~EndOfStatement()
+      {
+        if (end) shapes.clear();
+      }
+    } end_of_statement{shapes, (static_cast<unsigned char>(event[offset]) & 1) != 0};
+    offset+= 2;
+    const Mapped *mapped= nullptr;
+    for (const auto &entry : shapes)
+      if (entry.first == id) { mapped= &entry.second; break; }
+    if (mapped && !mapped->selected)
+      continue;
+    if (!mapped || !mapped->shape.known)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    const RowShape &shape= mapped->shape;
+    if (type >= 30)
+    {
+      if (end - offset < 2)
+      {
+        ++counts.unknown;
+        continue;
+      }
+      const size_t extra= size_t(static_cast<unsigned char>(event[offset])) |
+                          size_t(static_cast<unsigned char>(event[offset + 1])) << 8;
+      if (extra < 2 || extra > end - offset)
+      {
+        ++counts.unknown;
+        continue;
+      }
+      offset+= extra;
+    }
+    size_t cursor= offset;
+    uint64_t columns= 0;
+    try
+    {
+      columns= Packed(event, cursor, end);
+    }
+    catch (const std::runtime_error &)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    if (columns != shape.count)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    const bool update= type == 24 || type == 31;
+    const size_t bitmap= (shape.count + 7) / 8;
+    const size_t headers= (update ? 2 : 1) * bitmap;
+    if (headers > end - cursor)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    bool full= true;
+    for (size_t image= 0; image < (update ? 2u : 1u) && full; ++image)
+      for (uint64_t c= 0; c < shape.count; ++c)
+        if (!(static_cast<unsigned char>(event[cursor + image * bitmap + c / 8]) & (1 << (c % 8))))
+        {
+          full= false;
+          break;
+        }
+    if (!full)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    cursor+= headers;
+    uint64_t rows= 0;
+    bool failed= false;
+    while (cursor < end)
+    {
+      size_t next= SkipImage(event, cursor, end, shape);
+      if (!next)
+      {
+        failed= true;
+        break;
+      }
+      if (update)
+      {
+        next= SkipImage(event, next, end, shape);
+        if (!next)
+        {
+          failed= true;
+          break;
+        }
+      }
+      cursor= next;
+      ++rows;
+    }
+    if (failed || !rows || cursor != end)
+    {
+      ++counts.unknown;
+      continue;
+    }
+    counts.images+= rows * (update ? 2 : 1);
+    counts.changes+= rows;
+  }
+  return counts;
+}
+
 using SelectedMaps= std::vector<std::pair<uint64_t, SelectedMap>>;
 
 static SelectedMaps::iterator FindMap(SelectedMaps &maps, uint64_t id)
@@ -454,6 +792,7 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
   }
   Require(!result.format.empty() && maps.empty() &&
           (!(gtid || begun) || result.transaction_end), "incomplete transaction payload");
+  result.rows= CountRows(payload, &selection);
   if (result.rollback)
   {
     result.statements.clear();
@@ -570,6 +909,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
     throw std::runtime_error("CDC: incomplete transaction payload");
   if (result.rollback)
     result.statements.clear();
+  result.rows= CountRows(payload);
   return result;
 }
 

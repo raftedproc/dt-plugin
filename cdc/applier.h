@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metrics.h"
 #include "spool.h"
 
 #include <cstddef>
@@ -20,18 +21,35 @@ struct Checkpoint
 struct ApplyTimings
 {
   uint64_t injection_us = 0;
+  uint64_t injection_wait_us = 0;
+  uint64_t injection_cpu_us = 0;
+  uint64_t injection_busy_us = 0;
+  uint64_t injection_slowest_worker_us = 0;
+  uint64_t injection_slices = 0;
   uint64_t checkpoint_us = 0;
   uint64_t commit_us = 0;
+  uint64_t clear_us = 0;
+  uint64_t commits = 0;
+  uint64_t commit_failures = 0;
   uint64_t committer_checkpoint_us = 0;
   uint64_t committer_commit_us = 0;
+  uint64_t committer_clear_us = 0;
   uint64_t ddl_us = 0;
-};
+  uint64_t row_events = 0;
+  uint64_t row_events_unknown = 0;
+  uint64_t row_changes = 0;
+  uint64_t staged_statement_bytes = 0;
 
-struct FlushCounters
-{
-  uint64_t flushes = 0;
-  uint64_t batches = 0;
-  uint64_t max_batches = 0;
+  void AddInjection(const InjectionPhase &phase)
+  {
+    injection_us += phase.wall_us;
+    injection_wait_us += phase.wait_us;
+    injection_cpu_us += phase.cpu_us;
+    injection_busy_us += phase.busy_us;
+    injection_slices += phase.slices;
+    if (phase.slowest_us > injection_slowest_worker_us)
+      injection_slowest_worker_us = phase.slowest_us;
+  }
 };
 
 struct CommitterState
@@ -54,6 +72,7 @@ public:
   Checkpoint Staged();
   void Settle();
   void Poll();
+  void Quiesce();
   void Accumulate(bool enabled, uint64_t bytes);
   FlushCounters Flushes() const;
   ApplyTimings Timings();

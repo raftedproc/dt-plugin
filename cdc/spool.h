@@ -28,6 +28,8 @@ public:
   uint64_t AppendBatch(const std::vector<SpoolRecord> &records);
   std::vector<SpoolRecord> ReadAfter(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr);
   uint64_t PendingBytes(uint64_t sequence, uint64_t max_bytes, bool *full = nullptr) const;
+  uint64_t IndexBytes() const;
+  uint64_t Records() const;
   void DiscardThrough(uint64_t sequence);
   uint64_t Bytes() const;
   uint64_t LastSequence() const;

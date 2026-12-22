@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <vector>
 
 namespace myduck::cdc
 {
@@ -88,5 +89,102 @@ public:
   uint64_t Bytes() const { return bytes; }
   uint64_t Oldest() const { return oldest.empty() ? 0 : oldest.front().times.oldest; }
 };
+
+struct FlushCounters
+{
+  uint64_t flushes= 0;
+  uint64_t batches= 0;
+  uint64_t max_batches= 0;
+  uint64_t submitted= 0;
+  uint64_t failed= 0;
+  uint64_t submitted_batches= 0;
+
+  void Submit(uint64_t input_batches)
+  {
+    ++submitted;
+    submitted_batches+= input_batches;
+  }
+  void Commit(uint64_t input_batches)
+  {
+    ++flushes;
+    batches+= input_batches;
+    if (input_batches > max_batches)
+      max_batches= input_batches;
+  }
+  void Fail() { ++failed; }
+};
+
+struct VolumeCounters
+{
+  uint64_t transactions= 0;
+  uint64_t row_events= 0;
+  uint64_t row_events_unknown= 0;
+  uint64_t row_changes= 0;
+  uint64_t payload_bytes= 0;
+  uint64_t framed_bytes= 0;
+  uint64_t staged_statement_bytes= 0;
+
+  void Receive(uint64_t payload, uint64_t framed)
+  {
+    ++transactions;
+    payload_bytes+= payload;
+    framed_bytes+= framed;
+  }
+  void Decode(const RowCounts &rows)
+  {
+    row_events+= rows.images;
+    row_changes+= rows.changes;
+    row_events_unknown+= rows.unknown;
+  }
+  void Stage(uint64_t statement_bytes) { staged_statement_bytes+= statement_bytes; }
+};
+
+inline uint64_t BacklogRecords(uint64_t received, uint64_t applied)
+{
+  return applied <= received ? received - applied : 0;
+}
+
+class StatusEpoch
+{
+public:
+  uint64_t Publish() { return ++epoch_; }
+  uint64_t Value() const { return epoch_; }
+
+private:
+  uint64_t epoch_= 0;
+};
+
+struct InjectionWorker
+{
+  uint64_t busy_us= 0;
+  uint64_t cpu_us= 0;
+};
+
+struct InjectionPhase
+{
+  uint64_t wall_us= 0;
+  uint64_t wait_us= 0;
+  uint64_t cpu_us= 0;
+  uint64_t busy_us= 0;
+  uint64_t slowest_us= 0;
+  uint64_t slices= 0;
+};
+
+inline InjectionPhase InjectionFromWorkers(uint64_t wall_us, uint64_t wait_us,
+                                           const std::vector<InjectionWorker> &workers)
+{
+  InjectionPhase phase;
+  phase.wall_us= wall_us;
+  phase.wait_us= wait_us > wall_us ? wall_us : wait_us;
+  for (const auto &worker : workers)
+  {
+    phase.cpu_us+= worker.cpu_us;
+    phase.busy_us+= worker.busy_us;
+    if (worker.busy_us > phase.slowest_us)
+      phase.slowest_us= worker.busy_us;
+  }
+  phase.slices= workers.size();
+  return phase;
+}
 
 }

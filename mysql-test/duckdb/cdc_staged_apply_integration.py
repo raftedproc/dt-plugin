@@ -20,51 +20,51 @@ STAGED = ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
 EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-batch=OFF'],
          'compact': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
                               '--duckdb-cdc-vacuum-every=1', '--duckdb-cdc-vacuum-min-dead-percent=20',
-                              '--duckdb-allow-run-in-duckdb=ON'],
+                              '--loose-duckdb-allow-run-in-duckdb=ON'],
          'plans': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                    '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-timeout-ms=100'],
          'clash': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
                             '--duckdb-cdc-vacuum-every=1', '--duckdb-cdc-vacuum-min-dead-percent=20',
-                            '--duckdb-allow-run-in-duckdb=ON'],
+                            '--loose-duckdb-allow-run-in-duckdb=ON'],
          'backoff': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
                               '--duckdb-cdc-vacuum-every=1', '--duckdb-cdc-vacuum-min-dead-percent=20',
-                              '--duckdb-allow-run-in-duckdb=ON'],
+                              '--loose-duckdb-allow-run-in-duckdb=ON'],
          'filtered': STAGED,
          'minimal': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                      '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-timeout-ms=100'],
          'phase': STAGED,
-         'leftover': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+         'leftover': STAGED + ['--loose-duckdb-allow-run-in-duckdb=ON'],
          'snapshot': STAGED + ['--binlog-format=MIXED', '--duckdb-cdc-checkpoint-wal-bytes=65536',
-                              '--duckdb-allow-run-in-duckdb=ON'],
+                              '--loose-duckdb-allow-run-in-duckdb=ON'],
          'snapshotdirect': ['--duckdb-cdc-inject-workers=1', '--duckdb-cdc-apply-pipeline=ON',
                             '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1048576',
                             '--duckdb-cdc-batch-timeout-ms=300', '--duckdb-dml-in-batch=OFF',
-                            '--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
-         'holder': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
-         'holderreader': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
-         'holderrace': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
-         'holderfail': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-allow-run-in-duckdb=ON'],
-         'logfail': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
-         'selftest': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
-         'selftestfail': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+                            '--duckdb-cdc-checkpoint-wal-bytes=65536', '--loose-duckdb-allow-run-in-duckdb=ON'],
+         'holder': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--loose-duckdb-allow-run-in-duckdb=ON'],
+         'holderreader': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--loose-duckdb-allow-run-in-duckdb=ON'],
+         'holderrace': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--loose-duckdb-allow-run-in-duckdb=ON'],
+         'holderfail': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--loose-duckdb-allow-run-in-duckdb=ON'],
+         'logfail': STAGED + ['--loose-duckdb-allow-run-in-duckdb=ON'],
+         'selftest': STAGED + ['--loose-duckdb-allow-run-in-duckdb=ON'],
+         'selftestfail': STAGED + ['--loose-duckdb-allow-run-in-duckdb=ON'],
          'window': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                     '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1024',
-                    '--duckdb-cdc-batch-timeout-ms=1', '--duckdb-allow-run-in-duckdb=ON'],
+                    '--duckdb-cdc-batch-timeout-ms=1', '--loose-duckdb-allow-run-in-duckdb=ON'],
          'online': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
                              '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
-                             '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
+                             '--duckdb-cdc-vacuum-online=ON', '--loose-duckdb-allow-run-in-duckdb=ON',
                              '--max-allowed-packet=16777216'],
          'onlinekill_copy': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
                              '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
-                             '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
+                             '--duckdb-cdc-vacuum-online=ON', '--loose-duckdb-allow-run-in-duckdb=ON',
                              '--max-allowed-packet=16777216'],
          'onlinekill_catchup': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
                              '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
-                             '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
+                             '--duckdb-cdc-vacuum-online=ON', '--loose-duckdb-allow-run-in-duckdb=ON',
                              '--max-allowed-packet=16777216'],
          'onlinekill_swap': STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
                              '--duckdb-cdc-vacuum-every=2', '--duckdb-cdc-vacuum-min-dead-percent=20',
-                             '--duckdb-cdc-vacuum-online=ON', '--duckdb-allow-run-in-duckdb=ON',
+                             '--duckdb-cdc-vacuum-online=ON', '--loose-duckdb-allow-run-in-duckdb=ON',
                              '--max-allowed-packet=16777216'],
          'accumulate': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                         '--duckdb-cdc-apply-accumulate=ON', '--duckdb-cdc-accumulate-bytes=65536',
@@ -78,7 +78,7 @@ EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-bat
                         '--duckdb-cdc-batch-timeout-ms=300', '--max-allowed-packet=16777216'],
          'mergefail': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                        '--duckdb-cdc-native-decode=ON', '--duckdb-cdc-batch-timeout-ms=300',
-                       '--duckdb-allow-run-in-duckdb=ON'],
+                       '--loose-duckdb-allow-run-in-duckdb=ON'],
          'rowsnopipeline': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-native-decode=ON',
                             '--duckdb-cdc-batch-timeout-ms=300'],
          'accumulatenative': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
@@ -91,15 +91,15 @@ EXTRA = {'rows': STAGED, 'ddl': STAGED, 'bypass': STAGED + ['--duckdb-dml-in-bat
                   '--duckdb-cdc-batch-timeout-ms=1'],
          'workerfail': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                         '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-timeout-ms=300',
-                        '--duckdb-allow-run-in-duckdb=ON'],
-         'race': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
-         'compactkill': STAGED + ['--duckdb-allow-run-in-duckdb=ON'],
+                        '--loose-duckdb-allow-run-in-duckdb=ON'],
+         'race': STAGED + ['--loose-duckdb-allow-run-in-duckdb=ON'],
+         'compactkill': STAGED + ['--loose-duckdb-allow-run-in-duckdb=ON'],
          'bound': ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                    '--duckdb-cdc-native-decode=OFF', '--duckdb-cdc-batch-bytes=1024',
-                   '--duckdb-cdc-batch-timeout-ms=1', '--duckdb-allow-run-in-duckdb=ON']}
+                   '--duckdb-cdc-batch-timeout-ms=1', '--loose-duckdb-allow-run-in-duckdb=ON']}
 ONLINE_FLAGS = STAGED + ['--duckdb-cdc-checkpoint-wal-bytes=65536', '--duckdb-cdc-vacuum-swap=ON',
                          '--duckdb-cdc-vacuum-min-dead-percent=20', '--duckdb-cdc-vacuum-online=ON',
-                         '--duckdb-allow-run-in-duckdb=ON', '--max-allowed-packet=16777216']
+                         '--loose-duckdb-allow-run-in-duckdb=ON', '--max-allowed-packet=16777216']
 ONLINE_DDL_KINDS = ('truncate', 'deleteall', 'alter', 'recreate')
 ONLINE_DDL_PHASES = ('copy', 'catchup')
 ONLINE_NAMES = (['onlinelate_delete', 'onlinelocal_delete', 'onlinelocal_truncate', 'onlinecapbytes', 'onlineshape_wide',
@@ -399,6 +399,9 @@ def workerfail():
     c.check('the checkpoint did not advance', values['duckdb_cdc_applied'], before['duckdb_cdc_applied'])
     c.check('the failure came from the injecting worker, not from the merge',
             'Too many appends for chunk' in c.log_text() and 'merging staged rows failed' not in c.log_text(), True)
+    c.check('every submitted flush was collected before the error',
+            int(values['duckdb_cdc_flushes_submitted']),
+            int(values['duckdb_cdc_flushes']) + int(values['duckdb_cdc_flush_failures']))
 
 
 def flip():
@@ -644,6 +647,12 @@ def bound():
     flushes(1, 1300)
     values = c.status()
     c.check('one flush per source transaction', int(values['duckdb_cdc_flushes']) >= 1300)
+    idle = c.status()
+    time.sleep(2)
+    settled = c.status()
+    c.check('flush count stands still while idle', settled['duckdb_cdc_flushes'], idle['duckdb_cdc_flushes'])
+    c.check('flushed batch count stands still while idle',
+            settled['duckdb_cdc_flushed_batches'], idle['duckdb_cdc_flushed_batches'])
     c.check('position table compacted at start and after 1024 writes', int(values['duckdb_cdc_position_compactions']) >= 2)
     c.check('no compaction failed', values['duckdb_cdc_position_compaction_failures'], '0')
     c.check('position table stays small', position_rows() <= 1100)
