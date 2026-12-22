@@ -129,6 +129,19 @@ int main()
   auto io= InjectionFromWorkers(900, 0, {{900, 0}, {800, 0}});
   Need(io.cpu_us == 0 && io.busy_us == 1700 && io.slowest_us == 900);
 
+  {
+    using clock= std::chrono::steady_clock;
+    const auto start= clock::now();
+    const auto ms= [](int n) { return std::chrono::milliseconds(n); };
+    auto early= InjectionSpanFromFinish(start, start + ms(100), {start + ms(2)});
+    Need(early.wall_us == 2000 && early.wait_us == 0);
+    auto parallel= InjectionSpanFromFinish(start, start + ms(10), {start + ms(8), start + ms(30), start + ms(20)});
+    Need(parallel.wall_us == 30000 && parallel.wait_us == 20000);
+    auto blocked= InjectionSpanFromFinish(start, start, {start + ms(5)});
+    Need(blocked.wall_us == 5000 && blocked.wait_us == 5000);
+    auto none= InjectionSpanFromFinish(start, start + ms(4), {});
+    Need(none.wall_us == 0 && none.wait_us == 0);
+  }
   auto serial= InjectionFromWorkers(750, 750, {{740, 600}});
   Need(serial.slices == 1 && serial.wait_us == serial.wall_us);
   VolumeCounters volume;

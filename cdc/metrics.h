@@ -2,6 +2,7 @@
 
 #include "events.h"
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -159,6 +160,29 @@ struct InjectionWorker
   uint64_t busy_us= 0;
   uint64_t cpu_us= 0;
 };
+
+struct InjectionSpan
+{
+  uint64_t wall_us= 0;
+  uint64_t wait_us= 0;
+};
+
+inline InjectionSpan InjectionSpanFromFinish(std::chrono::steady_clock::time_point submitted,
+                                             std::chrono::steady_clock::time_point wait_started,
+                                             const std::vector<std::chrono::steady_clock::time_point> &finished)
+{
+  InjectionSpan span;
+  std::chrono::steady_clock::time_point last= submitted;
+  for (const auto &moment : finished)
+    if (moment > last)
+      last= moment;
+  span.wall_us= uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(last - submitted).count());
+  if (last > wait_started)
+    span.wait_us= uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(last - wait_started).count());
+  if (span.wait_us > span.wall_us)
+    span.wait_us= span.wall_us;
+  return span;
+}
 
 struct InjectionPhase
 {

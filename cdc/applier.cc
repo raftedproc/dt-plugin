@@ -322,6 +322,11 @@ public:
     std::lock_guard<std::mutex> guard(mutex_);
     return last_cpu_us_;
   }
+  std::chrono::steady_clock::time_point LastFinished()
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return last_finished_;
+  }
 
 private:
   void Main()
@@ -353,7 +358,9 @@ private:
         work(link);
       }
       catch (...) { failure = std::current_exception(); }
-      const uint64_t busy_us = UsSince(started);
+      const auto finished_at = std::chrono::steady_clock::now();
+      const uint64_t busy_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+          finished_at - started).count());
       const uint64_t cpu_end = ThreadCpuUs();
       if (failure && opened)
       {
@@ -363,6 +370,7 @@ private:
         std::lock_guard<std::mutex> guard(mutex_);
         error_ = failure;
         last_busy_us_ = busy_us;
+        last_finished_ = finished_at;
         last_cpu_us_ = cpu_end - cpu_started;
         idle_ = true;
       }
@@ -378,6 +386,7 @@ private:
   std::function<void(Link &)> job_;
   std::exception_ptr error_;
   uint64_t last_busy_us_ = 0, last_cpu_us_ = 0;
+  std::chrono::steady_clock::time_point last_finished_{};
   bool pending_ = false, stopping_ = false, idle_ = true;
 };
 
@@ -930,16 +939,16 @@ struct Applier::Impl : Link
       std::exception_ptr failure;
       for (size_t w = 0; w < inflight_slices.size(); ++w) KeepFailure(failure, workers[w]->Wait());
       std::vector<InjectionWorker> measured;
+      std::vector<std::chrono::steady_clock::time_point> finished;
       measured.reserve(inflight_slices.size());
+      finished.reserve(inflight_slices.size());
       for (size_t w = 0; w < inflight_slices.size(); ++w)
+      {
         measured.push_back({workers[w]->LastBusyUs(), workers[w]->LastCpuUs()});
-      const auto done = std::chrono::steady_clock::now();
-      timings.AddInjection(InjectionFromWorkers(
-          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-              done - inflight_submitted).count()),
-          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-              done - wait_started).count()),
-          measured));
+        finished.push_back(workers[w]->LastFinished());
+      }
+      const auto span = InjectionSpanFromFinish(inflight_submitted, wait_started, finished);
+      timings.AddInjection(InjectionFromWorkers(span.wall_us, span.wait_us, measured));
       if (failure) std::rethrow_exception(failure);
     }
     if (!committer) committer = std::make_unique<Worker>();
