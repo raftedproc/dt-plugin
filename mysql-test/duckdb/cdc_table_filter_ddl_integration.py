@@ -165,7 +165,15 @@ def positive():
     f.SELECTED = ('cdc_test.t', 'crm.clients', 'crm.renamed')
     f.drain('same schema both selected RENAME')
     c.check('rename removes old selected target', c.sql('target', exists('crm.t')), ['0'])
-    source('DROP TABLE crm.renamed; UPDATE crm.clients SET v=v+4 WHERE id=2')
+    source('CREATE TABLE crm.renamed_new(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB; '
+           'INSERT INTO crm.renamed_new VALUES(5,905); '
+           'RENAME TABLE otherdb.ignored TO otherdb.ignored2, crm.renamed TO crm.renamed_old, '
+           'crm.renamed_new TO crm.renamed, otherdb.ignored2 TO otherdb.ignored, '
+           'crm.renamed_old TO crm.renamed_new; INSERT INTO crm.renamed VALUES(6,906)')
+    f.SELECTED = ('cdc_test.t', 'crm.clients', 'crm.renamed', 'crm.renamed_new')
+    f.drain('selected tables swapped by a RENAME that also moves excluded tables')
+    c.check('swap leaves no temporary name', c.sql('target', exists('crm.renamed_old')), ['0'])
+    source('DROP TABLE crm.renamed_new; DROP TABLE crm.renamed; UPDATE crm.clients SET v=v+4 WHERE id=2')
     f.SELECTED = ('cdc_test.t', 'crm.clients')
     f.drain('qualified selected DROP')
     c.check('selected DROP removes target', c.sql('target', exists('crm.renamed')), ['0'])
@@ -320,6 +328,8 @@ def rejection(scenario):
         before_rows = f.rows('source')
     statements = {
         'rename-out': ('RENAME TABLE cdc_test.t TO cdc_test.outside', 'selection boundary'),
+        'swap-out': ('RENAME TABLE cdc_test.t TO cdc_test.outside, cdc_test.u TO cdc_test.t',
+                     'selection boundary'),
         'rename-in': ('RENAME TABLE otherdb.ignored TO cdc_test.incoming', 'selection boundary'),
         'cross-schema': ('RENAME TABLE crm.w TO cdc_test.incoming', 'cross-schema'),
         'modify': ('ALTER TABLE otherdb.ignored MODIFY COLUMN v BIGINT NOT NULL', 'unsupported'),
@@ -437,7 +447,7 @@ if __name__ == '__main__':
                 c.SUMMARY['status'] = 'fail'
                 c.SUMMARY.setdefault('cleanup_errors', []).append(traceback.format_exc())
     if code == 0 and len(sys.argv) == 1:
-        for scenario in ('rename-out', 'rename-in', 'cross-schema', 'modify', 'prefix',
+        for scenario in ('rename-out', 'swap-out', 'rename-in', 'cross-schema', 'modify', 'prefix',
                          'ambiguous', 'folded', 'unverified'):
             env = dict(os.environ)
             env['CDC_TEST_SOURCE_CASE_MODE'] = env['CDC_TEST_TARGET_CASE_MODE'] = '1' if scenario == 'folded' else '0'

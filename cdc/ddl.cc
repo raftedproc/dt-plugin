@@ -1,6 +1,6 @@
 #include "ddl.h"
-#include "table_filter.h"
 
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -337,6 +337,89 @@ class Parser
     }
     return out;
   }
+  bool SameSchema(const TableKey &a, const TableKey &b) const
+  {
+    return selection && selection->CaseMode() ? Upper(a.database) == Upper(b.database) :
+                                                a.database == b.database;
+  }
+  std::pair<std::string, std::string> Name(const TableKey &table) const
+  {
+    if (selection && selection->CaseMode()) return {Upper(table.database), Upper(table.table)};
+    return {table.database, table.table};
+  }
+  void RenameList(DdlPlan &plan, TableKey from, TableKey to)
+  {
+    struct Move
+    {
+      TableKey from, to;
+      size_t chain;
+    };
+    struct Chain
+    {
+      TableKey first, last;
+      bool selected = true;
+    };
+    constexpr size_t vacant = static_cast<size_t>(-1);
+    std::vector<Move> moves;
+    std::vector<Chain> chains;
+    std::map<std::pair<std::string, std::string>, size_t> names;
+    for (;;)
+    {
+      const auto source = names.emplace(Name(from), chains.size());
+      if (source.second) chains.push_back({from, to});
+      const size_t chain = source.first->second;
+      if (chain == vacant) Reject();
+      source.first->second = vacant;
+      const auto destination = names.emplace(Name(to), chain);
+      if (!destination.second)
+      {
+        if (destination.first == source.first || destination.first->second != vacant) Reject();
+        destination.first->second = chain;
+      }
+      chains[chain].last = to;
+      moves.push_back({std::move(from), std::move(to), chain});
+      if (!Take(',')) break;
+      from = Table();
+      Need("TO");
+      to = Table();
+    }
+    if (selection)
+      for (auto &chain : chains)
+      {
+        chain.selected = selection->Matches(chain.first);
+        if (chain.selected != selection->Matches(chain.last))
+          throw std::runtime_error("CDC RENAME crosses table selection boundary");
+      }
+    std::vector<Move> kept;
+    for (const auto &move : moves)
+    {
+      if (!chains[move.chain].selected) continue;
+      if (selection && !SameSchema(move.from, move.to))
+        throw std::runtime_error("unsupported CDC cross-schema RENAME");
+      kept.push_back(move);
+    }
+    plan.selected = !kept.empty();
+    if (!plan.selected) kept = std::move(moves);
+    plan.database = kept[0].from.database;
+    plan.table = kept[0].from.table;
+    plan.new_database = kept[0].to.database;
+    plan.new_table = kept[0].to.table;
+    plan.sql = "RENAME TABLE ";
+    for (size_t i = 0; i < kept.size(); ++i)
+      plan.sql += (i ? ", " : "") + Target(kept[i].from) + " TO " + Target(kept[i].to);
+    if (!plan.selected || kept.size() == 1) return;
+    std::map<std::pair<std::string, std::string>, size_t> index;
+    const auto slot = [&](const TableKey &table) {
+      const auto entry = index.emplace(Name(table), plan.swap_tables.size());
+      if (entry.second) plan.swap_tables.push_back(table);
+      return entry.first->second;
+    };
+    for (const auto &move : kept)
+    {
+      const size_t source = slot(move.from);
+      plan.swap_moves.emplace_back(source, slot(move.to));
+    }
+  }
 public:
   Parser(const std::string &query, const std::string &def, const std::string *allowed,
          const TableSelection *selection)
@@ -345,7 +428,7 @@ public:
   {
     if (allowed) ValidDatabase(*allowed);
     DdlPlan plan;
-    TableKey table, next;
+    TableKey table;
     std::string prefix, suffix;
     if (Take("CREATE"))
     {
@@ -370,8 +453,9 @@ public:
       Need("TABLE");
       table = Table();
       Need("TO");
-      next = Table();
-      prefix = "RENAME TABLE ";
+      RenameList(plan, std::move(table), Table());
+      if (tokens[pos].kind != 'e') Reject();
+      return plan;
     }
     else if (Take("TRUNCATE"))
     {
@@ -400,23 +484,8 @@ public:
     if (tokens[pos].kind != 'e') Reject();
     plan.database = table.database;
     plan.table = table.table;
-    plan.new_database = next.database;
-    plan.new_table = next.table;
-    if (selection)
-    {
-      plan.selected = selection->Matches(table);
-      if (plan.operation == "RENAME")
-      {
-        if (plan.selected != selection->Matches(next))
-          throw std::runtime_error("CDC RENAME crosses table selection boundary");
-        const bool same_schema = selection->CaseMode() ? Upper(table.database) == Upper(next.database) :
-                                                        table.database == next.database;
-        if (plan.selected && !same_schema)
-          throw std::runtime_error("unsupported CDC cross-schema RENAME");
-      }
-    }
+    if (selection) plan.selected = selection->Matches(table);
     plan.sql = prefix + Target(table) + suffix;
-    if (plan.operation == "RENAME") plan.sql += " TO " + Target(next);
     return plan;
   }
 };

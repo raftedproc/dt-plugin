@@ -47,6 +47,20 @@ int main()
   Reject([] { RecoveryAction("CREATE", false, "", "", "", "", "a", "", false); });
   Reject([] { RecoveryAction("ALTER", false, "a", "", "", "", "b", "", false); });
 
+  using Tables = std::vector<std::string>;
+  Need(SwappedTables({"a", "", "b"}, {{0, 1}, {2, 0}, {1, 2}}) == Tables{"b", "", "a"});
+  Need(SwappedTables({"a", "", "b"}, {{0, 1}, {2, 0}}) == Tables{"b", "a", ""});
+  Reject([] { SwappedTables({"", "", "b"}, {{0, 1}, {2, 0}, {1, 2}}); });
+  Reject([] { SwappedTables({"a", "x", "b"}, {{0, 1}, {2, 0}, {1, 2}}); });
+  Reject([] { SwappedTables({"a", "", "b"}, {{0, 2}, {2, 0}}); });
+  Need(JoinTables({"ab", ""}) != JoinTables({"a", "b"}));
+  Need(SwapRecoveryAction(true, false, "same", "same", "same") == DdlRecoveryAction::Execute);
+  Need(SwapRecoveryAction(false, true, "same", "same", "same") == DdlRecoveryAction::Finish);
+  Reject([] { SwapRecoveryAction(true, true, "same", "same", "same"); });
+  Reject([] { SwapRecoveryAction(false, false, "same", "same", "same"); });
+  Reject([] { SwapRecoveryAction(true, false, "a", "b", "b"); });
+  Reject([] { SwapRecoveryAction(false, true, "a", "b", "a"); });
+
   auto text = DdlMarkerText("id", "s", 7, "f", 4, "ALTER TABLE `t` ADD c INT", "a", "");
   Need(text != DdlMarkerText("id", "s", 8, "f", 4, "ALTER TABLE `t` ADD c INT", "a", ""));
   Need(text != DdlMarkerText("id", "s", 7, "f", 4, "ALTER TABLE `t` ADD c INT", "b", ""));

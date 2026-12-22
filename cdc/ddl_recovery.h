@@ -10,6 +10,8 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace myduck::cdc
 {
@@ -37,6 +39,36 @@ inline DdlRecoveryAction RecoveryAction(const std::string &operation, bool done,
     if (ran)
       return DdlRecoveryAction::Finish;
   }
+  throw std::runtime_error("CDC applier: ambiguous DDL recovery; manual catalog reconciliation required");
+}
+
+inline std::vector<std::string> SwappedTables(std::vector<std::string> tables,
+    const std::vector<std::pair<size_t, size_t>> &moves)
+{
+  for (const auto &move : moves)
+  {
+    if (tables.at(move.first).empty())
+      throw std::runtime_error("CDC applier: DDL target table is missing");
+    if (!tables.at(move.second).empty())
+      throw std::runtime_error("CDC applier: DDL destination already exists");
+    tables[move.second] = std::move(tables[move.first]);
+    tables[move.first].clear();
+  }
+  return tables;
+}
+
+inline std::string JoinTables(const std::vector<std::string> &tables)
+{
+  std::string out;
+  for (const auto &table : tables) out += std::to_string(table.size()) + ":" + table;
+  return out;
+}
+
+inline DdlRecoveryAction SwapRecoveryAction(bool pending, bool finished,
+    const std::string &before, const std::string &after, const std::string &current)
+{
+  if (pending && !finished && current == before) return DdlRecoveryAction::Execute;
+  if (finished && !pending && current == after) return DdlRecoveryAction::Finish;
   throw std::runtime_error("CDC applier: ambiguous DDL recovery; manual catalog reconciliation required");
 }
 

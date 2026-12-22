@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using myduck::cdc::PlanDdl;
@@ -80,7 +81,10 @@ void Rejected()
       "", " ", ";", "DROP TABLE t;", "DROP TABLE t; DROP DATABASE app", "DROP TABLE t -- x",
       "DROP TABLE t--x", "DROP TABLE t # x", "DROP /*x*/ TABLE t", "DROP /*!50000 TABLE */ t",
       "DROP /*M! TABLE */ t", "DROP TABLE t\nSELECT 1", "DROP TABLE t, u", "DROP TEMPORARY TABLE t",
-      "DROP DATABASE app", "TRUNCATE TABLE t CASCADE", "RENAME TABLE t TO u, x TO y",
+      "DROP DATABASE app", "TRUNCATE TABLE t CASCADE",
+      "RENAME TABLE t TO u, t TO v", "RENAME TABLE t TO u, x TO u", "RENAME TABLE t TO t",
+      "RENAME TABLE t TO u, u TO u", "RENAME TABLE t TO u,", "RENAME TABLE t TO u, x", "RENAME TABLE t TO u x TO y",
+      "RENAME TABLE t TO u, x TO other.y", "RENAME TABLE t TO u, x TO y;", "RENAME TABLE IF EXISTS t TO u",
       "RENAME TABLE t TO other.u", "RENAME TABLE other.t TO u", "DROP TABLE other.t",
       "DROP TABLE mysql.user", "DROP TABLE information_schema.tables", "DROP TABLE sys.t",
       "DROP TABLE performance_schema.t", "DROP TABLE APP.t", "DROP TABLE app.t.x",
@@ -223,12 +227,52 @@ void Filtered()
       "CREATE TABLE excluded.t (x TIMESTAMP)", "CREATE TABLE excluded.t (x INT COMMENT 'x')",
       "ALTER TABLE excluded.t ADD x JSON", "ALTER TABLE excluded.t EXCHANGE PARTITION p WITH TABLE app.t",
       "ALTER TABLE excluded.t RENAME TO elsewhere.t", "CALL p()", "DROP DATABASE excluded",
-      "DROP TABLE excluded.t, app.t", "RENAME TABLE excluded.t TO elsewhere.t, app.t TO app.next",
+      "DROP TABLE excluded.t, app.t",
       "DROP TABLE sys.t", "DROP TABLE mysql.user", "DROP TABLE excluded.t.x"};
   for (const auto &query : unsupported) FilteredBad(query, selection);
   for (const auto &suffix : {";", "; DROP TABLE app.t", " -- comment", " # comment", " /* comment */",
                               " CASCADE", " SELECT 1", ", app.t"})
     FilteredBad(std::string("DROP TABLE excluded.t") + suffix, selection);
+}
+using Moves = std::vector<std::pair<size_t, size_t>>;
+std::string SwapNames(const myduck::cdc::DdlPlan &plan)
+{
+  std::string out;
+  for (const auto &table : plan.swap_tables) out += table.database + "." + table.table + " ";
+  return out;
+}
+void Swaps()
+{
+  auto plan = PlanDdl("RENAME TABLE t TO t_old, r TO t, t_old TO app.r", "app", "app");
+  Check(plan.sql == "RENAME TABLE `app`.`t` TO `app`.`t_old`, `app`.`r` TO `app`.`t`, "
+        "`app`.`t_old` TO `app`.`r`", plan.sql);
+  Check(plan.operation == "RENAME" && plan.selected, "swap metadata");
+  Check(SwapNames(plan) == "app.t app.t_old app.r ", SwapNames(plan));
+  Check(plan.swap_moves == Moves{{0, 1}, {2, 0}, {1, 2}}, "swap moves");
+  Check(PlanDdl(plan.sql, "", "app").sql == plan.sql, "swap canonical roundtrip");
+  Check(PlanDdl("RENAME TABLE t TO u", "app", "app").swap_moves.empty(), "single rename is not a swap");
+  Check(PlanDdl("RENAME TABLE t TO u, x TO y", "app", "app").swap_moves == Moves{{0, 1}, {2, 3}},
+        "independent renames");
+
+  const TableSelection selection("app.t,app.r,app.next,other.t", 0);
+  plan = PlanFilteredDdl("RENAME TABLE t TO tmp, r TO t, tmp TO r", "app", selection);
+  Check(plan.selected && plan.swap_moves.size() == 3, "swap through an excluded temporary name");
+  Check(PlanFilteredDdl(plan.sql, "", selection).sql == plan.sql, "filtered swap roundtrip");
+  plan = PlanFilteredDdl("RENAME TABLE excluded.t TO elsewhere.t, app.t TO app.next", "", selection);
+  Check(plan.selected && plan.sql == "RENAME TABLE `app`.`t` TO `app`.`next`" && plan.table == "t" &&
+        plan.new_table == "next" && plan.swap_moves.empty(), "mixed rename keeps the selected pair");
+  plan = PlanFilteredDdl("RENAME TABLE x.a TO x.b, app.t TO app.tmp, x.c TO x.a, app.r TO app.t, "
+                         "app.tmp TO app.r", "", selection);
+  Check(plan.selected && SwapNames(plan) == "app.t app.tmp app.r ", "mixed swap");
+  plan = PlanFilteredDdl("RENAME TABLE x.a TO x.b, x.c TO y.a", "", selection);
+  Check(!plan.selected && plan.swap_moves.empty() && plan.table == "a", "excluded swap");
+  FilteredBad("RENAME TABLE t TO tmp, r TO t", selection, "app", "crosses table selection boundary");
+  FilteredBad("RENAME TABLE t TO r, x TO t", selection, "app", "crosses table selection boundary");
+  FilteredBad("RENAME TABLE app.t TO other.tmp, app.r TO app.t, other.tmp TO app.r", selection, "",
+              "cross-schema");
+  const TableSelection folded("App.T,App.R", 1);
+  plan = PlanFilteredDdl("RENAME TABLE T TO Tmp, r TO t, TMP TO R", "APP", folded);
+  Check(plan.selected && plan.swap_moves == Moves{{0, 1}, {2, 0}, {1, 2}}, "folded swap");
 }
 void Boundaries()
 {
@@ -263,6 +307,7 @@ int main()
     Supported();
     Rejected();
     Filtered();
+    Swaps();
     Boundaries();
     std::cout << "CDC DDL tests passed\n";
     return 0;

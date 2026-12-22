@@ -1,11 +1,14 @@
 #pragma once
 
+#include "table_filter.h"
+
+#include <cstddef>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace myduck::cdc
 {
-
-class TableSelection;
 
 struct DdlPlan
 {
@@ -16,6 +19,8 @@ struct DdlPlan
   std::string database;
   std::string new_database;
   bool selected = true;
+  std::vector<TableKey> swap_tables;
+  std::vector<std::pair<size_t, size_t>> swap_moves;
 };
 
 DdlPlan PlanDdl(const std::string &query, const std::string &default_database,

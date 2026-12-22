@@ -180,6 +180,10 @@ using Rows = std::vector<std::vector<std::string>>;
 constexpr const char *CP = "`_duckdb_cdc`.`checkpoints`";
 constexpr const char *INTENT = "`_duckdb_cdc`.`ddl_intents`";
 constexpr const char *JOURNAL = "`_duckdb_cdc`.`ddl_recovery`";
+constexpr const char *SWAP_PENDING = "rename_pending";
+constexpr const char *SWAP_FINISHED = "rename_finished";
+
+std::string ServiceTable(const char *name) { return std::string("`_duckdb_cdc`.`") + name + "`"; }
 
 void Cell(std::string &out, const std::string &value)
 {
@@ -757,6 +761,64 @@ struct Applier::Impl : Link
     });
     FinishDdl(record);
   }
+  std::vector<std::string> SwapSnapshots(const DdlPlan &plan)
+  {
+    std::vector<std::string> out;
+    for (const auto &table : plan.swap_tables) out.push_back(Snapshot(table.database, table.table));
+    return out;
+  }
+  void InsertJournal(const DdlPlan &plan, const SpoolRecord &record,
+                     const std::string &before, const std::string &before_new)
+  {
+    Sql(std::string("INSERT INTO ") + JOURNAL + " VALUES (" + Hex(stream) + "," +
+        std::to_string(record.sequence) + "," + Hex(record.source_file) + "," +
+        std::to_string(record.source_position) + "," + Hex(plan.sql) + "," + Hex(before) +
+        "," + Hex(before_new) + ",X'',X'',0)");
+  }
+  void ExecuteSwap(const DdlPlan &plan, const SpoolRecord &record, const std::string &after)
+  {
+    Sql(plan.sql + ", " + ServiceTable(SWAP_PENDING) + " TO " + ServiceTable(SWAP_FINISHED));
+    CompleteSwap(plan, record, after);
+  }
+  void CompleteSwap(const DdlPlan &plan, const SpoolRecord &record, const std::string &after)
+  {
+    RetryLockConflicts(lock_retry, [&] {
+      Require(JoinTables(SwapSnapshots(plan)) == after, "RENAME result differs from the expected tables");
+      Sql(std::string("UPDATE ") + JOURNAL + " SET `after_table`=" + Hex(after) +
+          ",`done`=1" + predicate);
+      Require(mysql_affected_rows(mysql) == 1, "DDL journal row changed or disappeared");
+    });
+    FinishDdl(record);
+  }
+  void Swap(const DdlPlan &plan, const SpoolRecord &record)
+  {
+    const auto tables = SwapSnapshots(plan);
+    const auto before = JoinTables(tables);
+    const auto after = JoinTables(SwappedTables(tables, plan.swap_moves));
+    ClearMarker();
+    Sql("DROP TABLE IF EXISTS " + ServiceTable(SWAP_PENDING) + ", " + ServiceTable(SWAP_FINISHED));
+    Sql("CREATE TABLE " + ServiceTable(SWAP_PENDING) + " (`id` INT PRIMARY KEY) ENGINE=DuckDB");
+    InsertJournal(plan, record, before, after);
+    ExecuteSwap(plan, record, after);
+  }
+  void RecoverSwap(const DdlPlan &plan, const SpoolRecord &record,
+                   const std::vector<std::string> &row)
+  {
+    const auto &before = row[4], &after = row[5];
+    const auto current = JoinTables(SwapSnapshots(plan));
+    if (row[8] == "1")
+    {
+      Require(row[6] == after && current == after, "DDL journal does not match the renamed tables");
+      FinishDdl(record);
+      return;
+    }
+    const bool pending = !Snapshot("_duckdb_cdc", SWAP_PENDING).empty();
+    const bool finished = !Snapshot("_duckdb_cdc", SWAP_FINISHED).empty();
+    if (SwapRecoveryAction(pending, finished, before, after, current) == DdlRecoveryAction::Execute)
+      ExecuteSwap(plan, record, after);
+    else
+      CompleteSwap(plan, record, after);
+  }
   void Recover()
   {
     auto owners = Sql(std::string("SELECT `stream` FROM ") + JOURNAL, 1);
@@ -777,6 +839,11 @@ struct Applier::Impl : Link
     auto plan = selection ? PlanFilteredDdl(row[3], "", *selection) : PlanDdl(row[3], database, database);
     Require(plan.selected, "DDL journal outside table selection");
     Require(plan.sql == row[3], "noncanonical DDL journal");
+    if (!plan.swap_moves.empty())
+    {
+      RecoverSwap(plan, record, row);
+      return;
+    }
     auto current = Snapshot(plan.database, plan.table);
     auto current_new = Snapshot(plan.new_database, plan.new_table);
     auto marker = MarkerText(record, row[3], row[4], row[5]);
@@ -807,16 +874,18 @@ struct Applier::Impl : Link
       staged = checkpoint;
       return;
     }
+    if (!plan.swap_moves.empty())
+    {
+      Swap(plan, record);
+      return;
+    }
     auto before = Snapshot(plan.database, plan.table);
     auto before_new = Snapshot(plan.new_database, plan.new_table);
     if (plan.operation != "CREATE" && plan.operation != "DROP")
       Require(!before.empty(), "DDL target table is missing");
     Require(before_new.empty(), "DDL destination already exists");
     ClearMarker();
-    Sql(std::string("INSERT INTO ") + JOURNAL + " VALUES (" + Hex(stream) + "," +
-        std::to_string(record.sequence) + "," + Hex(record.source_file) + "," +
-        std::to_string(record.source_position) + "," + Hex(plan.sql) + "," + Hex(before) +
-        "," + Hex(before_new) + ",X'',X'',0)");
+    InsertJournal(plan, record, before, before_new);
     ExecuteDdl(plan, record, MarkerText(record, plan.sql, before, before_new));
   }
   void DescribeNative(const std::string &db, const std::string &table)
