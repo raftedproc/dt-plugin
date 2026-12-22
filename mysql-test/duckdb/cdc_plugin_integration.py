@@ -156,10 +156,10 @@ def source_head():
     return [filename, str(max(floor, boundary))]
 
 
-def drain(name, tables=('t', 'u')):
+def drain(name, tables=('t', 'u'), timeout=30):
     expected = snapshot('source', tables)
     head = source_head()
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         values = status()
         if (values.get('duckdb_cdc_state') == 'RUNNING' and
@@ -213,7 +213,7 @@ def setup():
     start('target', ['--plugin-dir=' + str(plugin_dir), '--plugin-maturity=gamma',
                      '--plugin-load-add=ha_duckdb.so', '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
                      '--duckdb-memory-limit=536870912',
-                     '--duckdb-dml-in-batch=ON', '--duckdb-cdc-source-host=localhost',
+                     '--duckdb-dml-in-batch=ON', '--duckdb-ignore-pk=ON', '--duckdb-cdc-source-host=localhost',
                      '--duckdb-cdc-source-port=' + str(PORT_BASE), '--duckdb-cdc-source-user=cdc',
                      '--duckdb-cdc-server-id=' + str(PORT_BASE + 2),
                      '--duckdb-cdc-source-password=' + PASSWORD,

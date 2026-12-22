@@ -202,7 +202,7 @@ def setup():
           c.PASSWORD + "'); GRANT ALL ON " + DATABASE + ".* TO 'bench'@'localhost'")
     c.start('target', ['--plugin-dir=' + str(plugins), '--plugin-maturity=gamma',
                       '--plugin-load-add=ha_duckdb.so', '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
-                      '--duckdb-memory-limit=536870912', '--duckdb-dml-in-batch=ON',
+                      '--duckdb-memory-limit=536870912', '--duckdb-dml-in-batch=ON', '--duckdb-ignore-pk=ON',
                       '--duckdb-cdc-enabled=OFF', '--duckdb-cdc-source-user=backup',
                       '--duckdb-cdc-source-password=' + c.PASSWORD,
                       '--duckdb-cdc-source-tls-ca=' + str(c.TLS / 'cacert.pem'),

@@ -10,3 +10,4 @@
 # Written to the source dir by the MariaDB plugin SDK on configure
 /mariadb-plugin-*.yml
 /cdc/mariadb-plugin-*.yml
+__pycache__/

@@ -130,12 +130,12 @@ def combined_crash():
         while time.monotonic() < deadline:
             values = c.status()
             if (int(values['duckdb_cdc_received']) - int(values['duckdb_cdc_applied']) >= 20 and
-                    values['duckdb_cdc_apply_stage'] == 'APPLYING'):
+                    values['duckdb_cdc_apply_stage'] in ('APPLYING', 'LOCK_WAIT')):
                 break
             time.sleep(0.02)
         else:
             raise TimeoutError('durable backlog not blocked in checkpoint SQL: ' + repr(values))
-        c.check('durable backlog checkpoint SQL active', values['duckdb_cdc_apply_stage'], 'APPLYING')
+        c.check('durable backlog checkpoint SQL blocked', values['duckdb_cdc_apply_stage'] in ('APPLYING', 'LOCK_WAIT'))
         kill('target')
         kill('source')
     finally:

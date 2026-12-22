@@ -1,6 +1,7 @@
 [mariadb]
 plugin-load-add=DUCKDB_CDC=duckdb_cdc.so
 duckdb-cdc-enabled=OFF
+duckdb-ignore-pk=ON
 duckdb-cdc-source-host=SOURCE_HOST
 duckdb-cdc-source-port=3306
 duckdb-cdc-source-user=SOURCE_USER

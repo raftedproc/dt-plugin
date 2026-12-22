@@ -477,7 +477,7 @@ end
         boot(node, a.target_server, port,
              ['--plugin-dir=' + str(plugin_dir), '--plugin-maturity=gamma', '--plugin-load-add=ha_duckdb.so',
               '--plugin-load-add=DUCKDB_CDC=duckdb_cdc.so',
-              '--duckdb-memory-limit=1073741824', '--duckdb-dml-in-batch=ON', '--duckdb-cdc-source-host=localhost',
+              '--duckdb-memory-limit=1073741824', '--duckdb-dml-in-batch=ON', '--duckdb-ignore-pk=ON', '--duckdb-cdc-source-host=localhost',
               '--duckdb-cdc-source-port=24591', '--duckdb-cdc-source-user=cdc', '--duckdb-cdc-source-password=' + password,
               '--duckdb-cdc-source-tls-ca=' + str(tls / 'cacert.pem'), '--duckdb-cdc-server-id=' + str(reader),
               '--duckdb-cdc-source-file=' + initial[0], '--duckdb-cdc-source-position=' + initial[1],
