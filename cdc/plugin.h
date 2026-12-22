@@ -1,6 +1,9 @@
 #pragma once
 
 #include "duckdb_plugin_api.h"
+
+#include <string>
+
 struct st_mysql_sys_var;
 struct st_mysql_show_var;
 
@@ -13,6 +16,7 @@ int Init(void *);
 int Deinit(void *);
 void Shutdown();
 void WarnPositionCompaction(const char *error);
+void NoteForeignKeys(const std::string &message, bool warning);
 void WarnDdlMarker(const char *directory);
 void WarnDdlMarkerClear(const char *error);
 const duckdb_engine_api_v1 *EngineApi();

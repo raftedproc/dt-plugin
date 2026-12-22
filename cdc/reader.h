@@ -1,9 +1,13 @@
 #pragma once
 
+#include "cascade.h"
+
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace myduck {
 namespace cdc {
@@ -36,6 +40,11 @@ struct RawEvent {
   uint64_t next_position = 0;
 };
 
+SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &file, uint64_t position,
+                              const std::vector<TableKey> &transferred,
+                              const std::function<bool(const TableKey &)> &selected,
+                              const std::function<bool()> &active);
+
 class Reader {
  public:
   explicit Reader(const ReaderConfig &config);
@@ -48,6 +57,10 @@ class Reader {
   void Close();
 
  private:
+  friend SourceSchema ReadSourceSchema(const ReaderConfig &, const std::string &, uint64_t,
+                                       const std::vector<TableKey> &,
+                                       const std::function<bool(const TableKey &)> &,
+                                       const std::function<bool()> &);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

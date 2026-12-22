@@ -347,6 +347,13 @@ class Parser
     if (selection && selection->CaseMode()) return {Upper(table.database), Upper(table.table)};
     return {table.database, table.table};
   }
+  std::string RenameSql(const std::vector<std::pair<TableKey, TableKey>> &renames) const
+  {
+    std::string out = "RENAME TABLE ";
+    for (size_t i = 0; i < renames.size(); ++i)
+      out += (i ? ", " : "") + Target(renames[i].first) + " TO " + Target(renames[i].second);
+    return out;
+  }
   void RenameList(DdlPlan &plan, TableKey from, TableKey to)
   {
     struct Move
@@ -390,6 +397,8 @@ class Parser
         if (chain.selected != selection->Matches(chain.last))
           throw std::runtime_error("CDC RENAME crosses table selection boundary");
       }
+    std::vector<std::pair<TableKey, TableKey>> every;
+    for (const auto &move : moves) every.emplace_back(move.from, move.to);
     std::vector<Move> kept;
     for (const auto &move : moves)
     {
@@ -404,9 +413,11 @@ class Parser
     plan.table = kept[0].from.table;
     plan.new_database = kept[0].to.database;
     plan.new_table = kept[0].to.table;
-    plan.sql = "RENAME TABLE ";
-    for (size_t i = 0; i < kept.size(); ++i)
-      plan.sql += (i ? ", " : "") + Target(kept[i].from) + " TO " + Target(kept[i].to);
+    plan.renames = std::move(every);
+    plan.journal = RenameSql(plan.renames);
+    std::vector<std::pair<TableKey, TableKey>> applied;
+    for (const auto &move : kept) applied.emplace_back(move.from, move.to);
+    plan.sql = RenameSql(applied);
     if (!plan.selected || kept.size() == 1) return;
     std::map<std::pair<std::string, std::string>, size_t> index;
     const auto slot = [&](const TableKey &table) {
@@ -485,7 +496,7 @@ public:
     plan.database = table.database;
     plan.table = table.table;
     if (selection) plan.selected = selection->Matches(table);
-    plan.sql = prefix + Target(table) + suffix;
+    plan.sql = plan.journal = prefix + Target(table) + suffix;
     return plan;
   }
 };

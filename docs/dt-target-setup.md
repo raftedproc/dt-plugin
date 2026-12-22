@@ -62,6 +62,14 @@ GRANT REPLICATION SLAVE ON *.*
   TO 'duckdb_cdc'@'192.0.2.20';
 ```
 
+The account also needs to see the foreign keys of the transferred tables (see [Foreign keys](#foreign-keys)). `REFERENCES` shows table definitions and gives no access to the rows. Run it for every transferred database and every database that their foreign keys point to:
+
+```sql
+GRANT REFERENCES ON `shop`.* TO 'duckdb_cdc'@'192.0.2.20';
+```
+
+On a source whose changes are already being transferred, run `SET SESSION sql_log_bin=0` in that session first: `GRANT` is not in the DDL whitelist and stops the stream.
+
 The current reader allows exactly `mysql_native_password`. These are privileges for reading the binary log, not for a separate snapshot export. Do not store the real password in shared scripts, shell history or the repository.
 
 Binary log retention must cover the bootstrap time and any possible DT downtime or lag. The async reader does not tell the source that the binary log can already be deleted. Do not purge needed files or run RESET MASTER while a stream is active.
@@ -221,6 +229,38 @@ Do not set `duckdb-cdc-database` and `duckdb-cdc-include-tables` together. If in
 
 Keep the DT runtime OFF until the bootstrap and the settings are checked.
 
+### Foreign keys
+
+InnoDB removes and changes child rows by itself for `ON DELETE` and `ON UPDATE` with `CASCADE` or `SET NULL`, and does not log these changes. The plugin repeats them on the target, in the same transaction as the parent row:
+
+- at the first start of a stream it reads the foreign keys from the source, as they are at that moment, and stores them in `_duckdb_cdc.foreign_keys`; `RENAME`, `DROP` and `ALTER` from the source keep the stored copy current;
+- a transaction that deletes parent rows or changes their key is applied on its own, outside the staged apply, so it is slower than an ordinary one. All other transactions are not affected;
+- create the target tables without foreign keys: the target does not need them for this.
+
+The data transfer stops with ERROR and names the table instead of leaving different rows when it cannot repeat a cascade exactly:
+
+- the source account does not see the foreign keys of a transferred table; `SELECT` alone is not enough. The same holds for tables of other databases that the cascade goes through. Add the `REFERENCES` privilege above and enable the data transfer again. A privilege on single tables is not enough for a transferred database. If the error stays and names one table, grant it on that table too;
+- a table with such foreign keys was renamed, dropped or created on the source after the snapshot and before the foreign keys were read. Child rows may already be missing or left over: take a new snapshot. To avoid this, enable the data transfer soon after the snapshot, and before an upgrade let the target catch up;
+- a table was renamed in that same period and the source account cannot see it under the new name, for example because of `DENY`. The stream stops once it has caught up with the moment when the foreign keys were read;
+- a parent table outside the allowlist was replaced by another table;
+- the key is not an integer and not `CHAR`/`VARCHAR` with printable ASCII values; `ON UPDATE` works for integer keys only. A text key also needs the character set `utf8mb3`, `utf8mb4` or `ascii` and a `general`, `unicode` or `uca1400` collation without a language, or a `_bin` one, with the same letter-case rule on both sides. NO PAD collations are not supported;
+- the cascade goes through a table that is not transferred and on to transferred ones, or the columns of a parent table outside the allowlist have changed;
+- a key changed by a cascade is itself referenced with `ON UPDATE CASCADE` or `SET NULL`;
+- one statement deletes a parent row and also writes matching rows into the child table, for example from a trigger.
+
+`SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_cascades'` tells whether tables with cascading foreign keys can be trusted:
+
+| Value | Meaning |
+|---|---|
+| `COMPLETE` | Cascades have been repeated since the first change of this stream, or the source has no such keys. After a first start with a backlog this is certain once the target has caught up. |
+| `PARTIAL` | A part of the stream was applied without repeating them, by an older version or with `duckdb_cdc_cascades=OFF`. Rows that the source deleted may remain. The plugin does not repair them: take a new snapshot and start a new stream. |
+| `OFF` | Cascades are not repeated. |
+| `UNKNOWN` | The foreign keys have not been read yet. |
+
+`COMPLETE` does not cover a temporary return to an older plugin version: after that take a new snapshot too.
+
+`duckdb_cdc_cascades=OFF` returns the old behavior: child rows stay on the target, and queries over them give wrong results.
+
 ## 5. Restart the target and check loading
 
 After preparing the config, schedule a restart of the target in the usual way for this installation. DT is left OFF so that the bootstrap and the settings can be checked first.
@@ -371,7 +411,7 @@ What you see during the wait:
 - row counters (`Duckdb_cdc_row_changes` and others) are not increased by attempts: they count only applied rows;
 - the server log gets a warning at the start of the wait, then once every 60 s, and the message `the lock wait ended` when the applier moves again.
 
-`SET GLOBAL duckdb_cdc_enabled=OFF` and shutdown do not wait for the lock to be released. The pause is interrupted at once. The current attempt and the wait for an already submitted commit each last at most 2 s.
+`SET GLOBAL duckdb_cdc_enabled=OFF` and shutdown do not wait for the lock to be released. The pause is interrupted at once. The current attempt and the wait for an already submitted commit each last at most 2 s. A question about a table definition to a source that does not answer can take up to 30 s.
 
 The DDL journal is the table `_duckdb_cdc.ddl_recovery`: the applier marks started and completed DDL in it. Its recovery runs after the spool directory has been checked (stream identity) and locked, so a start with a wrong identity or a directory held by another instance does not touch the journal or the `ddl-done` file. Journal recovery at startup waits for a lock in the same way. If a lock arrives right after transferred DDL, when the applier marks it as completed, only this mark is repeated. Previously such a case ended with ERROR "ambiguous DDL recovery".
 

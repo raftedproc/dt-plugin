@@ -374,7 +374,7 @@ def unverified_recovery():
                 '--ssl-key=' + str(c.TLS / 'server-key.pem'),
                 '--ssl-ca=' + str(c.TLS / 'cacert.pem')])
         c.sql('source', "CREATE USER 'cdc'@'127.0.0.1' IDENTIFIED BY '" + c.PASSWORD +
-              "' REQUIRE SSL; GRANT REPLICATION SLAVE ON *.* TO 'cdc'@'127.0.0.1'")
+              "' REQUIRE SSL; GRANT REPLICATION SLAVE, REFERENCES ON *.* TO 'cdc'@'127.0.0.1'")
         c.check('replacement source case mode', c.sql('source', 'SELECT @@lower_case_table_names'), ['1'])
     finally:
         c.ROOT = original_root

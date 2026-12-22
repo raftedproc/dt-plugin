@@ -22,9 +22,11 @@
 #include <exception>
 #include <ctime>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -180,10 +182,13 @@ using Rows = std::vector<std::vector<std::string>>;
 constexpr const char *CP = "`_duckdb_cdc`.`checkpoints`";
 constexpr const char *INTENT = "`_duckdb_cdc`.`ddl_intents`";
 constexpr const char *JOURNAL = "`_duckdb_cdc`.`ddl_recovery`";
+constexpr const char *KEYS = "`_duckdb_cdc`.`foreign_keys`";
 constexpr const char *SWAP_PENDING = "rename_pending";
 constexpr const char *SWAP_FINISHED = "rename_finished";
 
 std::string ServiceTable(const char *name) { return std::string("`_duckdb_cdc`.`") + name + "`"; }
+
+constexpr size_t kDefinitionLimit = 64 * 1024 * 1024;
 
 void Cell(std::string &out, const std::string &value)
 {
@@ -266,7 +271,7 @@ struct Link
     MYSQL *mysql;
     ~StatementMemory() { ReleaseStatementMemory(mysql->thd); }
   };
-  Rows Sql(const std::string &sql, unsigned fields = 0)
+  Rows Sql(const std::string &sql, unsigned fields = 0, size_t cell_limit = 1024 * 1024)
   {
     StatementMemory release{mysql};
     Require(sql.size() < packet && sql.size() <= std::numeric_limits<unsigned long>::max(),
@@ -293,7 +298,7 @@ struct Link
       std::vector<std::string> values;
       for (unsigned i = 0; i < fields; ++i)
       {
-        Require(row[i] && lengths[i] <= 1024 * 1024, "invalid metadata value");
+        Require(row[i] && lengths[i] <= cell_limit, "invalid metadata value");
         values.emplace_back(row[i], lengths[i]);
       }
       rows.push_back(std::move(values));
@@ -457,6 +462,12 @@ struct Applier::Impl : Link
   NativeBatch native;
   RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
+  Cascades cascades;
+  bool foreign_keys_known = true;
+  bool cascades_on = false;
+  uint64_t cascades_since = 0;
+  SourceTables source_tables;
+  bool folded = false;
   LockRetry lock_retry;
   bool recovered = false;
   bool failed = false;
@@ -556,15 +567,20 @@ struct Applier::Impl : Link
         " `file` BLOB NOT NULL, `position` BIGINT UNSIGNED NOT NULL, `ddl` LONGBLOB NOT NULL,"
         " `before_table` LONGBLOB NOT NULL, `before_new` LONGBLOB NOT NULL,"
         " `after_table` LONGBLOB NOT NULL, `after_new` LONGBLOB NOT NULL, `done` INT NOT NULL) ENGINE=DuckDB");
+    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + KEYS +
+        " (`stream` VARBINARY(255) PRIMARY KEY, `since` BIGINT UNSIGNED NOT NULL,"
+        " `read_at` LONGBLOB NOT NULL, `definition` LONGBLOB NOT NULL) ENGINE=DuckDB");
     Validate("_duckdb_cdc", "checkpoints");
     Validate("_duckdb_cdc", "ddl_intents");
     Validate("_duckdb_cdc", "ddl_recovery");
+    Validate("_duckdb_cdc", "foreign_keys");
     Require(Sql(std::string("SELECT `stream` FROM ") + INTENT + " LIMIT 1", 1).empty(),
             "unresolved DDL intent from legacy format; manual catalog reconciliation required");
     auto rows = Sql(std::string("SELECT `identity`,`source_database`,`sequence`,`file`,`position` FROM ") +
                CP + predicate, 5);
     if (rows.empty())
     {
+      Sql(std::string("DELETE FROM ") + KEYS + predicate);
       Sql(std::string("INSERT INTO ") + CP + " VALUES (" + Hex(stream) + "," + Hex(identity) +
           "," + Hex(database) + ",0," + Hex(file) + "," + std::to_string(position) + ")");
       checkpoint = {0, file, position};
@@ -581,6 +597,141 @@ struct Applier::Impl : Link
     pipeline = pipeline_requested;
     staged = checkpoint;
     if (inject_count > 1 || pipeline) ClearStage();
+  }
+  bool Transferred(const TableKey &table) const
+  {
+    return selection ? selection->Matches(table) : table.database == database;
+  }
+  void UseForeignKeys(bool enabled, bool fold)
+  {
+    folded = fold;
+    foreign_keys_known = true;
+    cascades_on = enabled;
+    if (!enabled)
+    {
+      Sql(std::string("DELETE FROM ") + KEYS + predicate);
+      return;
+    }
+    auto rows = Sql(std::string("SELECT `read_at`,`since`,`definition` FROM ") + KEYS + predicate, 3, kDefinitionLimit);
+    foreign_keys_known = !rows.empty();
+    if (!foreign_keys_known) return;
+    source_tables = SourceTables::Load(rows[0][0], folded);
+    cascades = Cascades::Load(rows[0][2], folded, [this](const TableKey &table) { return Transferred(table); });
+    cascades_since = Number(rows[0][1]);
+  }
+  std::vector<TableKey> TransferredTables()
+  {
+    constexpr size_t page = 2000;
+    std::vector<TableKey> tables;
+    for (size_t offset = 0;; offset += page)
+    {
+      auto rows = Sql("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE ENGINE='DUCKDB' AND "
+                      "TABLE_SCHEMA" + (selection ? std::string("<>'_duckdb_cdc'") : "=" + Hex(database)) +
+                      " ORDER BY TABLE_SCHEMA,TABLE_NAME LIMIT " + std::to_string(page) + " OFFSET " +
+                      std::to_string(offset), 2);
+      for (auto &row : rows)
+      {
+        TableKey table{std::move(row[0]), std::move(row[1])};
+        if (Transferred(table)) tables.push_back(std::move(table));
+      }
+      if (rows.size() < page) return tables;
+    }
+  }
+  void SaveForeignKeys()
+  {
+    Sql(std::string("DELETE FROM ") + KEYS + predicate);
+    Sql(std::string("INSERT INTO ") + KEYS + " VALUES (" + Hex(stream) + "," +
+        std::to_string(cascades_since) + "," + Hex(source_tables.Store()) + "," + Hex(cascades.Store()) + ")");
+  }
+  void AdoptForeignKeys(SourceSchema schema)
+  {
+    if (!schema.denied.empty())
+    {
+      const auto &table = schema.denied.front();
+      throw std::runtime_error("DT foreign keys: the source account cannot see the definition of " + table.database +
+                               "." + table.table + ", so cascading foreign keys cannot be checked; run GRANT "
+                               "REFERENCES ON `" + table.database + "`.* for this account on the source, with "
+                               "sql_log_bin=0 in that session");
+    }
+    Cascades read(std::move(schema.keys), folded, [this](const TableKey &table) { return Transferred(table); });
+    for (const auto &child : read.Children())
+      if (Snapshot(child.database, child.table).empty())
+        throw std::runtime_error("DT foreign keys: " + child.database + "." + child.table + " has a cascading "
+                                 "foreign key on the source and is missing on the target; take a new snapshot");
+    for (const auto &parent : read.SelectedParents())
+    {
+      if (Snapshot(parent.database, parent.table).empty())
+        throw std::runtime_error("DT foreign keys: " + parent.database + "." + parent.table + " has cascading "
+                                 "foreign keys on the source and is missing on the target; take a new snapshot");
+      read.Describe(parent, TargetColumns(parent));
+    }
+    for (const auto &child : read.Children()) read.CheckCollations(child, TargetColumns(child));
+    cascades = std::move(read);
+    source_tables = SourceTables(std::move(schema.start), std::move(schema.position), schema.visible, folded);
+    cascades_since = cascades.Empty() ? 0 : checkpoint.sequence;
+    Sql("BEGIN");
+    SaveForeignKeys();
+    Commit();
+    foreign_keys_known = true;
+    if (cascades.Empty()) return;
+    NoteForeignKeys(std::to_string(cascades.Size()) + " foreign keys with cascades are repeated on the target", false);
+    if (cascades_since)
+      NoteForeignKeys("this stream already applied changes without repeating cascades; the target may keep rows "
+                      "that the source has deleted, take a new snapshot to be sure", true);
+  }
+  std::vector<ReferencedColumn> TargetColumns(const TableKey &table)
+  {
+    auto filter = folded ? "LOWER(TABLE_SCHEMA)=LOWER(" + Hex(table.database) + ") AND LOWER(TABLE_NAME)=LOWER(" +
+                           Hex(table.table) + ")" : TableFilter(table.database, table.table);
+    std::vector<ReferencedColumn> columns;
+    for (auto &row : Sql("SELECT COLUMN_NAME,COLUMN_TYPE," + kTextComparison + " FROM "
+                         "information_schema.COLUMNS WHERE " + filter + " ORDER BY ORDINAL_POSITION", 3))
+      columns.push_back({row[0], row[1], row[2], columns.size() + 1});
+    return columns;
+  }
+  void CheckForeignKeysAt(const DdlPlan &plan, const std::string &payload)
+  {
+    if (cascades.Empty() || !cascades.Unsettled(plan)) return;
+    uint32_t domain = 0;
+    uint64_t sequence = 0;
+    Require(TransactionId(payload, domain, sequence), "DDL without a transaction identifier");
+    if (sequence > source_tables.Last(domain)) return;
+    throw std::runtime_error("DT foreign keys: " + plan.operation + " of " + plan.database + "." + plan.table +
+                             " ran on the source before its foreign keys were read, so cascades before it cannot be "
+                             "repeated correctly; take a new snapshot");
+  }
+  void StoreSourceTables()
+  {
+    Sql("BEGIN");
+    SaveForeignKeys();
+    Commit();
+  }
+  void FollowDdl(const DdlPlan &plan)
+  {
+    bool changed = source_tables.Follow(plan, [this](const TableKey &table) { return Transferred(table); });
+    if (source_tables.Announced())
+    {
+      source_tables.ReachAnnounced();
+      changed = true;
+    }
+    if (cascades.Empty())
+    {
+      if (changed) SaveForeignKeys();
+      return;
+    }
+    changed |= cascades.Follow(plan);
+    std::vector<TableKey> tables;
+    if (plan.operation == "ALTER" || plan.operation == "CREATE") tables.push_back({plan.database, plan.table});
+    for (const auto &rename : plan.renames) tables.push_back(rename.second);
+    for (const auto &table : tables)
+    {
+      if (!Transferred(table) || !cascades.IsParent(table)) continue;
+      auto columns = TargetColumns(table);
+      if (columns.empty() && !plan.renames.empty()) continue;
+      cascades.Describe(table, columns);
+      changed = true;
+    }
+    if (changed) SaveForeignKeys();
   }
   void CheckBinlog(const std::string &bytes)
   {
@@ -602,6 +753,7 @@ struct Applier::Impl : Link
   static void CompactPosition(std::atomic<uint64_t> &writes)
   {
     if (writes.fetch_add(1) + 1 < PositionCompactWrites()) return;
+    rows_sent = true;
     char error[512] = {0};
     const int result = EngineApi()->compact_alone("_duckdb_cdc", "checkpoints", error, sizeof(error));
     if (result == DUCKDB_API_SKIPPED)
@@ -716,12 +868,13 @@ struct Applier::Impl : Link
     }
     commit_calls_total.fetch_add(1, std::memory_order_relaxed);
   }
-  void FinishDdl(const SpoolRecord &record)
+  void FinishDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
     Sql("BEGIN");
     ++position_writes;
     Save(record);
     Sql(std::string("DELETE FROM ") + JOURNAL + predicate);
+    FollowDdl(plan);
     Commit();
     checkpoint = {record.sequence, record.source_file, record.source_position};
     staged = checkpoint;
@@ -759,7 +912,7 @@ struct Applier::Impl : Link
           ",`after_new`=" + Hex(after_new) + ",`done`=1" + predicate);
       Require(mysql_affected_rows(mysql) == 1, "DDL journal row changed or disappeared");
     });
-    FinishDdl(record);
+    FinishDdl(plan, record);
   }
   std::vector<std::string> SwapSnapshots(const DdlPlan &plan)
   {
@@ -772,7 +925,7 @@ struct Applier::Impl : Link
   {
     Sql(std::string("INSERT INTO ") + JOURNAL + " VALUES (" + Hex(stream) + "," +
         std::to_string(record.sequence) + "," + Hex(record.source_file) + "," +
-        std::to_string(record.source_position) + "," + Hex(plan.sql) + "," + Hex(before) +
+        std::to_string(record.source_position) + "," + Hex(plan.journal) + "," + Hex(before) +
         "," + Hex(before_new) + ",X'',X'',0)");
   }
   void ExecuteSwap(const DdlPlan &plan, const SpoolRecord &record, const std::string &after)
@@ -788,7 +941,7 @@ struct Applier::Impl : Link
           ",`done`=1" + predicate);
       Require(mysql_affected_rows(mysql) == 1, "DDL journal row changed or disappeared");
     });
-    FinishDdl(record);
+    FinishDdl(plan, record);
   }
   void Swap(const DdlPlan &plan, const SpoolRecord &record)
   {
@@ -809,7 +962,7 @@ struct Applier::Impl : Link
     if (row[8] == "1")
     {
       Require(row[6] == after && current == after, "DDL journal does not match the renamed tables");
-      FinishDdl(record);
+      FinishDdl(plan, record);
       return;
     }
     const bool pending = !Snapshot("_duckdb_cdc", SWAP_PENDING).empty();
@@ -838,7 +991,7 @@ struct Applier::Impl : Link
             "DDL journal checkpoint mismatch");
     auto plan = selection ? PlanFilteredDdl(row[3], "", *selection) : PlanDdl(row[3], database, database);
     Require(plan.selected, "DDL journal outside table selection");
-    Require(plan.sql == row[3], "noncanonical DDL journal");
+    Require(plan.journal == row[3], "noncanonical DDL journal");
     if (!plan.swap_moves.empty())
     {
       RecoverSwap(plan, record, row);
@@ -856,7 +1009,7 @@ struct Applier::Impl : Link
     else
     {
       VerifyDdl(plan, current, current_new);
-      FinishDdl(record);
+      FinishDdl(plan, record);
     }
   }
   void Ddl(const SpoolRecord &record, const Effects &effects)
@@ -864,11 +1017,13 @@ struct Applier::Impl : Link
     Duration duration{timings.ddl_us};
     auto plan = selection ? PlanFilteredDdl(effects.ddl.query, effects.ddl.database, *selection) :
                             PlanDdl(effects.ddl.query, effects.ddl.database, database);
+    CheckForeignKeysAt(plan, record.payload);
     if (!plan.selected)
     {
       Sql("BEGIN");
       ++position_writes;
       Save(record);
+      FollowDdl(plan);
       Commit();
       checkpoint = {record.sequence, record.source_file, record.source_position};
       staged = checkpoint;
@@ -886,7 +1041,7 @@ struct Applier::Impl : Link
     Require(before_new.empty(), "DDL destination already exists");
     ClearMarker();
     InsertJournal(plan, record, before, before_new);
-    ExecuteDdl(plan, record, MarkerText(record, plan.sql, before, before_new));
+    ExecuteDdl(plan, record, MarkerText(record, plan.journal, before, before_new));
   }
   void DescribeNative(const std::string &db, const std::string &table)
   {
@@ -1193,6 +1348,9 @@ struct Applier::Impl : Link
     if (begin == records.size()) return begin;
     uint64_t next = done;
     std::vector<Effects> effects;
+    std::vector<std::vector<ParentChange>> changes;
+    bool cascading = false;
+    std::optional<uint32_t> ending;
     std::string format;
     size_t end = begin;
     RowCounts rows;
@@ -1203,6 +1361,18 @@ struct Applier::Impl : Link
               "nonconsecutive spool sequence");
       Require(record.source_file.size() <= 4096 && record.source_position >= 4,
               "invalid checkpoint coordinates");
+      uint32_t domain = 0;
+      uint64_t sequence = 0;
+      const bool identified = TransactionId(record.payload, domain, sequence);
+      if (identified && source_tables.Before(domain, sequence))
+      {
+        if (end != begin) break;
+        Settle();
+        source_tables.Reach(domain);
+        StoreSourceTables();
+        source_tables.Check();
+      }
+      const bool ends = identified && source_tables.Ends(domain, sequence);
       Effects effect;
       {
         Duration duration{timings.decode_us};
@@ -1217,15 +1387,31 @@ struct Applier::Impl : Link
         if (end != begin) break;
         Require(!effect.rollback, "DDL with rollback is unsupported");
         Settle();
+        if (ends)
+        {
+          source_tables.Announce(domain);
+          StoreSourceTables();
+        }
         Ddl(record, effect);
         checkpoint = {record.sequence, record.source_file, record.source_position};
         staged = checkpoint;
+        source_tables.Check();
         return end + 1;
       }
+      std::vector<ParentChange> parents;
+      if (!cascades.Empty() && !effect.rollback)
+      {
+        Duration duration{timings.decode_us};
+        for (auto &change : ParentChanges(record.payload, cascades, selection.get()))
+          if (cascades.Relevant(change)) parents.push_back(std::move(change));
+      }
+      if (staging && !effects.empty() && cascading != (ends || !parents.empty())) break;
       auto key = FormatKey(effect.format);
       if (!effects.empty() && key != format) break;
       if (!effect.rollback) AddRows(rows, effect.rows);
       format = std::move(key);
+      cascading |= ends || !parents.empty();
+      changes.push_back(std::move(parents));
       CheckBinlog(effect.format);
       for (const auto &statement : effect.statements) CheckBinlog(statement);
       const bool native_on = native_decode.load(std::memory_order_relaxed);
@@ -1246,8 +1432,19 @@ struct Applier::Impl : Link
       }
       effects.push_back(std::move(effect));
       next = record.sequence;
+      if (ends)
+      {
+        ending = domain;
+        ++end;
+        break;
+      }
     }
-    if (inject_count > 1 || pipeline)
+    if (staging && cascading)
+    {
+      Settle();
+      if (CompactionRuns()) ClearStage();
+    }
+    else if (staging)
     {
       ApplyStaged(records, end, std::move(effects), rows);
       return end;
@@ -1258,8 +1455,44 @@ struct Applier::Impl : Link
     Sql("BEGIN");
     std::string chunk;
     const uint64_t budget = ((packet - 16) / 4) * 3;
-    for (const auto &effect : effects)
+    struct Repeat : Cascades::Target
     {
+      Impl &impl;
+      explicit Repeat(Impl &owner) : impl(owner) {}
+      Rows Read(const std::string &query, unsigned fields) override
+      {
+        constexpr size_t page = 2000;
+        impl.Sql(std::string("DELETE FROM ") + KEYS + " WHERE `stream`=X''");
+        if (query.size() > 8 && query.compare(query.size() - 8, 8, " LIMIT 1") == 0) return impl.Sql(query, fields);
+        std::string order;
+        for (unsigned i = 1; i <= fields; ++i) order += (i == 1 ? " ORDER BY " : ",") + std::to_string(i);
+        Rows rows;
+        for (size_t offset = 0;; offset += page)
+        {
+          auto part = impl.Sql(query + order + " LIMIT " + std::to_string(page) + " OFFSET " +
+                               std::to_string(offset), fields);
+          const bool last = part.size() < page;
+          std::move(part.begin(), part.end(), std::back_inserter(rows));
+          if (last) return rows;
+        }
+      }
+      void Run(const std::string &statement) override { impl.Sql(statement); }
+    } repeat{*this};
+    for (size_t i = 0; i < effects.size(); ++i)
+    {
+      const auto &effect = effects[i];
+      size_t applied = 0;
+      auto change = changes[i].begin();
+      auto cascade = [&] {
+        for (; change != changes[i].end() && change->statements == applied; ++change)
+        {
+          if (!chunk.empty()) Binlog(chunk);
+          chunk.clear();
+          Duration duration{timings.injection_us};
+          cascades.Replay(*change, repeat);
+        }
+      };
+      cascade();
       for (const auto &statement : effect.statements)
       {
         timings.staged_statement_bytes+= statement.size();
@@ -1269,15 +1502,25 @@ struct Applier::Impl : Link
           chunk.clear();
         }
         chunk += statement;
+        ++applied;
+        cascade();
       }
+      Require(change == changes[i].end(), "a cascade does not match the row statements");
     }
     if (!chunk.empty()) Binlog(chunk);
     Save(records[end - 1]);
+    if (ending)
+    {
+      source_tables.Reach(*ending);
+      SaveForeignKeys();
+    }
     Commit();
     tables.clear();
     Applied(rows);
     checkpoint = {records[end - 1].sequence, records[end - 1].source_file,
                   records[end - 1].source_position};
+    staged = checkpoint;
+    if (ending) source_tables.Check();
     return end;
   }
 };
@@ -1296,6 +1539,16 @@ Applier::Applier(const std::string &database, const std::string &stream,
 }
 Applier::~Applier() = default;
 void Applier::UseDdlDirectory(DdlMarkerDirectory directory) { impl_->ddl_directory = std::move(directory); }
+void Applier::UseForeignKeys(bool enabled, bool folded) { impl_->UseForeignKeys(enabled, folded); }
+const char *Applier::CascadeState() const
+{
+  if (!impl_->cascades_on) return "OFF";
+  if (!impl_->foreign_keys_known) return "UNKNOWN";
+  return impl_->cascades_since ? "PARTIAL" : "COMPLETE";
+}
+bool Applier::NeedsForeignKeys() const { return !impl_->foreign_keys_known; }
+std::vector<TableKey> Applier::TransferredTables() { return impl_->TransferredTables(); }
+void Applier::AdoptForeignKeys(SourceSchema schema) { impl_->AdoptForeignKeys(std::move(schema)); }
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
@@ -1375,6 +1628,7 @@ void Applier::Recover()
   try
   {
     impl_->Recover();
+    impl_->source_tables.Check();
     impl_->recovered = true;
   }
   catch (...)

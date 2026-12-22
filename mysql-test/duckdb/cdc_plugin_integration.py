@@ -202,7 +202,7 @@ def setup():
                      '--ssl-key=' + str(TLS / 'server-key.pem'),
                      '--ssl-ca=' + str(TLS / 'cacert.pem')])
     sql('source', "CREATE DATABASE cdc_test; CREATE USER 'cdc'@'127.0.0.1' IDENTIFIED BY '" +
-        PASSWORD + "' REQUIRE SSL; GRANT REPLICATION SLAVE ON *.* TO 'cdc'@'127.0.0.1'; "
+        PASSWORD + "' REQUIRE SSL; GRANT REPLICATION SLAVE, REFERENCES ON *.* TO 'cdc'@'127.0.0.1'; "
         'CREATE TABLE cdc_test.t(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB; '
         'CREATE TABLE cdc_test.u(id INT PRIMARY KEY,v INT NOT NULL) ENGINE=InnoDB; '
         'INSERT INTO cdc_test.t VALUES(1,10),(2,20),(3,30); '

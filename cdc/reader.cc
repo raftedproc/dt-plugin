@@ -4,9 +4,16 @@
 #include <mariadb_rpl.h>
 #include <errmsg.h>
 
+#include <sys/socket.h>
+
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <limits>
+#include <map>
+#include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace myduck {
@@ -25,6 +32,8 @@ struct Connector {
   decltype(&mysql_fetch_row) fetch_row = &mysql_fetch_row;
   decltype(&mysql_free_result) free_result = &mysql_free_result;
   decltype(&mysql_num_fields) num_fields = &mysql_num_fields;
+  decltype(&mysql_get_socket) get_socket = &mysql_get_socket;
+  decltype(&mysql_set_character_set) set_charset = &mysql_set_character_set;
   decltype(&mariadb_rpl_init_ex) rpl_init = &mariadb_rpl_init_ex;
   decltype(&mariadb_rpl_optionsv) rpl_options = &mariadb_rpl_optionsv;
   decltype(&mariadb_rpl_open) rpl_open = &mariadb_rpl_open;
@@ -152,6 +161,8 @@ struct Reader::Impl {
     }
   }
 
+  void Connect(unsigned io_timeout);
+
   void Close() {
     if (rpl) {
       connector->rpl_close(rpl);
@@ -163,6 +174,52 @@ struct Reader::Impl {
     }
   }
 };
+
+void Reader::Impl::Connect(unsigned io_timeout) {
+  auto &state = *this;
+  state.connector = &GetConnector();
+  auto &api = *state.connector;
+  state.mysql = api.init(nullptr);
+  if (!state.mysql) {
+    throw std::runtime_error("CDC reader: connection allocation failed");
+  }
+  const unsigned connect_timeout = 10;
+  const unsigned protocol = MYSQL_PROTOCOL_TCP;
+  const my_bool yes = 1;
+  const my_bool no = 0;
+  state.Option(MYSQL_OPT_CONNECT_TIMEOUT, &connect_timeout);
+  state.Option(MYSQL_OPT_READ_TIMEOUT, &io_timeout);
+  state.Option(MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
+  state.Option(MYSQL_OPT_PROTOCOL, &protocol);
+  state.Option(MYSQL_OPT_RECONNECT, &no);
+  const size_t packet_limit = 64ULL * 1024 * 1024;
+  state.Option(MYSQL_OPT_MAX_ALLOWED_PACKET, &packet_limit);
+  const unsigned local_infile = 0;
+  state.Option(MYSQL_OPT_LOCAL_INFILE, &local_infile);
+  state.Option(MARIADB_OPT_RESTRICTED_AUTH, "mysql_native_password");
+  state.Option(MYSQL_OPT_SSL_ENFORCE, &yes);
+  state.Option(MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &yes);
+  const auto &config = state.config;
+  if (!config.tls_ca.empty()) {
+    state.Option(MYSQL_OPT_SSL_CA, config.tls_ca.c_str());
+  }
+  if (!config.tls_capath.empty()) {
+    state.Option(MYSQL_OPT_SSL_CAPATH, config.tls_capath.c_str());
+  }
+  if (!config.tls_cert.empty()) {
+    state.Option(MYSQL_OPT_SSL_CERT, config.tls_cert.c_str());
+  }
+  if (!config.tls_key.empty()) {
+    state.Option(MYSQL_OPT_SSL_KEY, config.tls_key.c_str());
+  }
+  if (!api.connect(state.mysql, config.host.c_str(), config.user.c_str(),
+                   config.password.c_str(), nullptr, config.port, nullptr, 0)) {
+    Fail("upstream connection failed", api.error_number(state.mysql));
+  }
+  if (!api.ssl_cipher(state.mysql)) {
+    throw std::runtime_error("CDC reader: upstream connection requires TLS");
+  }
+}
 
 Reader::Reader(const ReaderConfig &config) : impl_(new Impl(config)) {
   if (config.host.empty() || config.user.empty() || !config.port ||
@@ -190,48 +247,9 @@ void Reader::Open(const std::string &file, uint64_t pos) {
   auto &state = *impl_;
   state.connector = &GetConnector();
   auto &api = *state.connector;
-  state.mysql = api.init(nullptr);
-  if (!state.mysql) {
-    throw std::runtime_error("CDC reader: connection allocation failed");
-  }
   try {
-    const unsigned connect_timeout = 10;
-    const unsigned io_timeout = 5;
-    const unsigned protocol = MYSQL_PROTOCOL_TCP;
-    const my_bool yes = 1;
-    const my_bool no = 0;
-    state.Option(MYSQL_OPT_CONNECT_TIMEOUT, &connect_timeout);
-    state.Option(MYSQL_OPT_READ_TIMEOUT, &io_timeout);
-    state.Option(MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
-    state.Option(MYSQL_OPT_PROTOCOL, &protocol);
-    state.Option(MYSQL_OPT_RECONNECT, &no);
-    const size_t packet_limit = 64ULL * 1024 * 1024;
-    state.Option(MYSQL_OPT_MAX_ALLOWED_PACKET, &packet_limit);
-    const unsigned local_infile = 0;
-    state.Option(MYSQL_OPT_LOCAL_INFILE, &local_infile);
-    state.Option(MARIADB_OPT_RESTRICTED_AUTH, "mysql_native_password");
-    state.Option(MYSQL_OPT_SSL_ENFORCE, &yes);
-    state.Option(MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &yes);
     const auto &config = state.config;
-    if (!config.tls_ca.empty()) {
-      state.Option(MYSQL_OPT_SSL_CA, config.tls_ca.c_str());
-    }
-    if (!config.tls_capath.empty()) {
-      state.Option(MYSQL_OPT_SSL_CAPATH, config.tls_capath.c_str());
-    }
-    if (!config.tls_cert.empty()) {
-      state.Option(MYSQL_OPT_SSL_CERT, config.tls_cert.c_str());
-    }
-    if (!config.tls_key.empty()) {
-      state.Option(MYSQL_OPT_SSL_KEY, config.tls_key.c_str());
-    }
-    if (!api.connect(state.mysql, config.host.c_str(), config.user.c_str(),
-                     config.password.c_str(), nullptr, config.port, nullptr, 0)) {
-      Fail("upstream connection failed", api.error_number(state.mysql));
-    }
-    if (!api.ssl_cipher(state.mysql)) {
-      throw std::runtime_error("CDC reader: upstream connection requires TLS");
-    }
+    state.Connect(5);
     if (api.query(state.mysql, "SELECT @@global.binlog_format,@@global.binlog_row_image,@@global.binlog_checksum,@@global.lower_case_table_names")) {
       Fail("source settings check failed", api.error_number(state.mysql));
     }
@@ -316,6 +334,256 @@ bool Reader::Next(RawEvent &event) {
 }
 
 void Reader::Close() { impl_->Close(); }
+
+SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &file, uint64_t position,
+                              const std::vector<TableKey> &transferred,
+                              const std::function<bool(const TableKey &)> &selected,
+                              const std::function<bool()> &active) {
+  using Cells = std::vector<std::string>;
+  Reader::Impl state(config);
+  struct Closing {
+    Reader::Impl &state;
+    ~Closing() { state.Close(); }
+  } closing{state};
+  state.Connect(120);
+  auto &api = *state.connector;
+  struct Watcher {
+    std::atomic<bool> done{false};
+    std::thread thread;
+    ~Watcher() {
+      done = true;
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  } watcher;
+  const auto socket = api.get_socket(state.mysql);
+  watcher.thread = std::thread([&watcher, &active, socket] {
+    while (!watcher.done && active()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!watcher.done) {
+      shutdown(socket, SHUT_RDWR);
+    }
+  });
+  auto rows = [&](const std::string &query, unsigned fields) {
+    if (api.query(state.mysql, query.c_str())) {
+      Fail("reading foreign keys failed", api.error_number(state.mysql));
+    }
+    std::unique_ptr<MYSQL_RES, decltype(api.free_result)> result(
+        api.store_result(state.mysql), api.free_result);
+    if (!result) {
+      Fail("reading foreign keys failed", api.error_number(state.mysql));
+    }
+    if (api.num_fields(result.get()) != fields) {
+      throw std::runtime_error("DT reader: unexpected foreign key metadata");
+    }
+    std::vector<Cells> out;
+    while (auto row = api.fetch_row(result.get())) {
+      Cells cells;
+      for (unsigned i = 0; i < fields; ++i) {
+        cells.push_back(row[i] ? row[i] : "");
+      }
+      out.push_back(std::move(cells));
+    }
+    return out;
+  };
+  if (api.set_charset(state.mysql, "utf8mb4")) {
+    Fail("reading foreign keys failed", api.error_number(state.mysql));
+  }
+  SourceSchema schema;
+  auto lower = [](std::string text) {
+    for (char &c : text) {
+      if (c >= 'A' && c <= 'Z') {
+        c += 'a' - 'A';
+      }
+    }
+    return text;
+  };
+  std::map<std::pair<std::string, std::string>, bool> visible;
+  auto look = [&](const std::string &where) {
+    for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,"
+                          "MAX(PRIVILEGES LIKE '%references%' OR PRIVILEGES LIKE '%insert%' OR PRIVILEGES LIKE '%update%') "
+                          "OR MAX(COLUMN_KEY)='' FROM information_schema.COLUMNS" + where +
+                          " GROUP BY TABLE_SCHEMA,TABLE_NAME", 3)) {
+      visible[{lower(row[0]), lower(row[1])}] |= row[2] == "1";
+    }
+  };
+  look("");
+  for (auto &row : rows("SELECT DISTINCT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLE_CONSTRAINTS", 2)) {
+    visible[{lower(row[0]), lower(row[1])}] = true;
+  }
+  auto hex = [](const std::string &text) {
+    std::string out = "X'";
+    for (unsigned char c : text) {
+      out += "0123456789ABCDEF"[c >> 4];
+      out += "0123456789ABCDEF"[c & 15];
+    }
+    return out + "'";
+  };
+  auto unseen = [&](const TableKey &table) {
+    const auto name = std::make_pair(lower(table.database), lower(table.table));
+    if (!visible.count(name)) {
+      const std::string where = " WHERE TABLE_SCHEMA=" + hex(table.database) + " AND TABLE_NAME=" + hex(table.table);
+      look(where);
+      if (!visible.count(name)) {
+        if (rows("SELECT 1 FROM information_schema.TABLES" + where, 1).empty()) {
+          visible[name] = true;
+        } else {
+          look(where);
+        }
+      }
+    }
+    return !visible[name];
+  };
+  std::set<std::string> databases;
+  for (const auto &table : transferred) {
+    databases.insert(table.database);
+    const auto found = visible.find({lower(table.database), lower(table.table)});
+    if (found != visible.end() && !found->second) {
+      schema.denied.push_back(table);
+    }
+  }
+  for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,ENGINE='InnoDB' FROM information_schema.TABLES "
+                        "WHERE TABLE_TYPE IN ('BASE TABLE','SYSTEM VERSIONED') AND TABLE_SCHEMA<>'mysql'", 3)) {
+    TableKey table{row[0], row[1]};
+    if (!selected(table)) {
+      continue;
+    }
+    databases.insert(table.database);
+    if (row[2] == "1" && unseen(table)) {
+      schema.denied.push_back(table);
+    }
+    schema.visible.push_back(std::move(table));
+  }
+  auto quoted = [](const std::string &name) {
+    std::string out = "`";
+    for (char c : name) {
+      out += c;
+      if (c == '`') {
+        out += c;
+      }
+    }
+    return out + "`";
+  };
+  auto hidden = [&](const std::string &database, const std::string &table) {
+    const std::string probe = "SHOW CREATE TABLE " + quoted(database) + "." + quoted(table);
+    if (!api.query(state.mysql, probe.c_str())) {
+      std::unique_ptr<MYSQL_RES, decltype(api.free_result)> result(
+          api.store_result(state.mysql), api.free_result);
+      return true;
+    }
+    const unsigned error = api.error_number(state.mysql);
+    if (error != 1142 && error != 1044 && error != 1146 && error != 1049) {
+      Fail("reading foreign keys failed", error);
+    }
+    return error == 1142 || error == 1044;
+  };
+  for (const auto &database : databases) {
+    if (hidden(database, "dt_privilege_probe")) {
+      schema.denied.push_back({database, "*"});
+    }
+  }
+  for (const auto &table : transferred) {
+    if (!visible.count({lower(table.database), lower(table.table)}) && hidden(table.database, table.table)) {
+      schema.denied.push_back(table);
+    }
+  }
+  const auto changed = [] {
+    throw ReaderError("DT reader: the source schema changed while foreign keys were read", 0, true);
+  };
+  std::map<Cells, size_t> index;
+  for (auto &row : rows("SELECT CONSTRAINT_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,DELETE_RULE,UPDATE_RULE "
+                        "FROM information_schema.REFERENTIAL_CONSTRAINTS", 5)) {
+    ForeignKey key;
+    key.child = {row[0], row[1]};
+    key.name = row[2];
+    key.on_delete = row[3];
+    key.on_update = row[4];
+    index.emplace(Cells{row[0], row[1], row[2]}, schema.keys.size());
+    schema.keys.push_back(std::move(key));
+  }
+  std::string name = "'";
+  for (char c : file) {
+    if (c == '\\' || c == '\'') {
+      name += c;
+    }
+    name += c;
+  }
+  schema.start = rows("SELECT IFNULL(BINLOG_GTID_POS(" + name + "'," + std::to_string(position) + "),'" +
+                      SourceTables::kUnknown + "')", 1).at(0).at(0);
+  if (schema.keys.empty()) {
+    schema.position = rows("SELECT @@global.gtid_binlog_pos", 1).at(0).at(0);
+    return schema;
+  }
+  std::map<std::pair<std::string, std::string>, std::vector<ReferencedColumn>> columns;
+  for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,COLUMN_TYPE," + kTextComparison +
+                        " FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys') "
+                        "ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION", 5)) {
+    auto &table = columns[{row[0], row[1]}];
+    table.push_back({row[2], row[3], row[4], table.size() + 1});
+  }
+  for (auto &row : rows("SELECT CONSTRAINT_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,COLUMN_NAME,"
+                        "REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME,REFERENCED_COLUMN_NAME "
+                        "FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_NAME IS NOT NULL "
+                        "ORDER BY CONSTRAINT_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,ORDINAL_POSITION", 7)) {
+    auto found = index.find(Cells{row[0], row[1], row[2]});
+    if (found == index.end()) {
+      if (unseen({row[0], row[1]})) {
+        continue;
+      }
+      changed();
+    }
+    auto &key = schema.keys[found->second];
+    key.parent = {row[4], row[5]};
+    key.columns.push_back(row[3]);
+    ReferencedColumn referenced;
+    referenced.name = row[6];
+    const auto parent = columns.find({row[4], row[5]});
+    if (parent != columns.end()) {
+      key.parent_columns = parent->second.size();
+      for (const auto &column : parent->second) {
+        if (lower(column.name) == lower(row[6])) {
+          referenced = column;
+        }
+      }
+    }
+    key.referenced.push_back(std::move(referenced));
+  }
+  for (const auto &key : schema.keys) {
+    if (key.columns.empty() &&
+        rows("SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=" + hex(key.child.database) +
+             " AND TABLE_NAME=" + hex(key.child.table) + " AND CONSTRAINT_NAME=" + hex(key.name), 1).empty()) {
+      changed();
+    }
+  }
+  const auto id = [&](const TableKey &table) {
+    return std::make_pair(lower(table.database), lower(table.table));
+  };
+  std::set<std::pair<std::string, std::string>> reached;
+  for (const auto &table : transferred) {
+    reached.insert(id(table));
+  }
+  for (bool more = true; more;) {
+    more = false;
+    for (const auto &key : schema.keys) {
+      if (key.on_delete != "CASCADE" && key.on_delete != "SET NULL" &&
+          key.on_update != "CASCADE" && key.on_update != "SET NULL") {
+        continue;
+      }
+      if (!reached.count(id(key.child)) || !reached.insert(id(key.parent)).second) {
+        continue;
+      }
+      more = true;
+      if (unseen(key.parent)) {
+        schema.denied.push_back(key.parent);
+      }
+    }
+  }
+  schema.position = rows("SELECT @@global.gtid_binlog_pos", 1).at(0).at(0);
+  return schema;
+}
 
 }
 }
