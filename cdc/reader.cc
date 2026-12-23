@@ -206,7 +206,7 @@ void Reader::Impl::Connect(unsigned io_timeout) {
   state.Option(MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
   state.Option(MYSQL_OPT_PROTOCOL, &protocol);
   state.Option(MYSQL_OPT_RECONNECT, &no);
-  const size_t packet_limit = 64ULL * 1024 * 1024;
+  const size_t packet_limit = 1024ULL * 1024 * 1024;
   state.Option(MYSQL_OPT_MAX_ALLOWED_PACKET, &packet_limit);
   const unsigned local_infile = 0;
   state.Option(MYSQL_OPT_LOCAL_INFILE, &local_infile);
@@ -396,7 +396,7 @@ std::vector<std::vector<std::string>> QuerySource(const ReaderConfig &config, co
   return out;
 }
 
-SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &file, uint64_t position,
+SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string &file, uint64_t position,
                               const std::vector<TableKey> &transferred,
                               const std::function<bool(const TableKey &)> &selected,
                               const std::function<bool()> &active) {
@@ -548,9 +548,12 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
   }
   {
     std::map<std::pair<std::string, std::string>, size_t> wanted;
-    for (const auto &table : transferred) {
-      wanted.emplace(std::make_pair(lower(table.database), lower(table.table)), schema.columns.size());
-      schema.columns.push_back({table, {}, {}, {}, {}});
+    for (const auto *tables : {&transferred, static_cast<const std::vector<TableKey> *>(&schema.visible)}) {
+      for (const auto &table : *tables) {
+        if (wanted.emplace(std::make_pair(lower(table.database), lower(table.table)), schema.columns.size()).second) {
+          schema.columns.push_back({table, {}, {}, {}, {}});
+        }
+      }
     }
     for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,"
                           "IF(DATA_TYPE IN ('enum','set'),'',IFNULL(CHARACTER_SET_NAME,'')) FROM information_schema.COLUMNS "
@@ -687,6 +690,60 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
     }
   }
   schema.position = rows("SELECT @@global.gtid_binlog_pos", 1).at(0).at(0);
+  return schema;
+}
+
+static std::string Fingerprint(const SourceSchema &schema) {
+  std::string out;
+  const auto put = [&](const std::string &value) { out += std::to_string(value.size()) + ":" + value; };
+  for (const auto &key : schema.keys) {
+    for (const auto *text : {&key.child.database, &key.child.table, &key.parent.database, &key.parent.table, &key.name,
+                             &key.on_delete, &key.on_update}) {
+      put(*text);
+    }
+    for (const auto &column : key.columns) {
+      put(column);
+    }
+    for (const auto &column : key.referenced) {
+      put(column.name + " " + column.type + " " + column.comparison + " " + std::to_string(column.ordinal));
+    }
+    put(std::to_string(key.parent_columns));
+  }
+  for (const auto *tables : {&schema.denied, &schema.visible, &schema.sequences}) {
+    put(std::to_string(tables->size()));
+    for (const auto &table : *tables) {
+      put(table.database);
+      put(table.table);
+    }
+  }
+  for (const auto &table : schema.columns) {
+    put(table.name.database);
+    put(table.name.table);
+    put(table.collation);
+    put(table.definition);
+    for (const auto *names : {&table.columns, &table.charsets}) {
+      put(std::to_string(names->size()));
+      for (const auto &name : *names) {
+        put(name);
+      }
+    }
+  }
+  for (const auto &database : schema.databases) {
+    put(database.first);
+    put(database.second);
+  }
+  return out;
+}
+
+SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &file, uint64_t position,
+                              const std::vector<TableKey> &transferred,
+                              const std::function<bool(const TableKey &)> &selected,
+                              const std::function<bool()> &active) {
+  auto schema = ReadSourceSchemaOnce(config, file, position, transferred, selected, active);
+  const auto again = ReadSourceSchemaOnce(config, file, position, transferred, selected, active);
+  if (Fingerprint(schema) != Fingerprint(again)) {
+    throw ReaderError("DT reader: the source schema changed while it was read", 0, true);
+  }
   return schema;
 }
 

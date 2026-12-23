@@ -34,7 +34,7 @@ IF(INSTALL_LAYOUT STREQUAL "STANDALONE" AND NOT DEFINED INSTALL_SYSCONF2DIR)
 ENDIF()
 SET(INSTALL_MYSQLTESTDIR "")
 
-MARIADB_ADD_PLUGIN(duckdb_cdc cdc/plugin.cc cdc/descriptor.cc cdc/applier.cc cdc/thd_memory.cc cdc/server_build.cc cdc/native_stage.cc cdc/events.cc cdc/cascade.cc cdc/spool.cc cdc/ddl.cc cdc/layout.cc cdc/skip_ddl.cc cdc/table_filter.cc
+MARIADB_ADD_PLUGIN(duckdb_cdc cdc/plugin.cc cdc/descriptor.cc cdc/applier.cc cdc/thd_memory.cc cdc/server_build.cc cdc/native_stage.cc cdc/events.cc cdc/big_transaction.cc cdc/cascade.cc cdc/spool.cc cdc/ddl.cc cdc/layout.cc cdc/skip_ddl.cc cdc/table_filter.cc
   MODULE_ONLY RECOMPILE_FOR_EMBEDDED
   COMPONENT duckdb-cdc
   AUTHOR "drrtuy,lfedorov"

@@ -111,7 +111,36 @@ struct TableRewrite
 std::string RewriteRows(const std::string &statement, const std::string &format,
                         const std::function<const TableRewrite *(const TableKey &)> &find);
 
+class SavepointFilter
+{
+public:
+  SavepointFilter();
+  ~SavepointFilter();
+  bool Keep(std::string_view event, uint64_t &length);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 bool DropRolledBack(const std::string &payload, std::string &kept);
+
+class StatementSplitter
+{
+public:
+  using Emit= std::function<void(std::string)>;
+  StatementSplitter(bool checksum, uint64_t limit, Emit emit) : checksum_(checksum), limit_(limit), emit_(std::move(emit)) {}
+  void Add(std::string_view event);
+
+private:
+  void Flush();
+  const bool checksum_;
+  const uint64_t limit_;
+  const Emit emit_;
+  std::string maps_, rows_;
+  size_t last_row_= 0;
+  bool complete_= true;
+};
+bool ChecksumsOn(const std::string &format);
 bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence);
 
 class RowShapeCache

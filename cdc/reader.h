@@ -67,6 +67,10 @@ class Reader {
                                        const std::vector<TableKey> &,
                                        const std::function<bool(const TableKey &)> &,
                                        const std::function<bool()> &);
+  friend SourceSchema ReadSourceSchemaOnce(const ReaderConfig &, const std::string &, uint64_t,
+                                       const std::vector<TableKey> &,
+                                       const std::function<bool(const TableKey &)> &,
+                                       const std::function<bool()> &);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

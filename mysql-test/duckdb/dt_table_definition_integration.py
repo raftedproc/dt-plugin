@@ -313,9 +313,9 @@ def away():
     held.kill()
     held.wait()
     deadline = time.monotonic() + 30
-    while c.status(allow_error=True)['duckdb_cdc_apply_stage'] != 'LOCK_WAIT':
+    while c.sql('target', "SHOW TABLES FROM plain") != ['a']:
         if time.monotonic() > deadline:
-            raise AssertionError('the applier does not wait for the source')
+            raise AssertionError('the table is not created without the source')
         time.sleep(0.1)
     c.start('source')
     c.sql('source', 'INSERT INTO cdc_test.t VALUES(90,90)')

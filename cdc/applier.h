@@ -163,6 +163,7 @@ public:
   void UseForeignKeys(bool enabled, bool folded);
   void UseSourceQuery(SourceQuery query);
   bool NeedsForeignKeys() const;
+  void WhileActive(std::function<bool()> active);
   std::pair<std::string, uint32_t> SourceLog() const;
   const char *CascadeState() const;
   std::vector<TableKey> TransferredTables();

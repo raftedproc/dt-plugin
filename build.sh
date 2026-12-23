@@ -152,7 +152,7 @@ fi
 # cmake/duckdb_cdc_tests.cmake.
 CDC_UNIT_TESTS=(
     duckdb_cdc_crc32_test duckdb_cdc_spool_test duckdb_cdc_spool_group_test
-    duckdb_cdc_ddl_test duckdb_cdc_events_test duckdb_cdc_cascade_test duckdb_cdc_filter_events_test
+    duckdb_cdc_ddl_test duckdb_cdc_events_test duckdb_cdc_cascade_test duckdb_cdc_filter_events_test duckdb_cdc_rewrite_test
     duckdb_cdc_table_filter_test duckdb_cdc_ddl_recovery_test
     duckdb_cdc_metrics_test duckdb_cdc_plugin_api_test duckdb_cdc_server_build_test
     duckdb_cdc_row_counts_test duckdb_cdc_lock_wait_test

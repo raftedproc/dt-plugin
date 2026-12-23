@@ -75,15 +75,9 @@ def big():
     c.setup()
     c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.b(id INT PRIMARY KEY, v VARCHAR(1000))')
     c.sql('target', 'CREATE TABLE cdc_test.b(id INT PRIMARY KEY, v VARCHAR(1000)) ENGINE=DuckDB')
+    c.sql('target', 'SET GLOBAL max_allowed_packet=1048576')
     c.enable()
-    c.sql('source', "USE cdc_test; INSERT INTO b SELECT seq,REPEAT('x',1000) FROM seq_1_to_100")
-    if c.APPLY_PATH == 'legacy':
-        stopped('a statement over the packet limit', 'too big for max_allowed_packet')
-        c.check('no part of it is applied', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.b'), ['0'])
-        c.sql('target', 'SET GLOBAL max_allowed_packet=1048576')
-        c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=OFF')
-        c.wait_state('STOPPED', allow_error=True)
-        c.enable()
+    c.sql('source', "USE cdc_test; INSERT INTO b SELECT seq,REPEAT('x',1000) FROM seq_1_to_3000; UPDATE b SET v=REPEAT('y',1000) WHERE id%2=0; DELETE FROM b WHERE id%3=0")
     c.drain('a statement larger than max_allowed_packet', ('t', 'b'))
 
 

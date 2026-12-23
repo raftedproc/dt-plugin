@@ -1409,69 +1409,131 @@ bool SavepointQuery(std::string_view event, bool checksum, bool &rollback, std::
 }
 }
 
-bool DropRolledBack(const std::string &payload, std::string &kept)
+struct SavepointFilter::Impl
 {
   struct Savepoint
   {
     std::string name;
     bool ascii;
-    size_t length;
+    uint64_t length;
   };
   std::vector<Savepoint> savepoints;
   std::unordered_map<std::string, std::vector<size_t>> places;
   std::vector<size_t> other_letters;
-  bool found= false, checksum= false, rollback= false;
+  bool checksum= false;
   uint32_t writer= 0;
-  size_t offset= 0;
+};
+
+SavepointFilter::SavepointFilter() : impl_(std::make_unique<Impl>()) {}
+SavepointFilter::~SavepointFilter()= default;
+
+bool SavepointFilter::Keep(std::string_view event, uint64_t &length)
+{
+  auto &savepoints= impl_->savepoints;
+  auto &places= impl_->places;
+  auto &other_letters= impl_->other_letters;
+  if (static_cast<unsigned char>(event[4]) == 15 && event.size() >= 24)
+  {
+    impl_->checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+    impl_->writer= EventLength(event.data() + 5);
+  }
+  bool rollback= false;
   std::string name;
+  if (!SavepointQuery(event, impl_->checksum, rollback, name))
+  {
+    length+= event.size();
+    return true;
+  }
+  const bool ascii= Ascii(name);
+  name= Upper(name);
+  auto &same= places[name];
+  if (!rollback)
+  {
+    same.push_back(savepoints.size());
+    if (!ascii) other_letters.push_back(savepoints.size());
+    savepoints.push_back({name, ascii, length});
+    return false;
+  }
+  Require(!same.empty(), "ROLLBACK TO an unknown savepoint");
+  const size_t match= same.back();
+  const uint64_t back= savepoints[match].length;
+  const auto differs= [&](size_t place) { return savepoints[place].length != back; };
+  Require(!differs(same.front()) &&
+          (ascii ? other_letters.empty() || (!differs(other_letters.front()) && !differs(other_letters.back())) :
+                   !differs(0) && !differs(savepoints.size() - 1)),
+          "ROLLBACK TO a savepoint whose name was used more than once in the transaction");
+  Require(back == length || EventLength(event.data() + 5) == impl_->writer,
+          "ROLLBACK TO a savepoint in a transaction that the source received from another server");
+  length= back;
+  while (savepoints.size() > match + 1)
+  {
+    places[savepoints.back().name].pop_back();
+    if (!savepoints.back().ascii) other_letters.pop_back();
+    savepoints.pop_back();
+  }
+  return false;
+}
+
+bool DropRolledBack(const std::string &payload, std::string &kept)
+{
+  SavepointFilter filter;
+  uint64_t length= 0;
+  size_t offset= 0;
+  bool found= false;
   for (auto event : EventRange(payload))
   {
-    if (static_cast<unsigned char>(event[4]) == 15 && event.size() >= 24)
-    {
-      checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
-      writer= EventLength(event.data() + 5);
-    }
-    const bool savepoint= SavepointQuery(event, checksum, rollback, name);
-    if (savepoint && !found)
+    const bool keep= filter.Keep(event, length);
+    if (!found && !keep)
     {
       kept.assign(payload, 0, offset);
       found= true;
     }
     offset+= event.size();
     if (!found) continue;
-    if (!savepoint)
-    {
-      kept+= event;
-      continue;
-    }
-    const bool ascii= Ascii(name);
-    name= Upper(name);
-    auto &same= places[name];
-    if (!rollback)
-    {
-      same.push_back(savepoints.size());
-      if (!ascii) other_letters.push_back(savepoints.size());
-      savepoints.push_back({name, ascii, kept.size()});
-      continue;
-    }
-    Require(!same.empty(), "ROLLBACK TO an unknown savepoint");
-    const size_t match= same.back(), length= savepoints[match].length;
-    const auto differs= [&](size_t place) { return savepoints[place].length != length; };
-    Require(!differs(same.front()) &&
-            (ascii ? other_letters.empty() || (!differs(other_letters.front()) && !differs(other_letters.back())) :
-                     !differs(0) && !differs(savepoints.size() - 1)),
-            "ROLLBACK TO a savepoint whose name was used more than once in the transaction");
-    Require(kept.size() == length || EventLength(event.data() + 5) == writer,
-            "ROLLBACK TO a savepoint in a transaction that the source received from another server");
-    kept.resize(length);
-    while (savepoints.size() > match + 1)
-    {
-      places[savepoints.back().name].pop_back();
-      if (!savepoints.back().ascii) other_letters.pop_back();
-      savepoints.pop_back();
-    }
+    if (keep) kept+= event;
+    else kept.resize(length);
   }
   return found;
+}
+
+bool ChecksumsOn(const std::string &format)
+{
+  return format.size() >= 24 && static_cast<unsigned char>(format[format.size() - 5]) == 1;
+}
+
+void StatementSplitter::Flush()
+{
+  if (rows_.empty()) return;
+  if (!(rows_[last_row_ + 25] & 1))
+  {
+    rows_[last_row_ + 25]|= 1;
+    if (checksum_)
+    {
+      const uint32_t crc= Crc32(std::string_view(rows_).substr(last_row_, rows_.size() - last_row_ - 4));
+      for (unsigned i= 0; i < 4; ++i) rows_[rows_.size() - 4 + i]= char(crc >> (8 * i) & 255);
+    }
+  }
+  emit_(maps_ + rows_);
+  rows_.clear();
+}
+
+void StatementSplitter::Add(std::string_view event)
+{
+  if (static_cast<unsigned char>(event[4]) == 19)
+  {
+    if (complete_) maps_.clear();
+    complete_= false;
+    maps_+= event;
+    return;
+  }
+  if (!rows_.empty() && maps_.size() + rows_.size() + event.size() > limit_) Flush();
+  last_row_= rows_.size();
+  rows_+= event;
+  if (static_cast<unsigned char>(event[25]) & 1)
+  {
+    Flush();
+    complete_= true;
+  }
 }
 
 bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence)

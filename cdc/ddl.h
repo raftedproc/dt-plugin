@@ -65,6 +65,14 @@ struct DdlPlan
   std::vector<std::pair<std::string, std::string>> texts;
   std::vector<std::string> only_new;
   std::vector<std::string> binary;
+  std::vector<std::string> dropped_columns;
+  struct Limit
+  {
+    std::string column;
+    uint64_t size = 0;
+    bool letters = false;
+  };
+  std::vector<Limit> shortened;
   std::vector<std::string> before;
   std::string collation;
   std::string convert_charset;

@@ -28,7 +28,7 @@ inline EventTimes PayloadTimes(const std::string &payload)
     uint64_t timestamp= EventLength(event.data());
     if (timestamp && (!result.oldest || timestamp < result.oldest))
       result.oldest= timestamp;
-    if (type == 16 || type == 2)
+    if (type == 16 || type == 2 || type == 255)
       result.commit= timestamp;
   }
   return result;

@@ -1,4 +1,5 @@
 #include "applier.h"
+#include "big_transaction.h"
 #include "ddl.h"
 #include "skip_ddl.h"
 #include "ddl_recovery.h"
@@ -1005,9 +1006,9 @@ struct Applier::Impl : Link
       if (type.size() == 1 && type[0][0] == "SEQUENCE")
       {
         layouts.AddSequence(table);
-        Sql("BEGIN");
+        if (!inside_transaction) Sql("BEGIN");
         SaveLayouts();
-        Commit();
+        if (!inside_transaction) Commit();
       }
     }
     if (layouts.IsSequence(table))
@@ -1833,6 +1834,9 @@ struct Applier::Impl : Link
               "information_schema.EVENTS WHERE EVENT_SCHEMA" + schema + " LIMIT 1", 1).empty())
         Sql("DROP DATABASE IF EXISTS " + Quote(plan.database));
     }
+    if (plan.backlog && layouts.Pending() && plan.operation == "ALTER DATABASE" && !plan.collation.empty() && layouts.CreatedIn(plan.database))
+      throw std::runtime_error("DT: the source changed the character set of the database " + plan.database + " after the snapshot and "
+                               "before the tables of the source were read, and created tables there; take a new snapshot");
     if (plan.selected && create) Sql("CREATE DATABASE IF NOT EXISTS " + Quote(plan.database));
     PassDdl(plan, record);
     validated.clear();
@@ -1998,6 +2002,22 @@ struct Applier::Impl : Link
     Commit();
     ForgetTables(plan);
   }
+  void CheckBacklog(const DdlPlan &plan)
+  {
+    if (!plan.backlog || !layouts.Pending()) return;
+    const auto text = [this](const TableKey &table) {
+      const auto *layout = layouts.Find(table);
+      return layout && !layout->charsets.empty();
+    };
+    bool doubtful = !plan.convert_charset.empty() && !Utf8Charset(plan.convert_charset);
+    for (const auto &names : plan.changed)
+      for (const auto &column : plan.texts) doubtful |= SameFolded(column.first, names.second) && !column.second.empty();
+    for (const auto &rename : plan.renames) doubtful |= (text(rename.first) || text(rename.second)) && !layouts.Certain(rename.first, true);
+    if (doubtful)
+      throw std::runtime_error("DT: " + plan.operation + " of " + plan.database + "." + plan.table + " ran on the source after the snapshot "
+                               "and before the tables of the source were read, and it concerns text that is not UTF-8, so the "
+                               "character set of earlier rows is not known; take a new snapshot");
+  }
   void Ddl(const SpoolRecord &record, const QueryEvent &event, bool filled)
   {
     Duration duration{timings.ddl_us};
@@ -2069,6 +2089,7 @@ struct Applier::Impl : Link
         statement.collations.partition_columns = std::max<size_t>(1, layout->partitions.columns.size());
         plan = Plan(statement);
       }
+    CheckBacklog(plan);
     if (plan.implicit_timestamp && plan.operation == "ALTER")
     {
       const std::string probe = ServiceTable(DDL_PROBE), drop = "DROP TABLE IF EXISTS " + probe;
@@ -2469,12 +2490,15 @@ struct Applier::Impl : Link
             for (const auto &statement : effects[i].statements)
             {
               if (native_flags[index++]) continue;
-              if (statement.size() > budget - chunk.size())
+              for (const auto &part : Parts(statement, format, budget))
               {
-                link.SendBinlog(chunk);
-                chunk.clear();
+                if (part.size() > budget - std::min<uint64_t>(budget, chunk.size()))
+                {
+                  if (!chunk.empty()) link.SendBinlog(chunk);
+                  chunk.clear();
+                }
+                chunk += part;
               }
-              chunk += statement;
             }
           if (!chunk.empty()) link.SendBinlog(chunk);
           link.Sql("COMMIT");
@@ -2496,6 +2520,245 @@ struct Applier::Impl : Link
     log_file = record.source_file;
     log_created = created;
   }
+  std::vector<ParentChange> Parents(Effects &effect, const std::string &payload)
+  {
+    std::vector<ParentChange> parents;
+    if (!cascades.Empty() && !effect.rollback)
+    {
+      for (const auto &table : effect.tables)
+        if (const auto *layout = layouts.Find(table); layout && layout->versioned && cascades.IsParent(table))
+          throw std::runtime_error("DT foreign keys: " + table.database + "." + table.table + " is WITH SYSTEM VERSIONING and has "
+                                   "cascading foreign keys, whose changes cannot be repeated; leave such tables out");
+      Duration duration{timings.decode_us};
+      for (auto &change : ParentChanges(payload, cascades, selection.get()))
+        if (cascades.Relevant(change)) parents.push_back(std::move(change));
+    }
+    if (parents.empty())
+      effect.statements.erase(std::remove(effect.statements.begin(), effect.statements.end(), std::string()),
+                              effect.statements.end());
+    return parents;
+  }
+  void CheckTables(const Effects &effect, const std::string &payload)
+  {
+    const bool native_on = native_decode.load(std::memory_order_relaxed);
+    for (const auto &table : effect.tables)
+    {
+      auto found = checked.find(table);
+      if (found == checked.end())
+      {
+        auto key = std::make_pair(table.database, table.table);
+        if (!validated.count(key))
+        {
+          Validate(table.database, table.table);
+          if (!CheckColumns(table, payload))
+          {
+            if (native_on && !native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
+            continue;
+          }
+          validated.insert(std::move(key));
+        }
+        found = checked.emplace(table, false).first;
+      }
+      if (native_on && !found->second)
+      {
+        if (!native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
+        found->second = true;
+      }
+    }
+  }
+  void CheckActive() const
+  {
+    if (!active()) throw LockConflict(0, "DT: stopped in the middle of a big transaction, which is repeated later");
+  }
+  void FlushRows()
+  {
+    if (std::exchange(rows_sent, false)) Sql(std::string("DELETE FROM ") + KEYS + " WHERE `stream`=X''");
+  }
+  struct Repeat : Cascades::Target
+  {
+    Impl &impl;
+    explicit Repeat(Impl &owner) : impl(owner) {}
+    Rows Read(const std::string &query, unsigned fields) override
+    {
+      constexpr size_t page = 2000;
+      impl.CheckActive();
+      impl.FlushRows();
+      if (query.size() > 8 && query.compare(query.size() - 8, 8, " LIMIT 1") == 0) return impl.Sql(query, fields);
+      std::string order;
+      for (unsigned i = 1; i <= fields; ++i) order += (i == 1 ? " ORDER BY " : ",") + std::to_string(i);
+      Rows rows;
+      for (size_t offset = 0;; offset += page)
+      {
+        auto part = impl.Sql(query + order + " LIMIT " + std::to_string(page) + " OFFSET " +
+                             std::to_string(offset), fields);
+        const bool last = part.size() < page;
+        std::move(part.begin(), part.end(), std::back_inserter(rows));
+        if (last) return rows;
+          CheckNames(table);
+      }
+    }
+    void Run(const std::string &statement) override
+    {
+      impl.CheckActive();
+      impl.FlushRows();
+      impl.Sql(statement);
+    }
+  };
+  static std::vector<std::string> Parts(const std::string &statement, const std::string &format, uint64_t limit)
+  {
+    if (statement.size() <= limit) return {statement};
+    std::vector<std::string> parts;
+    StatementSplitter splitter(ChecksumsOn(format), limit, [&](std::string part) { parts.push_back(std::move(part)); });
+    for (const auto &event : Events(statement)) splitter.Add(event);
+    return parts;
+  }
+  void RunCascade(std::optional<ParentChange> &pending, std::string &chunk)
+  {
+    if (!pending) return;
+    if (!chunk.empty()) Binlog(chunk);
+    chunk.clear();
+    Repeat repeat(*this);
+    Duration duration{timings.injection_us};
+    cascades.Replay(*pending, repeat);
+    pending.reset();
+  }
+  void RunEffect(const Effects &effect, std::vector<ParentChange> &changes, std::string &chunk, uint64_t budget,
+                 std::optional<ParentChange> &pending)
+  {
+    Repeat repeat(*this);
+    size_t applied = 0;
+    if (pending && cascades.Reaches(pending->table, effect.tables)) RunCascade(pending, chunk);
+    auto change = changes.begin();
+    auto cascade = [&] {
+      for (; change != changes.end() && change->statements == applied; ++change)
+      {
+        const bool joins = !change->update && cascades.OnlyDeletes(change->table) && !cascades.Reaches(change->table, effect.tables);
+        if (joins && pending && pending->table.database == change->table.database && pending->table.table == change->table.table &&
+            pending->columns == change->columns)
+        {
+          std::move(change->before.begin(), change->before.end(), std::back_inserter(pending->before));
+          continue;
+        }
+        RunCascade(pending, chunk);
+        if (joins)
+        {
+          pending = std::move(*change);
+          continue;
+        }
+        if (!chunk.empty()) Binlog(chunk);
+        chunk.clear();
+        Duration duration{timings.injection_us};
+        cascades.Replay(*change, repeat);
+      }
+    };
+    cascade();
+    for (const auto &statement : effect.statements)
+    {
+      timings.staged_statement_bytes+= statement.size();
+      for (const auto &part : Parts(statement, effect.format, budget))
+      {
+        if (part.size() > budget - std::min<uint64_t>(budget, chunk.size()))
+        {
+          if (!chunk.empty()) Binlog(chunk);
+          chunk.clear();
+        }
+        chunk += part;
+      }
+      ++applied;
+      cascade();
+    }
+    Require(change == changes.end(), "a cascade does not match the row statements");
+  }
+  void ApplyBig(const SpoolRecord &record, const BigTransaction &big, std::optional<uint32_t> ending)
+  {
+    constexpr uint64_t part_bytes = 32 << 20;
+    const uint64_t budget = ((packet - 16) / 4) * 3;
+    Settle();
+    if (CompactionRuns()) ClearStage();
+    BigTransactionReader file(ddl_directory.fd, big);
+    std::string format, identifier, last, chunk;
+    for (const auto &event : Events(record.payload))
+    {
+      const unsigned type = static_cast<unsigned char>(event[4]);
+      if (type == 15) format = event;
+      else if (type == 162) identifier = event;
+      else if (type == 2 || type == 16) last = event;
+    }
+    const bool rolled_back = !last.empty() && DecodeEffects(format + last, database, selection.get()).rollback;
+    bool started = false, seen = false;
+    RowCounts rows;
+    struct Inside
+    {
+      bool &value;
+      ~Inside() { value = false; }
+    } inside{inside_transaction};
+    const auto begin = [&] {
+      if (started) return;
+      started = true;
+      CompactPosition(position_writes);
+      Binlog(format);
+      Sql("BEGIN");
+      inside_transaction = true;
+    };
+    StatementSplitter splitter(ChecksumsOn(format), part_bytes, [&](std::string part) {
+      CheckActive();
+      const std::string payload = format + part;
+      auto effect = DecodeEffects(payload, database, selection.get());
+      if (effect.statements.empty()) return;
+      begin();
+      AddRows(rows, effect.rows);
+      RewriteText(effect);
+      auto parents = Parents(effect, payload);
+      CheckTables(effect, payload);
+      tables = TableNames({effect}, 0, 1);
+      std::optional<ParentChange> pending;
+      RunEffect(effect, parents, chunk, budget, pending);
+      RunCascade(pending, chunk);
+      if (!chunk.empty()) Binlog(chunk);
+      chunk.clear();
+      Sql(std::string("DELETE FROM ") + KEYS + " WHERE `stream`=X''");
+    });
+    std::string_view event;
+    while (!rolled_back && file.Next(event))
+    {
+      const unsigned type = static_cast<unsigned char>(event[4]);
+      if (type == 19 || (type >= 23 && type <= 25) || (type >= 30 && type <= 32)) splitter.Add(event);
+      else if (type == 2 && event != last)
+      {
+        auto text = QueryText(event, ChecksumsOn(format));
+        for (char &c : text) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        if (text == "BEGIN" || text == "COMMIT") continue;
+        if (seen || last.empty())
+          throw std::runtime_error("DT: a transaction of the source mixes rows and statements in its log; use binlog_format=ROW there "
+                                   "and take a new snapshot");
+        const auto effect = DecodeEffects(format + identifier + std::string(event) + last, database, selection.get());
+        Ddl(record, effect.ddl, true);
+        if (checkpoint.sequence == record.sequence)
+        {
+          RemoveBigTransaction(ddl_directory.fd, big.file);
+          return;
+        }
+      }
+      else if (type != 2 && type != 15 && type != 16 && type != 29 && type != 160 && type != 162)
+        throw std::runtime_error("CDC: unsupported event type " + std::to_string(type) + " in a big transaction");
+      seen |= type == 19;
+    }
+    begin();
+    Save(record);
+    if (ending)
+    {
+      source_tables.Reach(*ending);
+      SaveForeignKeys();
+    }
+    Commit();
+    tables.clear();
+    Applied(rows);
+    checkpoint = {record.sequence, record.source_file, record.source_position};
+    staged = checkpoint;
+    RemoveBigTransaction(ddl_directory.fd, big.file);
+    if (ending) CheckSourceTables();
+  }
+  std::function<bool()> active = [] { return true; };
   size_t Apply(const std::vector<SpoolRecord> &records)
   {
     Require(!failed, "applier failed; reopen and reconcile any DDL intent");
@@ -2533,6 +2796,13 @@ struct Applier::Impl : Link
         CheckSourceTables();
       }
       const bool ends = identified && source_tables.Ends(domain, sequence);
+      if (const auto big = FindBigTransaction(record.payload))
+      {
+        if (end != begin) break;
+        if (identified) source_tables.Enter(domain);
+        ApplyBig(record, *big, ends ? std::optional<uint32_t>(domain) : std::nullopt);
+        return end + 1;
+      }
       Effects effect;
       std::string without_rolled_back;
       const std::string *payload = &record.payload;
@@ -2567,20 +2837,7 @@ struct Applier::Impl : Link
         }
       }
       RewriteText(effect);
-      std::vector<ParentChange> parents;
-      if (!cascades.Empty() && !effect.rollback)
-      {
-        for (const auto &table : effect.tables)
-          if (const auto *layout = layouts.Find(table); layout && layout->versioned && cascades.IsParent(table))
-            throw std::runtime_error("DT foreign keys: " + table.database + "." + table.table + " is WITH SYSTEM VERSIONING and has "
-                                     "cascading foreign keys, whose changes cannot be repeated; leave such tables out");
-        Duration duration{timings.decode_us};
-        for (auto &change : ParentChanges(*payload, cascades, selection.get()))
-          if (cascades.Relevant(change)) parents.push_back(std::move(change));
-      }
-      if (parents.empty())
-        effect.statements.erase(std::remove(effect.statements.begin(), effect.statements.end(), std::string()),
-                                effect.statements.end());
+      auto parents = Parents(effect, *payload);
       if (staging && !effects.empty() && cascading != (ends || !parents.empty())) break;
       auto key = FormatKey(effect.format);
       if (!effects.empty() && key != format) break;
@@ -2588,31 +2845,7 @@ struct Applier::Impl : Link
       format = std::move(key);
       cascading |= ends || !parents.empty();
       changes.push_back(std::move(parents));
-      const bool native_on = native_decode.load(std::memory_order_relaxed);
-      for (const auto &table : effect.tables)
-      {
-        auto found = checked.find(table);
-        if (found == checked.end())
-        {
-          auto key = std::make_pair(table.database, table.table);
-          if (!validated.count(key))
-          {
-            Validate(table.database, table.table);
-            if (!CheckColumns(table, *payload))
-            {
-              if (native_on && !native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
-              continue;
-            }
-            validated.insert(std::move(key));
-          }
-          found = checked.emplace(table, false).first;
-        }
-        if (native_on && !found->second)
-        {
-          if (!native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
-          found->second = true;
-        }
-      }
+      CheckTables(effect, *payload);
       effects.push_back(std::move(effect));
       next = record.sequence;
       if (ends)
@@ -2632,65 +2865,15 @@ struct Applier::Impl : Link
       ApplyStaged(records, end, std::move(effects), rows);
       return end;
     }
-    for (const auto &effect : effects) CheckStatements(effect.statements);
     CompactPosition(position_writes);
     tables = TableNames(effects, 0, effects.size());
     Binlog(effects.front().format);
     Sql("BEGIN");
     std::string chunk;
     const uint64_t budget = ((packet - 16) / 4) * 3;
-    struct Repeat : Cascades::Target
-    {
-      Impl &impl;
-      explicit Repeat(Impl &owner) : impl(owner) {}
-      Rows Read(const std::string &query, unsigned fields) override
-      {
-        constexpr size_t page = 2000;
-        impl.Sql(std::string("DELETE FROM ") + KEYS + " WHERE `stream`=X''");
-        if (query.size() > 8 && query.compare(query.size() - 8, 8, " LIMIT 1") == 0) return impl.Sql(query, fields);
-        std::string order;
-        for (unsigned i = 1; i <= fields; ++i) order += (i == 1 ? " ORDER BY " : ",") + std::to_string(i);
-        Rows rows;
-        for (size_t offset = 0;; offset += page)
-        {
-          auto part = impl.Sql(query + order + " LIMIT " + std::to_string(page) + " OFFSET " +
-                               std::to_string(offset), fields);
-          const bool last = part.size() < page;
-          std::move(part.begin(), part.end(), std::back_inserter(rows));
-          if (last) return rows;
-        }
-      }
-      void Run(const std::string &statement) override { impl.Sql(statement); }
-    } repeat{*this};
-    for (size_t i = 0; i < effects.size(); ++i)
-    {
-      const auto &effect = effects[i];
-      size_t applied = 0;
-      auto change = changes[i].begin();
-      auto cascade = [&] {
-        for (; change != changes[i].end() && change->statements == applied; ++change)
-        {
-          if (!chunk.empty()) Binlog(chunk);
-          chunk.clear();
-          Duration duration{timings.injection_us};
-          cascades.Replay(*change, repeat);
-        }
-      };
-      cascade();
-      for (const auto &statement : effect.statements)
-      {
-        timings.staged_statement_bytes+= statement.size();
-        if (statement.size() > budget - chunk.size())
-        {
-          Binlog(chunk);
-          chunk.clear();
-        }
-        chunk += statement;
-        ++applied;
-        cascade();
-      }
-      Require(change == changes[i].end(), "a cascade does not match the row statements");
-    }
+    std::optional<ParentChange> pending;
+    for (size_t i = 0; i < effects.size(); ++i) RunEffect(effects[i], changes[i], chunk, budget, pending);
+    RunCascade(pending, chunk);
     if (!chunk.empty()) Binlog(chunk);
     Save(records[end - 1]);
     if (ending)
@@ -2732,6 +2915,7 @@ const char *Applier::CascadeState() const
   return impl_->cascades_since ? "PARTIAL" : "COMPLETE";
 }
 std::pair<std::string, uint32_t> Applier::SourceLog() const { return {impl_->log_file, impl_->log_created}; }
+void Applier::WhileActive(std::function<bool()> active) { impl_->active = std::move(active); }
 bool Applier::NeedsForeignKeys() const { return !impl_->foreign_keys_known || !impl_->layouts_known; }
 std::vector<TableKey> Applier::TransferredTables() { return impl_->TransferredTables(); }
 void Applier::AdoptForeignKeys(SourceSchema schema) { impl_->AdoptSource(std::move(schema)); }
