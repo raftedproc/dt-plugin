@@ -74,6 +74,15 @@ CREATES = [
     "SET sql_if_exists=1; CREATE TABLE x(id INT PRIMARY KEY); DROP TABLE nope; ALTER TABLE nope ADD x INT; RENAME TABLE nope TO z, x TO y; "
     "INSERT INTO y VALUES(1)",
 ]
+TABLE_NAMES = [
+    "CREATE TABLE `\u0422\u0430\u0431\u043b\u0438\u0446\u0430`(id INT PRIMARY KEY, v INT); INSERT INTO `\u0422\u0430\u0431\u043b\u0438\u0446\u0430` VALUES(1,2); "
+    "ALTER TABLE `\u0422\u0430\u0431\u043b\u0438\u0446\u0430` ADD w INT; RENAME TABLE `\u0422\u0430\u0431\u043b\u0438\u0446\u0430` TO `\u0437\u0430\u043a\u0430\u0437`; "
+    "INSERT INTO `\u0437\u0430\u043a\u0430\u0437` VALUES(2,2,3); CREATE TABLE `a.b/c#d f`(id INT PRIMARY KEY); INSERT INTO `a.b/c#d f` VALUES(1); "
+    "CREATE TABLE `my-t` LIKE `\u0437\u0430\u043a\u0430\u0437`; INSERT INTO `my-t` VALUES(1,1,1)",
+    "CREATE TABLE `\u0411.\u0442`(id INT PRIMARY KEY); CREATE TABLE `\u0447`(id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES `\u0411.\u0442`(id) "
+    "ON DELETE CASCADE); INSERT INTO `\u0411.\u0442` VALUES(1),(2); INSERT INTO `\u0447` VALUES(1,1),(2,2); DELETE FROM `\u0411.\u0442` WHERE id=1; "
+    "RENAME TABLE `\u0411.\u0442` TO `\u0431`, `\u0447` TO `\u0411.\u0442`; DELETE FROM `\u0431`",
+]
 PARENT = 'CREATE TABLE p(id INT PRIMARY KEY, k INT); INSERT INTO p VALUES(1,10),(2,20),(3,30); '
 CHILD = 'CREATE TABLE x(id INT PRIMARY KEY, p INT%s); INSERT INTO x VALUES(1,1),(2,2),(3,3); '
 KEYS = [
@@ -99,11 +108,11 @@ KEYS = [
 def compare(label, count):
     c.sql('source', f'INSERT INTO cdc_test.t VALUES({count + 1000},1)')
     c.drain(label, ('t',))
-    tables = c.sql('source', TABLES)
-    c.check('tables after ' + label, c.sql('target', TABLES), tables)
+    tables = c.sql('source', NAMES + TABLES)
+    c.check('tables after ' + label, c.sql('target', NAMES + TABLES), tables)
     c.check('columns after ' + label, c.sql('target', NAMES + COLUMNS), c.sql('source', NAMES + COLUMNS))
     for table in tables:
-        rows = f"{NAMES}SET time_zone='+00:00'; SELECT * FROM cdc_test.{table}"
+        rows = f"{NAMES}SET time_zone='+00:00'; SELECT * FROM cdc_test.`{table}`"
         c.check(f'rows of {table} after ' + label, sorted(c.sql('target', rows)), sorted(c.sql('source', rows)))
     return tables
 
@@ -115,7 +124,31 @@ def apply(cases):
         c.sql('source', NAMES + 'USE cdc_test; ' + case)
         tables = compare(case, count)
         if tables:
-            c.sql('source', 'USE cdc_test; SET foreign_key_checks=0; ' + '; '.join('DROP TABLE ' + table for table in tables))
+            c.sql('source', NAMES + 'USE cdc_test; SET foreign_key_checks=0; ' + '; '.join(f'DROP TABLE `{table}`' for table in tables))
+
+
+def databases():
+    c.setup()
+    c.stop('target')
+    c.COMMANDS['target'] = [flag for flag in c.COMMANDS['target'] if not flag.startswith('--duckdb-cdc-database=')]
+    c.COMMANDS['target'].append('--duckdb-cdc-include-tables=cdc_test.*,shop.*')
+    c.start('target')
+    c.enable()
+    rows = NAMES + 'SELECT * FROM shop.w ORDER BY id; SELECT * FROM shop.x ORDER BY id'
+    c.sql('source', NAMES + "CREATE DATABASE shop CHARACTER SET latin1; CREATE TABLE shop.w(id INT PRIMARY KEY, v VARCHAR(5)); "
+          "INSERT INTO shop.w VALUES(1,'\u00e9'); ALTER DATABASE shop CHARACTER SET utf8mb4; "
+          "CREATE TABLE shop.x(id INT PRIMARY KEY, v VARCHAR(5)); INSERT INTO shop.x VALUES(1,'\u044f'); INSERT INTO cdc_test.t VALUES(900,1)")
+    c.drain('a new database and another character set for it')
+    c.check('its rows', c.sql('target', rows), c.sql('source', rows))
+    c.sql('target', 'SET SESSION sql_log_bin=0; CREATE VIEW shop.report AS SELECT 1')
+    c.sql('source', 'CREATE DATABASE other; DROP DATABASE other; DROP DATABASE shop; INSERT INTO cdc_test.t VALUES(901,1)')
+    c.drain('a dropped database')
+    c.check('only its tables are gone', c.sql('target', 'SHOW TABLES FROM shop'), ['report'])
+    c.sql('target', 'SET SESSION sql_log_bin=0; DROP VIEW shop.report')
+    c.sql('source', 'CREATE DATABASE shop; CREATE TABLE shop.x(id INT PRIMARY KEY); INSERT INTO shop.x VALUES(5); DROP DATABASE shop; '
+          'INSERT INTO cdc_test.t VALUES(902,1)')
+    c.drain('a database created and dropped again')
+    c.check('no database', c.sql('target', "SHOW DATABASES LIKE 'shop'"), [])
 
 
 def refused(label, statement, message):
@@ -142,8 +175,8 @@ def nulls():
     refused('a column with NULLs', "SET sql_mode=''; ALTER TABLE cdc_test.x ADD b INT, MODIFY w INT NOT NULL", '`w` became NOT NULL')
 
 
-SCENARIOS = {'alters': lambda: apply(ALTERS), 'creates': lambda: apply(CREATES), 'keys': lambda: apply(KEYS),
-             'nulls': nulls, 'unlogged': rows_not_in_the_log}
+SCENARIOS = {'alters': lambda: apply(ALTERS), 'creates': lambda: apply(CREATES), 'keys': lambda: apply(KEYS), 'names': lambda: apply(TABLE_NAMES),
+             'nulls': nulls, 'databases': databases, 'unlogged': rows_not_in_the_log}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:

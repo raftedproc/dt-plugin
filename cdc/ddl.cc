@@ -1,4 +1,6 @@
 #include "ddl.h"
+#include "layout.h"
+#include "names.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -14,24 +16,9 @@ namespace
 {
 [[noreturn]] void Reject() { throw std::runtime_error("unsupported CDC DDL"); }
 
-size_t Characters(const std::string &s)
-{
-  size_t count = 0;
-  for (size_t i = 0; i < s.size(); ++count)
-  {
-    const unsigned char c = s[i];
-    const size_t length = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : 0;
-    if (!length || length > s.size() - i) return 0;
-    for (size_t k = 1; k < length; ++k) if ((static_cast<unsigned char>(s[i + k]) & 0xc0) != 0x80) return 0;
-    const unsigned char next = length > 1 ? s[i + 1] : 0;
-    if ((c == 0xe0 && next < 0xa0) || (c == 0xed && next >= 0xa0)) return 0;
-    i += length;
-  }
-  return count;
-}
 [[noreturn]] void RejectName(const std::string &name, const std::string &reason)
 {
-  const bool shown = Characters(name) && std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
+  const bool shown = NameLength(name) && std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
   throw std::runtime_error("unsupported CDC DDL: the name " + (shown ? "`" + name + "` " : std::string()) + reason);
 }
 
@@ -52,14 +39,14 @@ std::string Quote(const std::string &s, char quote = '`')
 }
 void ValidName(const std::string &s)
 {
-  if (s.empty() || s.size() > 64 || s.back() == ' ') Reject();
-  for (unsigned char c : s)
-    if (c < 32 || c > 126 || c == '\\' || c == '/' || c == '.' || c == '#')
-      RejectName(s, "of a table, a database or a collation may have only ASCII characters, without \\ / . #");
+  const size_t length = NameLength(s);
+  if (!length || length > 64 || s.back() == ' ') Reject();
+  for (unsigned char c : s) if (c < 32 || c == 127) RejectName(s, "has a control character");
+  if (Upper(s.substr(0, 9)) == "#MYSQL50#") RejectName(s, "is the name of a file");
 }
 void ValidColumn(const std::string &s)
 {
-  const size_t length = Characters(s);
+  const size_t length = NameLength(s);
   if (!length || length > 64 || s.back() == ' ') Reject();
   for (unsigned char c : s)
     if (c < 32 || c == 127) RejectName(s, "has a control character");
@@ -211,7 +198,7 @@ class Parser
   const DdlCollations &collations;
   DdlPlan plan;
   TableKey current;
-  std::set<std::string> keyed;
+  std::set<std::string> keyed, indexed;
   std::string increment;
   std::vector<std::string> extra_keys;
   bool increment_unique = false;
@@ -293,7 +280,7 @@ class Parser
   }
   bool SameName(const std::string &a, const std::string &b) const
   {
-    return folded ? Upper(a) == Upper(b) : a == b;
+    return folded ? SameFolded(a, b) : a == b;
   }
   TableKey Table()
   {
@@ -317,6 +304,30 @@ class Parser
   std::string Target(const TableKey &table) const { return Quote(table.database) + "." + Quote(table.table); }
   bool Selected(const TableKey &table) const { return !selection || selection->Matches(table); }
 
+  static bool Utf8(const std::string &charset) { return charset != "binary" && Utf8Charset(charset); }
+  static std::string CharsetOf(const std::string &collation) { return CollationCharset(collation); }
+  std::string Named(const std::string &collate, const std::string &charset, const std::string &table_collation) const
+  {
+    if (FoldName(collate.substr(0, 8)) != "uca1400_") return collate;
+    const auto known = charset.empty() ? CharsetOf(table_collation) : charset;
+    return (known.empty() ? "utf8mb4" : known) + "_" + collate;
+  }
+  static std::string Utf8Collation(const std::string &collation)
+  {
+    if (Utf8(CharsetOf(collation))) return collation;
+    const auto cut = collation.find('_');
+    const auto suffix = cut == std::string::npos ? "bin" : Upper(collation.substr(cut + 1));
+    if (suffix == "BIN" || suffix.find("_CS") != std::string::npos) return "utf8mb4_bin";
+    for (const char *name : {"SWEDISH_CI", "SPANISH_CI", "DANISH_CI", "CZECH_CI", "POLISH_CI", "CROATIAN_CI", "GERMAN2_CI"})
+      if (suffix == name)
+      {
+        std::string out = "utf8mb4_";
+        for (const char *c = name; *c; ++c) out += *c >= 'A' && *c <= 'Z' ? char(*c + 'a' - 'A') : *c;
+        return out;
+      }
+    return "utf8mb4_general_ci";
+  }
+
   struct TextOptions
   {
     std::string charset, collate;
@@ -335,8 +346,6 @@ class Parser
     name = tokens[pos++].text;
     for (char &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     if (name == "utf8") name = "utf8mb3";
-    if (name != "utf8mb4" && name != "utf8mb3" && name != "default")
-      Unsupported("the character set " + name + ", the target stores only UTF-8 text");
     if (name == "default") name.clear();
     return true;
   }
@@ -350,12 +359,47 @@ class Parser
     if (Upper(name) == "DEFAULT") name.clear();
     return true;
   }
-  const std::string &DefaultCollation(const std::string &charset) const
+  std::string DefaultCollation(const std::string &charset) const
   {
+    if (charset == "ascii") return "ascii_general_ci";
     return charset == "utf8mb4" ? collations.utf8mb4 : collations.utf8mb3;
   }
-  std::string TextSql(const TextOptions &options)
+  static std::string Longer(const std::string &type)
   {
+    if (type == "TINYTEXT") return "TEXT";
+    if (type == "TEXT") return "MEDIUMTEXT";
+    if (type == "MEDIUMTEXT") return "LONGTEXT";
+    constexpr unsigned long longest = 16383;
+    if (type.compare(0, 8, "VARCHAR(") == 0 && (type.size() > 14 || std::stoul(type.substr(8)) > longest)) return "MEDIUMTEXT";
+    return type.compare(0, 5, "TEXT(") == 0 ? "MEDIUMTEXT" : type;
+  }
+  static std::string Bytes(const std::string &type)
+  {
+    const auto text = type.find("TEXT");
+    if (text != std::string::npos) return type.substr(0, text) + "BLOB" + type.substr(text + 4);
+    return type.compare(0, 4, "CHAR") == 0 ? "BINARY" + type.substr(4) : "VARBINARY" + type.substr(7);
+  }
+  std::string TextSql(TextOptions options, std::string &type, bool list, const std::string &table_collation,
+                      std::string &found)
+  {
+    options.collate = Named(options.collate, options.charset, table_collation);
+    const auto charset = !options.charset.empty() ? options.charset : !options.collate.empty() ? CharsetOf(options.collate) :
+                                                    CharsetOf(table_collation);
+    found = list || Utf8(charset) || charset == "binary" ? "" : charset;
+    if (charset == "binary")
+    {
+      if (!list) type = Bytes(type);
+      return {};
+    }
+    if (!Utf8(charset))
+    {
+      if (list && std::any_of(type.begin(), type.end(), [](char c) { return static_cast<unsigned char>(c) > 127; }))
+        return " CHARACTER SET utf8mb4 COLLATE `utf8mb4_bin`";
+      if (!list) type = Longer(type);
+      if (options.charset.empty() && options.collate.empty()) return {};
+      const auto collate = !options.collate.empty() ? options.collate : options.binary ? charset + "_bin" : charset + "_" + DefaultSuffix(charset);
+      return " CHARACTER SET utf8mb4 COLLATE " + Quote(Utf8Collation(collate));
+    }
     std::string out, collate = options.collate;
     if (!options.charset.empty())
     {
@@ -370,9 +414,15 @@ class Parser
     return out;
   }
 
+  static std::string DefaultSuffix(const std::string &charset)
+  {
+    if (charset == "latin1") return "swedish_ci";
+    return charset == "binary" ? "bin" : "general_ci";
+  }
+
   struct TypeInfo
   {
-    bool text = false, integer = false, serial = false;
+    bool text = false, list = false, integer = false, serial = false;
     TextOptions options;
   };
   bool TextOption(TextOptions &options)
@@ -436,6 +486,7 @@ class Parser
     info.integer = in({"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT"});
     const bool number = info.integer || in({"DECIMAL", "NUMERIC", "FLOAT", "DOUBLE"});
     const bool list = in({"ENUM", "SET"});
+    info.list = list;
     info.text = list || in({"CHAR", "VARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"});
     if (in({"GEOMETRY", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON",
             "GEOMETRYCOLLECTION", "VECTOR"}))
@@ -542,8 +593,18 @@ class Parser
 
   struct Column
   {
-    std::string name, sql;
+    std::string name, type, attributes;
+    TextOptions options;
+    bool text = false, list = false;
+    size_t position = 0;
   };
+  std::string Sql(const Column &column, const std::string &table_collation)
+  {
+    std::string type = column.type, text;
+    if (column.text)
+      text = TextSql(column.options, type, column.list, table_collation, plan.texts[column.position].second);
+    return Quote(column.name) + " " + type + text + column.attributes;
+  }
   void Reference(std::vector<std::string> columns, std::string name)
   {
     DdlForeignKey key;
@@ -697,7 +758,13 @@ class Parser
       }
       timestamps = true;
     }
-    out.sql = Quote(out.name) + " " + type + (info.text ? TextSql(info.options) : std::string()) + attributes;
+    out.type = type;
+    out.text = info.text;
+    out.list = info.list;
+    out.options = info.options;
+    out.attributes = std::move(attributes);
+    out.position = plan.texts.size();
+    plan.texts.emplace_back(out.name, "");
     return out;
   }
   bool timestamps = false;
@@ -750,15 +817,15 @@ class Parser
     if (Take("PRIMARY"))
     {
       Need("KEY");
+      exists |= IfExists();
       if (!Kind('(') && !Is("USING") && !Is("TYPE")) ColumnName();
       const auto parts = KeyParts(names);
+      if (Unused(exists, kPrimaryKey, false)) return {};
       for (const auto &key : names) keyed.insert(Upper(key));
       return "PRIMARY KEY " + parts;
     }
-      exists |= IfExists();
     if (Take("FOREIGN"))
     {
-      if (Unused(exists, kPrimaryKey, false)) return {};
       Need("KEY");
       IfExists();
       if (!Kind('(')) { auto own = ColumnName(); if (name.empty()) name = std::move(own); }
@@ -784,6 +851,7 @@ class Parser
     const auto parts = KeyParts(names);
     if (unique) extra_keys.push_back(Upper(names.front()));
     if (!plain) return {};
+    for (const auto &column : names) indexed.insert(Upper(column));
     keyed.insert(Upper(names.front()));
     return "KEY " + (key.empty() ? "" : Quote(key) + " ") + parts;
   }
@@ -869,31 +937,27 @@ class Parser
   {
     std::string out = " (";
     Need('(');
-    size_t count = 0;
+    std::vector<std::pair<std::string, Column>> items;
     bool columns = false;
     do
     {
       if (Is("LIKE")) Unsupported("CREATE TABLE (LIKE ...)");
       if (Is("PERIOD")) Unsupported("PERIOD");
-      std::string item;
       const bool key = Is("PRIMARY") || Is("KEY") || Is("INDEX") || Is("UNIQUE") || Is("FULLTEXT") || Is("SPATIAL") ||
                        Is("CONSTRAINT") || Is("FOREIGN") || Is("CHECK") || (Is("VECTOR") && (Is("KEY", 1) || Is("INDEX", 1)));
-      if (key) item = TableKeySql();
+      if (key) items.emplace_back(TableKeySql(), Column());
       else
       {
-        item = Definition(false).sql;
+        items.emplace_back("", Definition(false));
         columns = true;
       }
-      if (item.empty()) continue;
-      if (count++) out += ", ";
-      out += item;
     } while (Take(','));
     Need(')');
     if (!columns) Reject();
     if (!increment.empty() && !keyed.count(Upper(increment)))
     {
       if (!increment_unique && std::find(extra_keys.begin(), extra_keys.end(), Upper(increment)) == extra_keys.end()) Reject();
-      out += ", KEY " + Quote(increment) + " (" + Quote(increment) + ")";
+      items.emplace_back("KEY " + Quote(increment) + " (" + Quote(increment) + ")", Column());
     }
     Options options;
     while (!Kind('e') && !Is("PARTITION"))
@@ -902,14 +966,30 @@ class Parser
       if (!TableOption(options)) Unexpected();
     }
     Partitions();
+    const auto &charset = options.text.charset;
+    options.text.collate = Named(options.text.collate, charset, collations.table);
+    if (!options.text.collate.empty()) plan.collation = options.text.collate;
+    else if (charset.empty()) plan.collation = collations.table;
+    else plan.collation = Utf8(charset) ? DefaultCollation(charset) : charset + "_" + DefaultSuffix(charset);
+    uint64_t bytes = 0;
+    for (const auto &item : items)
+      if (item.second.text && !item.second.list && item.second.type.compare(0, 8, "VARCHAR(") == 0)
+      {
+        const uint64_t letters = std::stoull(item.second.type.substr(8));
+        if (letters <= 16383) bytes += 4 * letters + 2;
+      }
+    wide = bytes > 60000;
+    size_t count = 0;
+    for (const auto &item : items)
+    {
+      const auto sql = item.second.name.empty() ? item.first : Sql(item.second, plan.collation);
+      if (!sql.empty()) out += (count++ ? ", " : "") + sql;
+    }
     out += ") ENGINE=DuckDB";
-    if (options.charset && !options.text.charset.empty()) out += " DEFAULT CHARSET=" + options.text.charset;
-    const auto &wanted = options.charset && !options.text.charset.empty() ? DefaultCollation(options.text.charset) :
-                                                                            collations.table;
-    const auto &collate = options.text.collate.empty() ? wanted : options.text.collate;
-    if (!collate.empty()) out += " COLLATE=" + Quote(collate);
-    else if (options.charset && !options.text.charset.empty()) charset_given = true;
-    table_default = (!options.charset || options.text.charset.empty()) && options.text.collate.empty();
+    if (!charset.empty()) out += " DEFAULT CHARSET=" + (Utf8(charset) ? charset : "utf8mb4");
+    if (!plan.collation.empty()) out += " COLLATE=" + Quote(Utf8Collation(plan.collation));
+    else if (!charset.empty()) charset_given = true;
+    table_default = charset.empty() && options.text.collate.empty();
     return out + options.comment;
   }
 
@@ -920,7 +1000,7 @@ class Parser
     auto column = Definition(true, true);
     if (!increment.empty())
       plan.needs_empty = "AUTO_INCREMENT column `" + column.name + "` numbers the rows that exist, and the log does not have the numbers";
-    return column.sql;
+    return Sql(column, collations.table);
   }
   std::string Place()
   {
@@ -1017,7 +1097,7 @@ class Parser
       const auto name = tokens[pos].text;
       auto column = Definition(true, name);
       plan.changed.push_back({column.name, column.name});
-      return "MODIFY COLUMN " + exists + column.sql + Place();
+      return "MODIFY COLUMN " + exists + Sql(column, collations.table) + Place();
     }
     if (Take("CHANGE"))
     {
@@ -1026,7 +1106,7 @@ class Parser
       const auto name = ColumnName();
       auto column = Definition(true, name);
       plan.changed.push_back({name, column.name});
-      return "CHANGE COLUMN " + exists + Quote(name) + " " + column.sql + Place();
+      return "CHANGE COLUMN " + exists + Quote(name) + " " + Sql(column, collations.table) + Place();
     }
     if (Take("RENAME"))
     {
@@ -1079,17 +1159,23 @@ class Parser
       if (!Charset(options.charset)) Unexpected();
       Collate(options.collate);
       if (options.charset.empty()) Unsupported("CONVERT TO CHARACTER SET DEFAULT");
-      const auto collate = options.collate.empty() ? DefaultCollation(options.charset) : options.collate;
+      if (options.charset == "binary") Unsupported("CONVERT TO CHARACTER SET binary");
+      const bool utf8 = Utf8(options.charset);
+      options.collate = Named(options.collate, options.charset, {});
+      const auto collate = !options.collate.empty() ? options.collate :
+                           utf8 ? DefaultCollation(options.charset) : options.charset + "_" + DefaultSuffix(options.charset);
       charset_given |= collate.empty();
       plan.converts = true;
-      return "CONVERT TO CHARACTER SET " + options.charset + (collate.empty() ? "" : " COLLATE " + Quote(collate));
+      plan.convert_charset = options.charset;
+      plan.collation = collate.empty() ? options.charset : collate;
+      return "CONVERT TO CHARACTER SET " + (utf8 ? options.charset : "utf8mb4") +
+             (collate.empty() ? "" : " COLLATE " + Quote(Utf8Collation(collate)));
     }
     if (Is("ENABLE") || Is("DISABLE")) { ++pos; Need("KEYS"); return {}; }
     if (Take("FORCE")) return {};
     if (Is("ALGORITHM") || Is("LOCK")) { ++pos; Take('='); ++pos; return {}; }
     if (Is("ORDER") && Is("BY", 1)) { pos = tokens.size() - 1; return {}; }
     if (Is("PARTITION") || (Is("REMOVE") && Is("PARTITIONING", 1)))
-      options.collate = Named(options.collate, options.charset, {});
     {
       if (Is("REMOVE")) pos += 2;
       else Partitions();
@@ -1124,13 +1210,22 @@ class Parser
     std::string out;
     if (!TableOption(options)) Unexpected();
     while (TableOption(options)) {}
+    options.text.collate = Named(options.text.collate, options.text.charset, collations.table);
     if (options.charset && !options.text.charset.empty())
     {
-      const auto collate = options.text.collate.empty() ? DefaultCollation(options.text.charset) : options.text.collate;
+      const auto &charset = options.text.charset;
+      const auto collate = !options.text.collate.empty() ? options.text.collate :
+                           Utf8(charset) ? DefaultCollation(charset) : charset + "_" + DefaultSuffix(charset);
       charset_given |= collate.empty();
-      out = "DEFAULT CHARACTER SET " + options.text.charset + (collate.empty() ? "" : " COLLATE " + Quote(collate));
+      plan.collation = collate.empty() ? charset : collate;
+      out = "DEFAULT CHARACTER SET " + (Utf8(charset) ? charset : "utf8mb4") +
+            (collate.empty() ? "" : " COLLATE " + Quote(Utf8Collation(collate)));
     }
-    else if (options.collate && !options.text.collate.empty()) out = "COLLATE " + Quote(options.text.collate);
+    else if (options.collate && !options.text.collate.empty())
+    {
+      plan.collation = options.text.collate;
+      out = "COLLATE " + Quote(Utf8Collation(options.text.collate));
+    }
     if (!options.comment.empty()) out += (out.empty() ? "" : ",") + options.comment;
     if (!out.empty() && out[0] == ' ') out.erase(0, 1);
     return out;
@@ -1175,7 +1270,7 @@ class Parser
   }
   std::pair<std::string, std::string> Name(const TableKey &table) const
   {
-    if (folded) return {Upper(table.database), Upper(table.table)};
+    if (folded) return {FoldName(table.database), FoldName(table.table)};
     return {table.database, table.table};
   }
   std::string RenameSql(const std::vector<std::pair<TableKey, TableKey>> &renames) const
@@ -1310,8 +1405,9 @@ public:
         plan.replace = true;
         prefix = "CREATE OR REPLACE TABLE ";
       }
+      if (!TakeOne({"DATABASE", "SCHEMA"}).empty()) return Database("CREATE");
       Need("TABLE");
-      if (plan.if_exists = IfExists()) prefix += "IF NOT EXISTS ";
+      if ((plan.if_exists = IfExists())) prefix += "IF NOT EXISTS ";
       current = Table();
       if (!Selected(current)) return Excluded(prefix);
       if (Take("LIKE"))
@@ -1324,9 +1420,10 @@ public:
     else if (Take("DROP"))
     {
       plan.operation = "DROP";
+      if (!TakeOne({"DATABASE", "SCHEMA"}).empty()) return Database("DROP");
       if (TakeOne({"TABLE", "TABLES"}).empty()) Unexpected();
       prefix = "DROP TABLE ";
-      if (plan.if_exists = IfExists()) prefix += "IF EXISTS ";
+      if ((plan.if_exists = IfExists())) prefix += "IF EXISTS ";
       DropList(prefix);
       if (!Kind('e')) Unexpected();
       return std::move(plan);
@@ -1354,12 +1451,13 @@ public:
     else if (Take("ALTER"))
     {
       plan.operation = "ALTER";
+      if (!TakeOne({"DATABASE", "SCHEMA"}).empty()) return Database("ALTER");
       Take("ONLINE");
       if (Take("IGNORE")) plan.needs_empty = "ALTER IGNORE can remove rows, and the log does not say which";
       Take("ONLINE");
       Need("TABLE");
       prefix = "ALTER TABLE ";
-      if (plan.if_exists = IfExists()) prefix += "IF EXISTS ";
+      if ((plan.if_exists = IfExists())) prefix += "IF EXISTS ";
       current = Table();
       if (!Selected(current) && !BoundaryCrossed()) return Excluded(prefix);
       suffix = AlterBody();
@@ -1393,6 +1491,40 @@ public:
     plan.body = std::move(suffix);
     plan.needs_utf8mb4 = charset_given;
     plan.needs_table = table_default;
+    return std::move(plan);
+  }
+  DdlPlan Database(const std::string &verb)
+  {
+    plan.operation = verb + " DATABASE";
+    IfExists();
+    plan.database = verb == "ALTER" && !Kind('`') && (Is("CHARACTER") || Is("CHARSET") || Is("COLLATE") || Is("DEFAULT") ||
+                                                      Is("COMMENT")) ? context : Identifier();
+    ValidDatabase(plan.database);
+    plan.selected = selection ? selection->HasDatabase(plan.database) : SameName(plan.database, *allowed);
+    TextOptions options;
+    while (!Kind('e'))
+    {
+      Take("DEFAULT");
+      if (Charset(options.charset) || Collate(options.collate)) continue;
+      if (Take("COMMENT"))
+      {
+        Take('=');
+        Text();
+        continue;
+      }
+      if (verb != "ALTER" || !Take("UPGRADE")) Unexpected();
+      Need("DATA");
+      Need("DIRECTORY");
+      Need("NAME");
+    }
+    const auto &charset = options.charset;
+    if (!options.collate.empty()) plan.collation = Named(options.collate, charset, collations.table);
+    else if (!charset.empty())
+    {
+      plan.collation = Utf8(charset) ? DefaultCollation(charset) : charset + "_" + DefaultSuffix(charset);
+      plan.needs_utf8mb4 = plan.collation.empty();
+    }
+    plan.sql = plan.journal = plan.operation + " " + Quote(plan.database);
     return std::move(plan);
   }
   DdlPlan Excluded(const std::string &prefix)

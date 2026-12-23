@@ -1,4 +1,5 @@
 #include "table_filter.h"
+#include "names.h"
 
 #include <stdexcept>
 
@@ -11,29 +12,19 @@ void Require(bool ok, const char *message)
   if (!ok) throw std::runtime_error(std::string("CDC table filter: ") + message);
 }
 
-std::string Fold(std::string name)
-{
-  for (char &c : name)
-  {
-    Require(static_cast<unsigned char>(c) < 128, "non-ASCII case folding is unsupported");
-    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-  }
-  return name;
-}
-
 void Identifier(const std::string &name)
 {
-  Require(!name.empty() && name.size() <= 64, "identifier length must be 1..64 bytes");
+  const size_t length= NameLength(name);
+  Require(length && length <= 64, "a name must have 1..64 characters in UTF-8");
   for (unsigned char c : name)
-    Require((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '_' || c == '$',
-            "rules require unquoted ASCII identifiers");
+    Require((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' ||
+            c == '-' || c >= 128, "rules take names of letters, digits, _, $ and -, without quotes");
 }
 }
 
 std::string TableSelection::Normalize(const std::string &name) const
 {
-  return case_mode ? Fold(name) : name;
+  return case_mode ? FoldName(name) : name;
 }
 
 TableSelection::TableSelection(const std::string &allowlist, unsigned lower_case_table_names)
@@ -55,7 +46,7 @@ TableSelection::TableSelection(const std::string &allowlist, unsigned lower_case
     auto table= rule.substr(dot + 1);
     Identifier(database);
     if (table != "*") Identifier(table);
-    auto lower= Fold(database);
+    auto lower= FoldName(database);
     Require(lower != "mysql" && lower != "information_schema" && lower != "performance_schema" &&
             lower != "sys" && lower != "_duckdb_cdc", "reserved database");
     auto &tables= rules[Normalize(database)];

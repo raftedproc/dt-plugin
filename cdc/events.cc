@@ -248,7 +248,8 @@ static void ReadStatus(std::string_view status, QueryEvent &query)
     case 2: text(); ++at; break;
     case 4:
       query.client_collation= unsigned(number(2));
-      at+= 4;
+      at+= 2;
+      query.server_collation= unsigned(number(2));
       break;
     case 5:
       if (left(1) && byte(at) <= status.size() - at - 1) query.time_zone= std::string(status.substr(at + 1, byte(at)));
@@ -1087,6 +1088,260 @@ SourceColumns ReadColumns(const std::string &payload, const TableKey &table)
     }
   }
   return result;
+}
+
+namespace
+{
+class RowRewriter
+{
+  struct Map
+  {
+    RowShape shape;
+    const TableRewrite *rewrite;
+    std::vector<std::string> metadata;
+  };
+  const bool checksum;
+  const std::function<const TableRewrite *(const TableKey &)> &find;
+  std::unordered_map<uint64_t, Map> maps;
+  std::string out;
+  size_t last_row= std::string::npos;
+
+  static void Little(std::string &to, uint64_t value, unsigned bytes)
+  {
+    for (unsigned i= 0; i < bytes; ++i) to+= char(value >> (8 * i) & 255);
+  }
+  static void PutPacked(std::string &to, uint64_t value)
+  {
+    if (value < 251) return Little(to, value, 1);
+    to+= char(value < 65536 ? 252 : 253);
+    Little(to, value, value < 65536 ? 2 : 3);
+  }
+  void Close(size_t start)
+  {
+    const size_t length= out.size() - start + (checksum ? 4 : 0);
+    for (unsigned i= 0; i < 4; ++i) out[start + 9 + i]= char(length >> (8 * i) & 255);
+    if (checksum) Little(out, Crc32(std::string_view(out).substr(start)), 4);
+  }
+  static bool Dropped(const TableRewrite &rewrite, size_t column)
+  {
+    const auto found= rewrite.changed.find(column);
+    return found != rewrite.changed.end() && found->second.drop;
+  }
+  static size_t Kept(const TableRewrite &rewrite, size_t count)
+  {
+    size_t kept= 0;
+    for (size_t c= 0; c < count; ++c) kept+= !Dropped(rewrite, c);
+    return kept;
+  }
+
+  void TableMap(std::string_view event, size_t end)
+  {
+    size_t offset= 19;
+    const auto id= Number(event, offset, end, 6);
+    Map map{BuildRowShape(event, end), nullptr, {}};
+    Require(map.shape.named, "invalid table map");
+    map.rewrite= find({map.shape.database, map.shape.table});
+    const auto *rewrite= map.rewrite;
+    if (!rewrite)
+    {
+      out+= event;
+      maps[id]= std::move(map);
+      return;
+    }
+    if (!rewrite->skip)
+    {
+      if (!map.shape.known || map.shape.count != rewrite->columns)
+        throw std::runtime_error("DT: the columns of " + map.shape.database + "." + map.shape.table +
+                                 " in the log differ from the ones the source had when they were read; take a new snapshot");
+      offset+= 2 + 4 + map.shape.database.size() + map.shape.table.size();
+      const size_t start= out.size(), names= offset;
+      out+= event.substr(0, names);
+      const auto count= Packed(event, offset, end);
+      const size_t types= offset;
+      offset+= count;
+      const auto metadata_length= Packed(event, offset, end);
+      const size_t metadata_end= offset + metadata_length;
+      std::string kept_types, metadata, nulls((Kept(*rewrite, count) + 7) / 8, '\0');
+      size_t kept= 0;
+      for (size_t c= 0; c < count; ++c)
+      {
+        ColumnSkip ignored;
+        const size_t from= offset;
+        Require(ColumnFromMap(static_cast<uint8_t>(event[types + c]), event, offset, metadata_end, ignored),
+                "unsupported column type");
+        const auto change= rewrite->changed.find(c);
+        if (change != rewrite->changed.end() && change->second.drop) continue;
+        const bool changed= change != rewrite->changed.end();
+        kept_types+= changed ? char(change->second.type) : event[types + c];
+        metadata+= changed ? std::string_view(change->second.metadata) : event.substr(from, offset - from);
+        if (static_cast<unsigned char>(event[metadata_end + c / 8]) & (1 << (c % 8))) nulls[kept / 8]|= char(1 << (kept % 8));
+        ++kept;
+      }
+      PutPacked(out, kept);
+      out+= kept_types;
+      PutPacked(out, metadata.size());
+      out+= metadata;
+      out+= nulls;
+      Close(start);
+    }
+    maps[id]= std::move(map);
+  }
+
+  static bool Current(const Map &map, const ImageFields &fields)
+  {
+    const auto &field= fields[map.rewrite->row_end];
+    return field == "\x7f\xff\xff\xff\x0f\x42\x3f" || field == "\xff\xff\xff\xff\x0f\x42\x3f" ||
+           field == "\xff\xff\xff\xff\xff\xff\xff\xff";
+  }
+  std::string Image(const Map &map, std::string_view event, size_t start, const ImageFields &fields)
+  {
+    const auto &rewrite= *map.rewrite;
+    std::string bits((Kept(rewrite, map.shape.count) + 7) / 8, '\0'), values;
+    size_t kept= 0;
+    for (size_t c= 0; c < map.shape.count; ++c)
+    {
+      const auto change= rewrite.changed.find(c);
+      const bool changed= change != rewrite.changed.end();
+      if (changed && change->second.drop) continue;
+      const size_t place= kept++;
+      if (static_cast<unsigned char>(event[start + c / 8]) & (1 << (c % 8)))
+      {
+        bits[place / 8]|= char(1 << (place % 8));
+        continue;
+      }
+      const auto &column= map.shape.columns[c];
+      if (!changed)
+      {
+        if (column.kind == Skip::Length) Little(values, fields[c].size(), column.width);
+        values+= fields[c];
+        continue;
+      }
+      const auto value= change->second.convert(fields[c]);
+      if (value.size() > change->second.longest)
+        throw std::runtime_error("DT: a text in column " + std::to_string(c + 1) + " of " + map.shape.database + "." +
+                                 map.shape.table + " does not fit into the column of the target as UTF-8; make this "
+                                 "column longer on the target");
+      Little(values, value.size(), change->second.length_bytes);
+      values+= value;
+    }
+    return bits + values;
+  }
+  void Emit(std::string_view event, const Map &map, size_t header, unsigned type, const std::string &rows)
+  {
+    if (rows.empty()) return;
+    const size_t start= out.size(), kept= Kept(*map.rewrite, map.shape.count);
+    out+= event.substr(0, header);
+    out[start + 4]= char(type);
+    out[start + 25]&= ~1;
+    PutPacked(out, kept);
+    std::string full(kept / 8, '\xff');
+    if (kept % 8) full+= char((1 << (kept % 8)) - 1);
+    out+= full;
+    if (type == 24 || type == 31) out+= full;
+    out+= rows;
+    Close(start);
+    last_row= start;
+  }
+  void Rows(std::string_view event, unsigned type, size_t end)
+  {
+    size_t offset= 19;
+    const auto found= maps.find(Number(event, offset, end, 6));
+    Require(found != maps.end(), "row event without corresponding table map");
+    const auto &map= found->second;
+    offset+= 2;
+    if (!map.rewrite)
+    {
+      last_row= out.size();
+      out+= event;
+      return;
+    }
+    if (map.rewrite->skip) return;
+    if (type >= 30) offset+= Number(event, offset, end, 2) - 2;
+    const size_t header= offset;
+    Require(Packed(event, offset, end) == map.shape.count, "row column count differs from table map");
+    const bool update= type == 24 || type == 31, history= map.rewrite->row_end != TableRewrite::kNone;
+    offset+= (update ? 2 : 1) * ((map.shape.count + 7) / 8);
+    unsigned pending= type;
+    std::string rows;
+    ImageFields before, after;
+    while (offset < end)
+    {
+      const size_t first= offset;
+      size_t second= SkipImage(event, first, end, map.shape, &before);
+      Require(second != 0, "invalid row image");
+      offset= second;
+      if (update)
+      {
+        offset= SkipImage(event, second, end, map.shape, &after);
+        Require(offset != 0, "invalid row image");
+      }
+      if (history && !Current(map, before)) continue;
+      const bool removed= update && history && !Current(map, after);
+      const unsigned wanted= removed ? type + 1 : type;
+      if (wanted != pending)
+      {
+        Emit(event, map, header, pending, rows);
+        rows.clear();
+        pending= wanted;
+      }
+      rows+= Image(map, event, first, before);
+      if (update && !removed) rows+= Image(map, event, second, after);
+    }
+    Emit(event, map, header, pending, rows);
+  }
+
+public:
+  RowRewriter(bool checksum, const std::function<const TableRewrite *(const TableKey &)> &find)
+      : checksum(checksum), find(find) {}
+  std::string Run(const std::string &statement)
+  {
+    for (auto event : EventRange(statement))
+    {
+      const unsigned type= static_cast<unsigned char>(event[4]);
+      const size_t end= event.size() - (checksum ? 4 : 0);
+      if (type == 19) TableMap(event, end);
+      else Rows(event, type, end);
+    }
+    if (last_row == std::string::npos) return {};
+    const size_t length= EventLength(out.data() + last_row + 9);
+    out.resize(last_row + length);
+    if (!(out[last_row + 25] & 1))
+    {
+      out[last_row + 25]|= 1;
+      if (checksum)
+      {
+        out.resize(out.size() - 4);
+        Little(out, Crc32(std::string_view(out).substr(last_row)), 4);
+      }
+    }
+    return std::move(out);
+  }
+};
+}
+
+std::string RewriteRows(const std::string &statement, const std::string &format,
+                        const std::function<const TableRewrite *(const TableKey &)> &find)
+{
+  bool any= false;
+  for (auto event : EventRange(statement))
+  {
+    if (static_cast<unsigned char>(event[4]) != 19) continue;
+    size_t offset= 27;
+    const auto name= [&] {
+      const size_t length= Number(event, offset, event.size(), 1);
+      Require(length < event.size() - offset, "invalid table-map name");
+      std::string text(event.substr(offset, length));
+      offset+= length + 1;
+      return text;
+    };
+    TableKey table;
+    table.database= name();
+    table.table= name();
+    any|= find(table) != nullptr;
+  }
+  if (!any) return statement;
+  const bool checksum= static_cast<unsigned char>(format[format.size() - 5]) == 1;
+  return RowRewriter(checksum, find).Run(statement);
 }
 
 namespace

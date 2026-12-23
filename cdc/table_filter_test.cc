@@ -1,4 +1,5 @@
 #include "table_filter.h"
+#include "names.h"
 
 #include <cstdio>
 #include <functional>
@@ -72,13 +73,17 @@ int main()
   Need(!selected.Matches({"\xc3\xa9", "orders"}), "case-sensitive Unicode database mismatch");
   Need(TableSelection("app.*", 0).Matches({"app", "\xc3\xa9"}), "case-sensitive Unicode wildcard");
   Need(TableSelection("app.*", 0).Matches({"app", "*"}), "wildcard accepts raw star metadata");
-  Reject([] { TableSelection("app.orders", 1).Matches({"app", "\xc3\xa9"}); },
-         "unsupported Unicode folding fails closed");
+  Need(!TableSelection("app.orders", 1).Matches({"app", "\xc3\xa9"}), "a name outside ASCII");
+  Need(TableSelection("my-db.\xc3\xa9,\xc3\xa9.*", 0).Canonical() == "table-filter-v1:0:my-db.\xc3\xa9,\xc3\xa9.*" &&
+       !TableSelection("app.\xc3\xa9", 1).Matches({"app", "\xc3\x89"}), "rules outside ASCII");
+  FoldOtherLetters()= [](const std::string &name) { return name == "\xc3\x89" ? std::string("\xc3\xa9") : name; };
+  Need(TableSelection("app.\xc3\xa9", 1).Matches({"APP", "\xc3\x89"}) &&
+       !TableSelection("app.\xc3\xa9", 0).Matches({"app", "\xc3\x89"}), "folded letters outside ASCII");
 
   for (const auto &text : {"", " \t\r\n", "app", ".t", "app.", "a.b.c", "*.*", "*.t",
                            "app.ord*", "ap*.t", "app.%", "app.t,", ",app.t", "app.t,,crm.t",
                            "app .t", "app. t", "`app`.t", "app.`t`", "app.[t]", "app.\"t\"",
-                           "app.t;DROP", "app.t--", "app.t#", "app/t.u", "app\\t.u", "app.\xc3\xa9", "app.*,app.bad?"})
+                           "app.t;DROP", "app.t#", "app/t.u", "app\\t.u", "app.\xc3", "app.*,app.bad?"})
     Reject([&] { TableSelection filter(text, 0); }, "invalid rule: " + std::string(text));
   Reject([] { TableSelection filter(std::string("app.t\0evil", 10), 0); }, "embedded NUL in configuration");
   Reject([] { TableSelection filter(std::string(65537, ' '), 0); }, "oversized configuration");
@@ -101,7 +106,7 @@ int main()
   Reject([&] { selected.Matches({"app", ""}); }, "empty table metadata");
   Reject([&] { selected.Matches({"app", std::string("t\0x", 3)}); }, "embedded NUL in table metadata");
   Reject([&] { selected.Matches({std::string("a\0p", 3), "orders"}); }, "embedded NUL in database metadata");
-  Reject([] { TableSelection("app.*", 2).Matches({"\xc3\xa9", "t"}); }, "unsupported Unicode database folding");
+  Need(!TableSelection("app.*", 2).Matches({"\xc3\xa9", "t"}), "a database outside ASCII");
 
   std::printf("CDC table filter: %u checks passed\n", checks);
 }

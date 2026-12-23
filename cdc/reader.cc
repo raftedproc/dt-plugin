@@ -1,4 +1,5 @@
 #include "reader.h"
+#include "names.h"
 
 #include <mysql.h>
 #include <mariadb_rpl.h>
@@ -452,14 +453,7 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
     Fail("reading foreign keys failed", api.error_number(state.mysql));
   }
   SourceSchema schema;
-  auto lower = [](std::string text) {
-    for (char &c : text) {
-      if (c >= 'A' && c <= 'Z') {
-        c += 'a' - 'A';
-      }
-    }
-    return text;
-  };
+  const auto lower = [](const std::string &name) { return FoldName(name); };
   std::map<std::pair<std::string, std::string>, bool> visible;
   auto look = [&](const std::string &where) {
     for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,"
@@ -553,14 +547,27 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
     std::map<std::pair<std::string, std::string>, size_t> wanted;
     for (const auto &table : transferred) {
       wanted.emplace(std::make_pair(lower(table.database), lower(table.table)), schema.columns.size());
-      schema.columns.push_back({table, {}});
+      schema.columns.push_back({table, {}, {}, {}});
     }
-    for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS "
+    for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,"
+                          "IF(DATA_TYPE IN ('enum','set'),'',IFNULL(CHARACTER_SET_NAME,'')) FROM information_schema.COLUMNS "
                           "WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys') "
-                          "ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION", 3)) {
+                          "ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION", 4)) {
       const auto found = wanted.find({lower(row[0]), lower(row[1])});
       if (found != wanted.end()) {
-        schema.columns[found->second].second.push_back(std::move(row[2]));
+        schema.columns[found->second].columns.push_back(std::move(row[2]));
+        schema.columns[found->second].charsets.push_back(std::move(row[3]));
+      }
+    }
+    for (auto &row : rows("SELECT SCHEMA_NAME,DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE "
+                          "SCHEMA_NAME NOT IN ('information_schema','performance_schema','mysql','sys')", 2)) {
+      schema.databases.emplace_back(std::move(row[0]), std::move(row[1]));
+    }
+    for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_COLLATION FROM information_schema.TABLES "
+                          "WHERE TABLE_COLLATION IS NOT NULL AND TABLE_TYPE IN ('BASE TABLE','SYSTEM VERSIONED')", 3)) {
+      const auto found = wanted.find({lower(row[0]), lower(row[1])});
+      if (found != wanted.end()) {
+        schema.columns[found->second].collation = std::move(row[2]);
       }
     }
   }

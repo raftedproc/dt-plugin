@@ -1,5 +1,6 @@
 #pragma once
 
+#include "names.h"
 #include "table_filter.h"
 
 #include <cstddef>
@@ -42,7 +43,11 @@ struct DdlPlan
   bool literal_timestamp = false;
   bool nothing = false;
   bool if_exists = false;
+  bool existed = false;
   bool references = false;
+  std::vector<std::pair<std::string, std::string>> texts;
+  std::string collation;
+  std::string convert_charset;
   bool implicit_timestamp = false;
   std::string needs_empty;
   TableKey like;
@@ -54,6 +59,12 @@ struct DdlPlan
   std::vector<std::pair<TableKey, TableKey>> renames;
   std::vector<TableKey> swap_tables;
   std::vector<std::pair<size_t, size_t>> swap_moves;
+
+  bool DropsDatabase() const { return operation == "DROP DATABASE" || (operation == "CREATE DATABASE" && replace); }
+  bool Drops(const TableKey &table, bool folded) const
+  {
+    return DropsDatabase() && (folded ? SameFolded(table.database, database) : table.database == database);
+  }
 };
 
 constexpr uint64_t kNoBackslashEscapes = uint64_t(1) << 20;

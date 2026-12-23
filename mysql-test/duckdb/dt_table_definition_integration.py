@@ -68,19 +68,55 @@ def latin():
             c.sql('source', 'SELECT * FROM lat.o; SELECT * FROM lat.u'))
     c.check('their rows', c.sql('target', 'SELECT id,HEX(b) FROM lat.n; SELECT id,v FROM lat.u'),
             c.sql('source', 'SELECT id,HEX(b) FROM lat.n; SELECT id,v FROM lat.u'))
-    refused('a text column by the latin1 default', 'ALTER TABLE lat.n ADD COLUMN v VARCHAR(5)', 'latin1_swedish_ci')
+    c.sql('source', "SET NAMES utf8mb4; ALTER TABLE lat.n ADD COLUMN v VARCHAR(5); INSERT INTO lat.n VALUES(2,x'FE','\u00e9\u20ac')")
+    text_arrives('a text column by the latin1 default', 'lat.n')
+
+
+def text_arrives(label, *tables):
+    c.sql('source', 'UPDATE cdc_test.t SET v=v+1')
+    c.drain(label)
+    for table in tables:
+        rows = f'SET NAMES utf8mb4; SELECT * FROM {table} ORDER BY id'
+        c.check(f'{label}: {table}', c.sql('target', rows), c.sql('source', rows))
 
 
 def latinadd():
     prepare('cdc_test.*,lat.*')
-    c.sql('source', 'CREATE TABLE lat.o(id INT PRIMARY KEY, v VARCHAR(5) CHARACTER SET utf8mb4)')
-    refused('the default of the table is still latin1', 'ALTER TABLE lat.o ADD COLUMN w VARCHAR(5)', 'latin1_swedish_ci')
+    c.sql('source', "SET NAMES utf8mb4; CREATE TABLE lat.o(id INT PRIMARY KEY, v VARCHAR(5) CHARACTER SET utf8mb4) COMMENT '\u00e9'; "
+          "ALTER TABLE lat.o ADD COLUMN w VARCHAR(5) DEFAULT '\u00fc', ADD COLUMN x TEXT; INSERT INTO lat.o VALUES(1,'\u044f','\u00e9','\u00df'); "
+          "ALTER TABLE lat.o MODIFY w VARCHAR(9) CHARACTER SET utf8mb4; INSERT INTO lat.o VALUES(2,'\u044f','\u044f','\u00df'); "
+          "ALTER TABLE lat.o CONVERT TO CHARACTER SET utf8mb4; INSERT INTO lat.o VALUES(3,'\u044f','\u044f','\u044f')")
+    text_arrives('columns with several character sets', 'lat.o')
 
 
 def latintable():
-    prepare('cdc_test.*,lat.*')
-    refused('text in a latin1 database', 'CREATE TABLE lat.w(id INT PRIMARY KEY, v VARCHAR(5))', 'latin1_swedish_ci')
-    c.check('no table was created', c.sql('target', "SHOW TABLES FROM lat"), [])
+    c.setup()
+    existing = "INSERT INTO cdc_test.w VALUES(1,'\u00e9','\u00fc','\u00df')"
+    c.sql('source', 'SET NAMES utf8mb4; SET SESSION sql_log_bin=0; CREATE DATABASE lat CHARACTER SET latin1; '
+          'CREATE TABLE cdc_test.w(id INT PRIMARY KEY, v VARCHAR(200), c CHAR(9), x TEXT) CHARSET=latin1; ' + existing)
+    c.sql('target', 'SET NAMES utf8mb4; CREATE DATABASE lat; '
+          'CREATE TABLE cdc_test.w(id INT PRIMARY KEY, v VARCHAR(200), c CHAR(9), x TEXT) ENGINE=DuckDB; ' + existing)
+    several = [flag for flag in c.COMMANDS['target'] if not flag.startswith('--duckdb-cdc-database=')]
+    c.stop('target')
+    c.COMMANDS['target'] = several + ['--duckdb-cdc-include-tables=cdc_test.*,lat.*']
+    c.start('target')
+    c.enable()
+    c.sql('source', "SET NAMES utf8mb4; UPDATE cdc_test.w SET v=CONCAT(v,'\u20ac'), c=NULL; INSERT INTO cdc_test.w VALUES(2,REPEAT('\u00e9',200),'a','b'); "
+          "CREATE TABLE lat.w(id INT PRIMARY KEY, v VARCHAR(20000), x LONGTEXT, e ENUM('\u00e9','b')); "
+          "INSERT INTO lat.w VALUES(1,REPEAT('\u00e9',20000),REPEAT('\u00f1',100000),'\u00e9'); ALTER TABLE lat.w DROP v; "
+          "CREATE TABLE lat.k(id INT PRIMARY KEY, v VARCHAR(20)) CHARSET=cp1251; INSERT INTO lat.k VALUES(1,'\u043f\u0440\u0438'); "
+          "CREATE TABLE lat.n LIKE lat.k; INSERT INTO lat.n VALUES(1,'\u043c\u0438\u0440'); RENAME TABLE lat.k TO lat.o, lat.n TO lat.k, lat.o TO lat.n; "
+          "INSERT INTO lat.k VALUES(2,'\u044f'); CREATE TABLE lat.z(PRIMARY KEY(id)) AS SELECT * FROM lat.k; "
+          "CREATE TABLE lat.j(id INT PRIMARY KEY, v VARCHAR(100)) CHARSET=sjis; INSERT INTO lat.j VALUES(1,'\u65e5\u672c'); "
+          "CREATE TABLE lat.u(id INT PRIMARY KEY, v TEXT) CHARSET=utf16; INSERT INTO lat.u VALUES(1,'\U0001f600z')")
+    tables = ('cdc_test.w', 'lat.w', 'lat.k', 'lat.n', 'lat.z', 'lat.j', 'lat.u')
+    text_arrives('tables with other character sets', *tables)
+    c.stop('target')
+    c.start('target')
+    c.enable()
+    c.sql('source', "SET NAMES utf8mb4; UPDATE cdc_test.w SET x='\u00fc'; DELETE FROM lat.w; UPDATE lat.k SET v='\u044e' WHERE id=1; "
+          "RENAME TABLE lat.n TO lat.m; INSERT INTO lat.m VALUES(5,'\u044f')")
+    text_arrives('after a restart', 'cdc_test.w', 'lat.w', 'lat.k', 'lat.m')
 
 
 def unseen():

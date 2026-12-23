@@ -15,9 +15,10 @@ namespace myduck::cdc
 struct DdlPlan;
 
 inline const std::string kTextComparison =
-    "CASE WHEN COLLATION_NAME RLIKE '^(utf8|utf8mb3|utf8mb4|ascii)_"
-    "(general|general_mysql500|unicode|unicode_520|uca1400_ai|uca1400_as)_ci$' THEN 'ci' "
-    "WHEN COLLATION_NAME RLIKE '^(utf8|utf8mb3|utf8mb4|ascii)_(bin|uca1400_a[is]_cs)$' THEN 'cs' ELSE '' END";
+    "CASE WHEN COLLATION_NAME RLIKE '^(utf8|utf8mb3|utf8mb4|ascii|latin1|latin2|cp125[0-7]|greek|koi8[ru])_"
+    "(general|general_mysql500|unicode|unicode_520|uca1400_ai|uca1400_as|swedish|german1)_ci$' THEN 'ci' "
+    "WHEN COLLATION_NAME RLIKE '^(utf8|utf8mb3|utf8mb4|ascii|latin1|latin2|cp125[0-7]|greek|koi8[ru])_"
+    "(bin|uca1400_a[is]_cs)$' THEN 'cs' ELSE '' END";
 
 struct ReferencedColumn
 {
@@ -46,7 +47,14 @@ struct SourceSchema
   std::vector<TableKey> visible;
   std::string start;
   std::string position;
-  std::vector<std::pair<TableKey, std::vector<std::string>>> columns;
+  struct Table
+  {
+    TableKey name;
+    std::string collation;
+    std::vector<std::string> columns, charsets;
+  };
+  std::vector<Table> columns;
+  std::vector<std::pair<std::string, std::string>> databases;
 };
 
 struct SourceColumn

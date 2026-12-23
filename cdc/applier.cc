@@ -2,6 +2,8 @@
 #include "ddl.h"
 #include "skip_ddl.h"
 #include "ddl_recovery.h"
+#include "layout.h"
+#include "names.h"
 #include "events.h"
 #include "table_filter.h"
 #include "plugin.h"
@@ -156,7 +158,7 @@ std::string Hex(const std::string &s)
 }
 std::string Quote(const std::string &s)
 {
-  Require(!s.empty() && s.size() <= 64 && s.find('\0') == std::string::npos,
+  Require(!s.empty() && s.size() <= 192 && s.find('\0') == std::string::npos,
           "invalid identifier");
   std::string out = "`";
   for (char c : s) { out += c; if (c == '`') out += c; }
@@ -185,6 +187,7 @@ constexpr const char *CP = "`_duckdb_cdc`.`checkpoints`";
 constexpr const char *INTENT = "`_duckdb_cdc`.`ddl_intents`";
 constexpr const char *JOURNAL = "`_duckdb_cdc`.`ddl_recovery`";
 constexpr const char *KEYS = "`_duckdb_cdc`.`foreign_keys`";
+constexpr const char *LAYOUTS = "`_duckdb_cdc`.`source_columns`";
 constexpr const char *SWAP_PENDING = "rename_pending";
 constexpr const char *SWAP_FINISHED = "rename_finished";
 constexpr const char *DDL_PROBE = "ddl_probe";
@@ -503,6 +506,9 @@ struct Applier::Impl : Link
   bool cascades_on = false;
   uint64_t cascades_since = 0;
   SourceTables source_tables;
+  Layouts layouts;
+  bool layouts_known = true;
+  std::map<TableKey, std::unique_ptr<TableRewrite>, TableKeyLess> rewrites;
   bool folded = false;
   SourceQuery source_query;
   LockRetry lock_retry;
@@ -548,15 +554,10 @@ struct Applier::Impl : Link
     }
   }
 
-  static std::string Lower(std::string name)
-  {
-    for (char &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    return name;
-  }
   std::string AnyCaseFilter(const std::string &db, const std::string &table)
   {
     if (!folded) return TableFilter(db, table);
-    return "LOWER(TABLE_SCHEMA)=" + Hex(Lower(db)) + " AND LOWER(TABLE_NAME)=" + Hex(Lower(table));
+    return "LOWER(TABLE_SCHEMA)=" + Hex(FoldName(db)) + " AND LOWER(TABLE_NAME)=" + Hex(FoldName(table));
   }
   std::string TableFilter(const std::string &db, const std::string &table)
   {
@@ -624,9 +625,8 @@ struct Applier::Impl : Link
     else
     {
       Quote(db);
-      for (unsigned char c : db)
-        Require(c >= 32 && c <= 126 && c != '\\' && c != '/' && c != '.',
-                "source database must use unambiguous ASCII identifiers");
+      Require(NameLength(db) != 0, "the source database name must be UTF-8");
+      for (unsigned char c : db) Require(c >= 32 && c != 127, "the source database name has a control character");
       Require(db.back() != ' ' && db.rfind("#mysql50#", 0) != 0,
               "legacy source database aliases are unsupported");
       std::string lower = db;
@@ -656,10 +656,13 @@ struct Applier::Impl : Link
     Sql(std::string("CREATE TABLE IF NOT EXISTS ") + KEYS +
         " (`stream` VARBINARY(255) PRIMARY KEY, `since` BIGINT UNSIGNED NOT NULL,"
         " `read_at` LONGBLOB NOT NULL, `definition` LONGBLOB NOT NULL) ENGINE=DuckDB");
+    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + LAYOUTS +
+        " (`stream` VARBINARY(255) PRIMARY KEY, `definition` LONGBLOB NOT NULL) ENGINE=DuckDB");
     Validate("_duckdb_cdc", "checkpoints");
     Validate("_duckdb_cdc", "ddl_intents");
     Validate("_duckdb_cdc", "ddl_recovery");
     Validate("_duckdb_cdc", "foreign_keys");
+    Validate("_duckdb_cdc", "source_columns");
     Require(Sql(std::string("SELECT `stream` FROM ") + INTENT + " LIMIT 1", 1).empty(),
             "unresolved DDL intent from legacy format; manual catalog reconciliation required");
     auto rows = Sql(std::string("SELECT `identity`,`source_database`,`sequence`,`file`,`position` FROM ") +
@@ -667,6 +670,7 @@ struct Applier::Impl : Link
     if (rows.empty())
     {
       Sql(std::string("DELETE FROM ") + KEYS + predicate);
+      Sql(std::string("DELETE FROM ") + LAYOUTS + predicate);
       Sql(std::string("INSERT INTO ") + CP + " VALUES (" + Hex(stream) + "," + Hex(identity) +
           "," + Hex(database) + ",0," + Hex(file) + "," + std::to_string(position) + ")");
       checkpoint = {0, file, position};
@@ -687,13 +691,16 @@ struct Applier::Impl : Link
   bool Transferred(const TableKey &table) const
   {
     if (selection) return selection->Matches(table);
-    return folded ? strcasecmp(table.database.c_str(), database.c_str()) == 0 : table.database == database;
+    return folded ? SameFolded(table.database, database) : table.database == database;
   }
   void UseForeignKeys(bool enabled, bool fold)
   {
     folded = fold;
     foreign_keys_known = true;
     cascades_on = enabled;
+    const auto stored = Sql(std::string("SELECT `definition` FROM ") + LAYOUTS + predicate, 1, kDefinitionLimit);
+    layouts_known = !stored.empty();
+    layouts = layouts_known ? Layouts::Load(stored[0][0], folded) : Layouts(folded);
     if (!enabled)
     {
       Sql(std::string("DELETE FROM ") + KEYS + predicate);
@@ -714,7 +721,7 @@ struct Applier::Impl : Link
     {
       auto rows = Sql("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE ENGINE='DUCKDB' AND " +
                       (selection ? std::string("TABLE_SCHEMA<>'_duckdb_cdc'") :
-                       folded ? "LOWER(TABLE_SCHEMA)=" + Hex(Lower(database)) : "TABLE_SCHEMA=" + Hex(database)) +
+                       folded ? "LOWER(TABLE_SCHEMA)=" + Hex(FoldName(database)) : "TABLE_SCHEMA=" + Hex(database)) +
                       " ORDER BY TABLE_SCHEMA,TABLE_NAME LIMIT " + std::to_string(page) + " OFFSET " +
                       std::to_string(offset), 2);
       for (auto &row : rows)
@@ -734,8 +741,8 @@ struct Applier::Impl : Link
   bool OtherOrder(const TableKey &table, std::vector<std::string> wanted)
   {
     std::vector<std::string> names;
-    for (const auto &column : TargetColumns(table)) names.push_back(Lower(column.name));
-    for (auto &name : wanted) name = Lower(name);
+    for (const auto &column : TargetColumns(table)) names.push_back(FoldName(column.name));
+    for (auto &name : wanted) name = FoldName(name);
     return names != wanted && std::is_permutation(names.begin(), names.end(), wanted.begin(), wanted.end());
   }
   void CheckSourceTables()
@@ -749,6 +756,30 @@ struct Applier::Impl : Link
                                  "create the table with the order of the source and take a new snapshot");
     source_tables.ForgetExpected();
     StoreSourceTables();
+  }
+  void SaveLayouts()
+  {
+    Sql(std::string("DELETE FROM ") + LAYOUTS + predicate);
+    Sql(std::string("INSERT INTO ") + LAYOUTS + " VALUES (" + Hex(stream) + "," + Hex(layouts.Store()) + ")");
+  }
+  void AdoptSource(SourceSchema schema)
+  {
+    if (!layouts_known)
+    {
+      for (const auto &source : schema.columns)
+      {
+        TableLayout layout;
+        layout.collation = source.collation;
+        for (size_t i = 0; i < source.columns.size(); ++i) layout.charsets[FoldName(source.columns[i])] = source.charsets[i];
+        layouts.Set(source.name, std::move(layout));
+      }
+      for (const auto &source : schema.databases) layouts.SetDatabase(source.first, source.second);
+      Sql("BEGIN");
+      SaveLayouts();
+      Commit();
+      layouts_known = true;
+    }
+    if (!foreign_keys_known) AdoptForeignKeys(std::move(schema));
   }
   void AdoptForeignKeys(SourceSchema schema)
   {
@@ -786,7 +817,7 @@ struct Applier::Impl : Link
     cascades = std::move(read);
     source_tables = SourceTables(std::move(schema.start), std::move(schema.position), missing, folded);
     for (auto &source : schema.columns)
-      if (OtherOrder(source.first, source.second)) source_tables.Expect({source.first, std::move(source.second)});
+      if (OtherOrder(source.name, source.columns)) source_tables.Expect({source.name, std::move(source.columns)});
     CheckSourceTables();
     cascades_since = cascades.Empty() ? 0 : checkpoint.sequence;
     Sql("BEGIN");
@@ -825,16 +856,6 @@ struct Applier::Impl : Link
     SaveForeignKeys();
     Commit();
   }
-  ForeignKey NewForeignKey(const DdlPlan &plan, const DdlForeignKey &defined)
-  {
-    ForeignKey key;
-    key.child = plan.new_table.empty() ? TableKey{plan.database, plan.table} : TableKey{plan.new_database, plan.new_table};
-    key.parent = defined.parent;
-    const auto same = [&](const TableKey &a, const TableKey &b) {
-      return folded ? Lower(a.database) == Lower(b.database) && Lower(a.table) == Lower(b.table) :
-                      a.database == b.database && a.table == b.table;
-    };
-    if (same(key.parent, {plan.database, plan.table})) key.parent = key.child;
   std::vector<ReferencedColumn> SourceColumns(const TableKey &table)
   {
     std::vector<ReferencedColumn> columns;
@@ -843,6 +864,10 @@ struct Applier::Impl : Link
       columns.push_back({row[0], row[1], row[2], columns.size() + 1});
     return columns;
   }
+  ForeignKey NewForeignKey(const DdlPlan &plan, const DdlForeignKey &defined)
+  {
+    ForeignKey key;
+    key.child = plan.new_table.empty() ? TableKey{plan.database, plan.table} : TableKey{plan.new_database, plan.new_table};
     key.parent = defined.parent;
     const auto same = [&](const TableKey &a, const TableKey &b) {
       return folded ? FoldName(a.database) == FoldName(b.database) && FoldName(a.table) == FoldName(b.table) :
@@ -872,7 +897,7 @@ struct Applier::Impl : Link
     for (const auto &referenced : defined.referenced)
     {
       const auto found = std::find_if(columns.begin(), columns.end(), [&](const ReferencedColumn &column) {
-        return Lower(column.name) == Lower(referenced);
+        return FoldName(column.name) == FoldName(referenced);
       });
       if (found != columns.end()) key.referenced.push_back(*found);
       else if (columns.empty()) key.referenced.push_back({referenced, {}, {}, 0});
@@ -890,11 +915,11 @@ struct Applier::Impl : Link
                                 "REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_NAME "
                                 "IS NOT NULL AND " + AnyCaseFilter(child.database, child.table) +
                                 " ORDER BY CONSTRAINT_NAME,ORDINAL_POSITION", 5))
-          found[row[0]].push_back({Lower(row[1]), Lower(row[2]), Lower(row[3]), Lower(row[4])});
+          found[row[0]].push_back({FoldName(row[1]), FoldName(row[2]), FoldName(row[3]), FoldName(row[4])});
       asked = true;
       std::vector<std::vector<std::string>> wanted;
       for (size_t i = 0; i < key.columns.size(); ++i)
-        wanted.push_back({Lower(key.columns[i]), Lower(key.parent.database), Lower(key.parent.table), Lower(key.referenced[i].name)});
+        wanted.push_back({FoldName(key.columns[i]), FoldName(key.parent.database), FoldName(key.parent.table), FoldName(key.referenced[i].name)});
       std::string name;
       for (const auto &candidate : found)
         if (candidate.second == wanted)
@@ -905,9 +930,69 @@ struct Applier::Impl : Link
       return name;
     });
   }
+  std::vector<std::string> TextColumns(const TableKey &table)
+  {
+    std::vector<std::string> names;
+    for (const auto &row : Sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE CHARACTER_SET_NAME IS NOT NULL AND "
+                               "DATA_TYPE NOT IN ('enum','set') AND " + AnyCaseFilter(table.database, table.table), 1))
+      names.push_back(row[0]);
+    return names;
+  }
+  const TableRewrite *Rewrite(const TableKey &table)
+  {
+    const auto known = rewrites.find(table);
+    if (known != rewrites.end()) return known->second.get();
+    auto &rewrite = rewrites[table];
+    const auto *layout = layouts.Find(table);
+    if (!layout || layout->charsets.empty()) return nullptr;
+    auto out = std::make_unique<TableRewrite>();
+    for (const auto &row : Sql("SELECT COLUMN_NAME,DATA_TYPE,IFNULL(CHARACTER_OCTET_LENGTH,0) FROM information_schema.COLUMNS WHERE " +
+                               TableFilter(table.database, table.table) + " ORDER BY ORDINAL_POSITION", 3))
+    {
+      const size_t place = out->columns++;
+      const auto charset = layout->charsets.find(FoldName(row[0]));
+      if (charset == layout->charsets.end()) continue;
+      ColumnRewrite column;
+      column.convert = Utf8Converter(charset->second);
+      column.longest = Number(row[2]);
+      const auto bytes = [](uint64_t value) { return std::string(1, static_cast<char>(value & 255)); };
+      const auto &type = row[1];
+      if (type == "varchar" || type == "char")
+      {
+        const bool fixed = type == "char";
+        column.type = fixed ? 254 : 15;
+        column.metadata = fixed ? bytes(254 ^ ((column.longest & 0x300) >> 4)) + bytes(column.longest) :
+                                  bytes(column.longest) + bytes(column.longest >> 8);
+        column.length_bytes = column.longest > 255 ? 2 : 1;
+      }
+      else if (type == "tinytext" || type == "text" || type == "mediumtext" || type == "longtext")
+      {
+        column.type = 252;
+        column.length_bytes = type == "tinytext" ? 1 : type == "text" ? 2 : type == "mediumtext" ? 3 : 4;
+        column.metadata = bytes(column.length_bytes);
+      }
+      else
+        throw std::runtime_error("DT: column " + row[0] + " of " + table.database + "." + table.table + " is " +
+                                 charset->second + " text on the source and " + type + " on the target; make it a text "
+                                 "column there or take a new snapshot");
+      out->changed.emplace(place, std::move(column));
+    }
+    rewrite = std::move(out);
+    return rewrite.get();
+  }
+  void RewriteText(Effects &effect)
+  {
+    if (std::none_of(effect.tables.begin(), effect.tables.end(), [&](const TableKey &table) { return Rewrite(table) != nullptr; }))
+      return;
+    for (auto &statement : effect.statements)
+      statement = RewriteRows(statement, effect.format, [this](const TableKey &table) { return Rewrite(table); });
+    effect.statements.erase(std::remove(effect.statements.begin(), effect.statements.end(), std::string()),
+                            effect.statements.end());
+  }
   void FollowDdl(const DdlPlan &plan)
   {
-    bool changed = source_tables.Follow(plan, [this](const TableKey &table) { return Transferred(table); });
+    if (layouts.Follow(plan, plan.existed, [this](const TableKey &table) { return TextColumns(table); })) SaveLayouts();
+    bool changed = source_tables.Follow(plan);
     if (source_tables.Announced())
     {
       source_tables.ReachAnnounced();
@@ -969,11 +1054,11 @@ struct Applier::Impl : Link
     Duration duration{timings.injection_us};
     CheckBinlog(bytes);
     SendBinlog(bytes);
+    rows_sent = true;
   }
   std::string PositionRow(const Checkpoint &at) const
   {
     return std::string("INSERT INTO ") + CP + " VALUES (" + Hex(stream) + "," + Hex(identity) + "," +
-    rows_sent = true;
         Hex(database) + "," + std::to_string(at.sequence) + "," + Hex(at.file) + "," +
         std::to_string(at.position) + ")";
   }
@@ -1015,7 +1100,7 @@ struct Applier::Impl : Link
   std::string Snapshot(const std::string &db, const std::string &table)
   {
     if (table.empty()) return {};
-    const auto lookup_db = folded ? Lower(db) : db, lookup_table = folded ? Lower(table) : table;
+    const auto lookup_db = folded ? FoldName(db) : db, lookup_table = folded ? FoldName(table) : table;
     auto filter = AnyCaseFilter(db, table);
     auto tables = Sql("SELECT TABLE_SCHEMA,TABLE_NAME,ENGINE FROM information_schema.TABLES WHERE " + filter, 3);
     Require(tables.empty() || (tables.size() == 1 && IsDuckdb(tables[0][2])),
@@ -1100,7 +1185,7 @@ struct Applier::Impl : Link
     tables.insert(tables.end(), plan.dropped.begin(), plan.dropped.end());
     const auto touched = [&](const std::string &database, const std::string &table) {
       return std::any_of(tables.begin(), tables.end(), [&](const TableKey &key) {
-        return !strcasecmp(key.database.c_str(), database.c_str()) && !strcasecmp(key.table.c_str(), table.c_str());
+        return SameFolded(key.database, database) && SameFolded(key.table, table);
       });
     };
     for (auto entry = validated.begin(); entry != validated.end();)
@@ -1108,6 +1193,7 @@ struct Applier::Impl : Link
     for (auto entry = described.begin(); entry != described.end();)
       entry = touched(entry->first.database, entry->first.table) ? described.erase(entry) : std::next(entry);
     checked.clear();
+    rewrites.clear();
     native.Forget();
   }
   void FinishDdl(const DdlPlan &plan, const SpoolRecord &record)
@@ -1276,7 +1362,7 @@ struct Applier::Impl : Link
   {
     const auto find = [](const Rows &rows, const std::string &name) {
       return std::find_if(rows.begin(), rows.end(), [&](const std::vector<std::string> &row) {
-        return !strcasecmp(row[0].c_str(), name.c_str());
+        return SameFolded(row[0], name);
       });
     };
     for (const auto &column : plan.changed)
@@ -1291,7 +1377,7 @@ struct Applier::Impl : Link
   {
     const auto timestamp = [](const Rows &rows, const std::string &name) {
       for (const auto &row : rows)
-        if (!strcasecmp(row[0].c_str(), name.c_str())) return row[1].rfind("timestamp", 0) == 0;
+        if (SameFolded(row[0], name)) return row[1].rfind("timestamp", 0) == 0;
       return false;
     };
     for (const auto &column : plan.changed)
@@ -1306,7 +1392,7 @@ struct Applier::Impl : Link
     {
       const auto nullable = [](const Rows &rows, const std::string &name) {
         for (const auto &row : rows)
-          if (!strcasecmp(row[0].c_str(), name.c_str())) return row[2] == "YES";
+          if (SameFolded(row[0], name)) return row[2] == "YES";
         return false;
       };
       if (!nullable(before, column.first) || nullable(after, column.second)) continue;
@@ -1320,9 +1406,9 @@ struct Applier::Impl : Link
   void Prepare(const Statement &statement, DdlPlan &plan, const std::string &before, bool *timestamps = nullptr)
   {
     if (plan.operation != "ALTER") return;
-    const auto definition = Lower(LastCell(before));
+    const auto definition = FoldName(LastCell(before));
     for (const auto &name : plan.dropped_indexes)
-      if (definition.find("unique key " + Lower(Quote(name)) + " (") != std::string::npos)
+      if (definition.find("unique key " + FoldName(Quote(name)) + " (") != std::string::npos)
         plan.body += (plan.body.empty() ? " DROP INDEX " : ", DROP INDEX ") + Quote(name);
     if (!plan.converts && !plan.changed.empty())
     {
@@ -1398,6 +1484,8 @@ struct Applier::Impl : Link
       return;
     }
     Prepare(statement, plan, row[4]);
+    plan.existed = plan.operation == "CREATE" && plan.if_exists && !row[4].empty();
+    if (plan.existed) plan.add_keys.clear();
     auto current = Snapshot(plan.database, plan.table);
     auto current_new = Snapshot(plan.new_database, plan.new_table);
     auto marker = MarkerText(record, row[3], row[4], row[5]);
@@ -1410,7 +1498,6 @@ struct Applier::Impl : Link
     {
       const auto collation = TableCollation(Source("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE " +
                                                    AnyCaseFilter(plan.database, plan.table), 1));
-      if (plan.text && !Utf8Collation(collation)) RefuseCollation(plan, collation);
       statement.collations.table = statement.collations.utf8mb4 = collation;
       plan = Plan(statement);
     }
@@ -1423,8 +1510,6 @@ struct Applier::Impl : Link
             Quote(plan.new_table));
       action = DdlRecoveryAction::Finish;
     }
-    if (old_format && action == DdlRecoveryAction::Execute && plan.operation == "ALTER" && plan.text)
-      SourceCollations(plan, {});
     if (action == DdlRecoveryAction::Execute) ExecuteDdl(statement, plan, record, marker);
     else if (action == DdlRecoveryAction::Finish) CompleteDdl(plan, record);
     else
@@ -1438,16 +1523,11 @@ struct Applier::Impl : Link
     return selection ? PlanFilteredDdl(statement.query, statement.database, *selection, statement.collations) :
                        PlanDdl(statement.query, statement.database, database, folded, statement.collations);
   }
-  static bool Utf8Collation(const std::string &name)
-  {
-    for (const char *prefix : {"utf8mb4_", "utf8mb3_", "utf8_", "ascii_"})
-      if (name.rfind(prefix, 0) == 0) return true;
-    return false;
-  }
   std::string SourceCollation(const DdlPlan &plan)
   {
+    if (const auto *known = layouts.Database(plan.database)) return *known;
     const auto found = Source("SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE " +
-                              std::string(folded ? "LOWER(SCHEMA_NAME)=" + Hex(Lower(plan.database)) :
+                              std::string(folded ? "LOWER(SCHEMA_NAME)=" + Hex(FoldName(plan.database)) :
                                                    "SCHEMA_NAME=" + Hex(plan.database)), 1);
     if (found.size() != 1 || found[0][0].empty())
       throw std::runtime_error("DT: the source account does not see the default collation of database " +
@@ -1475,21 +1555,6 @@ struct Applier::Impl : Link
     if (plan.needs_table)
     {
       out.table = SourceCollation(plan);
-      if (plan.text && !Utf8Collation(out.table)) RefuseCollation(plan, out.table);
-    }
-    if (plan.operation == "ALTER" && plan.text)
-    {
-      const auto filter = AnyCaseFilter(plan.database, plan.table);
-      const std::string query = "SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE " + filter;
-      const auto target = TableCollation(Sql(query, 1));
-      if (!Utf8Collation(target)) RefuseCollation(plan, target);
-      if (Sql("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + filter +
-              " AND CHARACTER_SET_NAME IS NOT NULL", 1).at(0).at(0) == "0")
-      {
-        const auto collation = SourceCollation(plan);
-        if (!Utf8Collation(collation) && !Utf8Collation(TableCollation(Source(query, 1))))
-          RefuseCollation(plan, collation);
-      }
     }
     return out;
   }
@@ -1504,11 +1569,31 @@ struct Applier::Impl : Link
                                " without the collation of the source" + (source.empty() ? "" : " " + source) +
                                "; take a new snapshot");
   }
-  [[noreturn]] static void RefuseCollation(const DdlPlan &plan, const std::string &collation)
+  void Database(DdlPlan &plan, const QueryEvent &event, const SpoolRecord &record)
   {
-    throw std::runtime_error("DT: text columns of " + plan.database + "." + plan.table + " use the source's default "
-                             "collation " + collation + ", and the target stores only UTF-8 text; convert the table on "
-                             "the source to utf8mb4 and take a new snapshot");
+    const bool create = plan.operation == "CREATE DATABASE";
+    if (create && plan.collation.empty() && event.server_collation)
+    {
+      const auto name = Sql("SELECT FULL_COLLATION_NAME FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY WHERE ID=" +
+                            std::to_string(event.server_collation), 1);
+      if (name.size() == 1) plan.collation = name[0][0];
+    }
+    if (plan.selected && plan.DropsDatabase())
+    {
+      std::string tables;
+      for (const auto &table : TransferredTables())
+        if (plan.Drops(table, folded)) tables += (tables.empty() ? "" : ", ") + Quote(table.database) + "." + Quote(table.table);
+      if (!tables.empty()) Sql("DROP TABLE IF EXISTS " + tables);
+      const std::string schema = "=" + Hex(plan.database);
+      if (Sql("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA" + schema + " UNION ALL SELECT 1 FROM "
+              "information_schema.ROUTINES WHERE ROUTINE_SCHEMA" + schema + " UNION ALL SELECT 1 FROM "
+              "information_schema.EVENTS WHERE EVENT_SCHEMA" + schema + " LIMIT 1", 1).empty())
+        Sql("DROP DATABASE IF EXISTS " + Quote(plan.database));
+    }
+    if (plan.selected && create) Sql("CREATE DATABASE IF NOT EXISTS " + Quote(plan.database));
+    PassDdl(plan, record);
+    validated.clear();
+    described.clear();
   }
   void PassDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
@@ -1585,7 +1670,7 @@ struct Applier::Impl : Link
   {
     std::map<std::pair<std::string, std::string>, bool> present;
     const auto key = [&](const TableKey &table) {
-      return folded ? std::make_pair(Lower(table.database), Lower(table.table)) : std::make_pair(table.database, table.table);
+      return folded ? std::make_pair(FoldName(table.database), FoldName(table.table)) : std::make_pair(table.database, table.table);
     };
     std::string kept;
     bool changed = false;
@@ -1649,11 +1734,30 @@ struct Applier::Impl : Link
     }
     auto plan = Plan(statement);
     CheckForeignKeysAt(plan, record.payload);
+    if (plan.operation.size() > 9 && plan.operation.compare(plan.operation.size() - 9, 9, " DATABASE") == 0)
+    {
+      if (plan.needs_utf8mb4)
+      {
+        auto found = SourceCollations(plan, event);
+        statement.collations.utf8mb4 = std::move(found.utf8mb4);
+        statement.collations.utf8mb3 = std::move(found.utf8mb3);
+        plan = Plan(statement);
+      }
+      Database(plan, event, record);
+      return;
+    }
     if (!plan.selected)
     {
       PassDdl(plan, record);
       return;
     }
+    if (plan.operation == "ALTER")
+      if (const auto *layout = layouts.Find({plan.database, plan.table}))
+        if (!layout->collation.empty())
+        {
+          statement.collations.table = layout->collation;
+          plan = Plan(statement);
+        }
     if (plan.implicit_timestamp && plan.operation == "ALTER")
     {
       for (const auto &row : Sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE DATA_TYPE='timestamp' AND " +
@@ -1661,10 +1765,10 @@ struct Applier::Impl : Link
         statement.collations.timestamps.push_back(row[0]);
       plan = Plan(statement);
     }
-    if (plan.needs_utf8mb4 || plan.needs_table || plan.text)
+    if (plan.needs_utf8mb4 || plan.needs_table)
     {
       auto found = SourceCollations(plan, event);
-      statement.collations.table = std::move(found.table);
+      if (!found.table.empty()) statement.collations.table = std::move(found.table);
       statement.collations.utf8mb4 = std::move(found.utf8mb4);
       statement.collations.utf8mb3 = std::move(found.utf8mb3);
       plan = Plan(statement);
@@ -1696,7 +1800,11 @@ struct Applier::Impl : Link
     if (plan.operation != "CREATE" && plan.operation != "DROP")
       Require(!before.empty(), "DDL target table is missing");
     Require(before_new.empty(), "DDL destination already exists");
-    if (plan.operation == "CREATE" && plan.if_exists && !before.empty()) plan.add_keys.clear();
+    if (plan.operation == "CREATE" && plan.if_exists && !before.empty()) 
+    {
+      plan.existed = true;
+      plan.add_keys.clear();
+    }
     if (plan.dropped.size() > 1 && !may_miss)
       for (const auto &table : plan.dropped)
         Require(!Transferred(table) || !Snapshot(table.database, table.table).empty(), "DDL target table is missing");
@@ -2107,6 +2215,7 @@ struct Applier::Impl : Link
           return end + 1;
         }
       }
+      RewriteText(effect);
       std::vector<ParentChange> parents;
       if (!cascades.Empty() && !effect.rollback)
       {
@@ -2264,9 +2373,9 @@ const char *Applier::CascadeState() const
   if (!impl_->foreign_keys_known) return "UNKNOWN";
   return impl_->cascades_since ? "PARTIAL" : "COMPLETE";
 }
-bool Applier::NeedsForeignKeys() const { return !impl_->foreign_keys_known; }
+bool Applier::NeedsForeignKeys() const { return !impl_->foreign_keys_known || !impl_->layouts_known; }
 std::vector<TableKey> Applier::TransferredTables() { return impl_->TransferredTables(); }
-void Applier::AdoptForeignKeys(SourceSchema schema) { impl_->AdoptForeignKeys(std::move(schema)); }
+void Applier::AdoptForeignKeys(SourceSchema schema) { impl_->AdoptSource(std::move(schema)); }
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
 uint64_t Applier::SkippedDdl() { return skipped_ddl.load(); }

@@ -1,0 +1,54 @@
+#pragma once
+
+#include "table_filter.h"
+
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace myduck::cdc
+{
+
+struct DdlPlan;
+
+bool Utf8Charset(const std::string &charset);
+std::string CollationCharset(const std::string &collation);
+
+struct TableLayout
+{
+  static constexpr const char *kOtherLength = "*";
+  std::string collation;
+  std::map<std::string, std::string> charsets;
+
+  bool Ordinary() const { return collation.empty() && charsets.empty(); }
+};
+
+class Layouts
+{
+public:
+  using TextColumns = std::function<std::vector<std::string>(const TableKey &)>;
+
+  explicit Layouts(bool folded = false) : folded_(folded) {}
+  static Layouts Load(const std::string &stored, bool folded);
+  std::string Store() const;
+
+  const TableLayout *Find(const TableKey &table) const;
+  void Set(const TableKey &table, TableLayout layout);
+  const std::string *Database(const std::string &name) const;
+  void SetDatabase(const std::string &name, const std::string &collation);
+  void ForgetDatabase(const std::string &name);
+  bool Follow(const DdlPlan &plan, bool exists, const TextColumns &text_columns);
+
+private:
+  using Id = std::pair<std::string, std::string>;
+  Id Key(const TableKey &table) const;
+
+  std::map<Id, TableLayout> tables_;
+  std::map<std::string, std::string> databases_;
+  bool folded_ = false;
+};
+
+}

@@ -24,6 +24,7 @@ class TableSelection
 public:
   TableSelection(const std::string &allowlist, unsigned lower_case_table_names);
   bool Matches(const TableKey &table) const;
+  bool HasDatabase(const std::string &database) const { return rules.count(Normalize(database)) != 0; }
   unsigned CaseMode() const { return case_mode; }
   const std::string &Canonical() const { return canonical; }
 };

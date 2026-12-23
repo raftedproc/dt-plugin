@@ -1,4 +1,5 @@
 #include "ddl.h"
+#include "layout.h"
 #include "skip_ddl.h"
 #include "table_filter.h"
 
@@ -286,6 +287,76 @@ void Clauses()
                                   "CREATE TABLE t (a INT) UNION=(u)", "CREATE TABLE t (a INT) WITH SYSTEM VERSIONING"})
     Bad(query);
 }
+using Texts = std::vector<std::pair<std::string, std::string>>;
+void Charsets()
+{
+  const auto plan = [](const std::string &query, const std::string &table, const std::string &expected, const Texts &texts) {
+    myduck::cdc::DdlCollations source;
+    source.table = table;
+    const auto made = PlanDdl(query, "app", "app", false, source);
+    Check(made.body == expected, query + " -> " + made.body);
+    std::string found;
+    for (const auto &text : made.texts) found += text.first + "=" + text.second + " ";
+    Check(made.texts == texts, query + ": " + found);
+    return made;
+  };
+  Check(plan("CREATE TABLE t (a VARCHAR(5), b TEXT, c TINYTEXT NOT NULL, d VARCHAR(20000), e ENUM('x'), f CHAR(2) CHARSET utf8mb4 "
+             "COLLATE utf8mb4_bin, g INT, h MEDIUMTEXT COLLATE cp1251_general_cs, i VARCHAR(3) CHARSET binary) CHARSET=latin1", "",
+             " (`a` VARCHAR(5), `b` MEDIUMTEXT, `c` TEXT NOT NULL, `d` MEDIUMTEXT, `e` ENUM('x'), `f` CHAR(2) CHARACTER SET utf8mb4 "
+             "COLLATE `utf8mb4_bin`, `g` INT, `h` LONGTEXT CHARACTER SET utf8mb4 COLLATE `utf8mb4_bin`, `i` VARBINARY(3)) "
+             "ENGINE=DuckDB DEFAULT CHARSET=utf8mb4 COLLATE=`utf8mb4_swedish_ci`",
+             {{"a", "latin1"}, {"b", "latin1"}, {"c", "latin1"}, {"d", "latin1"}, {"e", ""}, {"f", ""}, {"g", ""},
+              {"h", "cp1251"}, {"i", ""}}).collation == "latin1_swedish_ci", "table default");
+  plan("CREATE TABLE t (a CHAR(5))", "cp1251_bin", " (`a` CHAR(5)) ENGINE=DuckDB COLLATE=`utf8mb4_bin`", {{"a", "cp1251"}});
+  plan("ALTER TABLE t ADD a TEXT, MODIFY b VARCHAR(3) CHARSET latin1 COLLATE latin1_german2_ci", "latin1_swedish_ci",
+       " ADD COLUMN `a` MEDIUMTEXT, MODIFY COLUMN `b` VARCHAR(3) CHARACTER SET utf8mb4 COLLATE `utf8mb4_german2_ci`",
+       {{"a", "latin1"}, {"b", "latin1"}});
+  Check(plan("ALTER TABLE t CONVERT TO CHARACTER SET cp1251", "", " CONVERT TO CHARACTER SET utf8mb4 COLLATE `utf8mb4_general_ci`",
+             {}).convert_charset == "cp1251", "converted table");
+  Check(plan("ALTER TABLE t DEFAULT CHARSET latin1", "", " DEFAULT CHARACTER SET utf8mb4 COLLATE `utf8mb4_swedish_ci`",
+             {}).collation == "latin1_swedish_ci", "new default");
+}
+void Following()
+{
+  using myduck::cdc::Layouts;
+  Layouts layouts;
+  const auto follow = [&](const std::string &query, const std::string &table = "") {
+    myduck::cdc::DdlCollations source;
+    source.table = table;
+    return layouts.Follow(PlanDdl(query, "app", "app", false, source), false,
+                          [](const myduck::cdc::TableKey &) { return std::vector<std::string>{"A", "b"}; });
+  };
+  const auto charset = [&](const std::string &table, const std::string &column) {
+    const auto *layout = layouts.Find({"app", table});
+    if (!layout) return std::string("none");
+    const auto found = layout->charsets.find(column);
+    return found == layout->charsets.end() ? std::string() : found->second;
+  };
+  Check(!follow("CREATE TABLE t (id INT, v TEXT)", "utf8mb4_bin") && charset("t", "v") == "none", "a UTF-8 table");
+  Check(follow("CREATE TABLE t (id INT, V TEXT, w TEXT CHARSET utf8mb4)", "latin1_swedish_ci") && charset("t", "v") == "latin1" &&
+        charset("t", "w").empty(), "a latin1 table");
+  Check(follow("ALTER TABLE t CHANGE v w TEXT CHARSET cp1251, CHANGE w v INT, ADD x CHAR(3)", "latin1_swedish_ci") &&
+        charset("t", "w") == "cp1251" && charset("t", "v").empty() && charset("t", "x") == "latin1", "changed columns");
+  Check(follow("ALTER TABLE t RENAME COLUMN x TO y") && charset("t", "y") == "latin1" && charset("t", "x").empty(), "renamed column");
+  Check(follow("CREATE TABLE n LIKE t") && charset("n", "y") == "latin1", "LIKE");
+  Check(follow("RENAME TABLE t TO o, n TO t, o TO n") == false && follow("ALTER TABLE t RENAME TO z") && charset("z", "y") == "latin1" &&
+        charset("t", "y") == "none", "renamed table");
+  layouts = Layouts::Load(layouts.Store(), false);
+  Check(charset("z", "w") == "cp1251" && layouts.Find({"app", "z"})->collation == "latin1_swedish_ci", "stored");
+  Check(follow("ALTER TABLE z CONVERT TO CHARACTER SET utf8mb4") && charset("z", "w") == "*", "converted to UTF-8");
+  Check(follow("ALTER TABLE z CONVERT TO CHARACTER SET latin1") && charset("z", "a") == "latin1", "converted back");
+  Check(follow("CREATE DATABASE app CHARSET latin1") && *layouts.Database("app") == "latin1_swedish_ci" &&
+        Layouts::Load(layouts.Store(), false).Database("app") && follow("ALTER DATABASE app COLLATE utf8mb4_bin") &&
+        *layouts.Database("app") == "utf8mb4_bin", "databases");
+  auto emptied = layouts;
+  Check(emptied.Follow(PlanDdl("DROP DATABASE app", "app", "app"), false, {}) && emptied.Store() == Layouts().Store(), "DROP DATABASE");
+  follow("CREATE OR REPLACE DATABASE app COLLATE utf8mb4_bin");
+  Check(charset("n", "y") == "none", "a replaced database");
+  layouts = Layouts();
+  follow("CREATE TABLE n (y TEXT)", "latin1_bin");
+  follow("CREATE TABLE z (y TEXT)", "latin1_bin");
+  Check(follow("DROP TABLE n, z") && charset("n", "y") == "none" && layouts.Store() == Layouts().Store(), "dropped");
+}
 void Names()
 {
   myduck::cdc::DdlCollations utf8;
@@ -323,8 +394,9 @@ void Names()
   good("ALTER TABLE t ADD `a\\b` INT", "ALTER TABLE `app`.`t` ADD COLUMN `a\\b` INT");
   bad("ALTER TABLE t ADD `a\nb` INT", "the name has a control character");
   bad("ALTER TABLE t ADD `#mdb_row_no` INT", "reserved");
-  bad("DROP TABLE `" + name + "`", "`" + name + "` of a table");
-  bad("DROP TABLE `a#b`", "`a#b` of a table");
+  good("DROP TABLE `" + name + "`", "DROP TABLE `app`.`" + name + "`");
+  good("RENAME TABLE `a#b` TO `a.b/c\\d e`", "RENAME TABLE `app`.`a#b` TO `app`.`a.b/c\\d e`");
+  bad("DROP TABLE `a\nb`", "has a control character");
   for (const auto &broken : {"\xd0", "\xff", "\xc0\xaf", "\xed\xa0\x80", "\xe0\x80\x80", "\xf0\x9f\x98\x80"})
     bad("ALTER TABLE t ADD `x" + std::string(broken) + "` INT", "unsupported CDC DDL");
   bad("ALTER TABLE t DROP `" + longest + "a`", "unsupported CDC DDL");
@@ -338,17 +410,16 @@ void Rejected()
       "", " ", ";", "DROP TABLE t;", "DROP TABLE t; DROP DATABASE app", "DROP TABLE t--x", "DROP /*x TABLE t",
       "DROP /*!50000 TABLE */ t", "/*! DROP TABLE t */", "/* x */", "DROP TABLE t /*/", "DROP TABLE t /* x */ */",
       "DROP TABLE t / * x */", "-- DROP TABLE t", "DROP /*M! TABLE */ t", "DROP TABLE t\nSELECT 1",
-      "DROP TEMPORARY TABLE t", "DROP DATABASE app", "TRUNCATE TABLE t CASCADE", "RENAME TABLE t TO u, t TO v",
+      "DROP TEMPORARY TABLE t", "TRUNCATE TABLE t CASCADE", "RENAME TABLE t TO u, t TO v",
       "RENAME TABLE t TO u, x TO u", "RENAME TABLE t TO t", "RENAME TABLE t TO u, u TO u", "RENAME TABLE t TO u,",
       "RENAME TABLE t TO u, x", "RENAME TABLE t TO u x TO y", "RENAME TABLE t TO u, x TO other.y",
       "RENAME TABLE t TO u, x TO y;", "RENAME TABLE t TO other.u", "RENAME TABLE other.t TO u", "DROP TABLE other.t",
       "DROP TABLE mysql.user", "DROP TABLE information_schema.tables", "DROP TABLE sys.t",
-      "DROP TABLE performance_schema.t", "DROP TABLE APP.t", "DROP TABLE app.t.x", "DROP TABLE `app.t`",
-      "DROP TABLE `../t`", "DROP TABLE `t `", "DROP TABLE ``", "DROP TABLE `#mysql50#t`",
-      "DROP TABLE `#mysql50#mysql`.user", "DROP TABLE \"t\"", "DROP TABLE `unterminated", "DROP TABLE `t\\`",
+      "DROP TABLE performance_schema.t", "DROP TABLE APP.t", "DROP TABLE app.t.x", "DROP TABLE `t `", "DROP TABLE ``", "DROP TABLE `#mysql50#t`",
+      "DROP TABLE `#mysql50#mysql`.user", "DROP TABLE \"t\"", "DROP TABLE `unterminated",
       "DROP TABLE té", "CREATE TEMPORARY TABLE t (x INT)", "CREATE TABLE t AS SELECT 1",
       "CREATE TABLE t (x INT) AS SELECT 1", "CREATE TABLE t ()", "CREATE TABLE t (x INT,)",
-      "CREATE TABLE t (x INT) DEFAULT CHARSET=latin1", "CREATE TABLE t (x INT) COLLATE=foo()",
+      "CREATE TABLE t (x INT) COLLATE=foo()",
       "CREATE TABLE t (x INT DEFAULT 1+1)", "CREATE TABLE t (x TEXT DEFAULT 'unterminated)",
       "CREATE TABLE t (x INT AUTO_INCREMENT AUTO_INCREMENT)", "CREATE TABLE t (x TEXT AUTO_INCREMENT)",
       "CREATE TABLE t (x INT AUTO_INCREMENT DEFAULT 1)",
@@ -358,7 +429,7 @@ void Rejected()
       "SELECT load_file('/tmp/x')", "USE app", "GRANT ALL ON app.* TO x", "SET GLOBAL local_infile=1",
       "INSTALL SONAME 'x'"};
   for (const auto &input : cases) Bad(input);
-  for (const auto &db : {"mysql", "MYSQL", "information_schema", "performance_schema", "sys", "", "../app", "app "})
+  for (const auto &db : {"mysql", "MYSQL", "information_schema", "performance_schema", "sys", "", "app "})
     Bad("DROP TABLE t", db, db);
   Bad("DROP TABLE t", "other");
   Bad("DROP TABLE t", "");
@@ -410,7 +481,7 @@ void Filtered()
             again.selected == plan.selected, "filtered canonical roundtrip: " + query);
     }
   Check(PlanFilteredDdl("DROP TABLE app.t", "sys", selection).selected, "irrelevant system context");
-  Check(PlanFilteredDdl("DROP TABLE app.t", "../bad", selection).selected, "irrelevant invalid context");
+  Check(PlanFilteredDdl("DROP TABLE app.t", "bad ", selection).selected, "irrelevant invalid context");
   Check(PlanFilteredDdl("DROP TABLE app.t", "", selection).selected, "no qualified context");
   Check(PlanFilteredDdl("DROP TABLE t", "app", selection).selected, "unqualified selected context");
   Check(!PlanFilteredDdl("DROP TABLE t", "excluded", selection).selected, "unqualified excluded context");
@@ -436,9 +507,15 @@ void Filtered()
             rename.new_table == "NEXT", "folded same schema rename");
     }
   }
+  const auto created = PlanFilteredDdl("CREATE DATABASE IF NOT EXISTS whole DEFAULT CHARACTER SET latin1 COMMENT 'x'", "", selection);
+  Check(created.operation == "CREATE DATABASE" && created.selected && created.collation == "latin1_swedish_ci", "CREATE DATABASE");
+  const auto gone = PlanFilteredDdl("DROP SCHEMA `whole`", "", selection);
+  Check(gone.selected && gone.DropsDatabase() && gone.Drops({"whole", "x"}, false) && !gone.Drops({"app", "x"}, false), "DROP DATABASE");
+  Check(!PlanFilteredDdl("DROP DATABASE excluded", "", selection).selected &&
+        PlanFilteredDdl("ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "app", selection).database == "app", "ALTER DATABASE");
   const std::vector<std::string> unsupported = {
       "UPDATE excluded.t SET x=1", "ALTER TABLE excluded.t EXCHANGE PARTITION p WITH TABLE app.t", "CALL p()",
-      "DROP DATABASE excluded", "DROP TABLE sys.t", "DROP TABLE mysql.user", "DROP TABLE excluded.t.x"};
+      "DROP DATABASE mysql", "DROP TABLE sys.t", "DROP TABLE mysql.user", "DROP TABLE excluded.t.x"};
   for (const auto &query : unsupported) FilteredBad(query, selection);
   for (const std::string &query : std::vector<std::string>{
            "CREATE TABLE excluded.t AS SELECT 1", "CREATE TABLE excluded.t (x INT) AS SELECT 1 FROM a WHERE b % 2",
@@ -526,8 +603,6 @@ void Swaps()
   Check(PlanDdl(source("ALTER TABLE t ADD x TEXT CHARSET utf8mb4"), "app", "app").sql ==
         source("ALTER TABLE t ADD x TEXT CHARSET utf8mb4"), "collation roundtrip");
   Bad("CREATE TABLE t (id INT) DEFAULT");
-  Bad("CREATE TABLE t (id INT) CHARSET=latin1");
-  Bad("CREATE TABLE t (id INT, v TEXT CHARSET latin1)");
   Bad("CREATE TABLE t (id INT CHARSET utf8mb4)");
   Check(PlanDdl("ALTER TABLE t ADD x MEDIUMTEXT", "app", "app").text, "text column added");
   plan = PlanDdl("CREATE TABLE t (id INT)", "app", "app");
@@ -654,6 +729,8 @@ int main()
     Rejected();
     Extended();
     Clauses();
+    Charsets();
+    Following();
     Names();
     Filtered();
     Swaps();

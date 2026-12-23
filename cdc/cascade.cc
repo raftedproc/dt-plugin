@@ -1,5 +1,6 @@
 #include "cascade.h"
 #include "ddl.h"
+#include "names.h"
 
 #include <algorithm>
 #include <limits>
@@ -32,12 +33,6 @@ std::string Quote(const std::string &name)
 }
 
 std::string Quote(const TableKey &table) { return Quote(table.database) + "." + Quote(table.table); }
-
-std::string Lower(std::string text)
-{
-  for (char &c : text) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-  return text;
-}
 
 void Put(std::string &out, const std::string &value) { out += std::to_string(value.size()) + ":" + value; }
 
@@ -97,13 +92,13 @@ bool GeneratedName(const std::string &name)
 
 bool IsText(const ReferencedColumn &column)
 {
-  const auto type = Lower(column.type);
+  const auto type = FoldName(column.type);
   return (type.rfind("varchar", 0) == 0 || type.rfind("char", 0) == 0) && !column.comparison.empty();
 }
 
 bool IsInteger(const ReferencedColumn &column)
 {
-  const auto type = Lower(column.type);
+  const auto type = FoldName(column.type);
   for (const char *name : {"tinyint", "smallint", "mediumint", "int", "bigint"})
     if (type.rfind(name, 0) == 0) return true;
   return false;
@@ -143,7 +138,7 @@ std::string IntegerLiteral(const ForeignKey &key, const ReferencedColumn &column
   if (bytes.empty() || bytes.size() > 8) Fail(key, "malformed key value");
   uint64_t number = 0;
   for (size_t i = 0; i < bytes.size(); ++i) number |= uint64_t(static_cast<unsigned char>(bytes[i])) << (8 * i);
-  if (Lower(column.type).find("unsigned") != std::string::npos) return std::to_string(number);
+  if (FoldName(column.type).find("unsigned") != std::string::npos) return std::to_string(number);
   const unsigned bits = unsigned(bytes.size()) * 8;
   if (bits < 64 && (number >> (bits - 1)) & 1) number |= ~uint64_t(0) << bits;
   return std::to_string(static_cast<int64_t>(number));
@@ -283,7 +278,7 @@ std::string SourceTables::Store() const
 
 SourceTables::Id SourceTables::Key(const TableKey &table) const
 {
-  return folded_ ? Id(Lower(table.database), Lower(table.table)) : Id(table.database, table.table);
+  return folded_ ? Id(FoldName(table.database), FoldName(table.table)) : Id(table.database, table.table);
 }
 
 uint64_t SourceTables::Last(uint32_t domain) const
@@ -319,6 +314,9 @@ bool SourceTables::Follow(const DdlPlan &plan)
 {
   if (waiting_.empty()) return false;
   const auto before = Store();
+  if (plan.DropsDatabase())
+    for (auto table = created_.begin(); table != created_.end();)
+      table = plan.Drops({table->first, table->second}, folded_) ? created_.erase(table) : std::next(table);
   if (plan.operation == "CREATE" && plan.selected)
   {
     missing_.erase(Key({plan.database, plan.table}));
@@ -426,7 +424,7 @@ std::string Cascades::Store() const
 
 Cascades::Id Cascades::Key(const TableKey &table) const
 {
-  return folded_ ? Id(Lower(table.database), Lower(table.table)) : Id(table.database, table.table);
+  return folded_ ? Id(FoldName(table.database), FoldName(table.table)) : Id(table.database, table.table);
 }
 
 void Cascades::Index()
@@ -474,6 +472,8 @@ bool Cascades::Unsettled(const DdlPlan &plan) const
   for (const auto &rename : plan.renames)
     if (used(rename.first) || used(rename.second)) return true;
   for (const auto &table : plan.dropped) if (used(table)) return true;
+  if (plan.DropsDatabase())
+    for (const auto &key : keys_) if (plan.Drops(key.child, folded_) || plan.Drops(key.parent, folded_)) return true;
   if (plan.operation == "ALTER" && plan.changed.empty() && plan.add_keys.empty() && plan.drop_keys.empty()) return false;
   return (plan.operation == "ALTER" || plan.operation == "CREATE") && used({plan.database, plan.table});
 }
@@ -558,7 +558,7 @@ bool Cascades::Spreads(const ForeignKey &key, bool erase) const
     if (erase || !Acts(next.on_update)) continue;
     for (const auto &column : next.referenced)
       for (const auto &changed : key.columns)
-        if (Lower(column.name) == Lower(changed)) return true;
+        if (FoldName(column.name) == FoldName(changed)) return true;
   }
   return false;
 }
@@ -570,7 +570,7 @@ void Cascades::CheckReferences(const ForeignKey &key) const
     if (!Same(next.parent, key.child) || !Acts(next.on_update)) continue;
     for (const auto &column : next.referenced)
       for (const auto &changed : key.columns)
-        if (Lower(column.name) == Lower(changed))
+        if (FoldName(column.name) == FoldName(changed))
           Fail(key, "the changed column is itself referenced by " + next.name + " with ON UPDATE " + next.on_update);
   }
 }
@@ -712,12 +712,18 @@ bool Cascades::Follow(const DdlPlan &plan)
     keys_.erase(end, keys_.end());
   };
   for (const auto &child : plan.dropped) forget(child);
+  if (plan.DropsDatabase())
+  {
+    const auto end = std::remove_if(keys_.begin(), keys_.end(), [&](const ForeignKey &key) { return plan.Drops(key.child, folded_); });
+    changed |= end != keys_.end();
+    keys_.erase(end, keys_.end());
+  }
   if (plan.operation == "CREATE" && (plan.replace || !plan.if_exists)) forget(table);
   if (!plan.changed.empty())
   {
     const auto rename = [&](std::string &column) {
       for (const auto &names : plan.changed)
-        if (Lower(names.first) == Lower(column))
+        if (FoldName(names.first) == FoldName(column))
         {
           changed |= names.second != column;
           column = names.second;
@@ -732,7 +738,7 @@ bool Cascades::Follow(const DdlPlan &plan)
   }
   for (const auto &name : plan.drop_keys)
   {
-    const auto own = [&](const ForeignKey &key) { return Same(key.child, table) && Lower(key.name) == Lower(name); };
+    const auto own = [&](const ForeignKey &key) { return Same(key.child, table) && FoldName(key.name) == FoldName(name); };
     const auto end = std::remove_if(keys_.begin(), keys_.end(), own);
     changed |= end != keys_.end();
     if (end != keys_.end() || !GeneratedName(name))
@@ -792,7 +798,7 @@ void Cascades::CheckCollations(const TableKey &child, const std::vector<Referenc
     if (!Same(key.child, child)) continue;
     for (size_t i = 0; i < key.columns.size(); ++i)
       for (const auto &column : columns)
-        if (Lower(column.name) == Lower(key.columns[i]) && column.comparison != key.referenced[i].comparison)
+        if (FoldName(column.name) == FoldName(key.columns[i]) && column.comparison != key.referenced[i].comparison)
           key.referenced[i].comparison.clear();
   }
 }
@@ -806,7 +812,7 @@ void Cascades::Describe(const TableKey &parent, const std::vector<ReferencedColu
     for (auto &referenced : key.referenced)
     {
       auto found = std::find_if(columns.begin(), columns.end(), [&](const ReferencedColumn &column) {
-        return Lower(column.name) == Lower(referenced.name);
+        return FoldName(column.name) == FoldName(referenced.name);
       });
       if (found == columns.end()) Fail(key, "a referenced column is missing from " + Name(parent));
       const auto comparison = referenced.comparison;
