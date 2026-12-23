@@ -45,6 +45,19 @@ struct Token
   char kind;
   std::string text;
 };
+size_t SkipComment(const std::string &s, size_t i)
+{
+  const auto at = [&](size_t offset) { return i + offset < s.size() ? s[i + offset] : ' '; };
+  if (at(0) == '#' || (at(0) == '-' && at(1) == '-' && static_cast<unsigned char>(at(2)) <= ' '))
+  {
+    const size_t end = s.find('\n', i);
+    return end == std::string::npos ? s.size() : end + 1;
+  }
+  if (at(0) != '/' || at(1) != '*' || at(2) == '!' || (at(2) == 'M' && at(3) == '!')) return i;
+  const size_t end = s.find("*/", i + 2);
+  if (end == std::string::npos) Reject();
+  return end + 2;
+}
 std::vector<Token> Lex(const std::string &s)
 {
   if (s.empty() || s.size() > 1024 * 1024) Reject();
@@ -53,6 +66,7 @@ std::vector<Token> Lex(const std::string &s)
   {
     const unsigned char c = s[i];
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { ++i; continue; }
+    if (const size_t next = SkipComment(s, i); next != i) { i = next; continue; }
     if (c < 32 || c > 126) Reject();
     if (c == '`' || c == '\'')
     {

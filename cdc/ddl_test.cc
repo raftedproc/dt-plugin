@@ -57,6 +57,10 @@ void Supported()
        "ALTER TABLE `app`.`t` ADD COLUMN `x` VARCHAR(12) NOT NULL DEFAULT 'it''s'", "ALTER");
   Good("ALTER TABLE t DROP x", "ALTER TABLE `app`.`t` DROP COLUMN `x`", "ALTER");
   Good("ALTER TABLE t DROP COLUMN `PRIMARY`", "ALTER TABLE `app`.`t` DROP COLUMN `PRIMARY`", "ALTER");
+  for (const auto &query : {"DROP TABLE t -- x", "DROP TABLE t --", "DROP TABLE t # x", "DROP /*x*/ TABLE t",
+                            "/* \xc3\xa9 */ DROP TABLE/**/t", "-- x\nDROP TABLE t", "# x ' ` \nDROP TABLE t",
+                            "DROP TABLE t /* , u */", "DROP -- /*\nTABLE t", "DROP TABLE t /*+ x *//* y */"})
+    Good(query, "DROP TABLE `app`.`t`", "DROP");
   Good("CREATE TABLE `t``x` (`c``d` TEXT DEFAULT 'x''); DROP TABLE app.t; --')",
        "CREATE TABLE `app`.`t``x` (`c``d` TEXT DEFAULT 'x''); DROP TABLE app.t; --') ENGINE=DuckDB",
        "CREATE", "t`x");
@@ -78,8 +82,9 @@ void Supported()
 void Rejected()
 {
   const std::vector<std::string> cases = {
-      "", " ", ";", "DROP TABLE t;", "DROP TABLE t; DROP DATABASE app", "DROP TABLE t -- x",
-      "DROP TABLE t--x", "DROP TABLE t # x", "DROP /*x*/ TABLE t", "DROP /*!50000 TABLE */ t",
+      "", " ", ";", "DROP TABLE t;", "DROP TABLE t; DROP DATABASE app", "DROP TABLE t -- x\n, u",
+      "DROP TABLE t--x", "DROP TABLE t # x\n, u", "DROP /*x TABLE t", "DROP /*!50000 TABLE */ t", "/*! DROP TABLE t */",
+      "/* x */", "DROP TABLE t /*/", "DROP TABLE t /* x */ */", "DROP TABLE t / * x */", "-- DROP TABLE t",
       "DROP /*M! TABLE */ t", "DROP TABLE t\nSELECT 1", "DROP TABLE t, u", "DROP TEMPORARY TABLE t",
       "DROP DATABASE app", "TRUNCATE TABLE t CASCADE",
       "RENAME TABLE t TO u, t TO v", "RENAME TABLE t TO u, x TO u", "RENAME TABLE t TO t",
@@ -230,7 +235,7 @@ void Filtered()
       "DROP TABLE excluded.t, app.t",
       "DROP TABLE sys.t", "DROP TABLE mysql.user", "DROP TABLE excluded.t.x"};
   for (const auto &query : unsupported) FilteredBad(query, selection);
-  for (const auto &suffix : {";", "; DROP TABLE app.t", " -- comment", " # comment", " /* comment */",
+  for (const auto &suffix : {";", "; DROP TABLE app.t", " --comment", " /*! comment */", " /*M! comment */",
                               " CASCADE", " SELECT 1", ", app.t"})
     FilteredBad(std::string("DROP TABLE excluded.t") + suffix, selection);
 }
