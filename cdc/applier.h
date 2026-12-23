@@ -44,7 +44,19 @@ inline bool ChangedMeanwhile(const std::string &error)
   return error.find("Failed to commit: Attempting to modify table") != std::string::npos;
 }
 
-inline bool Passes(const std::string &error) { return OutOfMemory(error) || ChangedMeanwhile(error); }
+inline bool ChangedRows(const std::string &error)
+{
+  const std::string text = error.substr(0, error.find('"'));
+  if (text.find("FATAL") != std::string::npos || text.find("invalidated") != std::string::npos) return false;
+  const size_t type = text.find("TransactionContext Error");
+  return text.find("TransactionContext error") != std::string::npos ||
+         (type != std::string::npos && text.find("onflict", type) != std::string::npos);
+}
+
+inline bool Passes(const std::string &error)
+{
+  return OutOfMemory(error) || ChangedMeanwhile(error) || ChangedRows(error);
+}
 
 inline std::string FailureCause(const std::string &error)
 {
@@ -59,10 +71,13 @@ inline std::string FailureCause(const std::string &error)
   if (ChangedMeanwhile(error)) return ": another session changed the definition of this table on the target";
   if (error.find("IO Error") != std::string::npos || error.find("IO error") != std::string::npos)
     return ": DuckDB could not read or write its files";
-  if (error.find("TransactionContext error") != std::string::npos ||
-      error.find("Conflict on tuple deletion") != std::string::npos)
-    return ": DuckDB refuses to delete rows that another session deletes, or that were left half deleted when it ran "
-           "out of memory; if it stays, restart the server of the target";
+  if (ChangedRows(error))
+    return ": another session changes the same rows, or DuckDB left them half deleted when it ran out of memory; if it "
+           "stays, restart the server of the target";
+  if (error.find("Constraint error") != std::string::npos || error.find("Constraint Error") != std::string::npos ||
+      error.find("Duplicate entry") != std::string::npos)
+    return ": the target already has the key of a new row; if two keys that differ on the source are equal in the collation of "
+           "the target, set duckdb_ignore_pk=ON and rebuild the table there";
   return {};
 }
 

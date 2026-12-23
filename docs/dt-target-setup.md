@@ -136,7 +136,7 @@ duckdb-cdc-batch-bytes=4194304
 
 Keep the query cache of the target off (`query_cache_type=OFF`, the default). With engine 2.0.1-3 a cached `SELECT` over a transferred table keeps its old answer after the data transfer changed the rows, without any error.
 
-`duckdb-ignore-pk=ON` makes the engine create target tables without a primary key index in DuckDB; the tables still declare their PRIMARY KEY in MariaDB, which DT requires. Set it before the target tables are created: it does not change existing tables. With the engine default (OFF) uniqueness is checked again on the target, and by other rules than on the source: for a case- or accent-insensitive key such as `utf8mb4_spanish_ci`, `n` and `ñ` count as one key, so the data transfer stops with ERROR on rows that the source accepts. The index also slows down applying. Both compaction modes skip tables with separate indexes, including the unique expression index on collated primary keys.
+`duckdb-ignore-pk=ON` makes the engine create target tables without a primary key index in DuckDB; the tables still declare their PRIMARY KEY in MariaDB, which DT requires. Set it before the target tables are created: it does not change existing tables. With the engine default (OFF) uniqueness is checked again on the target. A text key that is not UTF-8 on the source gets a similar `utf8mb4` collation there, which can count two different keys as one: `'ёж'` and `'еж'` of `cp1251_general_ci`, or `'ü'` and `'u'` of `latin1_general_ci`. The data transfer then stops with ERROR on rows that the source accepts, and the error says so. The index also slows down applying. Both compaction modes skip tables with separate indexes, including the unique expression index on collated primary keys.
 
 In the current branch the engine and DT descriptors are marked `stable`, so loading them does not require relaxing the policy to `gamma` or `experimental`. This does not replace functional and release checks. `plugin-maturity` is a server-wide policy, not an exception for a single plugin.
 
@@ -254,6 +254,7 @@ Do not set `duckdb-cdc-database` and `duckdb-cdc-include-tables` together. If in
   - a crash of the source in the middle of writing a transaction to its log. The file then ends with half an event, and the source answers with error 1236. Take a new snapshot.
 - CREATE TABLE without a collation gets the one that the source used, not the default of the target: the default of the source database, or for `CHARSET=utf8mb4` the source's default utf8mb4 collation. The plugin asks the source for this, so the source must be reachable when such a statement is applied, and its account must see the database (`REFERENCES` is enough).
 - **The target stores only UTF-8 text.** Tables of the source may have any character set, such as latin1 or cp1251. The plugin creates their text columns as `utf8mb4` with a similar collation and converts every row. A `TEXT` becomes a `MEDIUMTEXT`, and so on, because the same text can need more bytes. When you create such a table on the target yourself, use `utf8mb4` too. When the source changes a table to a smaller character set and loses letters, the target loses the same ones. For other character sets the account needs `REFERENCES`, also with `duckdb_cdc_cascades=OFF`: without it the plugin does not see them.
+- **Do not change character sets between the snapshot and the first start.** The log does not say in which character set a text was written. If the source converted a table, changed its default character set or renamed columns that are not UTF-8 in that time, or changed the type of a text column that holds letters beyond ASCII, the stream stops: take a new snapshot.
 - The table on the target must have the same columns in the same order as on the source. The order is checked at the first start of a stream, when it has reached the moment at which the columns were read, for tables with the same set of names on both sides. The number of columns is checked at the first change of a table after a start or a DDL. A difference stops the stream with ERROR. A hidden column of a `UNIQUE` key over long columns makes the plugin ask the source about the table; the source must then be reachable. If the source has already dropped or renamed such a table, its older changes stop the stream: take a new snapshot.
 - Of a table WITH SYSTEM VERSIONING only the present rows are transferred, without their history. Period columns that the source hides do not exist on the target. A table with versions whose rows also cascade to other tables stops the stream.
 - `COMPRESSED` columns are ordinary columns on the target.
@@ -351,6 +352,7 @@ Main indicators:
 | `Duckdb_cdc_spool_index_bytes`, `Duckdb_cdc_spool_records` | In-RAM spool index: the cost of one index entry for each queue record, outside the `duckdb_cdc_spool_bytes` budget. It does not shrink until the segment rotates, so it can be high when `Duckdb_cdc_spool_bytes` is small |
 | `Duckdb_cdc_apply_lag_seconds` | Approximate delay based on known events |
 | `Duckdb_cdc_apply_stage` | Current applier stage; `LOCK_WAIT` means applying waits for a lock held by another session (section 6.2) |
+| `Duckdb_cdc_apply_lock_waiting_since` | Unix time at which the present wait began, 0 when applying does not wait. After 10 minutes of waiting the state is ERROR (section 6.2) |
 | `Duckdb_cdc_apply_lock_waits`, `Duckdb_cdc_apply_lock_retries`, `Duckdb_cdc_apply_lock_wait_us` | Number of lock waits, number of failed attempts (including the first) and total wait time since server start |
 
 Lag does not guarantee the exact distance to the current source head; UNKNOWN is expected when there is no connection. Equal received/applied values alone do not prove that the current source head has been reached.
@@ -436,20 +438,20 @@ The applier session waits for another session's lock for at most 2 s (`lock_wait
  On enable: state RECOVERING, apply_stage LOCK_WAIT
  until the applier opens its tables; then the same.
 
- Still ERROR: any other SQL error, including 1296
- (a write conflict inside DuckDB itself), except when
- DuckDB has no free memory.
+ Still ERROR: any other SQL error, except those
+ that pass, listed below.
 ```
 
 The applier waits and tries again in the same way when:
 
-- DuckDB runs out of memory or of temporary space, for example because of heavy reports on the target. Raise `duckdb_memory_limit` or limit the reports if this repeats. After such a shortage DuckDB can refuse to delete some rows until the server is restarted; the stream then stops, the error says so, and after the restart it continues without losses. The same holds for the error that DuckDB stopped after an earlier error. Higher limits for the memory and the temporary files of DuckDB make both less likely;
+- DuckDB runs out of memory or of temporary space, for example because of heavy reports on the target. Raise `duckdb_memory_limit` or limit the reports if this repeats. If DuckDB stopped after an error (`invalidated`), the stream stops, the error says so, and after a restart of the server it continues without losses. Higher limits for the memory and the temporary files of DuckDB make both less likely;
+- another session on the target changes the same rows (a write conflict in DuckDB). The rows of the source win when that session has ended its transaction. After a shortage of memory DuckDB can report the same conflict for some rows until the server is restarted: if the wait does not end and nobody else writes to the table, restart the server, and the stream continues without losses;
 - another session creates or drops an index on a transferred table at the moment of a commit;
 - a DDL needs a question to the source and the source is away. This question takes a second connection, so the source account needs at least two; if it may have only one, the stream stops with ERROR.
 
-`Duckdb_cdc_error` shows the reason while the applier waits for these.
+`Duckdb_cdc_error` shows the reason while the applier waits, and after 10 minutes the state becomes ERROR, as for locks.
 
-The reader connects again by itself, with a pause that grows from 0.1 to 5 s, when the connection breaks or the source has no free connections (1040, 1203, 1226). After the first successful connection this also covers a break during the TLS handshake (2026, 2012) and a host name that does not resolve (2005); at the first start these two stop the stream, because they usually mean a wrong setting. The state is `CONNECTING` meanwhile, and `Duckdb_cdc_error` shows the reason.
+The reader connects again by itself, with a pause that grows from 0.1 to 5 s, when the connection breaks or the source has no free connections (1040, 1203, 1226). This also covers a break during the TLS handshake (2026). A certificate that is not trusted gives the same number; it stops the stream at a start, and the error names the certificate. Errors 2012 and 2005 (a host name that does not resolve) stop the stream too until the first successful connection, because they usually mean a wrong setting. The state is `CONNECTING` meanwhile, and `Duckdb_cdc_error` shows the reason.
 
 The transfer does not depend on the server-wide values of `max_statement_time`, `sql_safe_updates`, `completion_type`, `max_join_size`, `sql_select_limit` and `query_cache_type` of the target.
 
@@ -459,7 +461,8 @@ Where locks on the target come from: a backup holds `FLUSH TABLES WITH READ LOCK
 
 What you see during the wait:
 
-- `Duckdb_cdc_state` stays RUNNING; `Duckdb_cdc_apply_lock_waits`, `_lock_retries` and `_lock_wait_us` grow. An attempt interrupted by a lock can also increase `Duckdb_cdc_flush_failures`, `Duckdb_cdc_commit_failures` and `Duckdb_cdc_apply_calls`;
+- `Duckdb_cdc_state` stays RUNNING, and `Duckdb_cdc_error` shows the reason. After 10 minutes the state becomes ERROR, while `Duckdb_cdc_apply_stage` stays `LOCK_WAIT`: the applier keeps trying and returns to RUNNING by itself when it can go on;
+- `Duckdb_cdc_apply_lock_waits`, `_lock_retries` and `_lock_wait_us` grow. An attempt interrupted by a lock can also increase `Duckdb_cdc_flush_failures`, `Duckdb_cdc_commit_failures` and `Duckdb_cdc_apply_calls`;
 - the reader keeps receiving the binary log: received grows, applied stays. If the spool fills up, the state goes to BACKPRESSURE until space is freed;
 - each attempt prepares the stage of the same batches again, so a long wait wastes CPU;
 - row counters (`Duckdb_cdc_row_changes` and others) are not increased by attempts: they count only applied rows;
@@ -492,7 +495,7 @@ SET GLOBAL duckdb_cdc_enabled=ON;
 
 After a restart, work continues from the durable checkpoint/spool. Do not change the original bootstrap file/position to the current source head, do not delete the spool and do not clear the checkpoint. With OFF in the config, DT must be enabled again after a restart; set up automatic ON at startup only after a successful bootstrap check.
 
-If the state is ERROR, first study the error and the server log. `apply_stage=LOCK_WAIT` with state RUNNING, BACKPRESSURE or RECOVERING is not an error: the applier continues by itself after the lock is released (section 6.2). OFF/ON retries, but does not fix a lost binary log, a schema mismatch or an ambiguous DDL intent. Do not clear the journal to get around an error.
+If the state is ERROR, first study the error and the server log. `apply_stage=LOCK_WAIT` is not a stop, also with state ERROR after 10 minutes of waiting: the applier continues by itself after the lock is released (section 6.2). OFF/ON retries, but does not fix a lost binary log, a schema mismatch or an ambiguous DDL intent. Do not clear the journal to get around an error.
 
 Replacing/removing modules is supported only through maintenance with a MariaDB restart, not hot UNINSTALL. To move from the old bundled DT, stop writes on the source or fix a transaction barrier, wait for a full drain up to it, zero buffered/pending and an empty DDL journal. Save the config and the checkpoint/source coordinates, stop the server, install the matching pair and replace the old named load `DUCKDB_CDC=ha_duckdb.so` with `DUCKDB_CDC=duckdb_cdc.so`. Check old persistent registrations in `mysql.plugin` with the standard maintenance procedure, without editing table files by hand. After the restart check that work continues without resetting the spool/checkpoint and without changing the bootstrap file/position. The packages do not rewrite credentials/config; moving with a backlog/journal is not part of this procedure.
 

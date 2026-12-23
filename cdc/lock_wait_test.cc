@@ -18,6 +18,7 @@ int main()
   Need(!IsLockConflict(1296), "1296 is not a lock conflict");
   Need(!IsLockConflict(1180), "1180 is not a lock conflict");
   Need(!IsLockConflict(0), "0 is not a lock conflict");
+  Need(!WaitsTooLong(std::chrono::seconds(599)) && WaitsTooLong(std::chrono::seconds(600)), "a wait of ten minutes");
   Need(LockWaitBackoff(0).count() == 250, "backoff before the first attempt");
   Need(LockWaitBackoff(1).count() == 250, "first backoff");
   Need(LockWaitBackoff(2).count() == 500, "second backoff");
@@ -37,11 +38,18 @@ int main()
        "a lack of memory in COMMIT is repeated");
   Need(!OutOfMemory("delete: TransactionContext error") &&
        FailureCause("delete: TransactionContext error").find("restart") != std::string::npos, "rows left half deleted are named");
+  const std::string rows = "Got error 168 'DeltaAppender flush failed: TransactionContext Error: Conflict on tuple deletion!' from DuckDB";
+  Need(Passes(rows) && Passes("delete: TransactionContext error") && FailureCause(rows).find("another session") != std::string::npos,
+       "rows that another session changes are repeated");
+  Need(!Passes("TransactionContext Error: Failed to commit: Duplicate key \"id: conflict\"") &&
+       !Passes("FATAL Error: TransactionContext Error: Conflict on update!"), "other failures of a transaction are not repeated");
   const std::string changed = "Failed to commit: Attempting to modify table \"secret\" but another transaction";
   Need(Passes(changed) && FailureCause(changed).find("definition") != std::string::npos &&
        FailureCause(changed).find("secret") == std::string::npos, "an index created meanwhile on the target is repeated");
   Need(FailureCause("inserts: IO error").find("files") != std::string::npos, "a failed read or write is named");
-  Need(FailureCause("Constraint Error: secret").empty(), "an unknown cause is not shown");
+  Need(FailureCause("Parser Error: secret").empty(), "an unknown cause is not shown");
+  Need(FailureCause("inserts: Constraint error").find("duckdb_ignore_pk=ON") != std::string::npos &&
+       FailureCause("Constraint Error: Duplicate key secret").find("secret") == std::string::npos, "a taken key is named");
   Need(FailureCause(memory).find("memory") != std::string::npos && FailureCause(memory).find("168") == std::string::npos,
        "a lack of memory is named");
   Need(FailureCause("IO Error: write: No space left on device").find("disk") != std::string::npos, "a full disk is named");

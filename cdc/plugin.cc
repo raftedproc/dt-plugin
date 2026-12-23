@@ -218,6 +218,8 @@ struct Statistics
   ulonglong apply_lock_retries= 0;
   ulonglong apply_lock_wait_us= 0;
   bool apply_lock_waiting= false;
+  ulonglong apply_lock_waiting_since= 0;
+  bool apply_lock_late= false;
 };
 
 static Statistics statistics;
@@ -267,10 +269,10 @@ void WarnPositionCompaction(const char *error)
   sql_print_warning("DuckDB CDC: compaction of the CDC position table failed: %s", error);
 }
 
-void NoteSkippedDdl(const std::string &statement, bool changes_queries)
 static std::mutex warned_lock;
 static std::set<std::string> warned;
 
+void NoteSkippedDdl(const std::string &statement, bool changes_queries)
 {
   if (changes_queries)
     sql_print_warning("DuckDB DT: not run on the target: %s; if queries on the target use this object, change it "
@@ -279,7 +281,6 @@ static std::set<std::string> warned;
     sql_print_information("DuckDB DT: not run on the target: %s; it changes no rows", statement.c_str());
 }
 
-void NoteForeignKeys(const std::string &message, bool warning)
 void WarnOnce(const std::string &message)
 {
   {
@@ -289,6 +290,7 @@ void WarnOnce(const std::string &message)
   sql_print_warning("DuckDB DT: %s", message.c_str());
 }
 
+void NoteForeignKeys(const std::string &message, bool warning)
 {
   if (warning)
     sql_print_warning("DuckDB DT: %s", message.c_str());
@@ -398,7 +400,13 @@ public:
       ++statistics.apply_lock_retries;
       statistics.apply_lock_wait_us+= Micros(now - mark_);
       statistics.apply_lock_waiting= true;
-      if (!lock_held) shown_= statistics.error= error;
+      if (started) statistics.apply_lock_waiting_since= static_cast<ulonglong>(time(nullptr));
+      shown_= statistics.error= error;
+      if (WaitsTooLong(now - since_))
+      {
+        if (!late_) sql_print_error("DuckDB DT: the applier has waited for 10 minutes and keeps trying: %s", error.c_str());
+        late_= statistics.apply_lock_late= true;
+      }
       status_epoch.Publish();
     }
     mark_= now;
@@ -421,7 +429,9 @@ public:
       StatsLock guard;
       statistics.apply_lock_wait_us+= Micros(now - mark_);
       statistics.apply_lock_waiting= false;
+      statistics.apply_lock_waiting_since= 0;
       if (!shown_.empty() && statistics.error == shown_) statistics.error.clear();
+      late_= statistics.apply_lock_late= false;
       status_epoch.Publish();
     }
     if (resumed)
@@ -436,7 +446,7 @@ private:
   {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(span).count());
   }
-  bool active_= false, lock_= false;
+  bool active_= false, lock_= false, late_= false;
   std::string shown_;
   uint64_t attempts_= 0;
   std::chrono::steady_clock::time_point since_, mark_, reminded_;
@@ -620,6 +630,10 @@ static void Run()
   }
   if (Value(source_host).empty() || Value(source_user).empty() || Value(source_file).empty())
     throw std::runtime_error("CDC: source_host, source_user and source_file are required");
+  {
+    std::lock_guard<std::mutex> guard(warned_lock);
+    warned.clear();
+  }
   const bool filtered= include_tables != nullptr;
   if (filtered == !Value(database).empty())
     throw std::runtime_error("CDC: configure exactly one of database and include_tables");
@@ -627,10 +641,6 @@ static void Run()
     throw std::runtime_error("CDC: duckdb_cdc_vacuum_swap compacts the tables of duckdb_cdc_database and cannot be used with include_tables");
   if (!server_id)
     throw std::runtime_error("CDC: configure a unique nonzero server_id for this reader");
-  {
-    std::lock_guard<std::mutex> guard(warned_lock);
-    warned.clear();
-  }
   std::unique_ptr<TableSelection> selection;
   if (filtered) selection= std::make_unique<TableSelection>(Value(include_tables), lower_case_table_names);
   std::string name= Value(stream);
@@ -1858,6 +1868,17 @@ static int ShowString(MYSQL_THD, st_mysql_show_var *var, void *buf,
   return ShowText(var, buf, value);
 }
 
+static int ShowState(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                     system_status_var *, enum_var_type)
+{
+  std::string value;
+  {
+    StatsLock guard;
+    value= statistics.apply_lock_late ? "ERROR" : statistics.state;
+  }
+  return ShowText(var, buf, value);
+}
+
 static int ShowApplyStage(MYSQL_THD, st_mysql_show_var *var, void *buf,
                           system_status_var *, enum_var_type)
 {
@@ -2098,7 +2119,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), MYSQL_SYSVAR(cascades), nullptr};
 
 st_mysql_show_var status[]= {
-    {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowState), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_error", reinterpret_cast<char *>(ShowString<&Statistics::error>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_cascades", reinterpret_cast<char *>(ShowString<&Statistics::cascades>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_file", reinterpret_cast<char *>(ShowString<&Statistics::received_file>), SHOW_SIMPLE_FUNC},
@@ -2106,6 +2127,7 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_apply_stage", reinterpret_cast<char *>(ShowApplyStage), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_waits", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_waits>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_retries", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_retries>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_lock_waiting_since", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_waiting_since>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_wait_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_position", reinterpret_cast<char *>(ShowCounter<&Statistics::received_position>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_position", reinterpret_cast<char *>(ShowCounter<&Statistics::applied_position>), SHOW_SIMPLE_FUNC},
