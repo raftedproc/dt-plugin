@@ -26,6 +26,7 @@ struct Connector {
   decltype(&mysql_options) options = &mysql_options;
   decltype(&mysql_real_connect) connect = &mysql_real_connect;
   decltype(&mysql_errno) error_number = &mysql_errno;
+  decltype(&mysql_error) error_text = &mysql_error;
   decltype(&mysql_get_ssl_cipher) ssl_cipher = &mysql_get_ssl_cipher;
   decltype(&mysql_query) query = &mysql_query;
   decltype(&mysql_store_result) store_result = &mysql_store_result;
@@ -40,6 +41,7 @@ struct Connector {
   decltype(&mariadb_rpl_close) rpl_close = &mariadb_rpl_close;
   decltype(&mariadb_rpl_fetch) rpl_fetch = &mariadb_rpl_fetch;
   decltype(&mariadb_rpl_errno) rpl_errno = &mariadb_rpl_errno;
+  decltype(&mariadb_rpl_error) rpl_error = &mariadb_rpl_error;
   decltype(&mariadb_free_rpl_event) free_event = &mariadb_free_rpl_event;
 
   Connector() {
@@ -59,7 +61,7 @@ Connector &GetConnector() {
   return connector;
 }
 
-void Fail(const char *operation, unsigned error) {
+void Fail(const std::string &operation, unsigned error) {
   const bool retryable = error == 2002 || error == 2003 || error == 2006 ||
                          error == 2013 || error == 2055;
   throw ReaderError(std::string("CDC reader: ") + operation +
@@ -244,6 +246,11 @@ void Reader::Open(const std::string &file, uint64_t pos) {
       pos > std::numeric_limits<uint32_t>::max()) {
     throw std::runtime_error("CDC reader: invalid binlog coordinates");
   }
+  constexpr size_t shortest_name = 12;
+  if (file.size() < shortest_name) {
+    throw std::runtime_error("DT reader: the binary log file name " + file + " is shorter than 12 characters and "
+                             "cannot be read; set a longer log_bin name on the source and take a new snapshot");
+  }
   auto &state = *impl_;
   state.connector = &GetConnector();
   auto &api = *state.connector;
@@ -309,6 +316,7 @@ bool Reader::Next(RawEvent &event) {
   if (!raw) {
     const unsigned rpl_error = api.rpl_errno(state.rpl);
     const unsigned connection_error = api.error_number(state.mysql);
+    const std::string message = connection_error ? api.error_text(state.mysql) : api.rpl_error(state.rpl);
     Close();
     if (!rpl_error && !connection_error) {
       return false;
@@ -316,7 +324,15 @@ bool Reader::Next(RawEvent &event) {
     if (!rpl_error && connection_error == CR_SERVER_LOST && fetch_errno == ETIMEDOUT) {
       Fail("replication read timed out", connection_error);
     }
-    Fail("replication read failed", rpl_error ? rpl_error : connection_error);
+    const unsigned error = rpl_error ? rpl_error : connection_error;
+    if (error == CR_UNKNOWN_BINLOG_EVENT) {
+      Fail("the source log has an event that the plugin cannot read, for example a report of lost changes; "
+           "take a new snapshot", error);
+    }
+    if (error == 1236) {
+      Fail("the source cannot send its log from this place; if the log was deleted or started anew (RESET MASTER), take a new snapshot: " + message, error);
+    }
+    Fail("replication read failed", error);
   }
   std::unique_ptr<MARIADB_RPL_EVENT, decltype(api.free_event)> owned(raw, api.free_event);
   try {

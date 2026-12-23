@@ -533,7 +533,9 @@ struct Applier::Impl : Link
     Quote(table);
     auto filter = TableFilter(db, table);
     auto rows = Sql("SELECT ENGINE FROM information_schema.TABLES WHERE " + filter, 1);
-    Require(rows.size() == 1 && IsDuckdb(rows[0][0]), "target table must use DuckDB");
+    if (rows.empty()) throw std::runtime_error("DT: the source changes " + db + "." + table + ", which the target does not have");
+    if (rows.size() != 1 || !IsDuckdb(rows[0][0]))
+      throw std::runtime_error("DT: target table " + db + "." + table + " must use DuckDB");
     if (!primary) return;
     rows = Sql("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE " + filter +
                " AND INDEX_NAME='PRIMARY'", 1);
@@ -798,7 +800,12 @@ struct Applier::Impl : Link
   void CheckBinlog(const std::string &bytes)
   {
     Require(packet > 16 && bytes.size() <= ((packet - 16) / 4) * 3,
-            "BINLOG exceeds target max_allowed_packet");
+            "a statement of the source is too big for max_allowed_packet of the target; set it to 128M and restart the transfer");
+  }
+  void CheckStatements(const std::vector<std::string> &statements, const unsigned char *native_flags = nullptr)
+  {
+    for (size_t i = 0; i < statements.size(); ++i)
+      if (!native_flags || !native_flags[i]) CheckBinlog(statements[i]);
   }
   void Binlog(const std::string &bytes)
   {
@@ -1453,6 +1460,8 @@ struct Applier::Impl : Link
                                       inflight_native, reason);
       ++(all ? native_batches : native_fallbacks);
     }
+    for (size_t i = 0; i < effects.size(); ++i)
+      CheckStatements(effects[i].statements, inflight_native.data() + inflight_offsets[i]);
     const SpoolRecord &last = records[end - 1];
     Require(last.source_file.size() <= 4096 && last.source_position >= 4,
             "invalid checkpoint coordinates");
@@ -1578,8 +1587,6 @@ struct Applier::Impl : Link
       format = std::move(key);
       cascading |= ends || !parents.empty();
       changes.push_back(std::move(parents));
-      CheckBinlog(effect.format);
-      for (const auto &statement : effect.statements) CheckBinlog(statement);
       const bool native_on = native_decode.load(std::memory_order_relaxed);
       for (const auto &table : effect.tables)
       {
@@ -1624,6 +1631,7 @@ struct Applier::Impl : Link
       ApplyStaged(records, end, std::move(effects), rows);
       return end;
     }
+    for (const auto &effect : effects) CheckStatements(effect.statements);
     CompactPosition(position_writes);
     tables = TableNames(effects, 0, effects.size());
     Binlog(effects.front().format);

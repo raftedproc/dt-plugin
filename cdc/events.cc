@@ -1372,7 +1372,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
       continue;
     }
     if (type == 5 || type == 13 || type == 14 || type == 16 ||
-        type == 28 || type == 29 || type == 160)
+        type == 29 || type == 160)
       continue;
     if (type == 2)
     {

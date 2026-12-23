@@ -991,9 +991,10 @@ static void Run()
               format= event.bytes;
               continue;
             }
-            if (filtered && type == 28)
-              throw std::runtime_error("CDC: upstream incident event is unsupported with table selection");
-            if (type == 28 || ((type == 5 || type == 13 || type == 14) && transaction.empty()))
+            if (type == 28) continue;
+            if (type == 26)
+              throw std::runtime_error("DT: the source reports that changes are missing from its binary log; take a new snapshot");
+            if ((type == 5 || type == 13 || type == 14) && transaction.empty())
               continue;
             if (type == 4 || type == 27 || type == 161 || type == 163 || type == 3)
             {

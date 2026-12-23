@@ -50,6 +50,7 @@ int main()
   Need(!DecodeEffects(format + Query("BEGIN"), "db").transaction_end);
   Need(DecodeEffects(format + Query("COMMIT"), "db").transaction_end);
   Need(DecodeEffects(format + Query("ROLLBACK"), "db").transaction_end);
+  Reject([&] { DecodeEffects(format + Event(28, ""), "db"); });
   for (unsigned phase : {0, 1, 2, 4, 8, 18, 24})
     for (bool group : {false, true})
     {

@@ -6,6 +6,11 @@ import traceback
 import cdc_plugin_integration as c
 
 
+def stopped(label, message):
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check(label + ': ' + values['duckdb_cdc_error'], message in values['duckdb_cdc_error'])
+
+
 def columns(node):
     return c.sql(node, "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='cdc_test' "
                  "AND TABLE_NAME='t' ORDER BY ORDINAL_POSITION")
@@ -64,7 +69,53 @@ def memory():
     c.check('its rows', c.sql('target', 'SELECT id FROM cdc_test.m'), ['2'])
 
 
-SCENARIOS = {'one_database': one_database, 'tables': tables, 'memory': memory}
+def big():
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.b(id INT PRIMARY KEY, v VARCHAR(1000))')
+    c.sql('target', 'CREATE TABLE cdc_test.b(id INT PRIMARY KEY, v VARCHAR(1000)) ENGINE=DuckDB')
+    c.enable()
+    c.sql('source', "USE cdc_test; INSERT INTO b SELECT seq,REPEAT('x',1000) FROM seq_1_to_100")
+    if c.APPLY_PATH == 'legacy':
+        stopped('a statement over the packet limit', 'too big for max_allowed_packet')
+        c.check('no part of it is applied', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.b'), ['0'])
+        c.sql('target', 'SET GLOBAL max_allowed_packet=1048576')
+        c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=OFF')
+        c.wait_state('STOPPED', allow_error=True)
+        c.enable()
+    c.drain('a statement larger than max_allowed_packet', ('t', 'b'))
+
+
+def sequence():
+    c.setup()
+    several_databases()
+    c.enable()
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE SEQUENCE cdc_test.s; SET SESSION sql_log_bin=1; '
+          'INSERT INTO cdc_test.t VALUES(NEXTVAL(cdc_test.s)+100,1)')
+    stopped('a sequence', 'cdc_test.s, which the target does not have')
+
+
+def lost():
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.i(id INT PRIMARY KEY, v VARCHAR(200)) ENGINE=MyISAM; '
+          'SET GLOBAL binlog_stmt_cache_size=4096; SET GLOBAL max_binlog_stmt_cache_size=4096')
+    c.enable()
+    result = c.run(c.client('source') + ['-e', "USE cdc_test; INSERT INTO i SELECT seq,REPEAT('y',200) FROM seq_1_to_200"])
+    c.check('the source cannot log the statement', 'max_binlog_stmt_cache_size' in result.stderr)
+    stopped('a report of lost changes', 'lost changes; take a new snapshot')
+
+
+def shortname():
+    c.setup()
+    c.stop('target')
+    c.COMMANDS['target'] = [flag for flag in c.COMMANDS['target'] if not flag.startswith('--duckdb-cdc-source-file=')]
+    c.COMMANDS['target'].append('--duckdb-cdc-source-file=abcd.000001')
+    c.start('target')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    stopped('a short name of the binary log', 'shorter than 12 characters')
+
+
+SCENARIOS = {'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence,
+             'lost': lost, 'shortname': shortname}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:
