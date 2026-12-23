@@ -19,7 +19,7 @@ std::string Name(const TableKey &table) { return table.database + "." + table.ta
 
 [[noreturn]] void Fail(const ForeignKey &key, const std::string &reason)
 {
-  throw std::runtime_error("DT foreign keys: cannot repeat the cascade of " + key.name + " on " +
+  throw std::runtime_error("DT foreign keys: cannot repeat the cascade of " + key.name.substr(0, key.name.find('\n')) + " on " +
                            Name(key.child) + ": " + reason);
 }
 
@@ -83,14 +83,23 @@ private:
   size_t offset_ = 0;
 };
 
-std::string GeneratedNumber(const std::string &name)
+constexpr char kOtherName = '\n';
+bool SameConstraint(const std::string &names, const std::string &name)
 {
-  const auto part = name.rfind("_ibfk_");
-  return part == std::string::npos ? std::string() : name.substr(part + 6);
+  for (size_t start = 0; start <= names.size();)
+  {
+    const size_t end = std::min(names.find(kOtherName, start), names.size());
+    if (SameFolded(names.substr(start, end - start), name)) return true;
+    start = end + 1;
+  }
+  return false;
 }
-bool SameConstraint(const std::string &a, const std::string &b)
+void AddRenamed(std::string &names, const std::string &from, const std::string &to)
 {
-  return SameFolded(a, b) || (!GeneratedNumber(a).empty() && GeneratedNumber(a) == GeneratedNumber(b));
+  const size_t last = names.rfind(kOtherName) + 1;
+  const std::string name = names.substr(last), prefix = from + "_ibfk_";
+  if (SameFolded(name.substr(0, prefix.size()), prefix)) names += kOtherName + to + "_ibfk_" + name.substr(prefix.size());
+}
 }
 bool GeneratedName(const std::string &name)
 {
@@ -98,6 +107,8 @@ bool GeneratedName(const std::string &name)
   const auto digits = part == std::string::npos ? name : name.substr(part + 6);
   return !digits.empty() && digits.find_first_not_of("0123456789") == std::string::npos;
 }
+namespace
+{
 
 bool IsText(const ReferencedColumn &column)
 {
@@ -308,6 +319,11 @@ bool SourceTables::Ends(uint32_t domain, uint64_t sequence) const
   return waiting_.count(domain) && sequence == Last(domain);
 }
 
+bool SourceTables::MayHaveLaterDdl(uint32_t domain, uint64_t sequence) const
+{
+  return !waiting_.empty() && !(waiting_.size() == 1 && Ends(domain, sequence));
+}
+
 void SourceTables::Reach(uint32_t domain)
 {
   waiting_.erase(domain);
@@ -496,6 +512,22 @@ bool Cascades::Unsettled(const DdlPlan &plan) const
           if ((Same(key.child, table) && SameFolded(key.columns[i], name)) ||
               (Same(key.parent, table) && SameFolded(key.referenced[i].name, name))) return true;
   return false;
+}
+
+bool Cascades::Forget(const TableKey &child)
+{
+  const auto end = std::remove_if(keys_.begin(), keys_.end(), [&](const ForeignKey &key) { return Same(key.child, child); });
+  if (end == keys_.end()) return false;
+  keys_.erase(end, keys_.end());
+  Index();
+  return true;
+}
+
+bool Cascades::Named(const TableKey &child, const std::string &name) const
+{
+  return !name.empty() && std::any_of(keys_.begin(), keys_.end(), [&](const ForeignKey &key) {
+    return Same(key.child, child) && SameConstraint(key.name, name);
+  });
 }
 
 bool Cascades::IsParent(const TableKey &table) const { return watched_.count(Key(table)) != 0; }
@@ -738,7 +770,7 @@ bool Cascades::Follow(const DdlPlan &plan)
     changed |= end != keys_.end();
     keys_.erase(end, keys_.end());
   }
-  if (plan.operation == "CREATE" && (plan.replace || !plan.if_exists)) forget(table);
+  if ((plan.operation == "CREATE" && (plan.replace || !plan.if_exists)) || (plan.operation == "ALTER" && plan.engine_without_keys)) forget(table);
   if (!plan.changed.empty())
   {
     const auto rename = [&](std::string &column) {
@@ -780,6 +812,8 @@ bool Cascades::Follow(const DdlPlan &plan)
         throw std::runtime_error("DT foreign keys: " + Name(rename.second) + " is not transferred, but transferred "
                                  "tables cascade from it, and another table took its name; take a new snapshot");
       for (auto &key : keys_)
+        if (Same(key.child, rename.first)) AddRenamed(key.name, rename.first.table, rename.second.table);
+      for (auto &key : keys_)
         for (auto *side : {&key.child, &key.parent})
           if (Same(*side, rename.first))
           {
@@ -820,8 +854,9 @@ void Cascades::CheckCollations(const TableKey &child, const std::vector<Referenc
   }
 }
 
-void Cascades::Describe(const TableKey &parent, const std::vector<ReferencedColumn> &columns)
+std::vector<TableKey> Cascades::Describe(const TableKey &parent, const std::vector<ReferencedColumn> &columns)
 {
+  std::vector<TableKey> waiting;
   for (auto &key : keys_)
   {
     if (!Same(key.parent, parent)) continue;
@@ -832,12 +867,14 @@ void Cascades::Describe(const TableKey &parent, const std::vector<ReferencedColu
         return FoldName(column.name) == FoldName(referenced.name);
       });
       if (found == columns.end()) Fail(key, "a referenced column is missing from " + Name(parent));
-      const auto comparison = referenced.comparison;
+      const auto comparison = referenced.ordinal ? referenced.comparison : found->comparison;
+      if (!referenced.ordinal) waiting.push_back(key.child);
       referenced = *found;
       referenced.comparison = comparison;
     }
   }
   Index();
+  return waiting;
 }
 
 }

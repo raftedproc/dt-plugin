@@ -900,7 +900,8 @@ bool SameValues(const std::vector<ParentValue> &a, const std::vector<ParentValue
 
 std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
                                         const TableSelection *selection,
-                                        const std::function<TemporalPrecisions(const TableKey &)> &precisions)
+                                        const std::function<TemporalPrecisions(const TableKey &)> &precisions,
+                                        bool uncertain_parent)
 {
   struct Mapped
   {
@@ -943,7 +944,8 @@ std::vector<ParentChange> ParentChanges(const std::string &payload, const Parent
       if (selection) mapped.selected= selection->Matches(mapped.table);
       uint64_t hidden= 0;
       const auto &columns= mapped.shape.columns;
-      while (hidden < columns.size() && columns[columns.size() - 1 - hidden].type == 8) ++hidden;
+      if (mapped.selected)
+        while (hidden < columns.size() && columns[columns.size() - 1 - hidden].type == 8) ++hidden;
       mapped.columns= parents.Columns(mapped.table, mapped.shape.count, hidden);
       auto found= maps.begin();
       while (found != maps.end() && found->first != id) ++found;
@@ -964,6 +966,9 @@ std::vector<ParentChange> ParentChanges(const std::string &payload, const Parent
       written.push_back(mapped.table);
     if (mapped.columns && (update || erase) && !(flags & 2))
     {
+      if (uncertain_parent && !mapped.selected)
+        throw std::runtime_error("DT foreign keys: the columns of " + mapped.table.database + "." + mapped.table.table +
+                                 " cannot be verified before its foreign keys were read; include the parent or take a new snapshot");
       Require(mapped.shape.known, "cannot read the key of a table with cascading foreign keys");
       if (type >= 30)
       {
@@ -1562,6 +1567,21 @@ void StatementSplitter::Add(std::string_view event)
     Flush();
     complete_= true;
   }
+}
+
+bool OtherEngine(const std::string &payload)
+{
+  constexpr unsigned transactional= 4, ddl= 32;
+  bool other= false, checksum= false;
+  for (auto event : EventRange(payload))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    if (type == 15 && event.size() >= 24) checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+    if (type == 162 && event.size() > 31 && (static_cast<unsigned char>(event[31]) & (transactional | ddl))) return false;
+    if (type == 16) return false;
+    if (type == 2) other= ReadQuery(event, event.size() - (checksum ? 4 : 0)).query == "COMMIT";
+  }
+  return other;
 }
 
 bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence)

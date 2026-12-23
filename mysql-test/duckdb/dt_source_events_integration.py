@@ -257,13 +257,60 @@ def hidden():
     stopped('a stored column next to a cascade', 'the stored column w')
 
 
+def copied():
+    c.setup()
+    c.enable()
+    c.sql('source', "USE cdc_test; CREATE TABLE p(id INT PRIMARY KEY); INSERT INTO p VALUES(1),(2); CREATE TABLE k(id INT PRIMARY KEY, p INT, "
+          "CONSTRAINT a FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE); INSERT INTO k VALUES(1,1),(2,2); "
+          "CREATE TABLE n(id INT PRIMARY KEY, p INT, CONSTRAINT b FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE) ENGINE=InnoDB; "
+          "ALTER TABLE n ENGINE=InnoDB; INSERT INTO n SELECT * FROM k; RENAME TABLE k TO o, n TO k; DROP TABLE o; DELETE FROM p WHERE id=1; "
+          "CREATE TABLE d(id INT PRIMARY KEY, s ENUM('new','paid') NOT NULL, d DATETIME, x DATE AS (IF(s='paid',DATE(d),NULL)) STORED); "
+          "INSERT INTO d(id,s,d) VALUES(1,'paid','2024-01-02 03:04:05'),(2,'new','2024-01-02 03:04:05'); "
+          "CREATE TABLE r(id INT PRIMARY KEY, b INT); ALTER TABLE r ADD COLUMN IF NOT EXISTS b INT COMMENT 'not the PRIMARY KEY'; INSERT INTO r VALUES(1,1),(2,1)")
+    c.drain('a table that is rebuilt through a copy', ('t', 'p', 'k', 'd', 'r'))
+
+
 def converted():
     c.setup()
     c.enable()
     c.sql('source', 'USE cdc_test; CREATE TABLE p(id INT PRIMARY KEY); INSERT INTO p VALUES(1),(2); SET default_storage_engine=MyISAM; '
-          'CREATE TABLE l(id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE); ALTER TABLE l ENGINE=InnoDB; '
-          'INSERT INTO l VALUES(1,2); DELETE FROM p WHERE id=2')
-    stopped('an empty table that becomes InnoDB', 'names the engine InnoDB')
+          'CREATE TABLE l(id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE)')
+    c.drain('an empty table that does not follow its key', ('t', 'p', 'l'))
+    c.sql('source', 'USE cdc_test; ALTER TABLE l ENGINE=InnoDB; INSERT INTO l VALUES(1,2); DELETE FROM p WHERE id=2; '
+          'CREATE TABLE k(id INT PRIMARY KEY, p INT, CONSTRAINT a FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE); INSERT INTO k VALUES(1,1); '
+          'ALTER TABLE k ENGINE=InnoDB; RENAME TABLE k TO m; DELETE FROM p WHERE id=1')
+    c.drain('tables that become InnoDB or are it already', ('t', 'p', 'l', 'm'))
+
+
+def two_engines():
+    c.setup()
+    c.enable()
+    c.sql('source', 'USE cdc_test; CREATE TABLE p(id INT PRIMARY KEY); INSERT INTO p VALUES(1),(2); SET default_storage_engine=MyISAM; '
+          'CREATE TABLE l(id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE)')
+    c.drain('a table of another engine', ('t', 'p', 'l'))
+    c.sql('source', 'USE cdc_test; CREATE TRIGGER g AFTER INSERT ON p FOR EACH ROW INSERT INTO l VALUES(NEW.id,2); INSERT INTO p VALUES(3); '
+          'DELETE FROM p WHERE id=2')
+    c.drain('a statement that changes tables of two engines', ('t', 'p', 'l'))
+
+
+def replaced():
+    c.setup()
+    c.enable()
+    c.sql('source', 'USE cdc_test; CREATE TABLE x(id INT PRIMARY KEY); INSERT INTO x VALUES(1); CREATE SEQUENCE IF NOT EXISTS x; CREATE OR REPLACE SEQUENCE x; '
+          'DROP SEQUENCE x; CREATE TABLE x(id INT PRIMARY KEY); INSERT INTO x VALUES(2)')
+    stopped('a sequence instead of a table', 'took the name of the table cdc_test.x')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=OFF')
+    c.sql('target', 'DROP TABLE cdc_test.x')
+    c.enable()
+    c.drain('the way out that the error names', ('t', 'x'))
+
+
+def transaction_versions():
+    c.setup()
+    c.enable()
+    c.sql('source', 'USE cdc_test; CREATE TABLE h(id INT PRIMARY KEY, s BIGINT UNSIGNED GENERATED ALWAYS AS ROW START, '
+          'e BIGINT UNSIGNED GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(s, e)) WITH SYSTEM VERSIONING')
+    stopped('versions numbered by transactions', 'numbers the versions of a table by transactions')
 
 
 def packed():
@@ -271,6 +318,29 @@ def packed():
     c.sql('source', 'SET GLOBAL log_bin_compress=ON')
     c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
     stopped('a compressed log', 'log_bin_compress=OFF')
+
+
+def recoded():
+    c.setup()
+    c.sql('source', "SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.e(id INT PRIMARY KEY, a TEXT, b VARCHAR(20)) COLLATE utf8mb4_general_ci")
+    c.sql('target', 'CREATE TABLE cdc_test.e(id INT PRIMARY KEY, a TEXT, b VARCHAR(20)) ENGINE=DuckDB COLLATE utf8mb4_general_ci')
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; INSERT INTO e VALUES(1,'é','я'); ALTER TABLE e CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin; "
+          "ALTER TABLE e MODIFY b VARCHAR(40), MODIFY a MEDIUMTEXT; INSERT INTO e VALUES(2,'é','я')")
+    c.enable()
+    c.drain('text that stays UTF-8 before the first start', ('t', 'e'))
+
+
+def recoded_from_ucs2():
+    recoded_from_latin1('ucs2', '\u0416')
+
+
+def recoded_from_latin1(charset='latin1', letter='\u00e9'):
+    c.setup()
+    c.sql('source', f"SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.e(id INT PRIMARY KEY, b VARCHAR(20)) CHARSET={charset}")
+    c.sql('target', 'CREATE TABLE cdc_test.e(id INT PRIMARY KEY, b VARCHAR(20)) ENGINE=DuckDB')
+    c.sql('source', f"SET NAMES utf8mb4; USE cdc_test; INSERT INTO e VALUES(1,'{letter}'); ALTER TABLE e CONVERT TO CHARACTER SET utf8mb4")
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    stopped(charset + ' text before the first start', 'is not in the character set')
 
 
 def early():
@@ -297,29 +367,6 @@ def lost():
 def shortname():
     c.setup()
     c.stop('target')
-def recoded():
-    c.setup()
-    c.sql('source', "SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.e(id INT PRIMARY KEY, a TEXT, b VARCHAR(20)) COLLATE utf8mb4_general_ci")
-    c.sql('target', 'CREATE TABLE cdc_test.e(id INT PRIMARY KEY, a TEXT, b VARCHAR(20)) ENGINE=DuckDB COLLATE utf8mb4_general_ci')
-    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; INSERT INTO e VALUES(1,'é','я'); ALTER TABLE e CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin; "
-          "ALTER TABLE e MODIFY b VARCHAR(40), MODIFY a MEDIUMTEXT; INSERT INTO e VALUES(2,'é','я')")
-    c.enable()
-    c.drain('text that stays UTF-8 before the first start', ('t', 'e'))
-
-
-def recoded_from_ucs2():
-    recoded_from_latin1('ucs2', '\u0416')
-
-
-def recoded_from_latin1(charset='latin1', letter='\u00e9'):
-    c.setup()
-    c.sql('source', f"SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.e(id INT PRIMARY KEY, b VARCHAR(20)) CHARSET={charset}")
-    c.sql('target', 'CREATE TABLE cdc_test.e(id INT PRIMARY KEY, b VARCHAR(20)) ENGINE=DuckDB')
-    c.sql('source', f"SET NAMES utf8mb4; USE cdc_test; INSERT INTO e VALUES(1,'{letter}'); ALTER TABLE e CONVERT TO CHARACTER SET utf8mb4")
-    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
-    stopped(charset + ' text before the first start', 'is not in the character set')
-
-
     c.COMMANDS['target'] = [flag for flag in c.COMMANDS['target'] if not flag.startswith('--duckdb-cdc-source-file=')]
     c.COMMANDS['target'].append('--duckdb-cdc-source-file=abcd.000001')
     c.start('target')
@@ -377,7 +424,7 @@ def reset():
     c.check('nothing of it was applied', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.t WHERE id>=100'), ['0'])
 
 
-SCENARIOS = {'reset': reset, 'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence, 'compressed': compressed, 'wide': wide, 'engines': engines, 'old_times': old_times, 'partial': partial, 'stored': stored, 'precision': precision, 'hidden': hidden, 'converted': converted, 'packed': packed, 'early': early,
+SCENARIOS = {'reset': reset, 'reset_alike': reset_alike, 'comments': comments, 'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence, 'compressed': compressed, 'wide': wide, 'wide_latin1': wide_latin1, 'engines': engines, 'old_times': old_times, 'partial': partial, 'stored': stored, 'precision': precision, 'date_modes': date_modes, 'other_bytes': other_bytes, 'alike': alike, 'zones': zones, 'hidden': hidden, 'converted': converted, 'copied': copied, 'two_engines': two_engines, 'replaced': replaced, 'transaction_versions': transaction_versions, 'packed': packed, 'early': early, 'recoded': recoded, 'recoded_from_latin1': recoded_from_latin1, 'recoded_from_ucs2': recoded_from_ucs2,
              'lost': lost, 'shortname': shortname}
 
 if __name__ == '__main__':

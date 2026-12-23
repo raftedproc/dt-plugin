@@ -524,7 +524,7 @@ struct Applier::Impl : Link
   std::map<TableKey, bool, TableKeyLess> checked;
   std::map<TableKey, NativeTableMeta, TableKeyLess> described;
   std::map<TableKey, bool, TableKeyLess> keyless;
-  bool divides_like_source = false, other_engine = false, filled_ddl = false;
+  bool divides_like_source = false, other_engine = false, uncertain_parent = false;
   uint64_t window_end = 0;
   std::map<TableKey, TemporalPrecisions, TableKeyLess> precisions;
   NativeBatch native;
@@ -1222,7 +1222,7 @@ struct Applier::Impl : Link
           if (!name.empty()) return std::string();
           name = candidate.first;
         }
-      return name;
+      return GeneratedName(name) ? name : std::string();
     });
   }
   std::vector<std::string> TextColumns(const TableKey &table)
@@ -1333,6 +1333,13 @@ struct Applier::Impl : Link
     effect.tables.erase(std::remove_if(effect.tables.begin(), effect.tables.end(),
                                        [&](const TableKey &table) { return layouts.IsSequence(table); }), effect.tables.end());
   }
+  bool KeepsForeignKeys(const DdlPlan &plan)
+  {
+    if (plan.engine_without_keys) return false;
+    const auto &table = plan.new_table.empty() ? TableKey{plan.database, plan.table} : TableKey{plan.new_database, plan.new_table};
+    const auto engine = Source("SELECT IFNULL(ENGINE,'') FROM information_schema.TABLES WHERE " + AnyCaseFilter(table.database, table.table), 1);
+    return engine.empty() || engine[0][0].empty() || SameFolded(engine[0][0], "InnoDB");
+  }
   void FollowDdl(const DdlPlan &plan)
   {
     if (layouts.Follow(plan, plan.existed, [this](const TableKey &table) { return TextColumns(table); })) SaveLayouts();
@@ -1343,9 +1350,10 @@ struct Applier::Impl : Link
       changed = true;
     }
     std::vector<ForeignKey> added;
-    if (cascades_on && plan.selected)
+    const auto acts = [](const DdlForeignKey &key) { return Cascades::Acts(key.on_delete) || Cascades::Acts(key.on_update); };
+    if (cascades_on && plan.selected && std::any_of(plan.add_keys.begin(), plan.add_keys.end(), acts) && KeepsForeignKeys(plan))
       for (const auto &key : plan.add_keys)
-        if (Cascades::Acts(key.on_delete) || Cascades::Acts(key.on_update)) added.push_back(NewForeignKey(plan, key));
+        if (acts(key) && !KeyExists(plan, key)) added.push_back(NewForeignKey(plan, key));
     if (cascades.Empty() && added.empty())
     {
       if (changed) SaveForeignKeys();
@@ -1378,7 +1386,7 @@ struct Applier::Impl : Link
       if (!Transferred(table) || !cascades.IsParent(table)) continue;
       auto columns = TargetColumns(table);
       if (columns.empty() && !plan.renames.empty()) continue;
-      cascades.Describe(table, columns);
+      for (const auto &child : cascades.Describe(table, columns)) cascades.CheckCollations(child, TargetColumns(child));
       changed = true;
     }
     if (changed) SaveForeignKeys();
@@ -2146,16 +2154,16 @@ struct Applier::Impl : Link
   }
   bool HasUniqueIndex(const TableKey &table, const std::string &name)
   {
+    return !Sql("SELECT 1 FROM information_schema.STATISTICS WHERE NON_UNIQUE=0 AND INDEX_NAME<>'PRIMARY' AND "
+                "INDEX_NAME=CONVERT(" + Hex(name) + " USING utf8mb4) AND " +
+                AnyCaseFilter(table.database, table.table) + " LIMIT 1", 1).empty();
+  }
   static bool TwoBytes(const std::string &text)
   {
     bool out = !text.empty() && text.size() % 2 == 0;
     for (size_t i = 0; out && i < text.size(); i += 2)
       out = static_cast<unsigned char>(text[i]) < 0x20 && text[i] != '\t' && text[i] != '\n' && text[i] != '\r';
     return out;
-  }
-    return !Sql("SELECT 1 FROM information_schema.STATISTICS WHERE NON_UNIQUE=0 AND INDEX_NAME<>'PRIMARY' AND "
-                "INDEX_NAME=CONVERT(" + Hex(name) + " USING utf8mb4) AND " +
-                AnyCaseFilter(table.database, table.table) + " LIMIT 1", 1).empty();
   }
   static bool Ascii(const std::string &text)
   {
@@ -2385,7 +2393,6 @@ struct Applier::Impl : Link
       statement.collations.sql_mode |= kNoBackslashEscapes;
     }
     auto plan = Plan(statement);
-    filled_ddl = filled;
     if (plan.selected && layouts.IsSequence(plan.like) && plan.replace && !Snapshot(plan.database, plan.table).empty())
       sequence_replaces({plan.database, plan.table});
     if (plan.selected && layouts.IsSequence(plan.like))
@@ -2860,7 +2867,18 @@ struct Applier::Impl : Link
   std::vector<ParentChange> Parents(Effects &effect, const std::string &payload)
   {
     std::vector<ParentChange> parents;
-    if (!cascades.Empty() && !effect.rollback)
+    if (!cascades.Empty() && !effect.rollback && other_engine)
+    {
+      bool forgotten = false;
+      for (const auto &table : effect.tables) forgotten |= cascades.Forget(table);
+      if (forgotten)
+      {
+        if (!inside_transaction) Sql("BEGIN");
+        SaveForeignKeys();
+        if (!inside_transaction) Commit();
+      }
+    }
+    else if (!cascades.Empty() && !effect.rollback)
     {
       for (const auto &table : effect.tables)
         if (const auto *layout = layouts.Find(table); layout && layout->versioned && cascades.IsParent(table))
@@ -2868,8 +2886,11 @@ struct Applier::Impl : Link
                                    "cascading foreign keys, whose changes cannot be repeated; leave such tables out");
       Duration duration{timings.decode_us};
       for (auto &change : ParentChanges(payload, cascades, selection.get(),
-                                        [this](const TableKey &table) { return Precisions(table); }))
-        if (cascades.Relevant(change)) parents.push_back(std::move(change));
+                                        [this](const TableKey &table) { return Precisions(table); }, uncertain_parent))
+      {
+        const auto *layout = layouts.Find(change.table);
+        if (cascades.Relevant(change) && !(layout && !layout->partitions.method.empty())) parents.push_back(std::move(change));
+      }
     }
     if (parents.empty())
       effect.statements.erase(std::remove(effect.statements.begin(), effect.statements.end(), std::string()),
@@ -3134,6 +3155,7 @@ struct Applier::Impl : Link
       uint32_t domain = 0;
       uint64_t sequence = 0;
       const bool identified = TransactionId(record.payload, domain, sequence);
+      other_engine = OtherEngine(record.payload);
       if (identified && layouts.Pending() && !layouts.Backlog(domain, sequence))
       {
         if (end != begin) break;
@@ -3154,6 +3176,7 @@ struct Applier::Impl : Link
         CheckSourceTables();
       }
       const bool ends = identified && source_tables.Ends(domain, sequence);
+      uncertain_parent = source_tables.MayHaveLaterDdl(domain, sequence);
       if (const auto big = FindBigTransaction(record.payload))
       {
         if (end != begin) break;

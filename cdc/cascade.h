@@ -65,6 +65,8 @@ struct SourceColumn
   std::string charset;
 };
 
+bool GeneratedName(const std::string &name);
+
 class SourceTables
 {
 public:
@@ -79,6 +81,7 @@ public:
   uint64_t Last(uint32_t domain) const;
   bool Before(uint32_t domain, uint64_t sequence) const;
   bool Ends(uint32_t domain, uint64_t sequence) const;
+  bool MayHaveLaterDdl(uint32_t domain, uint64_t sequence) const;
   void Announce(uint32_t domain) { ending_ = std::to_string(domain); }
   bool Announced() const { return !ending_.empty(); }
   void Enter(uint32_t domain) { current_ = domain; }
@@ -133,6 +136,8 @@ public:
   std::vector<TableKey> SelectedParents() const;
   bool Unsettled(const DdlPlan &plan) const;
   bool IsParent(const TableKey &table) const;
+  bool Forget(const TableKey &child);
+  bool Named(const TableKey &child, const std::string &name) const;
   const std::vector<size_t> *Columns(const TableKey &table, uint64_t count, uint64_t hidden = 0) const override;
 
   bool Relevant(const ParentChange &change) const;
@@ -146,7 +151,7 @@ public:
   void Add(std::vector<ForeignKey> keys);
   void NameKeys(const TableKey &child, const std::function<std::string(const ForeignKey &)> &find);
   void CheckCollations(const TableKey &child, const std::vector<ReferencedColumn> &columns);
-  void Describe(const TableKey &parent, const std::vector<ReferencedColumn> &columns);
+  std::vector<TableKey> Describe(const TableKey &parent, const std::vector<ReferencedColumn> &columns);
 
 private:
   using Id = std::pair<std::string, std::string>;

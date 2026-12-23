@@ -78,12 +78,12 @@ static std::string Event(unsigned type, const std::string &body)
   return result;
 }
 
-static std::string Map(char id, const std::string &table)
+static std::string Map(char id, const std::string &table, bool extra = false)
 {
   std::string body(8, 0);
   body[0] = id;
   body += std::string("\2db\0", 4) + char(table.size()) + table + '\0';
-  body += std::string("\2\3\3\0\0", 5);
+  body += extra ? std::string("\3\3\3\10\0\0", 6) : std::string("\2\3\3\0\0", 5);
   return Event(19, body);
 }
 
@@ -140,6 +140,10 @@ int main()
   changes = ParentChanges(format + Map(1, "orders") + Row(25, 1, 1, {{1, 9}}) + Map(2, "items") +
                           Row(25, 2, 1, {{7, 1}}), items, &only_items);
   Need(changes.size() == 1 && changes[0].statements == 0, "a parent outside the selection");
+
+  Reject("a filtered parent whose earlier key position is unknown", [&] {
+    ParentChanges(format + Map(1, "orders") + Row(25, 1, 1, {{2, 1}}), items, &only_items, {}, true);
+  });
 
   Cascades chain({Link("lines", "invoice_id", "invoices", "CASCADE"), Link("notes", "order_id", "orders", "SET NULL"),
                   Link("invoices", "order_id", "orders", "CASCADE")}, false, all);
@@ -272,6 +276,10 @@ int main()
   Need(named.Follow(PlanDdl("RENAME TABLE items TO goods", "db", "db")) &&
        !named.Follow(PlanDdl("ALTER TABLE goods DROP FOREIGN KEY goods_ibfk_2", "db", "db")) &&
        named.Follow(PlanDdl("ALTER TABLE goods DROP FOREIGN KEY goods_ibfk_1", "db", "db")) && named.Empty(), "generated name of a renamed table");
+  unnamed.name = "other_ibfk_1";
+  named.Add({unnamed});
+  Need(!named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY IF EXISTS items_ibfk_1", "db", "db")) &&
+       named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY other_ibfk_1", "db", "db")) && named.Empty(), "another table in the name");
   auto pending = Link("items", "order_id", "later", "CASCADE");
   pending.parent_columns = pending.referenced[0].ordinal = 0;
   named.Add({pending});
@@ -281,25 +289,31 @@ int main()
   Need(named.Columns({"db", "later"}, 1)->size() == 1, "the parent is created");
   const auto hidden_parent = [](const TableKey &table) { return table.table != "orders"; };
   Cascades outside({Link("items", "order_id", "orders", "CASCADE")}, false, hidden_parent);
+  Reject("a trailing BIGINT cannot prove the key position of a filtered parent", [&] {
+    ParentChanges(format + Map(1, "orders", true), outside, &only_items);
+  });
   Reject("a parent outside the selection is replaced", [&] {
     outside.Follow(PlanDdl("RENAME TABLE orders_new TO orders", "db", "db"));
   });
   Need(outside.Follow(PlanDdl("RENAME TABLE orders TO o, orders_new TO orders", "db", "db")) &&
        outside.IsParent({"db", "o"}), "a parent outside the selection moves away first");
   const auto plain = [&](SourceTables &tables, const std::string &query) {
-    return tables.Follow(PlanDdl(query, "db", "db"), all);
+    return tables.Follow(PlanDdl(query, "db", "db"));
   };
   SourceTables known("0-1-3,2-1-9", "0-1-5,2-1-9,7-1-4", {{"db", "gone"}}, false);
   Need(known.Last(0) == 5 && known.Last(3) == 0 && known.Ends(0, 5) && !known.Ends(0, 4) && known.Before(0, 6) &&
        !known.Before(2, 10) && !known.Ends(2, 9) && known.Ends(7, 4), "domains with a backlog");
+  Need(known.MayHaveLaterDdl(0, 4) && known.MayHaveLaterDdl(0, 5), "another domain can still move a key");
   known.Reach(0);
+  Need(known.MayHaveLaterDdl(7, 3) && !known.MayHaveLaterDdl(7, 4), "the last domain reaches the source definition");
   known.Check();
   known.Announce(7);
   known = SourceTables::Load(known.Store(), false);
   Need(known.Announced() && known.Last(7) == 4 && !known.Ends(0, 5) && known.Ends(7, 4), "stored source tables");
   auto stopped = known;
   stopped.ReachAnnounced();
-  Reject("a table that the account did not see", [&] { stopped.Check(); });
+  Need(!stopped.MayHaveLaterDdl(7, 5), "the initial key check survives a restart");
+  Reject("a table that was not created", [&] { stopped.Check(); });
   Reject("it stays refused", [&] { SourceTables::Load(stopped.Store(), false).Check(); });
   Need(plain(known, "CREATE TABLE gone (id INT)"), "the table is created");
   known.ReachAnnounced();

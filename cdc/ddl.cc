@@ -902,7 +902,8 @@ class Parser
   std::string TableKeySql()
   {
     std::string name;
-    if (Take("CONSTRAINT") && (IfExists(), true) && !Is("PRIMARY") && !Is("UNIQUE") && !Is("FOREIGN") && !Is("CHECK")) name = ColumnName();
+    bool exists = false;
+    if (Take("CONSTRAINT") && ((exists = IfExists()), true) && !Is("PRIMARY") && !Is("UNIQUE") && !Is("FOREIGN") && !Is("CHECK")) name = ColumnName();
     std::vector<std::string> names;
     if (Take("PRIMARY"))
     {
@@ -917,13 +918,14 @@ class Parser
     if (Take("FOREIGN"))
     {
       Need("KEY");
-      IfExists();
+      exists |= IfExists();
       if (!Kind('(')) { auto own = ColumnName(); if (name.empty()) name = std::move(own); }
       Need('(');
       do names.push_back(ColumnName()); while (Take(','));
       Need(')');
       Need("REFERENCES");
       Reference(std::move(names), std::move(name));
+      plan.add_keys.back().unless_exists = exists;
       return {};
     }
     if (Is("CHECK"))
@@ -973,6 +975,7 @@ class Parser
       bool ordinary = false;
       for (const char *name : {"INNODB", "MYISAM", "ARIA", "MEMORY", "HEAP", "DUCKDB", "ROCKSDB", "TOKUDB"}) ordinary |= engine == name;
       if (!ordinary) Unsupported("the storage engine " + engine);
+      plan.engine_without_keys = engine != "INNODB";
       return options.engine = true;
     }
     if (Take("COMMENT"))

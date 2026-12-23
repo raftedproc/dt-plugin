@@ -19,6 +19,7 @@ struct DdlForeignKey
   std::vector<std::string> columns, referenced;
   TableKey parent;
   std::string on_delete, on_update;
+  bool unless_exists = false;
 };
 
 struct DdlPartitions
@@ -39,7 +40,6 @@ struct VersionsByTransaction : std::runtime_error
 
 struct DdlPlan
 {
-  bool utf8_alias = false;
   std::string sql;
   std::string journal;
   std::string operation;
@@ -65,6 +65,9 @@ struct DdlPlan
   bool references = false;
   std::vector<std::pair<std::string, std::string>> texts;
   std::vector<std::string> only_new;
+  std::vector<std::pair<std::string, std::string>> only_old;
+  bool engine_without_keys = false;
+  bool utf8_alias = false;
   std::vector<std::string> binary;
   std::vector<std::string> dropped_columns;
   struct Limit

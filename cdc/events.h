@@ -82,7 +82,8 @@ struct ParentTables
 using TemporalPrecisions= std::map<size_t, unsigned>;
 std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
                                         const TableSelection *selection= nullptr,
-                                        const std::function<TemporalPrecisions(const TableKey &)> &precisions= {});
+                                        const std::function<TemporalPrecisions(const TableKey &)> &precisions= {},
+                                        bool uncertain_parent= false);
 
 enum class Period { None, Transactions, Times };
 struct SourceColumns
@@ -144,6 +145,7 @@ private:
   bool complete_= true;
 };
 bool ChecksumsOn(const std::string &format);
+bool OtherEngine(const std::string &payload);
 bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence);
 
 class RowShapeCache

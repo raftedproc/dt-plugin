@@ -195,7 +195,7 @@ void Index(Scan &scan)
   }
 }
 
-void TableOptions(Scan &scan)
+void TableOptions(Scan &scan, SkippedDdl &out)
 {
   do
   {
@@ -256,7 +256,7 @@ void AlterTable(Scan &scan, SkippedDdl &out, const std::string &database)
       scan.Need("IGNORED");
     }
     else if (!scan.TakeOne({"ENABLE", "DISABLE"}).empty()) scan.Need("KEYS");
-    else if (!scan.Take("FORCE")) TableOptions(scan);
+    else if (!scan.Take("FORCE")) TableOptions(scan, out);
   } while (scan.Take(','));
   if (scan.kind != 'e') throw Unknown();
 }
