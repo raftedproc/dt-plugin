@@ -14,4 +14,11 @@ inline std::chrono::milliseconds LockWaitBackoff(uint64_t attempts)
   return std::chrono::milliseconds(std::min<uint64_t>(delay, 4000));
 }
 
+inline std::chrono::milliseconds ReconnectPause(uint64_t failures)
+{
+  uint64_t delay = 100;
+  for (uint64_t i = 1; i < failures && delay < 5000; ++i) delay *= 2;
+  return std::chrono::milliseconds(std::min<uint64_t>(delay, 5000));
+}
+
 }

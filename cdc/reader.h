@@ -16,6 +16,7 @@ class ReaderError : public std::runtime_error {
  public:
   ReaderError(const std::string &message, unsigned error_code, bool can_retry)
       : std::runtime_error(message), code(error_code), retryable(can_retry) {}
+  bool Passes(bool connected_before) const;
 
   const unsigned code;
   const bool retryable;

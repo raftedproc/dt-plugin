@@ -61,11 +61,22 @@ Connector &GetConnector() {
   return connector;
 }
 
-void Fail(const std::string &operation, unsigned error) {
+bool BrokenConnection(const std::string &text) {
+  for (const char *reason : {"temporarily unavailable", "eset by peer", "unexpected eof", "unexpected EOF", "roken pipe", "timed out"}) {
+    if (text.find(reason) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void Fail(const std::string &operation, unsigned error, const std::string &text = {}) {
+  const bool cut = error == CR_SSL_CONNECTION_ERROR && BrokenConnection(text);
   const bool retryable = error == 2002 || error == 2003 || error == 2006 ||
-                         error == 2013 || error == 2055;
+                         error == 2013 || error == 2055 || error == 1040 ||
+                         error == 1203 || error == 1226 || cut;
   throw ReaderError(std::string("CDC reader: ") + operation +
-                        " (error " + std::to_string(error) + ")",
+                        " (error " + std::to_string(error) + (error == CR_SSL_CONNECTION_ERROR ? ", " + text : "") + ")",
                     error, retryable);
 }
 
@@ -216,11 +227,16 @@ void Reader::Impl::Connect(unsigned io_timeout) {
   }
   if (!api.connect(state.mysql, config.host.c_str(), config.user.c_str(),
                    config.password.c_str(), nullptr, config.port, nullptr, 0)) {
-    Fail("upstream connection failed", api.error_number(state.mysql));
+    Fail("upstream connection failed", api.error_number(state.mysql), api.error_text(state.mysql));
   }
   if (!api.ssl_cipher(state.mysql)) {
     throw std::runtime_error("CDC reader: upstream connection requires TLS");
   }
+}
+
+bool ReaderError::Passes(bool connected_before) const {
+  return retryable || (connected_before && (code == CR_UNKNOWN_HOST || code == CR_SERVER_HANDSHAKE_ERR ||
+                                            code == CR_SSL_CONNECTION_ERROR));
 }
 
 Reader::Reader(const ReaderConfig &config) : impl_(new Impl(config)) {

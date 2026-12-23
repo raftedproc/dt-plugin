@@ -30,6 +30,39 @@ inline bool IsLockConflict(unsigned errno_value)
   return errno_value == 1205 || errno_value == 1213;
 }
 
+inline bool OutOfMemory(const std::string &error)
+{
+  bool named = false;
+  for (const char *text : {"Out of Memory Error", "Out of Memory error", "Failed to commit: failed to offload data block",
+                           "Failed to commit: failed to pin block", "Failed to commit: could not allocate block"})
+    named |= error.find(text) != std::string::npos;
+  return named && error.find("FATAL") == std::string::npos && error.find("invalidated") == std::string::npos;
+}
+
+inline bool ChangedMeanwhile(const std::string &error)
+{
+  return error.find("Failed to commit: Attempting to modify table") != std::string::npos;
+}
+
+inline bool Passes(const std::string &error) { return OutOfMemory(error) || ChangedMeanwhile(error); }
+
+inline std::string FailureCause(const std::string &error)
+{
+  if (error.find("invalidated") != std::string::npos)
+    return ": DuckDB stopped after an earlier error, restart the server of the target";
+  if (error.find("No space left on device") != std::string::npos) return ": no space left on the disk of the target";
+  if (OutOfMemory(error))
+    return ": DuckDB has no free memory or temporary space (duckdb_memory_limit)";
+  if (ChangedMeanwhile(error)) return ": another session changed the definition of this table on the target";
+  if (error.find("IO Error") != std::string::npos || error.find("IO error") != std::string::npos)
+    return ": DuckDB could not read or write its files";
+  if (error.find("TransactionContext error") != std::string::npos ||
+      error.find("Conflict on tuple deletion") != std::string::npos)
+    return ": DuckDB refuses to delete rows that another session deletes, or that were left half deleted when it ran "
+           "out of memory; if it stays, restart the server of the target";
+  return {};
+}
+
 inline std::string SqlFailureMessage(unsigned errno_value, const std::string &sql, const std::string &tables)
 {
   std::string operation;
@@ -44,7 +77,7 @@ inline std::string SqlFailureMessage(unsigned errno_value, const std::string &sq
 }
 
 using SourceQuery = std::function<std::vector<std::vector<std::string>>(const std::string &, unsigned)>;
-using LockRetry = std::function<bool(const std::string &)>;
+using LockRetry = std::function<bool(const LockConflict &)>;
 
 template <class Step>
 void RetryLockConflicts(const LockRetry &wait, Step &&step)
@@ -58,7 +91,7 @@ void RetryLockConflicts(const LockRetry &wait, Step &&step)
     }
     catch (const LockConflict &error)
     {
-      if (!wait || !wait(error.what())) throw;
+      if (!wait || !wait(error)) throw;
     }
   }
 }

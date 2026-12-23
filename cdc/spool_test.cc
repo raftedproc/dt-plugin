@@ -422,6 +422,25 @@ void Security()
   Check(Size(file) == 56);
 }
 
+void UnfinishedStart()
+{
+  for (const std::string &started : {std::string(), std::string("CDCI0001so")})
+  {
+    Temp temp;
+    const std::string path = temp.path + "/spool", identity = path + "/identity";
+    { Spool spool(path, "source", 1, LIMIT); }
+    { std::ofstream file(identity, std::ios::trunc); file << started; }
+    { Spool spool(path, "source", 1, LIMIT); spool.Append("f", 4, "payload"); }
+    { Spool spool(path, "source", 1, LIMIT); Check(spool.Last().sequence == 1); }
+    { std::ofstream file(identity, std::ios::trunc); file << started; }
+    Fails([&] { Spool spool(path, "source", 1, LIMIT); });
+  }
+  Temp temp;
+  { Spool spool(temp.path + "/spool", "source", 1, LIMIT); }
+  { std::ofstream file(temp.path + "/spool/identity", std::ios::trunc); file << "CDCI0001other"; }
+  Fails([&] { Spool spool(temp.path + "/spool", "source", 1, LIMIT); });
+}
+
 uint64_t DiskBytes(const Temp &temp)
 {
   uint64_t total = 0;
@@ -634,7 +653,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); ReadAhead(); OversizedPending(); VisibilityHook(); Concurrent();
+    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); UnfinishedStart(); ReadAhead(); OversizedPending(); VisibilityHook(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }

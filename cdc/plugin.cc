@@ -366,11 +366,14 @@ static void PauseWhileActive(std::chrono::milliseconds total, const std::atomic<
 class LockWait
 {
 public:
-  void Conflict(const std::string &error, const char *retry)
+  void Conflict(const LockConflict &conflict, const char *retry)
   {
+    const std::string error= conflict.what();
+    const bool lock_held= IsLockConflict(conflict.code);
     const auto now= std::chrono::steady_clock::now();
     const bool started= !active_;
     bool remind= false;
+    if (started) lock_= lock_held;
     if (started)
     {
       active_= true;
@@ -391,14 +394,17 @@ public:
       ++statistics.apply_lock_retries;
       statistics.apply_lock_wait_us+= Micros(now - mark_);
       statistics.apply_lock_waiting= true;
+      if (!lock_held) shown_= statistics.error= error;
       status_epoch.Publish();
     }
     mark_= now;
-    if (started)
+    if (started && !lock_held)
+      sql_print_warning("DuckDB CDC: the applier cannot go on for now; %s until it can: %s", retry, error.c_str());
+    else if (started)
       sql_print_warning("DuckDB CDC: a lock held by another session blocks the applier; %s "
                         "until the lock is released: %s", retry, error.c_str());
     else if (remind)
-      sql_print_warning("DuckDB CDC: the applier has been waiting for a lock for %llu s "
+      sql_print_warning("DuckDB CDC: the applier has been waiting for %llu s "
                         "(%llu attempts): %s", static_cast<ulonglong>(Micros(now - since_) / 1000000),
                         static_cast<ulonglong>(attempts_), error.c_str());
   }
@@ -411,11 +417,12 @@ public:
       StatsLock guard;
       statistics.apply_lock_wait_us+= Micros(now - mark_);
       statistics.apply_lock_waiting= false;
+      if (!shown_.empty() && statistics.error == shown_) statistics.error.clear();
       status_epoch.Publish();
     }
     if (resumed)
-      sql_print_information("DuckDB CDC: the lock wait ended after %llu ms and %llu attempts; "
-                            "the applier resumed", static_cast<ulonglong>(Micros(now - since_) / 1000),
+      sql_print_information("DuckDB CDC: the %s ended after %llu ms and %llu attempts; "
+                            "the applier resumed", lock_ ? "lock wait" : "wait", static_cast<ulonglong>(Micros(now - since_) / 1000),
                             static_cast<ulonglong>(attempts_));
   }
   std::chrono::milliseconds Backoff() const { return LockWaitBackoff(attempts_); }
@@ -425,7 +432,8 @@ private:
   {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(span).count());
   }
-  bool active_= false;
+  bool active_= false, lock_= false;
+  std::string shown_;
   uint64_t attempts_= 0;
   std::chrono::steady_clock::time_point since_, mark_, reminded_;
 };
@@ -657,14 +665,18 @@ static void Run()
   config.tls_ca= Value(source_tls_ca);
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
-  auto source_query= [&config](const std::string &query, unsigned fields) {
+  std::atomic<bool> connected_before{false};
+  auto source_query= [&config, &connected_before](const std::string &query, unsigned fields) {
     try
     {
       return QuerySource(config, query, fields);
     }
     catch (const ReaderError &error)
     {
-      if (error.retryable) throw LockConflict(0, error.what());
+      if (error.code == 1203 || error.code == 1226)
+        throw std::runtime_error(std::string(error.what()) + "; the source account needs a second connection for "
+                                 "questions about table definitions, raise its MAX_USER_CONNECTIONS");
+      if (error.Passes(connected_before.load())) throw LockConflict(0, error.what());
       throw;
     }
   };
@@ -674,7 +686,7 @@ static void Run()
     LockWait &wait;
     ~LockWaitScope() { wait.End(false); }
   } lock_wait_scope{lock_wait};
-  auto lock_retry= [&lock_wait, &reading](const std::string &error) {
+  auto lock_retry= [&lock_wait, &reading](const LockConflict &error) {
     lock_wait.Conflict(error, "the blocked statement is retried in place without a rollback");
     PauseWhileActive(lock_wait.Backoff(), reading);
     return Active() && reading.load();
@@ -701,7 +713,7 @@ static void Run()
       }
       catch (const LockConflict &error)
       {
-        lock_wait.Conflict(error.what(), "opening the applier is retried");
+        lock_wait.Conflict(error, "opening the applier is retried");
       }
       PauseWhileActive(lock_wait.Backoff(), reading);
     }
@@ -942,7 +954,7 @@ static void Run()
     try
     {
       std::string file= resume_file;
-      uint64_t position= resume_position;
+      uint64_t position= resume_position, failures= 0;
       while (reading.load() && Active())
       {
         flush_due();
@@ -957,6 +969,7 @@ static void Run()
         {
           Reader connection(config);
           connection.Open(file, position);
+          connected_before.store(true);
           source_verified.store(true);
           if (!schema_known.load())
           {
@@ -994,6 +1007,7 @@ static void Run()
           {
             flush_due();
             if (!connection.Next(event)) break;
+            failures= 0;
             if (event.bytes.size() < 19)
               throw std::runtime_error("CDC: invalid upstream event");
             unsigned type= static_cast<unsigned char>(event.bytes[4]);
@@ -1062,16 +1076,21 @@ static void Run()
         }
         catch (const ReaderError &error)
         {
-          if (!error.retryable)
+          if (!error.Passes(connected_before.load()))
             throw;
+          ++failures;
           StatsLock guard;
           statistics.state= "CONNECTING";
           statistics.source_connected= 0;
           statistics.error= error.what();
         }
-        flush_due();
-        if (reading.load() && Active())
-          Pause(100);
+        const auto until= std::chrono::steady_clock::now() + ReconnectPause(failures);
+        do
+        {
+          flush_due();
+          if (reading.load() && Active())
+            Pause(100);
+        } while (reading.load() && Active() && std::chrono::steady_clock::now() < until);
       }
       flush_group();
     }
@@ -1205,7 +1224,7 @@ static void Run()
     locked();
   };
   auto reopen= [&](const LockConflict &error, bool recover) {
-    lock_wait.Conflict(error.what(), "the applier is reopened and resumes from the last committed position");
+    lock_wait.Conflict(error, "the applier is reopened and resumes from the last committed position");
     try { applier->Quiesce(); } catch (const LockConflict &) {}
     try { publish_timings(); } catch (...) {}
     {

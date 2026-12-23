@@ -427,8 +427,23 @@ The applier session waits for another session's lock for at most 2 s (`lock_wait
  until the applier opens its tables; then the same.
 
  Still ERROR: any other SQL error, including 1296
- (a write conflict inside DuckDB itself).
+ (a write conflict inside DuckDB itself), except when
+ DuckDB has no free memory.
 ```
+
+The applier waits and tries again in the same way when:
+
+- DuckDB runs out of memory or of temporary space, for example because of heavy reports on the target. Raise `duckdb_memory_limit` or limit the reports if this repeats. After such a shortage DuckDB can refuse to delete some rows until the server is restarted; the stream then stops, the error says so, and after the restart it continues without losses. The same holds for the error that DuckDB stopped after an earlier error. Higher limits for the memory and the temporary files of DuckDB make both less likely;
+- another session creates or drops an index on a transferred table at the moment of a commit;
+- a DDL needs a question to the source and the source is away. This question takes a second connection, so the source account needs at least two; if it may have only one, the stream stops with ERROR.
+
+`Duckdb_cdc_error` shows the reason while the applier waits for these.
+
+The reader connects again by itself, with a pause that grows from 0.1 to 5 s, when the connection breaks or the source has no free connections (1040, 1203, 1226). After the first successful connection this also covers a break during the TLS handshake (2026, 2012) and a host name that does not resolve (2005); at the first start these two stop the stream, because they usually mean a wrong setting. The state is `CONNECTING` meanwhile, and `Duckdb_cdc_error` shows the reason.
+
+The transfer does not depend on the server-wide values of `max_statement_time`, `sql_safe_updates`, `completion_type`, `max_join_size`, `sql_select_limit` and `query_cache_type` of the target.
+
+A full disk stops the stream, and the error names the disk. Free the space, then switch the data transfer OFF and ON. If the disk of DuckDB itself was full, a restart of the server can be needed too.
 
 Where locks on the target come from: a backup holds `FLUSH TABLES WITH READ LOCK` or `BACKUP STAGE`; an administrator ran `LOCK TABLES`; an `ALTER`, `RENAME`, `TRUNCATE` or `DROP` that came from the source waits for an open transaction that read this table.
 

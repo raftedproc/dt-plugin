@@ -283,8 +283,9 @@ struct Link
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))
     {
       const unsigned code = mysql_errno(mysql);
-      const std::string message = SqlFailureMessage(code, sql, tables);
-      if (IsLockConflict(code)) throw LockConflict(code, message);
+      const std::string error = mysql_error(mysql);
+      const std::string message = SqlFailureMessage(code, sql, tables) + FailureCause(error);
+      if (IsLockConflict(code) || Passes(error)) throw LockConflict(code, message);
       throw std::runtime_error(message);
     }
     MYSQL_RES *raw = mysql_store_result(mysql);
@@ -321,6 +322,13 @@ struct Link
     Sql("SET SESSION lock_wait_timeout=2");
     Sql("SET SESSION sql_quote_show_create=1");
     Sql("SET SESSION sql_if_exists=0");
+    Sql("SET SESSION max_statement_time=0");
+    Sql("SET SESSION sql_safe_updates=0");
+    Sql("SET SESSION completion_type=0");
+    Sql("SET SESSION max_join_size=18446744073709551615");
+    Sql("SET SESSION sql_big_selects=1");
+    Sql("SET SESSION sql_select_limit=18446744073709551615");
+    Sql("SET SESSION query_cache_type=OFF");
     Sql("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
     Require(mysql_set_character_set(mysql, "utf8mb4") == 0, "cannot set SQL character set");
     auto rows = Sql("SELECT @@max_allowed_packet", 1);
@@ -1266,11 +1274,16 @@ struct Applier::Impl : Link
     }
     native.Describe(std::move(meta));
   }
+  [[noreturn]] static void ThrowCleanup(const std::string &error)
+  {
+    const std::string message = "CDC applier: stage cleanup failed: " + error;
+    if (Passes(error) || error.find("write-write conflict") != std::string::npos) throw LockConflict(0, message);
+    throw std::runtime_error(message);
+  }
   void ClearStage()
   {
     std::string error;
-    if (EngineStage::ClearAll(error))
-      throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+    if (EngineStage::ClearAll(error)) ThrowCleanup(error);
   }
   void Collect()
   {
@@ -1354,8 +1367,7 @@ struct Applier::Impl : Link
       const auto clear_started = std::chrono::steady_clock::now();
       bool failed = ClearHook(error) || EngineStage::Clear(first, last, error);
       committer_clear_us_total+= UsSince(clear_started);
-      if (failed)
-        throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+      if (failed) ThrowCleanup(error);
     };
     flushes.Submit(open_batches);
     pending_batches = open_batches;

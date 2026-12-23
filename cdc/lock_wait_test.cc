@@ -27,6 +27,27 @@ int main()
   Need(LockWaitBackoff(6).count() == 4000, "backoff stays at the cap");
   Need(LockWaitBackoff(1000000).count() == 4000, "backoff after many attempts");
 
+  Need(ReconnectPause(0).count() == 100 && ReconnectPause(1).count() == 100 && ReconnectPause(3).count() == 400 &&
+       ReconnectPause(50).count() == 5000, "the pause before a new connection grows");
+  const std::string memory = "Got error 168 'Out of Memory Error: failed to allocate data' from DuckDB";
+  Need(OutOfMemory(memory) && !OutOfMemory("FATAL Error: Out of Memory Error") && !OutOfMemory("Constraint Error"),
+       "only a passing lack of memory is repeated");
+  Need(OutOfMemory("inserts: Out of Memory error"), "a lack of memory while rows are merged is repeated");
+  Need(OutOfMemory("TransactionContext Error: Failed to commit: failed to offload data block of size 256.0 KiB"),
+       "a lack of memory in COMMIT is repeated");
+  Need(!OutOfMemory("delete: TransactionContext error") &&
+       FailureCause("delete: TransactionContext error").find("restart") != std::string::npos, "rows left half deleted are named");
+  const std::string changed = "Failed to commit: Attempting to modify table \"secret\" but another transaction";
+  Need(Passes(changed) && FailureCause(changed).find("definition") != std::string::npos &&
+       FailureCause(changed).find("secret") == std::string::npos, "an index created meanwhile on the target is repeated");
+  Need(FailureCause("inserts: IO error").find("files") != std::string::npos, "a failed read or write is named");
+  Need(FailureCause("Constraint Error: secret").empty(), "an unknown cause is not shown");
+  Need(FailureCause(memory).find("memory") != std::string::npos && FailureCause(memory).find("168") == std::string::npos,
+       "a lack of memory is named");
+  Need(FailureCause("IO Error: write: No space left on device").find("disk") != std::string::npos, "a full disk is named");
+  Need(FailureCause("database has been invalidated: Out of Memory Error").find("restart") != std::string::npos,
+       "a stopped DuckDB is named");
+
   const std::string leak = "INSERT INTO `d`.`t` VALUES ('secret literal')";
   const std::string described = SqlFailureMessage(1062, leak, "d.t");
   Need(described.find("secret") == std::string::npos && described.find("VALUES") == std::string::npos,
@@ -37,7 +58,7 @@ int main()
   Need(SqlFailureMessage(1, "'x", "") == "CDC applier: local SQL failed (errno 1)", "a failure message without a keyword");
 
   int runs = 0, waits = 0;
-  RetryLockConflicts([&](const std::string &) { ++waits; return true; }, [&] {
+  RetryLockConflicts([&](const LockConflict &) { ++waits; return true; }, [&] {
     if (++runs < 3) throw LockConflict(1205, "journal update timed out");
   });
   Need(runs == 3 && waits == 2, "a lock conflict is retried in place until the step succeeds");
@@ -46,7 +67,7 @@ int main()
   bool stopped = false;
   try
   {
-    RetryLockConflicts([&](const std::string &) { return ++waits < 2; }, [&] {
+    RetryLockConflicts([&](const LockConflict &) { return ++waits < 2; }, [&] {
       ++runs;
       throw LockConflict(1213, "deadlock");
     });
@@ -61,7 +82,7 @@ int main()
   bool failed = false;
   try
   {
-    RetryLockConflicts([&](const std::string &) { ++waits; return true; }, [&] {
+    RetryLockConflicts([&](const LockConflict &) { ++waits; return true; }, [&] {
       ++runs;
       throw std::runtime_error("not a lock");
     });
