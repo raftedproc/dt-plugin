@@ -452,6 +452,9 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
   if (api.set_charset(state.mysql, "utf8mb4")) {
     Fail("reading foreign keys failed", api.error_number(state.mysql));
   }
+  if (api.query(state.mysql, "SET SESSION sql_mode=''")) {
+    Fail("reading foreign keys failed", api.error_number(state.mysql));
+  }
   SourceSchema schema;
   const auto lower = [](const std::string &name) { return FoldName(name); };
   std::map<std::pair<std::string, std::string>, bool> visible;
@@ -547,7 +550,7 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
     std::map<std::pair<std::string, std::string>, size_t> wanted;
     for (const auto &table : transferred) {
       wanted.emplace(std::make_pair(lower(table.database), lower(table.table)), schema.columns.size());
-      schema.columns.push_back({table, {}, {}, {}});
+      schema.columns.push_back({table, {}, {}, {}, {}});
     }
     for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,"
                           "IF(DATA_TYPE IN ('enum','set'),'',IFNULL(CHARACTER_SET_NAME,'')) FROM information_schema.COLUMNS "
@@ -557,6 +560,21 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
       if (found != wanted.end()) {
         schema.columns[found->second].columns.push_back(std::move(row[2]));
         schema.columns[found->second].charsets.push_back(std::move(row[3]));
+      }
+    }
+    for (const auto &row : rows("SELECT DISTINCT TABLE_SCHEMA,TABLE_NAME FROM information_schema.PARTITIONS "
+                                "WHERE PARTITION_NAME IS NOT NULL", 2)) {
+      const auto found = wanted.find({lower(row[0]), lower(row[1])});
+      if (found != wanted.end()) {
+        for (auto &created : rows("SHOW CREATE TABLE " + quoted(row[0]) + "." + quoted(row[1]), 2)) {
+          auto &definition = schema.columns[found->second].definition;
+          definition = std::move(created[1]);
+          const std::string counter = " AUTO_INCREMENT=";
+          const size_t options = definition.rfind("\n)"), at = options == std::string::npos ? options : definition.find(counter, options);
+          if (at != std::string::npos) {
+            definition.erase(at, definition.find_first_not_of("0123456789", at + counter.size()) - at);
+          }
+        }
       }
     }
     for (auto &row : rows("SELECT SCHEMA_NAME,DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE "

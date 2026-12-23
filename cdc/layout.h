@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ddl.h"
 #include "table_filter.h"
 
 #include <functional>
@@ -12,8 +13,6 @@
 namespace myduck::cdc
 {
 
-struct DdlPlan;
-
 bool Utf8Charset(const std::string &charset);
 std::string CollationCharset(const std::string &collation);
 
@@ -23,7 +22,10 @@ struct TableLayout
   std::string collation;
   std::map<std::string, std::string> charsets;
 
-  bool Ordinary() const { return collation.empty() && charsets.empty(); }
+  DdlPartitions partitions;
+
+  bool Ordinary() const { return collation.empty() && charsets.empty() && partitions.method.empty(); }
+  bool PartitionRows(const DdlPlan &plan, std::string &condition) const;
 };
 
 class Layouts

@@ -2,6 +2,7 @@
 #include "ddl.h"
 #include "names.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace myduck::cdc
@@ -52,6 +53,21 @@ Layouts Layouts::Load(const std::string &stored, bool folded)
       const auto name = Take(stored, offset);
       table.charsets[name] = Take(stored, offset);
     }
+    const auto count = [&] { return std::stoul("0" + Take(stored, offset)); };
+    auto &partitions = table.partitions;
+    partitions.method = Take(stored, offset);
+    partitions.expression = Take(stored, offset);
+    partitions.count = static_cast<unsigned>(count());
+    for (auto columns = count(); columns; --columns) partitions.columns.push_back(Take(stored, offset));
+    for (auto parts = count(); parts; --parts)
+    {
+      partitions.parts.emplace_back(Take(stored, offset), DdlPartitions::Values());
+      for (auto rows = count(); rows; --rows)
+      {
+        partitions.parts.back().second.emplace_back();
+        for (auto values = count(); values; --values) partitions.parts.back().second.back().push_back(Take(stored, offset));
+      }
+    }
   }
   return out;
 }
@@ -76,8 +92,151 @@ std::string Layouts::Store() const
       Put(out, column.first);
       Put(out, column.second);
     }
+    const auto &partitions = table.second.partitions;
+    Put(out, partitions.method);
+    Put(out, partitions.expression);
+    Put(out, std::to_string(partitions.count));
+    Put(out, std::to_string(partitions.columns.size()));
+    for (const auto &column : partitions.columns) Put(out, column);
+    Put(out, std::to_string(partitions.parts.size()));
+    for (const auto &part : partitions.parts)
+    {
+      Put(out, part.first);
+      Put(out, std::to_string(part.second.size()));
+      for (const auto &values : part.second)
+      {
+        Put(out, std::to_string(values.size()));
+        for (const auto &value : values) Put(out, value);
+      }
+    }
   }
   return out;
+}
+
+namespace
+{
+std::string Column(const std::string &name)
+{
+  std::string out = "`";
+  for (char c : name) { out += c; if (c == '`') out += c; }
+  return out + "`";
+}
+
+std::string RenameColumns(const std::string &expression, const std::map<std::string, std::string> &names)
+{
+  std::string out;
+  for (size_t i = 0; i < expression.size();)
+  {
+    const char c = expression[i];
+    const auto letter = [](char x) {
+      return (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '_' || x == '$' || static_cast<unsigned char>(x) > 127;
+    };
+    const size_t start = i;
+    std::string name;
+    if (c == '\'' || c == '`')
+    {
+      for (++i; i < expression.size(); ++i)
+      {
+        if (expression[i] == c && (i + 1 == expression.size() || expression[i + 1] != c)) break;
+        if (expression[i] == c) ++i;
+        name += expression[i];
+      }
+      ++i;
+      if (c == '\'') name.clear();
+    }
+    else if (letter(c))
+    {
+      while (i < expression.size() && letter(expression[i])) ++i;
+      const size_t next = expression.find_first_not_of(' ', i);
+      if (next == std::string::npos || expression[next] != '(') name = expression.substr(start, i - start);
+    }
+    else ++i;
+    const auto found = name.empty() ? names.end() : names.find(FoldName(name));
+    out += found == names.end() || found->second.empty() ? expression.substr(start, i - start) : Column(found->second);
+  }
+  return out;
+}
+
+std::string Less(const std::vector<std::string> &expressions, const std::vector<std::string> &values, size_t first = 0)
+{
+  if (first == expressions.size() || first == values.size()) return "FALSE";
+  if (values[first] == "MAXVALUE") return "TRUE";
+  const auto &expression = expressions[first], &value = values[first];
+  std::string out = "(" + expression + " IS NULL OR " + expression + "<" + value + ")";
+  if (first + 1 < expressions.size()) out = "(" + out + " OR (" + expression + "=" + value + " AND " + Less(expressions, values, first + 1) + "))";
+  return out;
+}
+
+std::string In(const std::vector<std::string> &expressions, const DdlPartitions::Values &rows)
+{
+  std::string out;
+  for (const auto &row : rows)
+  {
+    std::string match;
+    for (size_t i = 0; i < expressions.size() && i < row.size(); ++i)
+      match += (match.empty() ? "" : " AND ") + expressions[i] + (row[i] == "NULL" ? " IS NULL" : " IS NOT NULL AND " + expressions[i] + "=" + row[i]);
+    out += (out.empty() ? "(" : " OR (") + match + ")";
+  }
+  return "(" + out + ")";
+}
+}
+
+bool TableLayout::PartitionRows(const DdlPlan &plan, std::string &condition) const
+{
+  condition = "FALSE";
+  if (plan.partition_change == "TRUNCATE" && plan.partition_names.empty())
+  {
+    condition = "TRUE";
+    return true;
+  }
+  if (partitions.method == "SYSTEM_TIME")
+  {
+    std::string current = "pn";
+    for (const auto &part : partitions.parts) if (part.second.size() == 1 && part.second[0].size() == 1 && part.second[0][0] == "CURRENT") current = part.first;
+    if (plan.partition_change == "TRUNCATE")
+      for (const auto &name : plan.partition_names) if (SameFolded(name, current)) condition = "TRUE";
+    return true;
+  }
+  std::vector<std::string> expressions;
+  for (const auto &column : partitions.columns) expressions.push_back(Column(column));
+  if (expressions.empty()) expressions.push_back(partitions.expression);
+  const bool range = partitions.method.compare(0, 5, "RANGE") == 0, list = partitions.method.compare(0, 4, "LIST") == 0,
+             hash = partitions.method == "HASH";
+  if (!range && !list && !hash) return false;
+  for (const auto &name : plan.partition_names)
+  {
+    if (hash)
+    {
+      size_t place = partitions.count;
+      if (name.size() < 7 && (name[0] == 'p' || name[0] == 'P') && name.size() > 1 && name.find_first_not_of("0123456789", 1) == std::string::npos)
+        place = std::stoul(name.substr(1));
+      for (size_t i = 0; i < partitions.parts.size(); ++i) if (SameFolded(partitions.parts[i].first, name)) place = i;
+      if (place >= partitions.count || (!partitions.parts.empty() && place >= partitions.parts.size())) return false;
+      condition += " OR COALESCE(ABS(" + partitions.expression + "%" + std::to_string(partitions.count) + "),0)=" + std::to_string(place);
+      continue;
+    }
+    size_t place = 0;
+    while (place < partitions.parts.size() && !SameFolded(partitions.parts[place].first, name)) ++place;
+    if (place == partitions.parts.size())
+    {
+      if (plan.missing_partitions) continue;
+      return false;
+    }
+    const auto &values = partitions.parts[place].second;
+    if (values.empty()) return false;
+    if (range)
+      condition += " OR (" + Less(expressions, values[0]) +
+                   (place && !partitions.parts[place - 1].second.empty() ? " AND NOT " + Less(expressions, partitions.parts[place - 1].second[0]) : "") + ")";
+    else if (values[0][0] != "DEFAULT") condition += " OR " + In(expressions, values);
+    else
+    {
+      DdlPartitions::Values others;
+      for (const auto &part : partitions.parts)
+        if (&part.second != &values) others.insert(others.end(), part.second.begin(), part.second.end());
+      condition += " OR " + (others.empty() ? std::string("TRUE") : "NOT " + In(expressions, others));
+    }
+  }
+  return true;
 }
 
 Layouts::Id Layouts::Key(const TableKey &table) const
@@ -131,6 +290,7 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
     if (like) layout = *like;
     layout.collation = like ? layout.collation : plan.collation;
     for (const auto &column : plan.texts) layout.charsets[FoldName(column.first)] = column.second;
+    if (!like) layout.partitions = plan.partitions;
     Set(table, std::move(layout));
   }
   if (plan.operation == "ALTER" && plan.selected)
@@ -155,6 +315,31 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
     }
     for (const auto &column : plan.texts) layout.charsets[FoldName(column.first)] = column.second;
     if (!plan.collation.empty()) layout.collation = plan.collation;
+    auto &partitions = layout.partitions;
+    const auto &change = plan.partition_change;
+    if (change == "SET") partitions = plan.partitions;
+    const auto named = [&](const std::string &name) {
+      for (const auto &other : plan.partition_names) if (SameFolded(name, other)) return true;
+      return false;
+    };
+    if (change == "DROP" || change == "REORGANIZE")
+    {
+      const auto place = std::find_if(partitions.parts.begin(), partitions.parts.end(), [&](const auto &part) { return named(part.first); });
+      const auto index = place - partitions.parts.begin();
+      partitions.parts.erase(std::remove_if(partitions.parts.begin(), partitions.parts.end(),
+                                            [&](const auto &part) { return named(part.first); }), partitions.parts.end());
+      partitions.parts.insert(partitions.parts.begin() + index, plan.partitions.parts.begin(), plan.partitions.parts.end());
+    }
+    if (change == "ADD")
+    {
+      partitions.parts.insert(partitions.parts.end(), plan.partitions.parts.begin(), plan.partitions.parts.end());
+      partitions.count += plan.partitions.count ? plan.partitions.count : static_cast<unsigned>(plan.partitions.parts.size());
+    }
+    if (change == "COALESCE")
+    {
+      partitions.count -= std::min(partitions.count, plan.partitions.count);
+      if (partitions.parts.size() > partitions.count) partitions.parts.resize(partitions.count);
+    }
     Set(table, std::move(layout));
   }
   for (const auto &rename : plan.renames)

@@ -147,7 +147,7 @@ void Extended()
       {"CREATE TABLE t (x ENUM('a'))",
        "CREATE TABLE `app`.`t` (`x` ENUM('a')) ENGINE=DuckDB"},
       {"CREATE TABLE t (x JSON)",
-       "CREATE TABLE `app`.`t` (`x` JSON) ENGINE=DuckDB"},
+       "CREATE TABLE `app`.`t` (`x` LONGTEXT CHARACTER SET utf8mb4 COLLATE `utf8mb4_bin`) ENGINE=DuckDB"},
       {"CREATE TABLE t (x INT(0))",
        "CREATE TABLE `app`.`t` (`x` INT(0)) ENGINE=DuckDB"},
       {"CREATE TABLE t (x VARCHAR(0))",
@@ -234,7 +234,7 @@ void Clauses()
               " CONVERT TO CHARACTER SET utf8mb4 COLLATE `utf8mb4_bin`").converts, "CONVERT TO");
   alter("ADD PARTITION (PARTITION p VALUES LESS THAN (10))", "");
   alter("REMOVE PARTITIONING", "");
-  for (const std::string clause : {"DROP PARTITION p", "TRUNCATE PARTITION p", "ADD n INT AUTO_INCREMENT UNIQUE", "ADD u CHAR(36) DEFAULT uuid()"})
+  for (const std::string clause : {"ADD n INT AUTO_INCREMENT UNIQUE", "ADD u CHAR(36) DEFAULT uuid()"})
     Check(!PlanDdl("ALTER TABLE t " + clause, "app", "app").needs_empty.empty(), "needs an empty table: " + clause);
   Check(PlanDdl("ALTER TABLE t ADD n DATETIME DEFAULT NOW()", "app", "app").needs_empty.empty(), "NOW() is known");
   alter("ADD a REAL, ADD b VARCHAR2(5), ADD c DATE, ADD d NUMBER(5,2)",
@@ -256,7 +256,7 @@ void Clauses()
          "UNIQUE KEY u (a), KEY i (b, id), FULLTEXT KEY ft (k), CONSTRAINT c CHECK (id > 0)) ENGINE=InnoDB AUTO_INCREMENT=7 "
          "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 COMMENT='it''s'",
          " (`id` INT(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'x', `a` ENUM('a','b''c') NOT NULL DEFAULT 'a', "
-         "`b` SET('x','y') DEFAULT NULL, `j` JSON, `k` LONGTEXT, `f` FLOAT(7,2), `y` YEAR(4), `z` BIT(1) DEFAULT b'0', "
+         "`b` SET('x','y') DEFAULT NULL, `j` LONGTEXT CHARACTER SET utf8mb4 COLLATE `utf8mb4_bin`, `k` LONGTEXT, `f` FLOAT(7,2), `y` YEAR(4), `z` BIT(1) DEFAULT b'0', "
          "PRIMARY KEY (`id`), KEY `i` (`b`, `id`)) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4 COLLATE=`utf8mb4_unicode_ci` COMMENT='it''s'");
   create("a INT AUTO_INCREMENT, b INT, PRIMARY KEY (b), UNIQUE (a))",
          " (`a` INT AUTO_INCREMENT, `b` INT, PRIMARY KEY (`b`), KEY `a` (`a`)) ENGINE=DuckDB");
@@ -356,6 +356,65 @@ void Following()
   follow("CREATE TABLE n (y TEXT)", "latin1_bin");
   follow("CREATE TABLE z (y TEXT)", "latin1_bin");
   Check(follow("DROP TABLE n, z") && charset("n", "y") == "none" && layouts.Store() == Layouts().Store(), "dropped");
+}
+void PartitionRows()
+{
+  using myduck::cdc::Layouts;
+  Layouts layouts;
+  const auto plan = [&](const std::string &query, size_t columns = 1) {
+    myduck::cdc::DdlCollations source;
+    source.partition_columns = columns;
+    return PlanDdl(query, "app", "app", false, source);
+  };
+  const auto follow = [&](const std::string &query, size_t columns = 1) { layouts.Follow(plan(query, columns), false, {}); };
+  const auto rows = [&](const std::string &clause) {
+    std::string condition;
+    const auto *layout = layouts.Find({"app", "t"});
+    return layout && layout->PartitionRows(plan("ALTER TABLE t " + clause), condition) ? condition : std::string("unknown");
+  };
+  const auto same = [&](const std::string &clause, const std::string &expected) {
+    Check(rows(clause) == expected, clause + " -> " + rows(clause));
+  };
+  follow("CREATE TABLE t (id INT) PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (5) ENGINE = InnoDB, PARTITION b VALUES LESS THAN (-1), "
+         "PARTITION m VALUES LESS THAN MAXVALUE)");
+  same("DROP PARTITION a", "FALSE OR (((id) IS NULL OR (id)<5))");
+  same("DROP PARTITION B, m", "FALSE OR (((id) IS NULL OR (id)<-1) AND NOT ((id) IS NULL OR (id)<5)) OR (TRUE AND NOT ((id) IS NULL OR (id)<-1))");
+  same("TRUNCATE PARTITION ALL", "TRUE");
+  same("DROP PARTITION x", "unknown");
+  same("DROP PARTITION IF EXISTS x", "FALSE");
+  follow("ALTER TABLE t DROP PARTITION a");
+  layouts = Layouts::Load(layouts.Store(), false);
+  same("DROP PARTITION b", "FALSE OR (((id) IS NULL OR (id)<-1))");
+  follow("ALTER TABLE t REORGANIZE PARTITION m INTO (PARTITION c VALUES LESS THAN (7), PARTITION d VALUES LESS THAN (9))");
+  same("TRUNCATE PARTITION c", "FALSE OR (((id) IS NULL OR (id)<7) AND NOT ((id) IS NULL OR (id)<-1))");
+  follow("ALTER TABLE t ADD PARTITION (PARTITION e VALUES LESS THAN (11))");
+  same("TRUNCATE PARTITION e", "FALSE OR (((id) IS NULL OR (id)<11) AND NOT ((id) IS NULL OR (id)<9))");
+  follow("ALTER TABLE t PARTITION BY LIST (id % 3) (PARTITION a VALUES IN (1, NULL), PARTITION b DEFAULT)");
+  same("DROP PARTITION a", "FALSE OR (((id % 3) IS NOT NULL AND (id % 3)=1) OR ((id % 3) IS NULL))");
+  same("DROP PARTITION b", "FALSE OR NOT (((id % 3) IS NOT NULL AND (id % 3)=1) OR ((id % 3) IS NULL))");
+  follow("ALTER TABLE t PARTITION BY RANGE COLUMNS (a, b) (PARTITION x VALUES LESS THAN (1, '2024-01-01'), PARTITION y VALUES LESS THAN (2, MAXVALUE))");
+  same("DROP PARTITION x", "FALSE OR (((`a` IS NULL OR `a`<1) OR (`a`=1 AND (`b` IS NULL OR `b`<'2024-01-01'))))");
+  follow("ALTER TABLE t PARTITION BY LIST COLUMNS (a, b) (PARTITION x VALUES IN ((1, 'q'), (2, NULL)))");
+  follow("ALTER TABLE t ADD PARTITION (PARTITION y VALUES IN ((3, 'z')))", 2);
+  same("DROP PARTITION y", "FALSE OR ((`a` IS NOT NULL AND `a`=3 AND `b` IS NOT NULL AND `b`='z'))");
+  follow("ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 3");
+  follow("ALTER TABLE t ADD PARTITION PARTITIONS 2");
+  follow("ALTER TABLE t COALESCE PARTITION 1");
+  const std::string hashed = "COALESCE(CASE WHEN (id)>9223372036854775807 THEN (18446744073709551615-(id)+1)%4 ELSE ABS((id)%4) END,0)=";
+  same("TRUNCATE PARTITION p3", "FALSE OR " + hashed + "3");
+  same("TRUNCATE PARTITION p4", "unknown");
+  follow("ALTER TABLE t PARTITION BY KEY (id) PARTITIONS 3");
+  same("TRUNCATE PARTITION p1", "unknown");
+  follow("CREATE TABLE t (a INT, b INT) PARTITION BY RANGE (a + ABS(b)) (PARTITION x VALUES LESS THAN (3))");
+  follow("ALTER TABLE t RENAME COLUMN a TO b, CHANGE b `a``` INT");
+  same("DROP PARTITION x", "FALSE OR (((`b` + ABS(`a```)) IS NULL OR (`b` + ABS(`a```))<3))");
+  follow("CREATE TABLE t (a INT) WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME (PARTITION h HISTORY, PARTITION c CURRENT)");
+  layouts = Layouts::Load(layouts.Store(), false);
+  same("TRUNCATE PARTITION h", "FALSE");
+  same("TRUNCATE PARTITION h, C", "TRUE");
+  same("TRUNCATE PARTITION ALL", "TRUE");
+  follow("ALTER TABLE t DROP SYSTEM VERSIONING, REMOVE PARTITIONING");
+  Check(!layouts.Find({"app", "t"}), "REMOVE PARTITIONING");
 }
 void Names()
 {
@@ -731,6 +790,7 @@ int main()
     Clauses();
     Charsets();
     Following();
+    PartitionRows();
     Names();
     Filtered();
     Swaps();

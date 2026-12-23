@@ -50,7 +50,7 @@ struct SourceSchema
   struct Table
   {
     TableKey name;
-    std::string collation;
+    std::string collation, definition;
     std::vector<std::string> columns, charsets;
   };
   std::vector<Table> columns;

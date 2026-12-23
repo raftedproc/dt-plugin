@@ -495,6 +495,7 @@ class Parser
                                       "TIME", "DATETIME", "TIMESTAMP", "BOOL", "BOOLEAN", "BIT", "JSON", "UUID", "INET4",
                                       "INET6"}))
       Unsupported("the type " + type);
+    if (type == "JSON") return "LONGTEXT CHARACTER SET utf8mb4 COLLATE `utf8mb4_bin`";
     out = type;
     if (Take('('))
     {
@@ -920,12 +921,135 @@ class Parser
     }
     return false;
   }
+  unsigned Count()
+  {
+    if (!Kind('n') || tokens[pos].text.size() > 5 || tokens[pos].text.find_first_not_of("0123456789") != std::string::npos) Unexpected();
+    return static_cast<unsigned>(std::stoul(tokens[pos++].text));
+  }
+  std::string PartitionValue()
+  {
+    std::string out;
+    for (size_t depth = 0; depth || (!Kind(',') && !Kind(')')); ++pos)
+    {
+      if (Kind('e') || Kind(';')) Reject();
+      if (Kind('(')) ++depth;
+      if (Kind(')')) --depth;
+      if (!out.empty() && !tokens[pos].glued) out += ' ';
+      out += Render(tokens[pos]);
+    }
+    const auto word = Upper(out);
+    return word == "MAXVALUE" || word == "NULL" ? word : out;
+  }
+  std::vector<std::string> PartitionTuple()
+  {
+    std::vector<std::string> out;
+    Need('(');
+    do out.push_back(PartitionValue()); while (Take(','));
+    Need(')');
+    return out;
+  }
+  std::vector<std::pair<std::string, DdlPartitions::Values>> PartitionList(size_t columns)
+  {
+    std::vector<std::pair<std::string, DdlPartitions::Values>> out;
+    Need('(');
+    do
+    {
+      Need("PARTITION");
+      out.emplace_back(ColumnName(), DdlPartitions::Values());
+      auto &values = out.back().second;
+      if (Take("DEFAULT")) values.push_back({"DEFAULT"});
+      else if (Take("VALUES"))
+      {
+        if (Take("LESS"))
+        {
+          Need("THAN");
+          if (Take("MAXVALUE")) values.push_back({"MAXVALUE"});
+          else values.push_back(PartitionTuple());
+        }
+        else if (Take("DEFAULT")) values.push_back({"DEFAULT"});
+        else
+        {
+          Need("IN");
+          if (columns > 1)
+          {
+            Need('(');
+            do values.push_back(PartitionTuple()); while (Take(','));
+            Need(')');
+          }
+          else for (auto &value : PartitionTuple()) values.push_back({std::move(value)});
+        }
+      }
+      for (size_t depth = 0; depth || (!Kind(',') && !Kind(')')); ++pos)
+      {
+        if (Kind('e')) Reject();
+        if (Kind('(')) ++depth;
+        if (Kind(')')) --depth;
+      }
+    } while (Take(','));
+    Need(')');
+    return out;
+  }
+  DdlPartitions PartitionBy()
+  {
+    DdlPartitions out;
+    Need("PARTITION");
+    Need("BY");
+    const bool linear = Take("LINEAR");
+    if (Take("HASH"))
+    {
+      out.method = linear ? "OTHER" : "HASH";
+      out.expression = Balanced();
+    }
+    else
+    {
+      out.method = TakeOne({"RANGE", "LIST"});
+      if (out.method.empty()) Unexpected();
+      if (!TakeOne({"COLUMNS", "FIELDS"}).empty())
+      {
+        out.method += " COLUMNS";
+        Need('(');
+        do out.columns.push_back(ColumnName()); while (Take(','));
+        Need(')');
+      }
+      else out.expression = Balanced();
+    }
+    if (Take("PARTITIONS")) out.count = Count();
+    if (Take("SUBPARTITION"))
+    {
+      Need("BY");
+      Take("LINEAR");
+      ++pos;
+      if (Take("ALGORITHM")) pos += 2;
+      Balanced();
+      if (Take("SUBPARTITIONS")) Count();
+    }
+    if (Kind('(')) out.parts = PartitionList(out.columns.size());
+    if (out.method == "HASH") out.count = std::max<unsigned>({1, out.count, static_cast<unsigned>(out.parts.size())});
+    return out;
+  }
+  void PartitionNames()
+  {
+    if (Take("ALL")) return;
+    do plan.partition_names.push_back(ColumnName()); while (Take(','));
+  }
   void Partitions()
   {
     if (!Is("PARTITION")) return;
+    plan.partition_change = "SET";
+    const size_t start = pos;
+    try
+    {
+      plan.partitions = PartitionBy();
+      if (Kind('e')) return;
+    }
+    catch (const std::runtime_error &) {}
+    pos = start;
+    plan.partitions = DdlPartitions();
+    plan.partitions.method = Is("SYSTEM_TIME", 2) ? "SYSTEM_TIME" : "OTHER";
     size_t depth = 0;
     for (; !Kind('e'); ++pos)
     {
+      if (Is("PARTITION") && Is("CURRENT", 2)) plan.partitions.parts.emplace_back(tokens[pos + 1].text, DdlPartitions::Values{{"CURRENT"}});
       if (Kind(';')) Reject();
       if (Kind('(')) ++depth;
       if (Kind(')') && !depth--) Unexpected();
@@ -1038,7 +1162,14 @@ class Parser
         }
         return {};
       }
-      if (Is("PARTITION")) { SkipRest(); return {}; }
+      if (Take("PARTITION"))
+      {
+        IfExists();
+        plan.partition_change = "ADD";
+        if (Take("PARTITIONS")) plan.partitions.count = Count();
+        else plan.partitions.parts = PartitionList(std::max<size_t>(1, collations.partition_columns));
+        return {};
+      }
       if (Is("SYSTEM") && Is("VERSIONING", 1)) Unsupported("system versioning");
       if (Is("PERIOD")) Unsupported("PERIOD");
       Take("COLUMN");
@@ -1079,8 +1210,10 @@ class Parser
       }
       if (Is("PARTITION"))
       {
-        plan.needs_empty = "DROP PARTITION removes rows, and the log does not say which";
-        SkipRest();
+        ++pos;
+        plan.missing_partitions = IfExists();
+        plan.partition_change = "DROP";
+        PartitionNames();
         return {};
       }
       if (Is("SYSTEM") && Is("VERSIONING", 1)) Unsupported("system versioning");
@@ -1177,14 +1310,19 @@ class Parser
     if (Is("ORDER") && Is("BY", 1)) { pos = tokens.size() - 1; return {}; }
     if (Is("PARTITION") || (Is("REMOVE") && Is("PARTITIONING", 1)))
     {
-      if (Is("REMOVE")) pos += 2;
+      if (Is("REMOVE"))
+      {
+        pos += 2;
+        plan.partition_change = "SET";
+      }
       else Partitions();
       return {};
     }
     if (Is("TRUNCATE") && Is("PARTITION", 1))
     {
-      plan.needs_empty = "TRUNCATE PARTITION removes rows, and the log does not say which";
-      pos = tokens.size() - 1;
+      pos += 2;
+      plan.partition_change = "TRUNCATE";
+      PartitionNames();
       return {};
     }
     if (Is("EXCHANGE") && !Selected(current))
@@ -1203,7 +1341,21 @@ class Parser
     if (Is("COALESCE") || Is("REORGANIZE") || Is("REBUILD") || Is("OPTIMIZE") || Is("ANALYZE") || Is("CHECK"))
     {
       if (!Is("PARTITION", 1)) Unexpected();
-      pos = tokens.size() - 1;
+      const bool reorganize = Is("REORGANIZE"), coalesce = Is("COALESCE");
+      pos += 2;
+      if (coalesce)
+      {
+        plan.partition_change = "COALESCE";
+        plan.partitions.count = Count();
+      }
+      else if (reorganize && !Kind('e'))
+      {
+        plan.partition_change = "REORGANIZE";
+        PartitionNames();
+        Need("INTO");
+        plan.partitions.parts = PartitionList(std::max<size_t>(1, collations.partition_columns));
+      }
+      else pos = tokens.size() - 1;
       return {};
     }
     Options options;

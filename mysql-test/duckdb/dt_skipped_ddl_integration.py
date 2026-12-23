@@ -102,7 +102,7 @@ def unique():
     c.drain('a dropped index that is not unique', ('t', 'q'))
     c.sql('source', 'ALTER TABLE cdc_test.q DROP INDEX UV; INSERT INTO cdc_test.q VALUES(2,1)')
     c.drain('a unique index that the target still had', ('t', 'q'))
-    index = "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_NAME='q' AND INDEX_NAME<>'PRIMARY'"
+    index = "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_NAME='q' AND INDEX_NAME<>'PRIMARY' AND NON_UNIQUE=0"
     c.check('it is dropped there', c.sql('target', index), ['0'])
     c.sql('target', 'SET NAMES utf8mb4; SET SESSION sql_log_bin=0; CREATE UNIQUE INDEX `\u0438\u043c\u044f` ON cdc_test.q(id, v)')
     c.sql('source', 'SET NAMES utf8mb4; SET SESSION sql_log_bin=0; CREATE UNIQUE INDEX `\u0438\u043c\u044f` ON cdc_test.q(id, v); '

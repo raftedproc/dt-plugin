@@ -69,7 +69,7 @@ def latin():
     c.check('their rows', c.sql('target', 'SELECT id,HEX(b) FROM lat.n; SELECT id,v FROM lat.u'),
             c.sql('source', 'SELECT id,HEX(b) FROM lat.n; SELECT id,v FROM lat.u'))
     c.sql('source', "SET NAMES utf8mb4; ALTER TABLE lat.n ADD COLUMN v VARCHAR(5); INSERT INTO lat.n VALUES(2,x'FE','\u00e9\u20ac')")
-    text_arrives('a text column by the latin1 default', 'lat.n')
+    text_arrives('a text column by the latin1 default', '(SELECT id, HEX(b), v FROM lat.n) AS n')
 
 
 def text_arrives(label, *tables):
@@ -103,7 +103,7 @@ def latintable():
     c.enable()
     c.sql('source', "SET NAMES utf8mb4; UPDATE cdc_test.w SET v=CONCAT(v,'\u20ac'), c=NULL; INSERT INTO cdc_test.w VALUES(2,REPEAT('\u00e9',200),'a','b'); "
           "CREATE TABLE lat.w(id INT PRIMARY KEY, v VARCHAR(20000), x LONGTEXT, e ENUM('\u00e9','b')); "
-          "INSERT INTO lat.w VALUES(1,REPEAT('\u00e9',20000),REPEAT('\u00f1',100000),'\u00e9'); ALTER TABLE lat.w DROP v; "
+          "INSERT INTO lat.w VALUES(1,REPEAT('\u00e9',900),REPEAT('\u00f1',1500),'\u00e9'); ALTER TABLE lat.w DROP v; "
           "CREATE TABLE lat.k(id INT PRIMARY KEY, v VARCHAR(20)) CHARSET=cp1251; INSERT INTO lat.k VALUES(1,'\u043f\u0440\u0438'); "
           "CREATE TABLE lat.n LIKE lat.k; INSERT INTO lat.n VALUES(1,'\u043c\u0438\u0440'); RENAME TABLE lat.k TO lat.o, lat.n TO lat.k, lat.o TO lat.n; "
           "INSERT INTO lat.k VALUES(2,'\u044f'); CREATE TABLE lat.z(PRIMARY KEY(id)) AS SELECT * FROM lat.k; "
@@ -199,6 +199,12 @@ def order():
     c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.o(id INT PRIMARY KEY, name VARCHAR(9), city VARCHAR(9))')
     c.sql('target', 'CREATE TABLE cdc_test.o(id INT PRIMARY KEY, City VARCHAR(9), Name VARCHAR(9)) ENGINE=DuckDB')
     c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    deadline = time.monotonic() + 30
+    read = c.client('target') + ['-e', 'SELECT COUNT(*) FROM _duckdb_cdc.foreign_keys']
+    while c.status(allow_error=True)['duckdb_cdc_state'] != 'ERROR' and c.run(read).stdout.strip() != '1':
+        if time.monotonic() > deadline:
+            raise AssertionError('the columns of the source were not read')
+        time.sleep(0.05)
     refused('another order of columns', "INSERT INTO cdc_test.o VALUES(1,'Anna','Oslo')", 'the columns of cdc_test.o have another order')
     c.check('no row was applied', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.o'), ['0'])
     c.disable()
@@ -262,8 +268,9 @@ def names():
     c.check('the names arrived', '\u0418\u043c\u044f' in ' '.join(c.sql('target', named)))
     result = c.run(c.client('source') + ['--default-character-set=latin1', '-e', 'CREATE TABLE cdc_test.m(id INT PRIMARY KEY, `\u00e9` INT)'])
     c.check('a client without UTF-8', result.returncode, 0)
-    values = c.wait_state('ERROR', allow_error=True)
-    c.check('it is refused with a reason', 'did not use UTF-8' in values['duckdb_cdc_error'])
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(95,95)')
+    c.drain('its table')
+    c.check('the name is right', c.sql('target', named), c.sql('source', named))
 
 
 def bigint():

@@ -20,6 +20,15 @@ struct DdlForeignKey
   std::string on_delete, on_update;
 };
 
+struct DdlPartitions
+{
+  using Values = std::vector<std::vector<std::string>>;
+  std::string method, expression;
+  std::vector<std::string> columns;
+  std::vector<std::pair<std::string, Values>> parts;
+  unsigned count = 0;
+};
+
 struct DdlPlan
 {
   std::string sql;
@@ -50,6 +59,10 @@ struct DdlPlan
   std::string convert_charset;
   bool implicit_timestamp = false;
   std::string needs_empty;
+  std::string partition_change;
+  DdlPartitions partitions;
+  std::vector<std::string> partition_names;
+  bool missing_partitions = false;
   TableKey like;
   std::vector<TableKey> dropped;
   std::vector<DdlForeignKey> add_keys;
@@ -78,6 +91,7 @@ struct DdlCollations
   uint64_t sql_mode = kNoBackslashEscapes;
   bool explicit_timestamp = true;
   std::vector<std::string> timestamps = {};
+  size_t partition_columns = 1;
 };
 
 size_t SkipComment(const std::string &query, size_t offset);

@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -271,6 +272,17 @@ static uint64_t PositionCompactWrites()
 #endif
 }
 
+static const char *Hint(unsigned code)
+{
+  switch (code)
+  {
+  case 1173: return ": the table has no PRIMARY KEY, which the target needs";
+  case 1478: case 1910: return ": the DuckDB engine does not support an option or a column of the table";
+  case 4025: return ": a row that the table already had breaks a CHECK or is not valid JSON";
+  }
+  return "";
+}
+
 struct Link
 {
   MYSQL *mysql = nullptr;
@@ -306,7 +318,7 @@ struct Link
     {
       const unsigned code = mysql_errno(mysql);
       const std::string error = mysql_error(mysql);
-      const std::string message = SqlFailureMessage(code, sql, tables) + FailureCause(error);
+      const std::string message = SqlFailureMessage(code, sql, tables) + Hint(code) + FailureCause(error);
       if (IsLockConflict(code) || Passes(error)) throw LockConflict(code, message);
       throw std::runtime_error(message);
     }
@@ -771,6 +783,18 @@ struct Applier::Impl : Link
         TableLayout layout;
         layout.collation = source.collation;
         for (size_t i = 0; i < source.columns.size(); ++i) layout.charsets[FoldName(source.columns[i])] = source.charsets[i];
+        if (!source.definition.empty())
+        {
+          Statement created;
+          created.database = source.name.database;
+          created.query = source.definition;
+          for (const char *mark : {"/*!50100 ", "/*!50500 ", "*/"})
+            for (size_t at; (at = created.query.find(mark)) != std::string::npos;) created.query.erase(at, std::strlen(mark));
+          created.collations.sql_mode = 0;
+          created.collations.utf8_names = true;
+          try { layout.partitions = Plan(created).partitions; }
+          catch (const std::runtime_error &) { layout.partitions.method = "OTHER"; }
+        }
         layouts.Set(source.name, std::move(layout));
       }
       for (const auto &source : schema.databases) layouts.SetDatabase(source.first, source.second);
@@ -1221,7 +1245,7 @@ struct Applier::Impl : Link
     const std::string error = ClearDdlMarker(ddl_directory);
     if (!error.empty()) WarnDdlMarkerClear(error.c_str());
   }
-  void InContext(const Statement &statement, const std::string &sql)
+  Rows InContext(const Statement &statement, const std::string &sql, const std::string &name, unsigned fields = 0)
   {
     const auto microseconds = std::to_string(1000000 + statement.microseconds).substr(1);
     Sql("SET SESSION sql_mode=" + std::to_string(statement.Mode()) + ",timestamp=" + std::to_string(statement.timestamp) +
@@ -1229,17 +1253,83 @@ struct Applier::Impl : Link
         (statement.time_zone.empty() ? "" : ",time_zone=CONVERT(" + Hex(statement.time_zone) + " USING utf8mb4)"));
     const std::string restore = std::string("SET SESSION sql_mode=") + kSessionMode +
                                 ",timestamp=DEFAULT,sql_if_exists=0,time_zone=DEFAULT";
-    try { Sql(sql); }
+    struct Named
+    {
+      std::string &tables;
+      ~Named() { tables.clear(); }
+    } named{tables};
+    tables = name;
+    Rows rows;
+    try { rows = Sql(sql, fields); }
     catch (...)
     {
+      tables.clear();
       try { Sql(restore); } catch (...) {}
       throw;
     }
     Sql(restore);
+    return rows;
+  }
+  void ResolvePartitions(const Statement &statement, DdlPlan &plan)
+  {
+    for (auto &part : plan.partitions.parts)
+      for (auto &row : part.second)
+        for (auto &value : row)
+        {
+          const size_t sign = value[0] == '-';
+          if (value == "MAXVALUE" || value == "NULL" || value == "DEFAULT" || value[0] == '\'' ||
+              (value.size() > sign && value.find_first_not_of("0123456789", sign) == std::string::npos)) continue;
+          const std::string read = "SELECT CAST(" + value + " AS CHAR)";
+          const auto found = statement.system_time_zone ?
+              Source("SET STATEMENT time_zone='SYSTEM',sql_mode=" + std::to_string(statement.collations.sql_mode) + " FOR " + read, 1) :
+              InContext(statement, read, plan.database + "." + plan.table, 1);
+          Require(found.size() == 1, "missing value of a partition");
+          value = found[0][0].find_first_not_of("-0123456789") == std::string::npos ? found[0][0] : "'" + found[0][0] + "'";
+        }
+  }
+  bool DropPartitions(const DdlPlan &plan, const SpoolRecord &record)
+  {
+    if (plan.partition_change != "DROP" && plan.partition_change != "TRUNCATE") return false;
+    const std::string table = Quote(plan.database) + "." + Quote(plan.table);
+    const auto *layout = layouts.Find({plan.database, plan.table});
+    std::string condition;
+    const bool text = layout && layout->partitions.method == "LIST COLUMNS" ?
+        std::any_of(layout->partitions.columns.begin(), layout->partitions.columns.end(),
+                    [&](const std::string &name) {
+                      const auto found = layout->charsets.find(FoldName(name));
+                      return found != layout->charsets.end() && found->second != TableLayout::kOtherLength;
+                    }) :
+        layout && layout->partitions.method == "RANGE COLUMNS" && !Sql("SELECT 1 FROM information_schema.COLUMNS WHERE CHARACTER_SET_NAME IS NOT NULL AND " +
+             AnyCaseFilter(plan.database, plan.table) + " AND LOWER(COLUMN_NAME) IN (" +
+             std::accumulate(layout->partitions.columns.begin(), layout->partitions.columns.end(), std::string("''"),
+                             [](const std::string &list, const std::string &name) { return list + "," + Hex(FoldName(name)); }) +
+             ") LIMIT 1", 1).empty();
+    if (!layout || text || !layout->PartitionRows(plan, condition))
+    {
+      if (Sql("SELECT 1 FROM " + table + " LIMIT 1", 1).empty()) return false;
+      throw std::runtime_error("DT: the source removed partitions of " + plan.database + "." + plan.table + ", and it is not "
+                               "known which rows were in them; take a new snapshot");
+    }
+    Sql("BEGIN");
+    if (condition != "FALSE")
+    {
+      tables = plan.database + "." + plan.table;
+      try { Sql("DELETE FROM " + table + " WHERE " + condition); }
+      catch (...) { tables.clear(); throw; }
+      tables.clear();
+    }
+    ++position_writes;
+    Save(record);
+    FollowDdl(plan);
+    Commit();
+    checkpoint = {record.sequence, record.source_file, record.source_position};
+    staged = checkpoint;
+    ForgetTables(plan);
+    return true;
   }
   void ExecuteDdl(const Statement &statement, const DdlPlan &plan, const SpoolRecord &record, const std::string &marker)
   {
-    InContext(statement, plan.sql);
+    InContext(statement, plan.sql, plan.database + "." + plan.table);
     if (ddl_directory.fd >= 0 && !WriteDdlMarker(ddl_directory, marker))
       WarnDdlMarker(ddl_directory.path.c_str());
     CompleteDdl(plan, record);
@@ -1410,16 +1500,17 @@ struct Applier::Impl : Link
     for (const auto &name : plan.dropped_indexes)
       if (definition.find("unique key " + FoldName(Quote(name)) + " (") != std::string::npos)
         plan.body += (plan.body.empty() ? " DROP INDEX " : ", DROP INDEX ") + Quote(name);
-    if (!plan.converts && !plan.changed.empty())
+    if (!plan.changed.empty())
     {
-      const std::string probe = ServiceTable(DDL_PROBE), drop = "DROP TABLE IF EXISTS " + probe;
+      const std::string probe = ServiceTable(DDL_PROBE), drop = "DROP TABLE IF EXISTS " + probe,
+                      name = plan.database + "." + plan.table;
       Sql(drop);
       CreateProbe(LastCell(before));
       const auto old = Types(DDL_PROBE);
-      InContext(statement, "ALTER TABLE " + probe + plan.body + ", ALGORITHM=COPY");
+      InContext(statement, "ALTER TABLE " + probe + plan.body + ", ALGORITHM=COPY", name);
       const auto now = Types(DDL_PROBE);
       Sql(drop);
-      plan.converts = ConvertsColumns(plan, old, now);
+      plan.converts |= ConvertsColumns(plan, old, now);
       if (timestamps)
       {
         *timestamps = ChangesTimestamps(plan, old, now);
@@ -1433,11 +1524,12 @@ struct Applier::Impl : Link
   }
   bool LooksApplied(const Statement &statement, const DdlPlan &plan, const std::string &before, const std::string &current)
   {
-    const std::string probe = ServiceTable(DDL_PROBE), drop = "DROP TABLE IF EXISTS " + probe;
+    const std::string probe = ServiceTable(DDL_PROBE), drop = "DROP TABLE IF EXISTS " + probe,
+                      name = plan.database + "." + plan.table;
     const bool create = plan.operation == "CREATE";
     Sql(drop);
-    if (create) InContext(statement, "CREATE TABLE " + probe + plan.body);
-    else Sql("CREATE TABLE " + probe + LastCell(before));
+    if (create) InContext(statement, "CREATE TABLE " + probe + plan.body, name);
+    else CreateProbe(LastCell(before));
     const auto copy = Snapshot("_duckdb_cdc", DDL_PROBE);
     if (create)
     {
@@ -1445,7 +1537,7 @@ struct Applier::Impl : Link
       return NeutralSequences(copy) == NeutralSequences(current) &&
              Sql("SELECT 1 FROM " + Quote(plan.database) + "." + Quote(plan.table) + " LIMIT 1", 1).empty();
     }
-    InContext(statement, "ALTER TABLE " + probe + plan.body);
+    InContext(statement, "ALTER TABLE " + probe + plan.body, name);
     const auto altered = Snapshot("_duckdb_cdc", DDL_PROBE);
     Sql(drop);
     return AlterApplied(before, copy, altered, current);
@@ -1477,9 +1569,11 @@ struct Applier::Impl : Link
       RecoverSwap(plan, record, row);
       return;
     }
+    ResolvePartitions(statement, plan);
     if (row[8] == "0" && (plan.dropped.size() > 1 || (plan.operation == "CREATE" && plan.replace)))
     {
       if (!plan.dropped.empty() && !plan.if_exists) plan.sql.replace(0, 10, "DROP TABLE IF EXISTS");
+      if (plan.replace) Sql("DROP TABLE IF EXISTS " + Quote(plan.database) + "." + Quote(plan.table));
       ExecuteDdl(statement, plan, record, MarkerText(record, row[3], row[4], row[5]));
       return;
     }
@@ -1661,6 +1755,7 @@ struct Applier::Impl : Link
       throw std::runtime_error("DT: " + plan.operation + " of " + plan.database + "." + plan.table + " converts between "
                                "TIMESTAMP and another type in the system time zone of the source, and the target has "
                                "another one; start the target in the same time zone");
+    statement.system_time_zone = true;
     const std::string moment = "'1970-01-01 00:00:00' + INTERVAL " + std::to_string(statement.timestamp) + " SECOND";
     statement.time_zone = Source("SELECT TIME_FORMAT(TIMEDIFF(CONVERT_TZ(" + moment + ",'+00:00','SYSTEM')," + moment +
                                  "),'%H:%i')", 1).at(0).at(0);
@@ -1753,11 +1848,11 @@ struct Applier::Impl : Link
     }
     if (plan.operation == "ALTER")
       if (const auto *layout = layouts.Find({plan.database, plan.table}))
-        if (!layout->collation.empty())
-        {
-          statement.collations.table = layout->collation;
-          plan = Plan(statement);
-        }
+      {
+        statement.collations.table = layout->collation;
+        statement.collations.partition_columns = std::max<size_t>(1, layout->partitions.columns.size());
+        plan = Plan(statement);
+      }
     if (plan.implicit_timestamp && plan.operation == "ALTER")
     {
       for (const auto &row : Sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE DATA_TYPE='timestamp' AND " +
@@ -1815,8 +1910,14 @@ struct Applier::Impl : Link
         !Sql("SELECT 1 FROM " + Quote(plan.database) + "." + Quote(plan.table) + " LIMIT 1", 1).empty())
       throw std::runtime_error("DT: cannot repeat " + plan.operation + " of " + plan.database + "." + plan.table + ": " +
                                plan.needs_empty + "; take a new snapshot");
+    if (DropPartitions(plan, record)) return;
     bool timestamps = false;
     Prepare(statement, plan, before, &timestamps);
+    if (!plan.partitions.parts.empty() && plan.partitions.method != "SYSTEM_TIME")
+    {
+      UseTimeZone(statement, plan, timestamps);
+      ResolvePartitions(statement, plan);
+    }
     if (plan.nothing)
     {
       PassDdl(plan, record);
@@ -1831,7 +1932,7 @@ struct Applier::Impl : Link
         FollowFilled(plan);
         return;
       }
-      InContext(statement, plan.sql);
+      InContext(statement, plan.sql, plan.database + "." + plan.table);
       FollowFilled(plan);
       return;
     }

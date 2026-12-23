@@ -83,6 +83,26 @@ TABLE_NAMES = [
     "ON DELETE CASCADE); INSERT INTO `\u0411.\u0442` VALUES(1),(2); INSERT INTO `\u0447` VALUES(1,1),(2,2); DELETE FROM `\u0411.\u0442` WHERE id=1; "
     "RENAME TABLE `\u0411.\u0442` TO `\u0431`, `\u0447` TO `\u0411.\u0442`; DELETE FROM `\u0431`",
 ]
+PARTITIONS = [
+    "CREATE TABLE x(id INT, d DATE, PRIMARY KEY(id,d)) PARTITION BY RANGE(TO_DAYS(d))(PARTITION a VALUES LESS THAN(TO_DAYS('2024-01-01')), "
+    "PARTITION b VALUES LESS THAN(TO_DAYS('2024-02-01')), PARTITION m VALUES LESS THAN MAXVALUE); INSERT INTO x VALUES(1,'2023-05-05'),"
+    "(2,'2024-01-01'),(3,'2024-01-31'),(4,'2024-02-01'); ALTER TABLE x DROP PARTITION b; INSERT INTO x VALUES(9,'2024-01-05')",
+    "CREATE TABLE x(id INT PRIMARY KEY, v INT) PARTITION BY RANGE(id)(PARTITION a VALUES LESS THAN(5), PARTITION b VALUES LESS THAN(10), "
+    "PARTITION m VALUES LESS THAN MAXVALUE); INSERT INTO x VALUES(-1,1),(4,1),(5,1),(9,1),(10,1); ALTER TABLE x TRUNCATE PARTITION b; "
+    "ALTER TABLE x REORGANIZE PARTITION m INTO (PARTITION n VALUES LESS THAN(20), PARTITION o VALUES LESS THAN MAXVALUE); "
+    "INSERT INTO x VALUES(15,1),(25,1); ALTER TABLE x DROP PARTITION n, a",
+    "CREATE TABLE x(id INT, y YEAR, PRIMARY KEY(id,y)) PARTITION BY LIST(y)(PARTITION a VALUES IN(2020,2021), PARTITION b DEFAULT); "
+    "INSERT INTO x VALUES(1,2020),(2,2021),(3,2022); ALTER TABLE x DROP PARTITION b; ALTER TABLE x ADD PARTITION(PARTITION c VALUES IN(2030)); "
+    "INSERT INTO x VALUES(7,2030); ALTER TABLE x TRUNCATE PARTITION a",
+    "CREATE TABLE x(id INT, a INT, d DATE, PRIMARY KEY(id,a,d)) PARTITION BY RANGE COLUMNS(a,d)(PARTITION a VALUES LESS THAN(5,'2024-01-01'), "
+    "PARTITION b VALUES LESS THAN(7,MAXVALUE), PARTITION m VALUES LESS THAN(MAXVALUE,MAXVALUE)); INSERT INTO x VALUES(1,4,'2025-01-01'),"
+    "(2,5,'2023-01-01'),(3,5,'2024-01-01'),(4,7,'2025-01-01'),(5,8,'2020-01-01'); ALTER TABLE x DROP PARTITION b",
+    "CREATE TABLE x(id INT PRIMARY KEY, v INT) PARTITION BY HASH(id) PARTITIONS 3; INSERT INTO x VALUES(-4,1),(0,1),(1,1),(2,2),(3,3),(4,4); "
+    "ALTER TABLE x TRUNCATE PARTITION p1; ALTER TABLE x ADD PARTITION PARTITIONS 1; ALTER TABLE x TRUNCATE PARTITION p0",
+    "SET time_zone='+05:00'; CREATE TABLE x(id INT, e TIMESTAMP NOT NULL, PRIMARY KEY(id,e)) PARTITION BY RANGE(UNIX_TIMESTAMP(e))"
+    "(PARTITION a VALUES LESS THAN(UNIX_TIMESTAMP('2024-01-01 00:00:00')), PARTITION m VALUES LESS THAN MAXVALUE); "
+    "INSERT INTO x VALUES(1,'2023-12-31 23:59:59'),(2,'2024-01-01 00:00:00'); ALTER TABLE x DROP PARTITION a",
+]
 PARENT = 'CREATE TABLE p(id INT PRIMARY KEY, k INT); INSERT INTO p VALUES(1,10),(2,20),(3,30); '
 CHILD = 'CREATE TABLE x(id INT PRIMARY KEY, p INT%s); INSERT INTO x VALUES(1,1),(2,2),(3,3); '
 KEYS = [
@@ -127,6 +147,22 @@ def apply(cases):
             c.sql('source', NAMES + 'USE cdc_test; SET foreign_key_checks=0; ' + '; '.join(f'DROP TABLE `{table}`' for table in tables))
 
 
+def old_partitions():
+    c.setup()
+    rows = 'INSERT INTO cdc_test.x VALUES(1,1),(15,2),(50,3)'
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.x(id INT PRIMARY KEY, v INT) PARTITION BY RANGE(id)'
+          '(PARTITION a VALUES LESS THAN(10), PARTITION b VALUES LESS THAN(20), PARTITION m VALUES LESS THAN MAXVALUE); ' + rows)
+    c.sql('target', 'CREATE TABLE cdc_test.x(id INT PRIMARY KEY, v INT) ENGINE=DuckDB; ' + rows)
+    c.enable()
+    c.sql('source', 'USE cdc_test; UPDATE x SET v=v+1; ALTER TABLE x DROP PARTITION b')
+    compare('a partition of a table that was there before', 1)
+    c.stop('target')
+    c.start('target')
+    c.enable()
+    c.sql('source', 'USE cdc_test; INSERT INTO x VALUES(12,1); ALTER TABLE x DROP PARTITION a')
+    compare('a partition after a restart', 2)
+
+
 def databases():
     c.setup()
     c.stop('target')
@@ -163,6 +199,8 @@ def rows_not_in_the_log():
     c.sql('source', 'USE cdc_test; CREATE TABLE x(id INT PRIMARY KEY) PARTITION BY RANGE(id)(PARTITION a VALUES LESS THAN(10), '
           'PARTITION b VALUES LESS THAN(20)); ALTER TABLE x DROP PARTITION a; INSERT INTO x VALUES(15)')
     compare('an empty partition is dropped', 1)
+    c.sql('source', 'USE cdc_test; CREATE TABLE y(id INT PRIMARY KEY) PARTITION BY KEY(id) PARTITIONS 2; ALTER TABLE y TRUNCATE PARTITION p0')
+    compare('an empty table with another kind of partitions', 2)
     refused('a table with rows', 'ALTER TABLE cdc_test.x ADD n INT AUTO_INCREMENT, ADD KEY(n)', 'numbers the rows that exist')
 
 
@@ -175,7 +213,8 @@ def nulls():
     refused('a column with NULLs', "SET sql_mode=''; ALTER TABLE cdc_test.x ADD b INT, MODIFY w INT NOT NULL", '`w` became NOT NULL')
 
 
-SCENARIOS = {'alters': lambda: apply(ALTERS), 'creates': lambda: apply(CREATES), 'keys': lambda: apply(KEYS), 'names': lambda: apply(TABLE_NAMES),
+SCENARIOS = {'alters': lambda: apply(ALTERS), 'creates': lambda: apply(CREATES), 'keys': lambda: apply(KEYS), 'names': lambda: apply(TABLE_NAMES), 'partitions': lambda: apply(PARTITIONS),
+             'old_partitions': old_partitions,
              'nulls': nulls, 'databases': databases, 'unlogged': rows_not_in_the_log}
 
 if __name__ == '__main__':
