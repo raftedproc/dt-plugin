@@ -1441,7 +1441,7 @@ struct Applier::Impl : Link
     if (!committer) committer = std::make_unique<Worker>();
     if (!open_batches) open_first = inflight_batch;
     ++open_batches;
-    open_bytes += inflight_total;
+    open_bytes += StagedBytes(inflight_total, inflight_rows.changes);
     AddRows(open_rows, inflight_rows);
     open_target = inflight_target;
     inflight_effects.clear();

@@ -388,7 +388,7 @@ These have no settings.
 Three earlier settings are now ON by default (previously OFF): `duckdb_cdc_apply_pipeline`, `duckdb_cdc_apply_accumulate` and `duckdb_cdc_native_decode`. A config that does not set them works like this after the upgrade:
 
 - the next batch is prepared during the COMMIT of the previous one (pipeline);
-- accumulated batches commit together. The applier checks `duckdb_cdc_accumulate_bytes` (512 MiB) after each batch, so the last batch can take the total above the threshold;
+- accumulated batches commit together. The applier checks `duckdb_cdc_accumulate_bytes` (512 MiB) after each batch. It counts the bytes of the row events plus 128 bytes for each row, close to what small rows take in memory. These rows are outside `duckdb_memory_limit`, and up to twice this size can be held at once: the rows being committed and the next ones. The check comes after a batch, so the last batch can take the total above the threshold;
 - the plugin decodes row events itself.
 
 Tables that take part in a FOREIGN KEY, as child or as parent, are not accepted by the staged apply (`duckdb-cdc-apply-pipeline=ON` or `duckdb-cdc-inject-workers` above 1), with native decode on or off: the data transfer stops with ERROR before any row of the batch is written, and the server log names the table. To transfer such tables set `duckdb-cdc-apply-pipeline=OFF` and `duckdb-cdc-inject-workers=1` and restart the server.
