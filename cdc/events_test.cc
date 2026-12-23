@@ -75,6 +75,37 @@ int main()
   Reject([&] { DecodeEffects(format + data, "db"); });
   Reject([&] { DecodeEffects(format + table, "db"); });
   Need(DecodeEffects(format + table + data + Query("ROLLBACK"), "db").statements.empty());
+  const auto one= table + data;
+  std::string kept;
+  const auto drop= [&](const std::string &events) { return DropRolledBack(format + events, kept); };
+  const auto is= [&](unsigned count) { std::string all= format; while (count--) all+= one; return kept == all; };
+  const auto set= [](const std::string &name) { return Query("SAVEPOINT `" + name + "`"); };
+  const auto back= [](const std::string &name) { return Query("ROLLBACK TO `" + name + "`"); };
+  Need(!drop(Query("BEGIN") + one + Query("COMMIT")) && !drop(Query("DROP TABLE t")));
+  Need(drop(one + set("s") + one) && is(2));
+  Need(drop(one + set("s") + one + back("s") + one) && is(2));
+  Need(drop(one + set("s") + one + back("S") + back("s")) && is(1));
+  Need(drop(one + set("a") + one + set("b") + one + back("a") + one) && is(2));
+  Need(drop(one + set("a") + one + set("b") + one + back("b") + one + back("a")) && is(1));
+  Need(drop(set("a``b c") + one + back("a``b c") + one) && is(1));
+  Need(drop(one + Query("SAVEPOINT \"s\"") + one + Query("ROLLBACK TO s") + one) && is(2));
+  Need(drop(one + set("s") + one + back("s") + set("s") + one + back("s") + one) && is(2));
+  Need(drop(one + set("s") + one + set("s") + one) && is(3));
+  Reject([&] { drop(one + set("s") + one + set("s") + one + back("s")); });
+  Reject([&] { drop(one + set("\xC3\xA9") + one + set("e") + one + back("\xC3\xA9")); });
+  Reject([&] { drop(one + set("a") + one + back("b")); });
+  Reject([&] { drop(one + set("a") + one + set("b") + one + back("a") + back("b")); });
+  Reject([&] { drop(one + Query("SAVEPOINT `s")); });
+  auto foreign= back("s");
+  foreign[5]= 7;
+  Reject([&] { drop(one + set("s") + one + foreign); });
+  Need(drop(one + set("s") + foreign + one) && is(2));
+  Need(drop(one + set("\xC3\xA9") + one + back("\xC3\xA9")) && is(1));
+  Reject([&] { drop(one + set("\xC3\xA9") + one + set("e") + one + back("e")); });
+  std::string many;
+  for (unsigned i= 0; i < 20000; ++i) many+= set("s" + std::to_string(i)) + one + back("s" + std::to_string(i));
+  Need(drop(one + many + one) && is(2));
+  Need(drop(one + set("s") + one + back("s")) && DecodeEffects(kept, "db").statements.size() == 1);
   auto stream= format + table + data;
   for (size_t i= 1; i < stream.size(); ++i)
   {

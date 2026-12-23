@@ -68,6 +68,7 @@ struct ParentTables
 std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
                                         const TableSelection *selection= nullptr);
 
+bool DropRolledBack(const std::string &payload, std::string &kept);
 bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence);
 
 class RowShapeCache

@@ -1381,11 +1381,14 @@ struct Applier::Impl : Link
       }
       const bool ends = identified && source_tables.Ends(domain, sequence);
       Effects effect;
+      std::string without_rolled_back;
+      const std::string *payload = &record.payload;
       {
         Duration duration{timings.decode_us};
-        effect = DecodeEffects(record.payload, database, selection.get(), &shapes);
+        if (DropRolledBack(record.payload, without_rolled_back)) payload = &without_rolled_back;
+        effect = DecodeEffects(*payload, database, selection.get(), &shapes);
       }
-      Require(!selection || effect.transaction_end || record.payload == effect.format,
+      Require(!selection || effect.transaction_end || *payload == effect.format,
               "incomplete filtered transaction payload");
       Require(!selection || static_cast<unsigned char>(effect.format[effect.format.size() - 5]) == 1,
               "table selection requires CRC32 events");
@@ -1409,7 +1412,7 @@ struct Applier::Impl : Link
       if (!cascades.Empty() && !effect.rollback)
       {
         Duration duration{timings.decode_us};
-        for (auto &change : ParentChanges(record.payload, cascades, selection.get()))
+        for (auto &change : ParentChanges(*payload, cascades, selection.get()))
           if (cascades.Relevant(change)) parents.push_back(std::move(change));
       }
       if (staging && !effects.empty() && cascading != (ends || !parents.empty())) break;
