@@ -471,6 +471,7 @@ struct Applier::Impl : Link
   ApplyTimings timings;
   std::set<std::pair<std::string, std::string>> validated;
   std::map<TableKey, bool, TableKeyLess> checked;
+  std::map<TableKey, NativeTableMeta, TableKeyLess> described;
   NativeBatch native;
   RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
@@ -942,6 +943,26 @@ struct Applier::Impl : Link
     }
     commit_calls_total.fetch_add(1, std::memory_order_relaxed);
   }
+  void ForgetTables(const DdlPlan &plan)
+  {
+    std::vector<TableKey> tables{{plan.database, plan.table}, {plan.new_database, plan.new_table}};
+    for (const auto &rename : plan.renames)
+    {
+      tables.push_back(rename.first);
+      tables.push_back(rename.second);
+    }
+    const auto touched = [&](const std::string &database, const std::string &table) {
+      return std::any_of(tables.begin(), tables.end(), [&](const TableKey &key) {
+        return !strcasecmp(key.database.c_str(), database.c_str()) && !strcasecmp(key.table.c_str(), table.c_str());
+      });
+    };
+    for (auto entry = validated.begin(); entry != validated.end();)
+      entry = touched(entry->first, entry->second) ? validated.erase(entry) : std::next(entry);
+    for (auto entry = described.begin(); entry != described.end();)
+      entry = touched(entry->first.database, entry->first.table) ? described.erase(entry) : std::next(entry);
+    checked.clear();
+    native.Forget();
+  }
   void FinishDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
     Sql("BEGIN");
@@ -952,9 +973,7 @@ struct Applier::Impl : Link
     Commit();
     checkpoint = {record.sequence, record.source_file, record.source_position};
     staged = checkpoint;
-    validated.clear();
-    checked.clear();
-    native.Forget();
+    ForgetTables(plan);
     ClearMarker();
   }
   std::string MarkerText(const SpoolRecord &record, const std::string &sql,
@@ -1209,8 +1228,13 @@ struct Applier::Impl : Link
     Commit();
     checkpoint = {record.sequence, record.source_file, record.source_position};
     staged = checkpoint;
-    validated.clear();
-    checked.clear();
+    if (!skipped.table.table.empty())
+    {
+      DdlPlan touched;
+      touched.database = skipped.table.database;
+      touched.table = skipped.table.table;
+      ForgetTables(touched);
+    }
     ++skipped_ddl;
     NoteSkippedDdl(skipped.what + " at " + record.source_file + ":" + std::to_string(record.source_position),
                    skipped.changes_queries);
@@ -1254,6 +1278,12 @@ struct Applier::Impl : Link
   }
   void DescribeNative(const std::string &db, const std::string &table)
   {
+    const auto known = described.find({db, table});
+    if (known != described.end())
+    {
+      native.Describe(known->second);
+      return;
+    }
     NativeTableMeta meta;
     meta.database = db;
     meta.table = table;
@@ -1272,6 +1302,7 @@ struct Applier::Impl : Link
         if (key[0] == column.name) column.primary = true;
       meta.columns.push_back(std::move(column));
     }
+    described.emplace(TableKey{db, table}, meta);
     native.Describe(std::move(meta));
   }
   [[noreturn]] static void ThrowCleanup(const std::string &error)
