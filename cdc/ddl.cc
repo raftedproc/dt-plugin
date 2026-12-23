@@ -106,10 +106,14 @@ class Parser
   const std::string *allowed;
   const TableSelection *selection;
   const bool folded;
+  const DdlCollations &collations;
   std::set<std::string> columns, indexes;
   std::vector<std::string> references;
   bool primary = false;
   bool auto_increment = false;
+  bool text = false;
+  bool charset_given = false;
+  bool table_default = false;
 
   bool Is(const std::string &word) const
   {
@@ -161,6 +165,38 @@ class Parser
     for (char c : tokens[pos++].text) { n = n * 10 + c - '0'; if (n > max) Reject(); }
     return n;
   }
+  bool Charset()
+  {
+    if (!Take("CHARSET"))
+    {
+      if (!Take("CHARACTER")) return false;
+      Need("SET");
+    }
+    Take('=');
+    Need("UTF8MB4");
+    return true;
+  }
+  std::string Collation(bool &named, bool &own_charset)
+  {
+    std::string out;
+    if (Charset())
+    {
+      own_charset = true;
+      out = " CHARACTER SET utf8mb4";
+    }
+    if (Take("COLLATE"))
+    {
+      named = true;
+      Take('=');
+      return out + " COLLATE " + Quote(Identifier());
+    }
+    if (own_charset && !collations.utf8mb4.empty())
+    {
+      named = true;
+      out += " COLLATE " + Quote(collations.utf8mb4);
+    }
+    return out;
+  }
   std::string Type(bool &integer)
   {
     if (tokens[pos].kind != 'w') Reject();
@@ -175,6 +211,8 @@ class Parser
         type == "TINYBLOB" || type == "BLOB" || type == "MEDIUMBLOB" || type == "LONGBLOB" ||
         type == "TINYTEXT" || type == "TEXT" || type == "MEDIUMTEXT" || type == "LONGTEXT";
     if (!integer && !decimal && !floating && !chars && !temporal && !plain) Reject();
+    const bool stores_text = type == "CHAR" || type == "VARCHAR" ||
+                             (type.size() >= 4 && type.compare(type.size() - 4, 4, "TEXT") == 0);
     const bool params = Take('(');
     if (params)
     {
@@ -199,6 +237,11 @@ class Parser
       if (!integer && !decimal && !floating) Reject();
       out += " UNSIGNED";
     }
+    if (!stores_text) return out;
+    bool named = false, own_charset = false;
+    out += Collation(named, own_charset);
+    text |= !named && !own_charset;
+    charset_given |= own_charset && !named;
     return out;
   }
   std::string Literal(bool &null)
@@ -322,24 +365,30 @@ class Parser
         Need('=');
         if (!Take("INNODB") && !Take("DUCKDB")) Reject();
       }
-      else if (Take("DEFAULT"))
+      else
       {
-        if (charset) Reject();
+        Take("DEFAULT");
+        if (Take("COLLATE"))
+        {
+          if (collate) Reject();
+          collate = true;
+          Take('=');
+          out += " COLLATE=" + Quote(Identifier());
+          continue;
+        }
+        if (charset || !Charset()) Reject();
         charset = true;
-        Need("CHARSET");
-        Need('=');
-        Need("UTF8MB4");
         out += " DEFAULT CHARSET=utf8mb4";
       }
-      else if (Take("COLLATE"))
-      {
-        if (collate) Reject();
-        collate = true;
-        Take('=');
-        out += " COLLATE=" + Quote(Identifier());
-      }
-      else Reject();
     }
+    const std::string &wanted = charset ? collations.utf8mb4 : collations.table;
+    if (!collate && !wanted.empty())
+    {
+      collate = true;
+      out += " COLLATE=" + Quote(wanted);
+    }
+    charset_given |= charset && !collate;
+    table_default = !charset && !collate;
     return out;
   }
   bool SameSchema(const TableKey &a, const TableKey &b) const
@@ -437,8 +486,9 @@ class Parser
   }
 public:
   Parser(const std::string &query, const std::string &def, const std::string *allowed,
-         const TableSelection *selection, bool folded)
-      : tokens(Lex(query)), context(def), allowed(allowed), selection(selection), folded(folded) {}
+         const TableSelection *selection, bool folded, const DdlCollations &collations)
+      : tokens(Lex(query)), context(def), allowed(allowed), selection(selection), folded(folded),
+        collations(collations) {}
   DdlPlan Run()
   {
     if (allowed) ValidDatabase(*allowed);
@@ -501,20 +551,23 @@ public:
     plan.table = table.table;
     if (selection) plan.selected = selection->Matches(table);
     plan.sql = plan.journal = prefix + Target(table) + suffix;
+    plan.text = text;
+    plan.needs_utf8mb4 = charset_given;
+    plan.needs_table = table_default;
     return plan;
   }
 };
 }
 
 DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
-                const std::string &allowed_database, bool folded)
+                const std::string &allowed_database, bool folded, const DdlCollations &collations)
 {
-  return Parser(query, default_database, &allowed_database, nullptr, folded).Run();
+  return Parser(query, default_database, &allowed_database, nullptr, folded, collations).Run();
 }
 
 DdlPlan PlanFilteredDdl(const std::string &query, const std::string &default_database,
-                        const TableSelection &selection)
+                        const TableSelection &selection, const DdlCollations &collations)
 {
-  return Parser(query, default_database, nullptr, &selection, selection.CaseMode() != 0).Run();
+  return Parser(query, default_database, nullptr, &selection, selection.CaseMode() != 0, collations).Run();
 }
 }

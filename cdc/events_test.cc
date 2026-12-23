@@ -57,6 +57,20 @@ int main()
   Reject([&] { DecodeEffects(Query("BEGIN"), "db"); });
   Reject([&] { DecodeEffects(format + Event(200, ""), "db"); });
   Reject([&] { DecodeEffects(format + Query("DROP TABLE t") + Query("DROP TABLE u"), "db"); });
+  const auto collated= [&](const std::string &status) {
+    auto query= Query("CREATE TABLE t (id INT)");
+    query[30]= char(status.size());
+    query.insert(32, status);
+    const unsigned length= query.size();
+    for (unsigned i= 0; i < 4; ++i) query[9 + i]= (length >> (8 * i)) & 255;
+    return DecodeEffects(format + query, "db").ddl.utf8mb4_collation;
+  };
+  const std::string flags(5, 0), mode= std::string(1, 1) + std::string(8, 2);
+  Need(collated("") == 45 && collated(flags + mode) == 45);
+  Need(collated(flags + mode + std::string("\x06\x03std\x83\x02\x21\x00\x22\x00\x2d\x00\xe0\x00\x04", 15) +
+                std::string(6, 1)) == 224);
+  Need(collated(std::string("\x83\x01\x21\x00\x22\x00", 6)) == 45);
+  Need(collated(std::string("\x83\x05\x2d", 3)) == 45 && collated("\x05\xff") == 45 && collated("\xc8") == 45);
   std::string map(8, 0);
   map+= char(2);
   map+= "db";

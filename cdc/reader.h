@@ -41,6 +41,9 @@ struct RawEvent {
   uint64_t next_position = 0;
 };
 
+std::vector<std::vector<std::string>> QuerySource(const ReaderConfig &config, const std::string &query,
+                                                  unsigned fields);
+
 SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &file, uint64_t position,
                               const std::vector<TableKey> &transferred,
                               const std::function<bool(const TableKey &)> &selected,
@@ -58,6 +61,7 @@ class Reader {
   void Close();
 
  private:
+  friend std::vector<std::vector<std::string>> QuerySource(const ReaderConfig &, const std::string &, unsigned);
   friend SourceSchema ReadSourceSchema(const ReaderConfig &, const std::string &, uint64_t,
                                        const std::vector<TableKey> &,
                                        const std::function<bool(const TableKey &)> &,

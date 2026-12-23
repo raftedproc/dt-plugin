@@ -469,6 +469,7 @@ struct Applier::Impl : Link
   uint64_t cascades_since = 0;
   SourceTables source_tables;
   bool folded = false;
+  SourceQuery source_query;
   LockRetry lock_retry;
   bool recovered = false;
   bool failed = false;
@@ -536,6 +537,11 @@ struct Applier::Impl : Link
     rows = Sql("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE " + filter +
                " AND INDEX_NAME='PRIMARY'", 1);
     Require(rows.size() == 1 && Number(rows[0][0]) > 0, "target table requires a primary key");
+  }
+  Rows Source(const std::string &query, unsigned fields)
+  {
+    Require(static_cast<bool>(source_query), "the source cannot be queried");
+    return source_query(query, fields);
   }
   void Init(const std::string &db, const std::string &name, const std::string &binding,
             const std::string &file, uint64_t position, const TableSelection *filter,
@@ -996,7 +1002,7 @@ struct Applier::Impl : Link
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
             record.sequence == checkpoint.sequence + 1 && (row[8] == "0" || row[8] == "1"),
             "DDL journal checkpoint mismatch");
-    auto plan = selection ? PlanFilteredDdl(row[3], "", *selection) : PlanDdl(row[3], database, database, folded);
+    auto plan = Plan(row[3], selection ? std::string() : database);
     Require(plan.selected, "DDL journal outside table selection");
     Require(plan.journal == row[3], "noncanonical DDL journal");
     if (!plan.swap_moves.empty())
@@ -1019,12 +1025,74 @@ struct Applier::Impl : Link
       FinishDdl(plan, record);
     }
   }
+  DdlPlan Plan(const std::string &query, const std::string &default_database,
+               const DdlCollations &collations = {}) const
+  {
+    return selection ? PlanFilteredDdl(query, default_database, *selection, collations) :
+                       PlanDdl(query, default_database, database, folded, collations);
+  }
+  static bool Utf8Collation(const std::string &name)
+  {
+    for (const char *prefix : {"utf8mb4_", "utf8mb3_", "utf8_", "ascii_"})
+      if (name.rfind(prefix, 0) == 0) return true;
+    return false;
+  }
+  std::string SourceCollation(const DdlPlan &plan)
+  {
+    const auto found = Source("SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE " +
+                              std::string(folded ? "LOWER(SCHEMA_NAME)=" + Hex(Lower(plan.database)) :
+                                                   "SCHEMA_NAME=" + Hex(plan.database)), 1);
+    if (found.size() != 1 || found[0][0].empty())
+      throw std::runtime_error("DT: the source account does not see the default collation of database " +
+                               plan.database + ", which the table " + plan.table + " uses; grant it REFERENCES on "
+                               "this database, with sql_log_bin=0 in that session");
+    return found[0][0];
+  }
+  static std::string TableCollation(const Rows &rows) { return rows.size() == 1 ? rows[0][0] : std::string(); }
+  DdlCollations SourceCollations(const DdlPlan &plan, unsigned utf8mb4_collation)
+  {
+    DdlCollations out;
+    if (plan.needs_utf8mb4)
+    {
+      auto found = Sql("SELECT FULL_COLLATION_NAME FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
+                       "WHERE CHARACTER_SET_NAME='utf8mb4' AND ID=" + std::to_string(utf8mb4_collation), 1);
+      Require(found.size() == 1, "the target does not know the default utf8mb4 collation of the source");
+      out.utf8mb4 = found[0][0];
+    }
+    if (plan.needs_table)
+    {
+      out.table = SourceCollation(plan);
+      if (plan.text && !Utf8Collation(out.table)) RefuseCollation(plan, out.table);
+    }
+    if (plan.operation == "ALTER" && plan.text)
+    {
+      const auto filter = AnyCaseFilter(plan.database, plan.table);
+      const std::string query = "SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE " + filter;
+      const auto target = TableCollation(Sql(query, 1));
+      if (!Utf8Collation(target)) RefuseCollation(plan, target);
+      if (Sql("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + filter +
+              " AND CHARACTER_SET_NAME IS NOT NULL", 1).at(0).at(0) == "0")
+      {
+        const auto collation = SourceCollation(plan);
+        if (!Utf8Collation(collation) && !Utf8Collation(TableCollation(Source(query, 1))))
+          RefuseCollation(plan, collation);
+      }
+    }
+    return out;
+  }
+  [[noreturn]] static void RefuseCollation(const DdlPlan &plan, const std::string &collation)
+  {
+    throw std::runtime_error("DT: text columns of " + plan.database + "." + plan.table + " use the source's default "
+                             "collation " + collation + ", and the target stores only UTF-8 text; convert the table on "
+                             "the source to utf8mb4 and take a new snapshot");
+  }
   void Ddl(const SpoolRecord &record, const Effects &effects)
   {
     Duration duration{timings.ddl_us};
-    auto plan = selection ? PlanFilteredDdl(effects.ddl.query, effects.ddl.database, *selection) :
-                            PlanDdl(effects.ddl.query, effects.ddl.database, database, folded);
+    auto plan = Plan(effects.ddl.query, effects.ddl.database);
     CheckForeignKeysAt(plan, record.payload);
+    if (plan.selected && (plan.needs_utf8mb4 || plan.needs_table || plan.text))
+      plan = Plan(effects.ddl.query, effects.ddl.database, SourceCollations(plan, effects.ddl.utf8mb4_collation));
     if (!plan.selected)
     {
       Sql("BEGIN");
@@ -1431,7 +1499,11 @@ struct Applier::Impl : Link
         if (found == checked.end())
         {
           auto key = std::make_pair(table.database, table.table);
-          if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
+          if (!validated.count(key))
+          {
+            Validate(table.database, table.table);
+            validated.insert(std::move(key));
+          }
           found = checked.emplace(table, false).first;
         }
         if (native_on && !found->second)
@@ -1549,6 +1621,7 @@ Applier::Applier(const std::string &database, const std::string &stream,
 }
 Applier::~Applier() = default;
 void Applier::UseDdlDirectory(DdlMarkerDirectory directory) { impl_->ddl_directory = std::move(directory); }
+void Applier::UseSourceQuery(SourceQuery query) { impl_->source_query = std::move(query); }
 void Applier::UseForeignKeys(bool enabled, bool folded) { impl_->UseForeignKeys(enabled, folded); }
 const char *Applier::CascadeState() const
 {

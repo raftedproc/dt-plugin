@@ -632,6 +632,28 @@ static void Run()
     }
     sql_print_error("DuckDB CDC: the source reader stopped: %s", message.c_str());
   };
+  ReaderConfig config;
+  config.host= Value(source_host);
+  config.port= source_port;
+  config.user= Value(source_user);
+  config.password= Value(source_password);
+  config.server_id= server_id;
+  if (filtered || lower_case_table_names) config.expected_lower_case_table_names= lower_case_table_names;
+  config.same_case= filtered;
+  config.tls_ca= Value(source_tls_ca);
+  config.tls_cert= Value(source_tls_cert);
+  config.tls_key= Value(source_tls_key);
+  auto source_query= [&config](const std::string &query, unsigned fields) {
+    try
+    {
+      return QuerySource(config, query, fields);
+    }
+    catch (const ReaderError &error)
+    {
+      if (error.retryable) throw LockConflict(0, error.what());
+      throw;
+    }
+  };
   LockWait lock_wait;
   struct LockWaitScope
   {
@@ -658,6 +680,7 @@ static void Run()
                                                apply_pipeline, lock_retry, ddl_directory);
         opened->Accumulate(apply_accumulate, accumulate_bytes);
         opened->UseForeignKeys(cascades, lower_case_table_names != 0);
+        opened->UseSourceQuery(source_query);
         if (recover) opened->Recover();
         applier= std::move(opened);
         return true;
@@ -720,17 +743,6 @@ static void Run()
       sequence= record.sequence;
     }
   }
-  ReaderConfig config;
-  config.host= Value(source_host);
-  config.port= source_port;
-  config.user= Value(source_user);
-  config.password= Value(source_password);
-  config.server_id= server_id;
-  const bool same_case= filtered || lower_case_table_names;
-  if (same_case) config.expected_lower_case_table_names= lower_case_table_names;
-  config.tls_ca= Value(source_tls_ca);
-  config.tls_cert= Value(source_tls_cert);
-  config.tls_key= Value(source_tls_key);
   std::atomic<bool> source_verified{!same_case};
   std::atomic<bool> schema_known{!applier->NeedsForeignKeys()};
   std::atomic<bool> schema_wanted{false};

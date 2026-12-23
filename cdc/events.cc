@@ -223,6 +223,40 @@ static bool ParseSelectedFormat(std::string_view event)
   return checksum;
 }
 
+static unsigned Utf8mb4Collation(std::string_view status)
+{
+  constexpr unsigned utf8mb4= 45;
+  size_t at= 0;
+  const auto left= [&](size_t length) { return length <= status.size() - at; };
+  const auto byte= [&](size_t offset) { return size_t(static_cast<unsigned char>(status[offset])); };
+  const auto text= [&] { at+= left(1) ? byte(at) + 1 : status.size(); };
+  while (at < status.size())
+  {
+    switch (byte(at++))
+    {
+    case 0: case 3: case 10: at+= 4; break;
+    case 1: case 9: case 129: at+= 8; break;
+    case 2: text(); ++at; break;
+    case 4: at+= 6; break;
+    case 5: case 6: text(); break;
+    case 7: case 8: at+= 2; break;
+    case 11: text(); if (at < status.size()) text(); break;
+    case 128: at+= 3; break;
+    case 130: if (left(1)) at+= byte(at) & 12 ? 9 : 1; break;
+    case 131:
+    {
+      if (!left(1)) return utf8mb4;
+      size_t count= byte(at++);
+      for (; count && left(4); --count, at+= 4)
+        if ((byte(at) | byte(at + 1) << 8) == utf8mb4) return unsigned(byte(at + 2) | byte(at + 3) << 8);
+      return utf8mb4;
+    }
+    default: return utf8mb4;
+    }
+  }
+  return utf8mb4;
+}
+
 static QueryEvent ReadQuery(std::string_view event, size_t end)
 {
   Require(end >= 32, "truncated query event");
@@ -233,7 +267,8 @@ static QueryEvent ReadQuery(std::string_view event, size_t end)
   Require(offset < end && length < end - offset && event.find('\0', offset) == offset + length,
           "invalid query database");
   return {std::string(event.substr(offset, length)),
-          std::string(event.substr(offset + length + 1, end - offset - length - 1))};
+          std::string(event.substr(offset + length + 1, end - offset - length - 1)),
+          Utf8mb4Collation(event.substr(32, status))};
 }
 
 struct SelectedMap
@@ -1232,7 +1267,8 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
           event[db_offset + db_length] != 0)
         throw std::runtime_error("CDC: invalid query database");
       QueryEvent query{std::string(event.substr(db_offset, db_length)),
-                       std::string(event.substr(db_offset + db_length + 1, end - db_offset - db_length - 1))};
+                       std::string(event.substr(db_offset + db_length + 1, end - db_offset - db_length - 1)),
+                       Utf8mb4Collation(event.substr(32, status_length))};
       auto upper= NormalizeQuery(query);
       if (upper == "BEGIN")
         continue;

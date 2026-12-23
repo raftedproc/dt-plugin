@@ -335,6 +335,34 @@ bool Reader::Next(RawEvent &event) {
 
 void Reader::Close() { impl_->Close(); }
 
+std::vector<std::vector<std::string>> QuerySource(const ReaderConfig &config, const std::string &query,
+                                                  unsigned fields) {
+  Reader::Impl state(config);
+  struct Closing {
+    Reader::Impl &state;
+    ~Closing() { state.Close(); }
+  } closing{state};
+  state.Connect(30);
+  auto &api = *state.connector;
+  if (api.set_charset(state.mysql, "utf8mb4") || api.query(state.mysql, query.c_str())) {
+    Fail("reading table definitions failed", api.error_number(state.mysql));
+  }
+  std::unique_ptr<MYSQL_RES, decltype(api.free_result)> result(
+      api.store_result(state.mysql), api.free_result);
+  if (!result || api.num_fields(result.get()) != fields) {
+    Fail("reading table definitions failed", api.error_number(state.mysql));
+  }
+  std::vector<std::vector<std::string>> out;
+  while (auto row = api.fetch_row(result.get())) {
+    std::vector<std::string> cells;
+    for (unsigned i = 0; i < fields; ++i) {
+      cells.push_back(row[i] ? row[i] : "");
+    }
+    out.push_back(std::move(cells));
+  }
+  return out;
+}
+
 SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &file, uint64_t position,
                               const std::vector<TableKey> &transferred,
                               const std::function<bool(const TableKey &)> &selected,

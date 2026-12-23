@@ -134,6 +134,7 @@ def cascade():
     step('a renamed parent', 'RENAME TABLE orders TO orders_new; DELETE FROM orders_new WHERE id=2032; '
          'RENAME TABLE orders_new TO orders')
     step('a new parent column', 'ALTER TABLE orders ADD COLUMN extra INT; DELETE FROM orders WHERE id=2033')
+    c.sql('source', "SET SESSION sql_log_bin=0; GRANT REFERENCES ON *.* TO 'cdc'@'127.0.0.1'")
     step('a dropped child', 'DROP TABLE invoice_lines; CREATE TABLE invoice_lines(id INT PRIMARY KEY, '
          'invoice_id BIGINT, price INT) ENGINE=InnoDB; INSERT INTO invoice_lines VALUES(1, 203400, 1); '
          'DELETE FROM orders WHERE id=2034')

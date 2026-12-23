@@ -278,6 +278,35 @@ void Swaps()
   bool other = false;
   try { PlanDdl("DROP TABLE other.t", "", "app", true); } catch (const std::runtime_error &) { other = true; }
   Check(other, "another database with folded names");
+  const myduck::cdc::DdlCollations collations{"utf8mb4_bin", "utf8mb4_danish_ci"};
+  const auto source = [&](const std::string &query) { return PlanDdl(query, "app", "app", false, collations).sql; };
+  plan = PlanDdl("CREATE TABLE t (id INT, v VARCHAR(5)) DEFAULT CHARSET=utf8mb4", "app", "app");
+  Check(plan.text && plan.needs_utf8mb4 && !plan.needs_table, "text with a character set");
+  Check(source("CREATE TABLE t (id INT) DEFAULT CHARSET=utf8mb4") == "CREATE TABLE `app`.`t` (`id` INT) ENGINE=DuckDB "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=`utf8mb4_danish_ci`", "default collation of utf8mb4");
+  plan = PlanDdl("CREATE TABLE t (id INT, v VARBINARY(5), b BLOB)", "app", "app");
+  Check(!plan.text && !plan.needs_utf8mb4 && plan.needs_table, "no text columns");
+  Check(source("CREATE TABLE t (id INT)") == "CREATE TABLE `app`.`t` (`id` INT) ENGINE=DuckDB COLLATE=`utf8mb4_bin`",
+        "default collation of the database");
+  Check(source("CREATE TABLE t (id INT) COLLATE=utf8mb4_unicode_ci") ==
+        PlanDdl("CREATE TABLE t (id INT) COLLATE=utf8mb4_unicode_ci", "app", "app").sql, "explicit collation");
+  Check(source("CREATE TABLE t (id INT) CHARACTER SET utf8mb4 DEFAULT COLLATE = utf8mb4_bin") ==
+        "CREATE TABLE `app`.`t` (`id` INT) ENGINE=DuckDB DEFAULT CHARSET=utf8mb4 COLLATE=`utf8mb4_bin`",
+        "other ways to write the character set");
+  plan = PlanDdl("CREATE TABLE t (id INT, v TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "
+                 "w CHAR(3) COLLATE utf8mb4_bin)", "app", "app");
+  Check(!plan.text && !plan.needs_utf8mb4 && plan.needs_table, "columns with their own collation");
+  plan = PlanDdl("ALTER TABLE t ADD x VARCHAR(5) CHARSET utf8mb4 DEFAULT 'a'", "app", "app");
+  Check(!plan.text && plan.needs_utf8mb4 && !plan.needs_table, "column with its own character set");
+  Check(source("ALTER TABLE t ADD x VARCHAR(5) CHARSET utf8mb4 DEFAULT 'a'") == "ALTER TABLE `app`.`t` ADD COLUMN `x` "
+        "VARCHAR(5) CHARACTER SET utf8mb4 COLLATE `utf8mb4_danish_ci` DEFAULT 'a'", "its default collation");
+  Check(PlanDdl(source("ALTER TABLE t ADD x TEXT CHARSET utf8mb4"), "app", "app").sql ==
+        source("ALTER TABLE t ADD x TEXT CHARSET utf8mb4"), "collation roundtrip");
+  Bad("CREATE TABLE t (id INT) DEFAULT");
+  Bad("CREATE TABLE t (id INT) CHARSET=latin1");
+  Bad("CREATE TABLE t (id INT, v TEXT CHARSET latin1)");
+  Bad("CREATE TABLE t (id INT CHARSET utf8mb4)");
+  Check(PlanDdl("ALTER TABLE t ADD x MEDIUMTEXT", "app", "app").text, "text column added");
   const TableSelection folded("App.T,App.R", 1);
   plan = PlanFilteredDdl("RENAME TABLE T TO Tmp, r TO t, TMP TO R", "APP", folded);
   Check(plan.selected && plan.swap_moves == Moves{{0, 1}, {2, 0}, {1, 2}}, "folded swap");

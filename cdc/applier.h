@@ -43,6 +43,7 @@ inline std::string SqlFailureMessage(unsigned errno_value, const std::string &sq
   return message;
 }
 
+using SourceQuery = std::function<std::vector<std::vector<std::string>>(const std::string &, unsigned)>;
 using LockRetry = std::function<bool(const std::string &)>;
 
 template <class Step>
@@ -124,6 +125,7 @@ public:
   ~Applier();
   void UseDdlDirectory(DdlMarkerDirectory directory);
   void UseForeignKeys(bool enabled, bool folded);
+  void UseSourceQuery(SourceQuery query);
   bool NeedsForeignKeys() const;
   const char *CascadeState() const;
   std::vector<TableKey> TransferredTables();

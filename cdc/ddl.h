@@ -15,6 +15,9 @@ struct DdlPlan
   std::string sql;
   std::string journal;
   std::string operation;
+  bool text = false;
+  bool needs_utf8mb4 = false;
+  bool needs_table = false;
   std::string table;
   std::string new_table;
   std::string database;
@@ -70,9 +73,16 @@ struct DdlPlan
   std::vector<std::pair<size_t, size_t>> swap_moves;
 };
 
+struct DdlCollations
+{
+  std::string table;
+  std::string utf8mb4;
+};
+
 DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
-                const std::string &allowed_database, bool folded = false);
+                const std::string &allowed_database, bool folded = false,
+                const DdlCollations &collations = {});
 DdlPlan PlanFilteredDdl(const std::string &query, const std::string &default_database,
-                        const TableSelection &selection);
+                        const TableSelection &selection, const DdlCollations &collations = {});
 
 }
