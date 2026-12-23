@@ -37,6 +37,8 @@ int main()
   Reject([] { RecoveryAction("CREATE", false, "b", "", "", "", "a", ""); });
   Need(RecoveryAction("ALTER", false, "a", "", "", "", "b", "") == DdlRecoveryAction::Compare);
   Reject([] { RecoveryAction("ALTER", false, "a", "", "", "", "", ""); });
+  Need(RecoveryAction("ALTER", false, "a", "", "", "", "", "b") == DdlRecoveryAction::Compare);
+  Reject([] { RecoveryAction("ALTER", false, "a", "", "", "", "a", "b"); });
   Need(LastCell("2:ab3:x:y") == "x:y" && LastCell("").empty());
   Reject([] { LastCell("9:ab"); });
   Reject([] { LastCell("ab"); });
@@ -181,6 +183,7 @@ int main()
   Need(SchemaDefinition("CREATE TABLE `t` (id int) AUTO_INCREMENT=100 DEFAULT CHARSET=utf8mb4", "t") ==
                        " (id int) DEFAULT CHARSET=utf8mb4");
   Reject([] { SchemaDefinition("CREATE TABLE `wrong` (id int)", "t"); });
-  Reject([] { SchemaDefinition("CREATE TABLE `t` (v varchar(20) DEFAULT 'a\\\\b')", "t"); });
+  Need(SchemaDefinition("CREATE TABLE `t` (v varchar(20) DEFAULT 'a\\b')", "t") == " (v varchar(20) DEFAULT 'a\\b')");
+  Reject([] { SchemaDefinition("CREATE TABLE `t` (v int\\)", "t"); });
   Reject([] { SchemaDefinition("CREATE TABLE `t` (v varchar(20) DEFAULT 'unterminated)", "t"); });
 }

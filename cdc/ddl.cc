@@ -1,6 +1,7 @@
 #include "ddl.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -61,7 +62,7 @@ void ValidColumn(const std::string &s)
   const size_t length = Characters(s);
   if (!length || length > 64 || s.back() == ' ') Reject();
   for (unsigned char c : s)
-    if (c < 32 || c == 127 || c == '\\') RejectName(s, "has a control character or a backslash");
+    if (c < 32 || c == 127) RejectName(s, "has a control character");
   if (Upper(s.substr(0, 5)) == "#MDB_") RejectName(s, "is reserved for the DuckDB engine");
 }
 void ValidDatabase(const std::string &s)
@@ -76,67 +77,127 @@ struct Token
 {
   char kind;
   std::string text;
+  bool glued = false;
 };
-std::vector<Token> Lex(const std::string &s, bool utf8_names)
+constexpr uint64_t real_as_float = 1, ansi_quotes = 4, oracle = 512;
+
+std::string TextValue(const std::string &s, size_t &i, bool escapes)
 {
-  const auto check = [&](const std::string &name) {
-    if (utf8_names || std::none_of(name.begin(), name.end(), High)) return;
+  const char quote = s[i++];
+  std::string text;
+  for (;; ++i)
+  {
+    if (i >= s.size()) Reject();
+    if (s[i] == quote)
+    {
+      if (i + 1 >= s.size() || s[i + 1] != quote) break;
+      text += s[++i];
+    }
+    else if (s[i] == '\\' && escapes)
+    {
+      if (++i >= s.size()) Reject();
+      switch (s[i])
+      {
+      case 'n': text += '\n'; break;
+      case 't': text += '\t'; break;
+      case 'r': text += '\r'; break;
+      case 'b': text += '\b'; break;
+      case 'Z': text += '\032'; break;
+      case '0': text += '\0'; break;
+      case '%': case '_': text += '\\'; text += s[i]; break;
+      default: text += s[i];
+      }
+    }
+    else
+      text += s[i];
+  }
+  ++i;
+  return text;
+}
+
+std::vector<Token> Lex(const std::string &s, const DdlCollations &source)
+{
+  const auto check = [&](const std::string &text) {
+    if (source.utf8_names || std::none_of(text.begin(), text.end(), High)) return;
     RejectName({}, "has letters outside ASCII, and the client that ran the statement did not use UTF-8; take a new snapshot");
   };
-  if (s.empty() || s.size() > 1024 * 1024) Reject();
+  if (s.empty() || s.size() > 1024 * 1024 || s.find('\0') != std::string::npos) Reject();
+  const bool escapes = !(source.sql_mode & kNoBackslashEscapes);
   std::vector<Token> tokens;
+  bool glued = false;
   for (size_t i = 0; i < s.size();)
   {
-    const unsigned char c = s[i];
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { ++i; continue; }
-    if (const size_t next = SkipComment(s, i); next != i) { i = next; continue; }
-    if (c < 32 || c == 127) Reject();
-    if (c == '`' || c == '\'')
+    const char c = s[i];
+    if (c == ' ' || (c >= '\t' && c <= '\r')) { ++i; glued = false; continue; }
+    if (const size_t next = SkipComment(s, i); next != i) { i = next; glued = false; continue; }
+    if (static_cast<unsigned char>(c) < 32 || c == 127) Reject();
+    const size_t start = i;
+    Token token{c, {}, glued};
+    const char following = i + 1 < s.size() ? s[i + 1] : ' ';
+    if (c == '`' || (c == '"' && (source.sql_mode & ansi_quotes)))
     {
-      const char quote = s[i++];
-      std::string text;
-      bool closed = false;
-      while (i < s.size())
-      {
-        const unsigned char value = s[i++];
-        if (quote == '\'' && High(value))
-          throw std::runtime_error("unsupported CDC DDL: a text value has letters outside ASCII");
-        if (quote == '\'' && (value < 32 || value > 126 || value == '\\')) Reject();
-        if (value == quote)
-        {
-          if (i < s.size() && s[i] == quote) { ++i; text += quote; }
-          else { closed = true; break; }
-        }
-        else text += value;
-      }
-      if (!closed) Reject();
-      check(text);
-      tokens.push_back({quote, std::move(text)});
+      token.kind = '`';
+      token.text = TextValue(s, i, false);
+      check(token.text);
     }
-    else if (Letter(c) || c == '_' || c == '$' || High(c))
+    else if (c == '\'' || c == '"')
     {
-      const size_t start = i++;
+      token.kind = '\'';
+      token.text = TextValue(s, i, escapes);
+      check(token.text);
+    }
+    else if (following == '\'' && (c == 'x' || c == 'X' || c == 'b' || c == 'B'))
+    {
+      token.kind = 'l';
+      ++i;
+      const auto digits = TextValue(s, i, false);
+      if (digits.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) Reject();
+      token.text = std::string(1, c) + "'" + digits + "'";
+    }
+    else if (following == '\'' && (c == 'n' || c == 'N'))
+    {
+      token.kind = '\'';
+      ++i;
+      token.text = TextValue(s, i, escapes);
+      check(token.text);
+    }
+    else if (Digit(c) || (c == '.' && Digit(following) && (tokens.empty() || !glued ||
+                                                           (tokens.back().kind != 'w' && tokens.back().kind != '`'))))
+    {
+      token.kind = 'n';
+      if (c == '0' && (following == 'x' || following == 'b')) i += 2;
+      while (i < s.size() && (Word(s[i]) || s[i] == '.' ||
+                              ((s[i] == '+' || s[i] == '-') && (s[i - 1] == 'e' || s[i - 1] == 'E') && Digit(s[start])))) ++i;
+      token.text = s.substr(start, i - start);
+      if (token.text.find_first_not_of("0123456789") != std::string::npos &&
+          token.text.find_first_not_of("0123456789.eE+-") != std::string::npos &&
+          !(token.text[0] == '0' && token.text.size() > 2 && (token.text[1] == 'x' || token.text[1] == 'b')))
+        token.kind = 'w';
+      check(token.text);
+    }
+    else if (Word(c))
+    {
       while (i < s.size() && Word(s[i])) ++i;
-      tokens.push_back({'w', s.substr(start, i - start)});
-      check(tokens.back().text);
-    }
-    else if (Digit(c))
-    {
-      const size_t start = i++;
-      while (i < s.size() && Digit(s[i])) ++i;
-      tokens.push_back({'n', s.substr(start, i - start)});
+      token.kind = 'w';
+      token.text = s.substr(start, i - start);
+      check(token.text);
     }
     else
     {
-      if (c != '(' && c != ')' && c != ',' && c != '.' && c != '=' && c != '+' && c != '-') Reject();
-      if (c == '-' && i + 1 < s.size() && s[i + 1] == '-') Reject();
-      tokens.push_back({static_cast<char>(c), std::string(1, c)});
+      token.text = std::string(1, c);
       ++i;
     }
+    tokens.push_back(std::move(token));
+    glued = true;
     if (tokens.size() > 32768) Reject();
   }
-  tokens.push_back({'e', ""});
+  tokens.push_back({'e', "", false});
   return tokens;
+}
+
+std::string Render(const Token &token)
+{
+  return token.kind == '`' ? Quote(token.text) : token.kind == '\'' ? Quote(token.text, '\'') : token.text;
 }
 
 class Parser
@@ -148,19 +209,22 @@ class Parser
   const TableSelection *selection;
   const bool folded;
   const DdlCollations &collations;
-  std::set<std::string> columns, indexes;
-  std::vector<std::string> references;
-  bool primary = false;
-  bool auto_increment = false;
-  bool text = false;
+  DdlPlan plan;
+  TableKey current;
+  std::set<std::string> keyed;
+  std::string increment;
+  std::vector<std::string> extra_keys;
+  bool increment_unique = false;
   bool charset_given = false;
   bool table_default = false;
 
-  bool Is(const std::string &word) const
+  bool Is(const char *word, size_t ahead = 0) const
   {
-    return tokens[pos].kind == 'w' && Upper(tokens[pos].text) == word;
+    const auto &token = tokens[std::min(pos + ahead, tokens.size() - 1)];
+    return token.kind == 'w' && Upper(token.text) == word;
   }
-  bool Take(const std::string &word)
+  bool Kind(char kind, size_t ahead = 0) const { return tokens[std::min(pos + ahead, tokens.size() - 1)].kind == kind; }
+  bool Take(const char *word)
   {
     if (!Is(word)) return false;
     ++pos;
@@ -172,25 +236,64 @@ class Parser
     ++pos;
     return true;
   }
-  void Need(const std::string &s) { if (!Take(s)) Reject(); }
-  void Need(char c) { if (!Take(c)) Reject(); }
+  std::string TakeOne(std::initializer_list<const char *> words)
+  {
+    for (const char *word : words) if (Take(word)) return word;
+    return {};
+  }
+  [[noreturn]] void Unsupported(const std::string &what) const
+  {
+    throw std::runtime_error("unsupported CDC DDL: " + what);
+  }
+  [[noreturn]] void Unexpected() const
+  {
+    if (tokens[pos].kind == 'e') Reject();
+    Unsupported("not understood at " + (tokens[pos].kind == '\'' ? std::string("a text value") :
+                                        Render(tokens[pos]).substr(0, 64)));
+  }
+  void Need(const char *word) { if (!Take(word)) Unexpected(); }
+  void Need(char c) { if (!Take(c)) Unexpected(); }
   std::string Identifier()
   {
-    if (tokens[pos].kind != 'w' && tokens[pos].kind != '`') Reject();
+    if (tokens[pos].kind != 'w' && tokens[pos].kind != '`') Unexpected();
     std::string s = tokens[pos++].text;
     ValidName(s);
     return s;
   }
-  bool SameName(const std::string &a, const std::string &b) const
-  {
-    return folded ? Upper(a) == Upper(b) : a == b;
-  }
   std::string ColumnName()
   {
-    if (tokens[pos].kind != 'w' && tokens[pos].kind != '`') Reject();
+    if (tokens[pos].kind != 'w' && tokens[pos].kind != '`') Unexpected();
     std::string s = tokens[pos++].text;
     ValidColumn(s);
     return s;
+  }
+  std::string Text()
+  {
+    if (tokens[pos].kind != '\'') Unexpected();
+    std::string s = tokens[pos++].text;
+    while (tokens[pos].kind == '\'') s += tokens[pos++].text;
+    return s;
+  }
+  std::string Balanced()
+  {
+    if (tokens[pos].kind != '(') Unexpected();
+    std::string out;
+    size_t depth = 0;
+    do
+    {
+      const auto &token = tokens[pos];
+      if (token.kind == 'e' || token.kind == ';') Reject();
+      if (token.kind == '(') ++depth;
+      if (token.kind == ')') --depth;
+      if (!out.empty() && !token.glued) out += ' ';
+      out += Render(token);
+      ++pos;
+    } while (depth);
+    return out;
+  }
+  bool SameName(const std::string &a, const std::string &b) const
+  {
+    return folded ? Upper(a) == Upper(b) : a == b;
   }
   TableKey Table()
   {
@@ -205,241 +308,867 @@ class Parser
     if (allowed && !SameName(context, *allowed)) Reject();
     return {context, std::move(first)};
   }
-  std::string Target(const TableKey &table) const { return Quote(table.database) + "." + Quote(table.table); }
-  unsigned Number(unsigned max)
+  TableKey OtherTable()
   {
-    if (tokens[pos].kind != 'n' || tokens[pos].text.size() > 6) Reject();
-    unsigned n = 0;
-    for (char c : tokens[pos++].text) { n = n * 10 + c - '0'; if (n > max) Reject(); }
-    return n;
+    std::string first = Identifier();
+    if (Take('.')) return {std::move(first), Identifier()};
+    return {current.database, std::move(first)};
   }
-  bool Charset()
+  std::string Target(const TableKey &table) const { return Quote(table.database) + "." + Quote(table.table); }
+  bool Selected(const TableKey &table) const { return !selection || selection->Matches(table); }
+
+  struct TextOptions
+  {
+    std::string charset, collate;
+    bool binary = false;
+  };
+  bool Charset(std::string &name)
   {
     if (!Take("CHARSET"))
     {
-      if (!Take("CHARACTER")) return false;
-      Need("SET");
+      if (!Is("CHARACTER") && !Is("CHAR")) return false;
+      if (!Is("SET", 1)) return false;
+      pos += 2;
     }
     Take('=');
-    Need("UTF8MB4");
+    if (tokens[pos].kind != 'w' && tokens[pos].kind != '\'' && tokens[pos].kind != '`') Unexpected();
+    name = tokens[pos++].text;
+    for (char &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (name == "utf8") name = "utf8mb3";
+    if (name != "utf8mb4" && name != "utf8mb3" && name != "default")
+      Unsupported("the character set " + name + ", the target stores only UTF-8 text");
+    if (name == "default") name.clear();
     return true;
   }
-  std::string Collation(bool &named, bool &own_charset)
+  bool Collate(std::string &name)
   {
-    std::string out;
-    if (Charset())
+    if (!Take("COLLATE")) return false;
+    Take('=');
+    if (tokens[pos].kind == '\'') name = tokens[pos++].text;
+    else name = Identifier();
+    ValidName(name);
+    if (Upper(name) == "DEFAULT") name.clear();
+    return true;
+  }
+  const std::string &DefaultCollation(const std::string &charset) const
+  {
+    return charset == "utf8mb4" ? collations.utf8mb4 : collations.utf8mb3;
+  }
+  std::string TextSql(const TextOptions &options)
+  {
+    std::string out, collate = options.collate;
+    if (!options.charset.empty())
     {
-      own_charset = true;
-      out = " CHARACTER SET utf8mb4";
+      out = " CHARACTER SET " + options.charset;
+      if (collate.empty() && options.binary) collate = options.charset + "_bin";
+      if (collate.empty()) collate = DefaultCollation(options.charset);
+      charset_given |= collate.empty();
     }
-    if (Take("COLLATE"))
-    {
-      named = true;
-      Take('=');
-      return out + " COLLATE " + Quote(Identifier());
-    }
-    if (own_charset && !collations.utf8mb4.empty())
-    {
-      named = true;
-      out += " COLLATE " + Quote(collations.utf8mb4);
-    }
+    else if (options.binary && collate.empty()) out = " BINARY";
+    if (!collate.empty()) out += " COLLATE " + Quote(collate);
+    plan.text |= options.charset.empty() && collate.empty();
     return out;
   }
-  std::string Type(bool &integer)
+
+  struct TypeInfo
   {
-    if (tokens[pos].kind != 'w') Reject();
-    std::string type = Upper(tokens[pos++].text), out = type;
-    integer = type == "TINYINT" || type == "SMALLINT" || type == "MEDIUMINT" ||
-              type == "INT" || type == "INTEGER" || type == "BIGINT";
-    const bool decimal = type == "DECIMAL" || type == "NUMERIC";
-    const bool floating = type == "FLOAT" || type == "DOUBLE";
-    const bool chars = type == "CHAR" || type == "VARCHAR" || type == "BINARY" || type == "VARBINARY";
-    const bool temporal = type == "DATETIME" || type == "TIME";
-    const bool plain = type == "DATE" || type == "YEAR" || type == "BOOL" || type == "BOOLEAN" ||
-        type == "TINYBLOB" || type == "BLOB" || type == "MEDIUMBLOB" || type == "LONGBLOB" ||
-        type == "TINYTEXT" || type == "TEXT" || type == "MEDIUMTEXT" || type == "LONGTEXT";
-    if (!integer && !decimal && !floating && !chars && !temporal && !plain) Reject();
-    const bool stores_text = type == "CHAR" || type == "VARCHAR" ||
-                             (type.size() >= 4 && type.compare(type.size() - 4, 4, "TEXT") == 0);
-    const bool params = Take('(');
-    if (params)
+    bool text = false, integer = false, serial = false;
+    TextOptions options;
+  };
+  bool TextOption(TextOptions &options)
+  {
+    if (Charset(options.charset) || Collate(options.collate)) return true;
+    if (Take("BINARY")) return options.binary = true;
+    if (Take("ASCII")) Unsupported("the character set ascii");
+    if (Take("UNICODE")) Unsupported("the character set ucs2");
+    return false;
+  }
+  std::string Type(TypeInfo &info)
+  {
+    if (tokens[pos].kind != 'w') Unexpected();
+    const bool ora = (collations.sql_mode & oracle) != 0;
+    std::string type = Upper(tokens[pos++].text), out;
+    const auto in = [&](std::initializer_list<const char *> names) {
+      for (const char *name : names) if (type == name) return true;
+      return false;
+    };
+    if (type == "NATIONAL" || type == "NCHAR" || type == "NVARCHAR")
     {
-      const unsigned max = integer ? 255 : decimal ? 65 : temporal ? 6 :
-          (type == "CHAR" || type == "BINARY") ? 255 : 65535;
-      if (!integer && !decimal && !chars && !temporal) Reject();
-      const unsigned n = Number(max);
-      if (!temporal && n == 0) Reject();
-      out += "(" + std::to_string(n);
-      if (decimal && Take(','))
+      info.options.charset = "utf8mb3";
+      if (type == "NATIONAL") type = Take("VARCHAR") ? "VARCHAR" : (TakeOne({"CHAR", "CHARACTER"}).empty() ? "" : "CHAR");
+      else if (type == "NVARCHAR") type = "VARCHAR";
+      else type = Take("VARCHAR") ? "VARCHAR" : "CHAR";
+      if (type.empty()) Unexpected();
+    }
+    if (type == "CHARACTER") type = "CHAR";
+    if (type == "CHAR" && Take("VARYING")) type = "VARCHAR";
+    if (type == "CHAR" && Take("BYTE")) type = "BINARY";
+    if (type == "VARCHARACTER" || (ora && type == "VARCHAR2")) type = "VARCHAR";
+    if (type == "LONG")
+    {
+      if (Take("VARBINARY")) type = "MEDIUMBLOB";
+      else
       {
-        const unsigned scale = Number(30);
-        if (scale > n) Reject();
-        out += "," + std::to_string(scale);
+        TakeOne({"VARCHAR", "VARCHARACTER"});
+        type = "MEDIUMTEXT";
+      }
+    }
+    if (ora && type == "DATE") type = "DATETIME";
+    if (ora && type == "RAW") type = "VARBINARY";
+    if (ora && type == "CLOB") type = "LONGTEXT";
+    if (ora && type == "BLOB" && !Kind('(')) type = "LONGBLOB";
+    if (ora && type == "NUMBER") type = Kind('(') ? "DECIMAL" : "DOUBLE";
+    if (type == "REAL") type = collations.sql_mode & real_as_float ? "FLOAT" : "DOUBLE";
+    if (type == "DOUBLE" || type == "REAL") Take("PRECISION");
+    if (type == "DEC" || type == "FIXED") type = "DECIMAL";
+    if (type == "FLOAT4") type = "FLOAT";
+    if (type == "FLOAT8") type = "DOUBLE";
+    if (type == "INT1") type = "TINYINT";
+    if (type == "INT2") type = "SMALLINT";
+    if (type == "INT3" || type == "MIDDLEINT") type = "MEDIUMINT";
+    if (type == "INT4") type = "INT";
+    if (type == "INT8") type = "BIGINT";
+    if (type == "SERIAL")
+    {
+      info.serial = info.integer = true;
+      return "BIGINT UNSIGNED";
+    }
+    info.integer = in({"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT"});
+    const bool number = info.integer || in({"DECIMAL", "NUMERIC", "FLOAT", "DOUBLE"});
+    const bool list = in({"ENUM", "SET"});
+    info.text = list || in({"CHAR", "VARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"});
+    if (in({"GEOMETRY", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON",
+            "GEOMETRYCOLLECTION", "VECTOR"}))
+      Unsupported("the type " + type + ", which the DuckDB engine does not have");
+    if (!number && !info.text && !in({"BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "DATE", "YEAR",
+                                      "TIME", "DATETIME", "TIMESTAMP", "BOOL", "BOOLEAN", "BIT", "JSON", "UUID", "INET4",
+                                      "INET6"}))
+      Unsupported("the type " + type);
+    out = type;
+    if (Take('('))
+    {
+      out += '(';
+      for (bool first = true; first || Take(','); first = false)
+      {
+        if (!first) out += ',';
+        if (list) out += Quote(Text(), '\'');
+        else if (tokens[pos].kind == 'n' && tokens[pos].text.find_first_not_of("0123456789") == std::string::npos)
+          out += tokens[pos++].text;
+        else Unexpected();
       }
       Need(')');
-      out += ")";
+      out += ')';
     }
-    if (!params && (type == "VARCHAR" || type == "VARBINARY")) Reject();
-    if (Take("UNSIGNED"))
+    else if (list) Unexpected();
+    if (number)
     {
-      if (!integer && !decimal && !floating) Reject();
-      out += " UNSIGNED";
+      bool is_unsigned = false, zerofill = false;
+      for (;;)
+      {
+        if (Take("UNSIGNED")) is_unsigned = true;
+        else if (Take("ZEROFILL")) is_unsigned = zerofill = true;
+        else if (!Take("SIGNED")) break;
+      }
+      if (is_unsigned) out += " UNSIGNED";
+      if (zerofill) out += " ZEROFILL";
     }
-    if (!stores_text) return out;
-    bool named = false, own_charset = false;
-    out += Collation(named, own_charset);
-    text |= !named && !own_charset;
-    charset_given |= own_charset && !named;
+    if (info.text) while (TextOption(info.options)) {}
     return out;
   }
-  std::string Literal(bool &null)
+
+  static bool Now(const std::string &word)
   {
-    null = Take("NULL");
-    if (null) return "NULL";
-    if (Take("TRUE")) return "TRUE";
-    if (Take("FALSE")) return "FALSE";
-    if (tokens[pos].kind == '\'') return Quote(tokens[pos++].text, '\'');
+    return word == "CURRENT_TIMESTAMP" || word == "NOW" || word == "LOCALTIME" || word == "LOCALTIMESTAMP" ||
+           word == "CURDATE" || word == "CURRENT_DATE" || word == "CURTIME" || word == "CURRENT_TIME";
+  }
+  std::string Default(bool &known, bool &null)
+  {
+    known = true;
+    null = false;
+    const size_t start = pos;
     std::string out;
-    if (Take('-')) out = "-";
-    else Take('+');
-    if (tokens[pos].kind != 'n' || tokens[pos].text.size() > 65) Reject();
-    out += tokens[pos++].text;
-    if (Take('.'))
+    if (Kind('(')) out = Balanced();
+    else if (Kind('\'')) out = Quote(Text(), '\'');
+    else if (Kind('l')) out = tokens[pos++].text;
+    else if (Kind('n') || Kind('+') || Kind('-'))
     {
-      if (tokens[pos].kind != 'n' || tokens[pos].text.size() > 30) Reject();
-      out += "." + tokens[pos++].text;
+      if (Take('-')) out = "-";
+      else Take('+');
+      if (!Kind('n')) Unexpected();
+      out += tokens[pos++].text;
     }
+    else if (Kind('w'))
+    {
+      const std::string word = Upper(tokens[pos].text);
+      if (word == "NEXT" || word == "NEXTVAL" || word == "PREVIOUS" || word == "LASTVAL")
+      {
+        known = false;
+        if (word == "NEXT" || word == "PREVIOUS")
+        {
+          pos += 1;
+          Need("VALUE");
+          Need("FOR");
+          OtherTable();
+        }
+        else
+        {
+          ++pos;
+          Balanced();
+        }
+        return {};
+      }
+      out = word;
+      ++pos;
+      if (word == "NULL") null = true;
+      else if (Kind('\''))
+      {
+        out = tokens[pos - 1].text;
+        out += Quote(Text(), '\'');
+      }
+      else if (Kind('(')) out += Balanced();
+      else if (word != "TRUE" && word != "FALSE" && !Now(word)) Unexpected();
+    }
+    else Unexpected();
+    for (size_t i = start; i < pos; ++i)
+      if (tokens[i].kind == '`') known = false;
+      else if (tokens[i].kind == 'w')
+      {
+        const auto word = Upper(tokens[i].text);
+        known &= Now(word) || word == "NULL" || word == "TRUE" || word == "FALSE" || word == "DATE" || word == "TIME" ||
+                 word == "TIMESTAMP" || word[0] == '_';
+      }
     return out;
   }
-  std::string Column(bool add)
+
+  struct Column
   {
-    const std::string name = ColumnName();
-    if (!columns.insert(Upper(name)).second || columns.size() > 1024) Reject();
-    bool integer = false;
-    std::string out = Quote(name) + " " + Type(integer);
-    bool not_null = false, null_seen = false, default_seen = false, default_null = false;
-    bool inline_primary = false, increment_seen = false;
+    std::string name, sql;
+  };
+  void Reference(std::vector<std::string> columns, std::string name)
+  {
+    DdlForeignKey key;
+    key.name = std::move(name);
+    key.columns = std::move(columns);
+    key.parent = OtherTable();
+    if (Take('('))
+    {
+      do key.referenced.push_back(ColumnName()); while (Take(','));
+      Need(')');
+    }
+    else key.referenced = key.columns;
     for (;;)
     {
-      if (Is("NOT") || Is("NULL"))
+      if (Take("MATCH")) { ++pos; continue; }
+      if (!Is("ON") || (!Is("DELETE", 1) && !Is("UPDATE", 1))) break;
+      ++pos;
+      auto &action = Take("DELETE") ? key.on_delete : (Need("UPDATE"), key.on_update);
+      if (Take("SET")) action = Take("NULL") ? "SET NULL" : (Need("DEFAULT"), "SET DEFAULT");
+      else if (Take("NO")) { Need("ACTION"); action = "NO ACTION"; }
+      else if (Take("CASCADE")) action = "CASCADE";
+      else { Need("RESTRICT"); action = "RESTRICT"; }
+    }
+    plan.add_keys.push_back(std::move(key));
+  }
+  void Check()
+  {
+    Need("CHECK");
+    Balanced();
+  }
+  Column Definition(bool existing_rows, const std::string &replaced = {})
+  {
+    Column out;
+    out.name = ColumnName();
+    TypeInfo info;
+    const std::string type = Type(info);
+    std::string attributes;
+    bool null_seen = false, not_null = false, default_seen = false, generated = false, unique = false, primary = false;
+    bool increments = info.serial;
+    if (info.serial)
+    {
+      not_null = null_seen = unique = true;
+      attributes = " NOT NULL AUTO_INCREMENT";
+    }
+    for (;;)
+    {
+      if (info.text && TextOption(info.options)) continue;
+      if (Is("NOT") && Is("NULL", 1))
       {
-        if (null_seen) Reject();
+        pos += 2;
+        null_seen = not_null = true;
+        attributes += " NOT NULL";
+      }
+      else if (Take("NULL"))
+      {
         null_seen = true;
-        not_null = Take("NOT");
-        Need("NULL");
-        out += not_null ? " NOT NULL" : " NULL";
+        attributes += " NULL";
       }
       else if (Take("DEFAULT"))
       {
-        if (default_seen) Reject();
+        bool known = true, null = false;
+        const auto value = Default(known, null);
+        if (added && !known)
+          plan.needs_empty = "the DEFAULT of `" + out.name + "` is computed for each row, and the log does not have the values";
         default_seen = true;
-        out += " DEFAULT " + Literal(default_null);
+        if (!value.empty()) attributes += " DEFAULT " + value;
+      }
+      else if (Is("ON") && Is("UPDATE", 1))
+      {
+        pos += 2;
+        if (!Kind('w') || !Now(Upper(tokens[pos].text))) Unexpected();
+        attributes += " ON UPDATE " + Upper(tokens[pos++].text);
+        if (Kind('(')) attributes += Balanced();
       }
       else if (Take("AUTO_INCREMENT"))
       {
-        if (add || auto_increment || !integer) Reject();
-        auto_increment = increment_seen = true;
-        out += " AUTO_INCREMENT";
+        increments = true;
+        attributes += " AUTO_INCREMENT";
       }
       else if (Take("PRIMARY"))
       {
-        if (add || primary) Reject();
-        Need("KEY");
-        primary = inline_primary = true;
-        out += " PRIMARY KEY";
+        Take("KEY");
+        primary = true;
+        attributes += " PRIMARY KEY";
+      }
+      else if (Take("KEY"))
+      {
+        primary = true;
+        attributes += " PRIMARY KEY";
+      }
+      else if (Take("UNIQUE"))
+      {
+        Take("KEY");
+        unique = true;
+      }
+      else if (Take("COMMENT")) attributes += " COMMENT " + Quote(Text(), '\'');
+      else if (Take("INVISIBLE")) {}
+      else if (Is("GENERATED") || Is("AS"))
+      {
+        if (Take("GENERATED")) { Need("ALWAYS"); }
+        Need("AS");
+        if (Is("ROW")) Unsupported("system versioning");
+        generated = true;
+        attributes += " GENERATED ALWAYS AS " + Balanced();
+        if (!TakeOne({"STORED", "PERSISTENT"}).empty()) attributes += " STORED";
+        else
+        {
+          Take("VIRTUAL");
+          attributes += " VIRTUAL";
+        }
+      }
+      else if (Is("CHECK")) Check();
+      else if (Is("CONSTRAINT"))
+      {
+        ++pos;
+        if (!Is("CHECK")) ColumnName();
+        Check();
+      }
+      else if (Take("REFERENCES")) Reference({out.name}, {});
+      else if (Take("COMPRESSED"))
+      {
+        if (Take('=')) ++pos;
+      }
+      else if (Is("WITH") || Is("WITHOUT"))
+      {
+        if (!Is("SYSTEM", 1)) Unexpected();
+        pos += 2;
+        Need("VERSIONING");
+      }
+      else if (Take("COLUMN_FORMAT") || Take("STORAGE")) ++pos;
+      else if (Kind('w') && Kind('=', 1)) pos += 3;
+      else break;
+    }
+    if (increments)
+    {
+      increment = out.name;
+      increment_unique |= unique && !primary;
+    }
+    if (primary) keyed.insert(Upper(out.name));
+    if (existing_rows && not_null && !default_seen && !generated && !increments) plan.converts = true;
+    if (type == "TIMESTAMP" || type.compare(0, 10, "TIMESTAMP(") == 0)
+    {
+      if (!collations.explicit_timestamp && (!null_seen || not_null) && !generated)
+      {
+        if (!not_null) attributes = " NOT NULL" + attributes;
+        const bool computed = !default_seen && attributes.find(" ON UPDATE ") == std::string::npos;
+        plan.implicit_timestamp |= computed;
+        if (computed)
+          attributes += timestamps || (!collations.timestamps.empty() && Upper(collations.timestamps[0]) != Upper(replaced)) ? " DEFAULT '0000-00-00 00:00:00'" :
+                        " DEFAULT CURRENT_TIMESTAMP" + Precision(type) + " ON UPDATE CURRENT_TIMESTAMP" + Precision(type);
+      }
+      timestamps = true;
+    }
+    out.sql = Quote(out.name) + " " + type + (info.text ? TextSql(info.options) : std::string()) + attributes;
+    return out;
+  }
+  bool timestamps = false;
+  static std::string Precision(const std::string &type)
+  {
+    const auto open = type.find('(');
+    return open == std::string::npos ? std::string() : type.substr(open);
+  }
+
+  std::string KeyParts(std::vector<std::string> &names)
+  {
+    std::string out;
+    if (!TakeOne({"USING", "TYPE"}).empty()) ++pos;
+    Need('(');
+    do
+    {
+      names.push_back(ColumnName());
+      out += (names.size() > 1 ? ", " : "") + Quote(names.back());
+      if (Take('('))
+      {
+        if (!Kind('n')) Unexpected();
+        out += "(" + tokens[pos++].text + ")";
+        Need(')');
+      }
+      TakeOne({"ASC", "DESC"});
+    } while (Take(','));
+    Need(')');
+    for (;;)
+    {
+      if (Take("COMMENT")) { Take('='); Text(); }
+      else if (Take("NOT")) Need("IGNORED");
+      else if (Take("IGNORED") || Take("VISIBLE") || Take("INVISIBLE")) {}
+      else if (Take("WITH")) { Need("PARSER"); ++pos; }
+      else if (!TakeOne({"USING", "TYPE"}).empty()) ++pos;
+      else if (Kind('w') && !Is("PARTITION") && (Kind('=', 1) || Is("KEY_BLOCK_SIZE") || Is("CLUSTERING")))
+      {
+        ++pos;
+        Take('=');
+        ++pos;
       }
       else break;
     }
-    if ((not_null && default_seen && default_null) ||
-        (increment_seen && default_seen) || (inline_primary && null_seen && !not_null) ||
-        (add && not_null && (!default_seen || default_null))) Reject();
-    return out;
+    return "(" + out + ")";
   }
-  std::string Key(bool pk)
+  std::string TableKeySql()
   {
-    std::string out;
-    if (pk)
+    std::string name;
+    if (Take("CONSTRAINT") && !Is("PRIMARY") && !Is("UNIQUE") && !Is("FOREIGN") && !Is("CHECK")) name = ColumnName();
+    std::vector<std::string> names;
+    if (Take("PRIMARY"))
     {
-      if (primary) Reject();
-      primary = true;
       Need("KEY");
-      out = "PRIMARY KEY";
+      if (!Kind('(') && !Is("USING") && !Is("TYPE")) ColumnName();
+      const auto parts = KeyParts(names);
+      for (const auto &key : names) keyed.insert(Upper(key));
+      return "PRIMARY KEY " + parts;
     }
-    else
+      exists |= IfExists();
+    if (Take("FOREIGN"))
     {
-      const auto name = ColumnName();
-      if (Upper(name) == "PRIMARY" || !indexes.insert(Upper(name)).second) Reject();
-      out = "KEY " + Quote(name);
+      if (Unused(exists, kPrimaryKey, false)) return {};
+      Need("KEY");
+      IfExists();
+      if (!Kind('(')) { auto own = ColumnName(); if (name.empty()) name = std::move(own); }
+      Need('(');
+      do names.push_back(ColumnName()); while (Take(','));
+      Need(')');
+      Need("REFERENCES");
+      Reference(std::move(names), std::move(name));
+      return {};
     }
-    Need('(');
-    out += " (";
-    std::set<std::string> seen;
-    do
+    if (Is("CHECK"))
     {
-      const auto name = ColumnName();
-      if (!seen.insert(Upper(name)).second || seen.size() > 64) Reject();
-      references.push_back(Upper(name));
-      if (seen.size() > 1) out += ", ";
-      out += Quote(name);
-    } while (Take(','));
-    Need(')');
-    return out + ")";
+      Check();
+      return {};
+    }
+    const bool plain = Is("KEY") || Is("INDEX");
+    const bool unique = Is("UNIQUE");
+    if (TakeOne({"KEY", "INDEX", "UNIQUE", "FULLTEXT", "SPATIAL", "VECTOR"}).empty()) Unexpected();
+    if (!plain) TakeOne({"KEY", "INDEX"});
+    IfExists();
+    std::string key;
+    if (!Kind('(') && !Is("USING") && !Is("TYPE")) key = ColumnName();
+    const auto parts = KeyParts(names);
+    if (unique) extra_keys.push_back(Upper(names.front()));
+    if (!plain) return {};
+    keyed.insert(Upper(names.front()));
+    return "KEY " + (key.empty() ? "" : Quote(key) + " ") + parts;
   }
-  std::string Create()
+  bool IfExists()
+  {
+    if (!Is("IF")) return false;
+    ++pos;
+    Take("NOT");
+    Need("EXISTS");
+    return true;
+  }
+
+  struct Options
+  {
+    TextOptions text;
+    std::string comment;
+    bool charset = false, collate = false, engine = false;
+  };
+  bool TableOption(Options &options)
+  {
+    if (Is("DEFAULT") && (Is("CHARSET", 1) || Is("CHARACTER", 1) || Is("CHAR", 1) || Is("COLLATE", 1))) ++pos;
+    if (Charset(options.text.charset)) return options.charset = true;
+    if (Collate(options.text.collate)) return options.collate = true;
+    if (Take("ENGINE") || (Is("TYPE") && Kind('=', 1) && Take("TYPE")))
+    {
+      Take('=');
+      if (!Kind('w') && !Kind('\'') && !Kind('`')) Unexpected();
+      const auto engine = Upper(tokens[pos++].text);
+      bool ordinary = false;
+      for (const char *name : {"INNODB", "MYISAM", "ARIA", "MEMORY", "HEAP", "DUCKDB", "ROCKSDB", "TOKUDB"}) ordinary |= engine == name;
+      if (!ordinary) Unsupported("the storage engine " + engine);
+      return options.engine = true;
+    }
+    if (Take("COMMENT"))
+    {
+      Take('=');
+      options.comment = " COMMENT=" + Quote(Text(), '\'');
+      return true;
+    }
+    if (Is("WITH") && Is("SYSTEM", 1)) Unsupported("system versioning");
+    if (Is("UNION")) Unsupported("UNION tables");
+    if (Is("DATA") || Is("INDEX"))
+    {
+      if (!Is("DIRECTORY", 1)) return false;
+      pos += 2;
+      Take('=');
+      Text();
+      return true;
+    }
+    for (const char *name : {"AUTO_INCREMENT", "ROW_FORMAT", "KEY_BLOCK_SIZE", "MAX_ROWS", "MIN_ROWS", "AVG_ROW_LENGTH",
+                             "PACK_KEYS", "STATS_AUTO_RECALC", "STATS_PERSISTENT", "STATS_SAMPLE_PAGES", "CHECKSUM",
+                             "TABLE_CHECKSUM", "PAGE_CHECKSUM", "DELAY_KEY_WRITE", "TRANSACTIONAL", "INSERT_METHOD",
+                             "PASSWORD", "TABLESPACE", "ENCRYPTED", "ENCRYPTION_KEY_ID"})
+      if (Is(name))
+      {
+        ++pos;
+        Take('=');
+        if (Kind('e') || Kind(',')) Unexpected();
+        ++pos;
+        return true;
+      }
+    if ((Kind('w') || Kind('`')) && Kind('=', 1))
+    {
+      pos += 3;
+      return true;
+    }
+    return false;
+  }
+  void Partitions()
+  {
+    if (!Is("PARTITION")) return;
+    size_t depth = 0;
+    for (; !Kind('e'); ++pos)
+    {
+      if (Kind(';')) Reject();
+      if (Kind('(')) ++depth;
+      if (Kind(')') && !depth--) Unexpected();
+      if (!depth && (Is("SELECT") || Is("AS"))) Unsupported("CREATE TABLE ... SELECT");
+    }
+    if (depth) Reject();
+  }
+  std::string CreateBody()
   {
     std::string out = " (";
     Need('(');
     size_t count = 0;
+    bool columns = false;
     do
     {
-      if (++count > 2048) Reject();
-      if (count > 1) out += ", ";
-      if (Take("PRIMARY")) out += Key(true);
-      else if (Take("KEY") || Take("INDEX")) out += Key(false);
-      else if (Is("CONSTRAINT") || Is("FOREIGN") || Is("CHECK") || Is("UNIQUE")) Reject();
-      else out += Column(false);
-    } while (Take(','));
-    Need(')');
-    if (columns.empty()) Reject();
-    for (const auto &ref : references)
-      if (!columns.count(ref) && std::none_of(ref.begin(), ref.end(), High)) Reject();
-    out += ") ENGINE=DuckDB";
-    bool engine = false, charset = false, collate = false;
-    while (tokens[pos].kind != 'e')
-    {
-      if (Take("ENGINE"))
-      {
-        if (engine) Reject();
-        engine = true;
-        Need('=');
-        if (!Take("INNODB") && !Take("DUCKDB")) Reject();
-      }
+      if (Is("LIKE")) Unsupported("CREATE TABLE (LIKE ...)");
+      if (Is("PERIOD")) Unsupported("PERIOD");
+      std::string item;
+      const bool key = Is("PRIMARY") || Is("KEY") || Is("INDEX") || Is("UNIQUE") || Is("FULLTEXT") || Is("SPATIAL") ||
+                       Is("CONSTRAINT") || Is("FOREIGN") || Is("CHECK") || (Is("VECTOR") && (Is("KEY", 1) || Is("INDEX", 1)));
+      if (key) item = TableKeySql();
       else
       {
-        Take("DEFAULT");
-        if (Take("COLLATE"))
-        {
-          if (collate) Reject();
-          collate = true;
-          Take('=');
-          out += " COLLATE=" + Quote(Identifier());
-          continue;
-        }
-        if (charset || !Charset()) Reject();
-        charset = true;
-        out += " DEFAULT CHARSET=utf8mb4";
+        item = Definition(false).sql;
+        columns = true;
       }
-    }
-    const std::string &wanted = charset ? collations.utf8mb4 : collations.table;
-    if (!collate && !wanted.empty())
+      if (item.empty()) continue;
+      if (count++) out += ", ";
+      out += item;
+    } while (Take(','));
+    Need(')');
+    if (!columns) Reject();
+    if (!increment.empty() && !keyed.count(Upper(increment)))
     {
-      collate = true;
-      out += " COLLATE=" + Quote(wanted);
+      if (!increment_unique && std::find(extra_keys.begin(), extra_keys.end(), Upper(increment)) == extra_keys.end()) Reject();
+      out += ", KEY " + Quote(increment) + " (" + Quote(increment) + ")";
     }
-    charset_given |= charset && !collate;
-    table_default = !charset && !collate;
+    Options options;
+    while (!Kind('e') && !Is("PARTITION"))
+    {
+      Take(',');
+      if (!TableOption(options)) Unexpected();
+    }
+    Partitions();
+    out += ") ENGINE=DuckDB";
+    if (options.charset && !options.text.charset.empty()) out += " DEFAULT CHARSET=" + options.text.charset;
+    const auto &wanted = options.charset && !options.text.charset.empty() ? DefaultCollation(options.text.charset) :
+                                                                            collations.table;
+    const auto &collate = options.text.collate.empty() ? wanted : options.text.collate;
+    if (!collate.empty()) out += " COLLATE=" + Quote(collate);
+    else if (options.charset && !options.text.charset.empty()) charset_given = true;
+    table_default = (!options.charset || options.text.charset.empty()) && options.text.collate.empty();
+    return out + options.comment;
+  }
+
+  std::string Added()
+  {
+    increment.clear();
+    plan.adds = true;
+    auto column = Definition(true, true);
+    if (!increment.empty())
+      plan.needs_empty = "AUTO_INCREMENT column `" + column.name + "` numbers the rows that exist, and the log does not have the numbers";
+    return column.sql;
+  }
+  std::string Place()
+  {
+    if (Take("FIRST")) return " FIRST";
+    if (Take("AFTER")) return " AFTER " + Quote(ColumnName());
+    return {};
+  }
+  void DropIndexName()
+  {
+    IfExists();
+    plan.dropped_indexes.push_back(ColumnName());
+  }
+  void SkipRest()
+  {
+    size_t depth = 0;
+    for (; !Kind('e') && (depth || !Kind(',')); ++pos)
+    {
+      if (Kind(';')) Reject();
+      if (Kind('(')) ++depth;
+      if (Kind(')') && !depth--) Unexpected();
+    }
+  }
+  std::string AlterClause()
+  {
+    if (Take("ADD"))
+    {
+      if (Is("PRIMARY") || Is("KEY") || Is("INDEX") || Is("UNIQUE") || Is("FULLTEXT") || Is("SPATIAL") ||
+          Is("CONSTRAINT") || Is("FOREIGN") || Is("CHECK") || (Is("VECTOR") && (Is("KEY", 1) || Is("INDEX", 1))))
+      {
+        auto key = TableKeySql();
+        if (key.compare(0, 7, "PRIMARY") == 0)
+        {
+          plan.converts = true;
+          return "ADD " + key;
+        }
+        return {};
+      }
+      if (Is("PARTITION")) { SkipRest(); return {}; }
+      if (Is("SYSTEM") && Is("VERSIONING", 1)) Unsupported("system versioning");
+      if (Is("PERIOD")) Unsupported("PERIOD");
+      Take("COLUMN");
+      const std::string exists = Is("IF") ? (IfExists(), "IF NOT EXISTS ") : "";
+      if (Take('('))
+      {
+        std::string out;
+        do out += (out.empty() ? "" : ", ") + ("ADD COLUMN " + exists + Added()); while (Take(','));
+        Need(')');
+        return out;
+      }
+      auto column = Added();
+      return "ADD COLUMN " + exists + column + Place();
+    }
+    if (Take("DROP"))
+    {
+      if (Take("PRIMARY"))
+      {
+        Need("KEY");
+        plan.converts = true;
+        return "DROP PRIMARY KEY";
+      }
+      if (Is("KEY") || Is("INDEX")) { ++pos; DropIndexName(); return {}; }
+      if (Take("FOREIGN"))
+      {
+        Need("KEY");
+        IfExists();
+        plan.drop_keys.push_back(ColumnName());
+        return {};
+      }
+      if (Take("CONSTRAINT"))
+      {
+        IfExists();
+        const auto name = ColumnName();
+        plan.drop_keys.push_back(name);
+        plan.dropped_indexes.push_back(name);
+        return {};
+      }
+      if (Is("PARTITION"))
+      {
+        plan.needs_empty = "DROP PARTITION removes rows, and the log does not say which";
+        SkipRest();
+        return {};
+      }
+      if (Is("SYSTEM") && Is("VERSIONING", 1)) Unsupported("system versioning");
+      Take("COLUMN");
+      const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
+      const auto name = ColumnName();
+      TakeOne({"RESTRICT", "CASCADE"});
+      return "DROP COLUMN " + exists + Quote(name);
+    }
+    if (Take("MODIFY"))
+    {
+      Take("COLUMN");
+      const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
+      const auto name = tokens[pos].text;
+      auto column = Definition(true, name);
+      plan.changed.push_back({column.name, column.name});
+      return "MODIFY COLUMN " + exists + column.sql + Place();
+    }
+    if (Take("CHANGE"))
+    {
+      Take("COLUMN");
+      const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
+      const auto name = ColumnName();
+      auto column = Definition(true, name);
+      plan.changed.push_back({name, column.name});
+      return "CHANGE COLUMN " + exists + Quote(name) + " " + column.sql + Place();
+    }
+    if (Take("RENAME"))
+    {
+      if (Take("COLUMN"))
+      {
+        const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
+        const auto name = ColumnName();
+        Need("TO");
+        plan.changed.push_back({name, ColumnName()});
+        return "RENAME COLUMN " + exists + Quote(name) + " TO " + Quote(plan.changed.back().second);
+      }
+      if (Is("KEY") || Is("INDEX"))
+      {
+        ++pos;
+        DropIndexName();
+        Need("TO");
+        ColumnName();
+        return {};
+      }
+      if (!Take('=')) TakeOne({"TO", "AS"});
+      const auto to = Table();
+      plan.new_database = to.database;
+      plan.new_table = to.table;
+      return {};
+    }
+    if (Take("ALTER"))
+    {
+      if (Is("KEY") || Is("INDEX")) { SkipRest(); return {}; }
+      Take("COLUMN");
+      const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
+      const auto name = ColumnName();
+      if (Take("DROP"))
+      {
+        Need("DEFAULT");
+        return "ALTER COLUMN " + exists + Quote(name) + " DROP DEFAULT";
+      }
+      Need("SET");
+      Need("DEFAULT");
+      bool known = true, null = false;
+      const auto value = Default(known, null);
+      if (value.empty()) return "ALTER COLUMN " + exists + Quote(name) + " DROP DEFAULT";
+      return "ALTER COLUMN " + exists + Quote(name) + " SET DEFAULT " + value;
+    }
+    if (Is("CONVERT") && (Is("TABLE", 1) || Is("PARTITION", 1)))
+      Unsupported("CONVERT of a table and a partition moves rows that are not in the log");
+    if (Take("CONVERT"))
+    {
+      Need("TO");
+      TextOptions options;
+      if (!Charset(options.charset)) Unexpected();
+      Collate(options.collate);
+      if (options.charset.empty()) Unsupported("CONVERT TO CHARACTER SET DEFAULT");
+      const auto collate = options.collate.empty() ? DefaultCollation(options.charset) : options.collate;
+      charset_given |= collate.empty();
+      plan.converts = true;
+      return "CONVERT TO CHARACTER SET " + options.charset + (collate.empty() ? "" : " COLLATE " + Quote(collate));
+    }
+    if (Is("ENABLE") || Is("DISABLE")) { ++pos; Need("KEYS"); return {}; }
+    if (Take("FORCE")) return {};
+    if (Is("ALGORITHM") || Is("LOCK")) { ++pos; Take('='); ++pos; return {}; }
+    if (Is("ORDER") && Is("BY", 1)) { pos = tokens.size() - 1; return {}; }
+    if (Is("PARTITION") || (Is("REMOVE") && Is("PARTITIONING", 1)))
+      options.collate = Named(options.collate, options.charset, {});
+    {
+      if (Is("REMOVE")) pos += 2;
+      else Partitions();
+      return {};
+    }
+    if (Is("TRUNCATE") && Is("PARTITION", 1))
+    {
+      plan.needs_empty = "TRUNCATE PARTITION removes rows, and the log does not say which";
+      pos = tokens.size() - 1;
+      return {};
+    }
+    if (Is("EXCHANGE") && !Selected(current))
+    {
+      ++pos;
+      Need("PARTITION");
+      ++pos;
+      Need("WITH");
+      Need("TABLE");
+      if (Selected(OtherTable())) Unsupported("EXCHANGE PARTITION replaces rows that are not in the log");
+      SkipRest();
+      return {};
+    }
+    if (Is("EXCHANGE") || Is("IMPORT") || Is("DISCARD"))
+      Unsupported(Upper(tokens[pos].text) + " brings in or removes rows that are not in the log");
+    if (Is("COALESCE") || Is("REORGANIZE") || Is("REBUILD") || Is("OPTIMIZE") || Is("ANALYZE") || Is("CHECK"))
+    {
+      if (!Is("PARTITION", 1)) Unexpected();
+      pos = tokens.size() - 1;
+      return {};
+    }
+    Options options;
+    std::string out;
+    if (!TableOption(options)) Unexpected();
+    while (TableOption(options)) {}
+    if (options.charset && !options.text.charset.empty())
+    {
+      const auto collate = options.text.collate.empty() ? DefaultCollation(options.text.charset) : options.text.collate;
+      charset_given |= collate.empty();
+      out = "DEFAULT CHARACTER SET " + options.text.charset + (collate.empty() ? "" : " COLLATE " + Quote(collate));
+    }
+    else if (options.collate && !options.text.collate.empty()) out = "COLLATE " + Quote(options.text.collate);
+    if (!options.comment.empty()) out += (out.empty() ? "" : ",") + options.comment;
+    if (!out.empty() && out[0] == ' ') out.erase(0, 1);
     return out;
   }
+  std::string AlterBody()
+  {
+    if (!TakeOne({"WAIT"}).empty()) ++pos;
+    else Take("NOWAIT");
+    std::string out;
+    do
+    {
+      if (Kind('e')) break;
+      const auto clause = AlterClause();
+      if (!clause.empty()) out += (out.empty() ? " " : ", ") + clause;
+      if (Is("PARTITION") || Is("REMOVE")) AlterClause();
+    } while (Take(','));
+    return out;
+  }
+  bool BoundaryCrossed() const
+  {
+    size_t depth = 0;
+    for (size_t i = pos; i + 1 < tokens.size(); ++i)
+    {
+      if (tokens[i].kind == '(') ++depth;
+      if (tokens[i].kind == ')' && depth) --depth;
+      if (depth || tokens[i].kind != 'w') continue;
+      const auto word = Upper(tokens[i].text);
+      const auto after = Upper(tokens[i + 1].text);
+      if (word != "RENAME" && word != "EXCHANGE" && !(word == "CONVERT" && (after == "TABLE" || after == "PARTITION"))) continue;
+      if (i != pos && tokens[i - 1].kind != ',') continue;
+      if (word != "RENAME") return true;
+      const auto next = Upper(tokens[i + 1].text);
+      if (tokens[i + 1].kind == 'w' && (next == "COLUMN" || next == "INDEX" || next == "KEY")) continue;
+      return true;
+    }
+    return false;
+  }
+
   bool SameSchema(const TableKey &a, const TableKey &b) const
   {
     return SameName(a.database, b.database);
@@ -536,75 +1265,144 @@ class Parser
 public:
   Parser(const std::string &query, const std::string &def, const std::string *allowed,
          const TableSelection *selection, bool folded, const DdlCollations &collations)
-      : tokens(Lex(query, collations.utf8_names)), context(def), allowed(allowed), selection(selection), folded(folded),
+      : tokens(Lex(query, collations)), context(def), allowed(allowed), selection(selection), folded(folded),
         collations(collations) {}
+  void DropList(const std::string &prefix)
+  {
+    std::string sql, journal;
+    bool any = false;
+    do
+    {
+      const auto table = Table();
+      const bool selected = Selected(table);
+      plan.dropped.push_back(table);
+      journal += (journal.empty() ? "" : ", ") + Target(table);
+      if (!selected) continue;
+      sql += (sql.empty() ? "" : ", ") + Target(table);
+      if (!any)
+      {
+        plan.database = table.database;
+        plan.table = table.table;
+      }
+      any = true;
+    } while (Take(','));
+    TakeOne({"RESTRICT", "CASCADE"});
+    if (!any)
+    {
+      plan.database = plan.dropped[0].database;
+      plan.table = plan.dropped[0].table;
+    }
+    plan.selected = any;
+    plan.journal = prefix + journal;
+    plan.sql = any ? prefix + sql : plan.journal;
+  }
   DdlPlan Run()
   {
     if (allowed) ValidDatabase(*allowed);
-    DdlPlan plan;
-    TableKey table;
     std::string prefix, suffix;
     if (Take("CREATE"))
     {
       plan.operation = "CREATE";
-      Need("TABLE");
       prefix = "CREATE TABLE ";
-      if (Take("IF")) { Need("NOT"); Need("EXISTS"); prefix += "IF NOT EXISTS "; }
-      table = Table();
-      suffix = Create();
+      if (Take("OR"))
+      {
+        Need("REPLACE");
+        plan.replace = true;
+        prefix = "CREATE OR REPLACE TABLE ";
+      }
+      Need("TABLE");
+      if (plan.if_exists = IfExists()) prefix += "IF NOT EXISTS ";
+      current = Table();
+      if (!Selected(current)) return Excluded(prefix);
+      if (Take("LIKE"))
+      {
+        plan.like = Table();
+        suffix = " LIKE " + Target(plan.like);
+      }
+      else suffix = CreateBody();
     }
     else if (Take("DROP"))
     {
       plan.operation = "DROP";
-      Need("TABLE");
+      if (TakeOne({"TABLE", "TABLES"}).empty()) Unexpected();
       prefix = "DROP TABLE ";
-      if (Take("IF")) { Need("EXISTS"); prefix += "IF EXISTS "; }
-      table = Table();
+      if (plan.if_exists = IfExists()) prefix += "IF EXISTS ";
+      DropList(prefix);
+      if (!Kind('e')) Unexpected();
+      return std::move(plan);
     }
     else if (Take("RENAME"))
     {
       plan.operation = "RENAME";
-      Need("TABLE");
-      table = Table();
+      if (TakeOne({"TABLE", "TABLES"}).empty()) Unexpected();
+      plan.if_exists = IfExists();
+      auto from = Table();
       Need("TO");
-      RenameList(plan, std::move(table), Table());
-      if (tokens[pos].kind != 'e') Reject();
-      return plan;
+      RenameList(plan, std::move(from), Table());
+      if (!Kind('e')) Unexpected();
+      return std::move(plan);
     }
     else if (Take("TRUNCATE"))
     {
       plan.operation = "TRUNCATE";
       Take("TABLE");
-      table = Table();
+      current = Table();
+      if (!TakeOne({"WAIT"}).empty()) ++pos;
+      else Take("NOWAIT");
       prefix = "TRUNCATE TABLE ";
     }
     else if (Take("ALTER"))
     {
       plan.operation = "ALTER";
+      Take("ONLINE");
+      if (Take("IGNORE")) plan.needs_empty = "ALTER IGNORE can remove rows, and the log does not say which";
+      Take("ONLINE");
       Need("TABLE");
-      table = Table();
       prefix = "ALTER TABLE ";
-      if (Take("ADD")) { Take("COLUMN"); suffix = " ADD COLUMN " + Column(true); }
-      else if (Take("DROP"))
-      {
-        Take("COLUMN");
-        if (Is("PRIMARY") || Is("KEY") || Is("INDEX") || Is("FOREIGN") || Is("CONSTRAINT") ||
-            Is("CHECK") || Is("PARTITION")) Reject();
-        suffix = " DROP COLUMN " + Quote(ColumnName());
-      }
-      else Reject();
+      if (plan.if_exists = IfExists()) prefix += "IF EXISTS ";
+      current = Table();
+      if (!Selected(current) && !BoundaryCrossed()) return Excluded(prefix);
+      suffix = AlterBody();
     }
     else Reject();
-    if (tokens[pos].kind != 'e') Reject();
-    plan.database = table.database;
-    plan.table = table.table;
-    if (selection) plan.selected = selection->Matches(table);
-    plan.sql = plan.journal = prefix + Target(table) + suffix;
+    if (!Kind('e')) Unexpected();
+    plan.database = current.database;
+    plan.table = current.table;
+    plan.selected = Selected(current);
+    if (!plan.new_table.empty())
+    {
+      const TableKey to{plan.new_database, plan.new_table};
+      if (plan.selected != Selected(to)) throw std::runtime_error("CDC RENAME crosses table selection boundary");
+      if (selection && plan.selected && !SameSchema(current, to)) throw std::runtime_error("unsupported CDC cross-schema RENAME");
+      if (suffix.empty())
+      {
+        DdlPlan renamed;
+        renamed.operation = "RENAME";
+        renamed.if_exists = plan.if_exists;
+        renamed.dropped_indexes = std::move(plan.dropped_indexes);
+        renamed.drop_keys = std::move(plan.drop_keys);
+        renamed.add_keys = std::move(plan.add_keys);
+        RenameList(renamed, current, to);
+        return renamed;
+      }
+      plan.renames.emplace_back(current, to);
+      plan.sql = plan.journal = prefix + Target(current) + suffix + ", RENAME TO " + Target(to);
+    }
+    else plan.sql = plan.journal = prefix + Target(current) + suffix;
+    plan.nothing = plan.operation == "ALTER" && suffix.empty() && plan.needs_empty.empty();
     plan.body = std::move(suffix);
-    plan.text = text;
     plan.needs_utf8mb4 = charset_given;
     plan.needs_table = table_default;
-    return plan;
+    return std::move(plan);
+  }
+  DdlPlan Excluded(const std::string &prefix)
+  {
+    plan.selected = false;
+    for (const auto &token : tokens) plan.references |= token.kind == 'w' && Upper(token.text) == "REFERENCES";
+    plan.database = current.database;
+    plan.table = current.table;
+    plan.sql = plan.journal = prefix + Target(current);
+    return std::move(plan);
   }
 };
 }

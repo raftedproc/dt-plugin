@@ -248,6 +248,31 @@ int main()
   stored.Describe({"db", "orders"}, {{"extra", "int(11)", "", 1}, {"id", "bigint(20)", "", 2}, {"v", "int(11)", "", 3}});
   Need(stored.Columns({"db", "orders"}, 3)->at(0) == 1, "moved column");
   Reject("another column count", [&] { stored.Columns({"db", "orders"}, 2); });
+  Cascades named({Link("items", "order_id", "orders", "CASCADE")}, false, all);
+  Need(!named.Unsettled(PlanDdl("ALTER TABLE items ADD x INT", "db", "db")) &&
+       named.Unsettled(PlanDdl("ALTER TABLE items DROP FOREIGN KEY other", "db", "db")), "ALTER of the keys");
+  Need(named.Follow(PlanDdl("ALTER TABLE orders CHANGE id number INT", "db", "db")) &&
+       named.Follow(PlanDdl("ALTER TABLE items RENAME COLUMN order_id TO `order`", "db", "db")) &&
+       named.Store().find("6:number") != std::string::npos && named.Store().find("5:order") != std::string::npos, "renamed columns");
+  Need(!named.Follow(PlanDdl("CREATE TABLE IF NOT EXISTS items (id INT)", "db", "db")) && named.Size() == 1, "nothing created");
+  Need(named.Follow(PlanDdl("CREATE OR REPLACE TABLE items (id INT)", "db", "db")) && named.Empty(), "replaced table");
+  auto unnamed = Link("items", "order_id", "orders", "CASCADE");
+  unnamed.name.clear();
+  named.Add({unnamed});
+  Need(!named.Follow(PlanDdl("ALTER TABLE items DROP CONSTRAINT own", "db", "db")) &&
+       !named.Follow(PlanDdl("ALTER TABLE orders DROP FOREIGN KEY `1`", "db", "db")) &&
+       named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY items_ibfk_1", "db", "db")) && named.Empty(), "generated name");
+  named.Add({unnamed, unnamed});
+  Reject("two keys without names", [&] { named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY `2`", "db", "db")); });
+  named.NameKeys({"db", "items"}, [](const ForeignKey &) { return std::string("2"); });
+  Need(named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY `2`, RENAME TO goods", "db", "db")) && named.Empty(), "names found");
+  auto pending = Link("items", "order_id", "later", "CASCADE");
+  pending.parent_columns = pending.referenced[0].ordinal = 0;
+  named.Add({pending});
+  named = Cascades::Load(named.Store(), false, all);
+  Need(named.Size() == 1 && named.IsParent({"db", "later"}), "a parent that is not created yet");
+  named.Describe({"db", "later"}, {{"id", "int", "", 1}});
+  Need(named.Columns({"db", "later"}, 1)->size() == 1, "the parent is created");
   const auto hidden_parent = [](const TableKey &table) { return table.table != "orders"; };
   Cascades outside({Link("items", "order_id", "orders", "CASCADE")}, false, hidden_parent);
   Reject("a parent outside the selection is replaced", [&] {
@@ -258,7 +283,7 @@ int main()
   const auto plain = [&](SourceTables &tables, const std::string &query) {
     return tables.Follow(PlanDdl(query, "db", "db"), all);
   };
-  SourceTables known("0-1-3,2-1-9", "0-1-5,2-1-9,7-1-4", {{"db", "a"}, {"db", "b"}}, false);
+  SourceTables known("0-1-3,2-1-9", "0-1-5,2-1-9,7-1-4", {{"db", "gone"}}, false);
   Need(known.Last(0) == 5 && known.Last(3) == 0 && known.Ends(0, 5) && !known.Ends(0, 4) && known.Before(0, 6) &&
        !known.Before(2, 10) && !known.Ends(2, 9) && known.Ends(7, 4), "domains with a backlog");
   known.Reach(0);
@@ -273,25 +298,32 @@ int main()
   Need(plain(known, "CREATE TABLE gone (id INT)"), "the table is created");
   known.ReachAnnounced();
   known.Check();
-  Need(!known.Announced() && !plain(known, "RENAME TABLE a TO y"), "following ends");
-  known = SourceTables("", "0-1-5", {{"db", "a"}}, false);
-  const TableSelection chosen("db.a,db.b", 0);
-  Need(!known.Follow(PlanFilteredDdl("RENAME TABLE a TO tmp, other.x TO other.y, tmp TO a", "db", chosen),
-                     [&](const TableKey &table) { return chosen.Matches(table); }), "tables outside the selection");
-  plain(known, "RENAME TABLE a TO hidden");
-  plain(known, "DROP TABLE hidden");
-  known.Reach(0);
-  known.Check();
-  known = SourceTables(SourceTables::kUnknown, "0-1-5,2-1-9", {{"db", "a"}}, false);
-  plain(known, "RENAME TABLE a TO hidden");
+  Need(!known.Announced() && !plain(known, "CREATE TABLE y (id INT)"), "following ends");
+  known = SourceTables(SourceTables::kUnknown, "0-1-5,2-1-9", {{"db", "gone"}}, false);
   known = SourceTables::Load(known.Store(), false);
   known.Check();
   known.Reach(0);
   Reject("a domain that may have no backlog does not delay the check", [&] { known.Check(); });
+  known = SourceTables("", "0-1-5", {{"db", "gone"}}, {{"db", "new"}, {"db", "gone"}}, false);
+  Reject("another table takes the name", [&] { auto copy = known; plain(copy, "RENAME TABLE t TO gone"); });
+  known.Expect({{"db", "a"}, {"x", "y"}});
+  Need(plain(known, "CREATE TABLE new (id INT)") && known.Expected().empty(), "a table created in the backlog");
+  known = SourceTables::Load(known.Store(), false);
+  known.Check();
+  auto late = known;
+  known.Reach(0);
+  Reject("a table that the target does not have", [&] { known.Check(); });
+  plain(late, "CREATE TABLE t (id INT)");
+  plain(late, "RENAME TABLE t TO gone, gone TO a, a TO new, new TO gone");
+  late.Reach(0);
+  late.Check();
+  Need(late.Expected().size() == 1 && late.Expected()[0].second == std::vector<std::string>{"x", "y"}, "expected order");
   known = SourceTables("0-1-5", "0-1-5", {}, false);
   Need(!plain(known, "RENAME TABLE a TO z"), "no backlog");
-  known = SourceTables("", "0-1-5", {{"db", "A"}}, true);
-  Need(!known.Follow(PlanDdl("RENAME TABLE x TO a", "db", "db", true), all), "folded visible name");
+  known = SourceTables("", "0-1-5", {{"db", "Gone"}}, true);
+  Need(known.Follow(PlanDdl("CREATE TABLE GONE (id INT)", "db", "db", true)), "folded missing name");
+  known.Reach(0);
+  known.Check();
   Reject("a broken position", [&] { SourceTables("", "0-1", {}, false); });
   uint32_t domain = 0;
   uint64_t sequence = 0;

@@ -223,41 +223,56 @@ static bool ParseSelectedFormat(std::string_view event)
   return checksum;
 }
 
-static unsigned Utf8mb4Collation(std::string_view status, unsigned &client)
+static void ReadStatus(std::string_view status, QueryEvent &query)
 {
-  constexpr unsigned utf8mb4= 45;
+  constexpr unsigned utf8mb4= 45, utf8mb3= 33;
   size_t at= 0;
   const auto left= [&](size_t length) { return length <= status.size() - at; };
   const auto byte= [&](size_t offset) { return size_t(static_cast<unsigned char>(status[offset])); };
   const auto text= [&] { at+= left(1) ? byte(at) + 1 : status.size(); };
+  const auto number= [&](size_t length) {
+    uint64_t value= 0;
+    if (left(length))
+      for (size_t i= 0; i < length; ++i) value|= uint64_t(byte(at + i)) << (8 * i);
+    at+= length;
+    return value;
+  };
   while (at < status.size())
   {
     switch (byte(at++))
     {
-    case 0: case 3: case 10: at+= 4; break;
-    case 1: case 9: case 129: at+= 8; break;
+    case 0: query.options= uint32_t(number(4)); break;
+    case 1: query.sql_mode= number(8); break;
+    case 3: case 10: at+= 4; break;
+    case 9: case 129: at+= 8; break;
     case 2: text(); ++at; break;
     case 4:
-      if (left(2)) client= unsigned(byte(at) | byte(at + 1) << 8);
-      at+= 6;
+      query.client_collation= unsigned(number(2));
+      at+= 4;
       break;
-    case 5: case 6: text(); break;
+    case 5:
+      if (left(1) && byte(at) <= status.size() - at - 1) query.time_zone= std::string(status.substr(at + 1, byte(at)));
+      text();
+      break;
+    case 6: text(); break;
     case 7: case 8: at+= 2; break;
     case 11: text(); if (at < status.size()) text(); break;
-    case 128: at+= 3; break;
+    case 128: query.microseconds= uint32_t(number(3)); break;
     case 130: if (left(1)) at+= byte(at) & 12 ? 9 : 1; break;
     case 131:
     {
-      if (!left(1)) return utf8mb4;
-      size_t count= byte(at++);
-      for (; count && left(4); --count, at+= 4)
-        if ((byte(at) | byte(at + 1) << 8) == utf8mb4) return unsigned(byte(at + 2) | byte(at + 3) << 8);
-      return utf8mb4;
+      if (!left(1)) return;
+      for (size_t count= byte(at++); count && left(4); --count)
+      {
+        const auto charset= number(2), collation= number(2);
+        if (charset == utf8mb4) query.utf8mb4_collation= unsigned(collation);
+        if (charset == utf8mb3) query.utf8mb3_collation= unsigned(collation);
+      }
+      break;
     }
-    default: return utf8mb4;
+    default: return;
     }
   }
-  return utf8mb4;
 }
 
 static QueryEvent ReadQuery(std::string_view event, size_t end)
@@ -269,9 +284,18 @@ static QueryEvent ReadQuery(std::string_view event, size_t end)
   size_t offset= 32 + status;
   Require(offset < end && length < end - offset && event.find('\0', offset) == offset + length,
           "invalid query database");
-  QueryEvent query{std::string(event.substr(offset, length)),
-                   std::string(event.substr(offset + length + 1, end - offset - length - 1))};
-  query.utf8mb4_collation= Utf8mb4Collation(event.substr(32, status), query.client_collation);
+  QueryEvent query;
+  query.database= std::string(event.substr(offset, length));
+  query.query= std::string(event.substr(offset + length + 1, end - offset - length - 1));
+  query.timestamp= EventLength(event.data());
+  ReadStatus(event.substr(32, status), query);
+  return query;
+}
+
+static QueryEvent CommitQuery()
+{
+  QueryEvent query;
+  query.query= "COMMIT";
   return query;
 }
 
@@ -1248,15 +1272,17 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
     if (type == 2 || type == 16)
     {
       Require(maps.empty(), "transaction boundary inside row statement");
-      auto query_event= type == 2 ? ReadQuery(event, end) : QueryEvent{{}, "COMMIT"};
+      auto query_event= type == 2 ? ReadQuery(event, end) : CommitQuery();
       auto query= NormalizeQuery(query_event);
       if (type == 16) Require(end == 27, "invalid XID event");
       if (query != "BEGIN" && query != "COMMIT" && query != "ROLLBACK")
       {
-        Require(gtid && (ddl_gtid || LoggedWithoutDdlFlag(query)) && standalone && !begun && !activity,
+        Require(gtid && (ddl_gtid || LoggedWithoutDdlFlag(query)) && !begun && !activity && !result.filled_table,
                 "mixed or non-DDL query with table selection");
         if (!alter_not_done) result.ddl= std::move(query_event);
-        result.transaction_end= true;
+        Require(standalone || ddl_gtid, "mixed or non-DDL query with table selection");
+        result.filled_table= !standalone;
+        result.transaction_end= standalone;
       }
       else if (query == "BEGIN")
       {
@@ -1265,7 +1291,7 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
       }
       else
       {
-        Require(!ddl_gtid, "transaction control in DDL GTID");
+        Require(!ddl_gtid || result.filled_table, "transaction control in DDL GTID");
         result.transaction_end= true;
         result.rollback= query == "ROLLBACK";
       }
@@ -1279,7 +1305,7 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
     }
     if (type == 19 || (type >= 23 && type <= 25) || (type >= 30 && type <= 32))
     {
-      Require(!ddl_gtid, "row events in DDL GTID");
+      Require(!ddl_gtid || result.filled_table, "row events in DDL GTID");
       size_t offset= 19;
       auto id= Number(event, offset, end, 6);
       Require(id != 0xffffffffffffULL, "invalid table ID");
@@ -1355,7 +1381,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
   Effects result;
   std::string statement;
   bool checksum= false;
-  bool map_seen= false, alter_not_done= false;
+  bool map_seen= false, alter_not_done= false, standalone= true;
   if (counter) counter->Begin(nullptr);
   for (auto event : EventRange(payload))
   {
@@ -1379,6 +1405,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
       if (end < 32 || (static_cast<unsigned char>(event[31]) & 0xc0))
         throw std::runtime_error("CDC: XA or malformed GTID is unsupported");
       alter_not_done= AlterNotDone(event, end);
+      standalone= static_cast<unsigned char>(event[31]) & 1;
       continue;
     }
     if (type == 5 || type == 13 || type == 14 || type == 16 ||
@@ -1386,18 +1413,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
       continue;
     if (type == 2)
     {
-      if (end < 32)
-        throw std::runtime_error("CDC: truncated query event");
-      const auto *p= reinterpret_cast<const unsigned char *>(event.data());
-      size_t db_length= p[27];
-      size_t status_length= p[30] | size_t(p[31]) << 8;
-      size_t db_offset= 32 + status_length;
-      if (db_offset > end || db_length + 1 > end - db_offset ||
-          event[db_offset + db_length] != 0)
-        throw std::runtime_error("CDC: invalid query database");
-      QueryEvent query{std::string(event.substr(db_offset, db_length)),
-                       std::string(event.substr(db_offset + db_length + 1, end - db_offset - db_length - 1))};
-      query.utf8mb4_collation= Utf8mb4Collation(event.substr(32, status_length), query.client_collation);
+      auto query= ReadQuery(event, end);
       auto upper= NormalizeQuery(query);
       if (upper == "BEGIN")
         continue;
@@ -1415,12 +1431,16 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
       if (!result.ddl.query.empty() || !statement.empty() || !result.statements.empty())
         throw std::runtime_error("CDC: mixed query/row transaction is unsupported");
       if (alter_not_done) result.transaction_end= true;
-      else result.ddl= std::move(query);
+      else
+      {
+        result.ddl= std::move(query);
+        result.filled_table= !standalone;
+      }
       continue;
     }
     if (type == 19)
     {
-      if (!result.ddl.query.empty() || end < 29)
+      if ((!result.ddl.query.empty() && !result.filled_table) || end < 29)
         throw std::runtime_error("CDC: invalid table map");
       size_t length= static_cast<unsigned char>(event[27]);
       if (length + 29 > end || event.substr(28, length) != database)
@@ -1439,7 +1459,7 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
     }
     if ((type >= 23 && type <= 25) || (type >= 30 && type <= 32))
     {
-      if (!map_seen || end < 27 || !result.ddl.query.empty())
+      if (!map_seen || end < 27 || (!result.ddl.query.empty() && !result.filled_table))
         throw std::runtime_error("CDC: row event without table map");
       statement+= event;
       if (static_cast<unsigned char>(event[25]) & 1)

@@ -23,6 +23,12 @@ struct QueryEvent
   std::string query;
   unsigned utf8mb4_collation= 45;
   unsigned client_collation= 0;
+  unsigned utf8mb3_collation= 33;
+  uint64_t sql_mode= 0;
+  uint32_t options= 0;
+  uint32_t timestamp= 0;
+  uint32_t microseconds= 0;
+  std::string time_zone;
 };
 
 struct RowCounts
@@ -41,6 +47,7 @@ struct Effects
   RowCounts rows;
   bool rollback= false;
   bool transaction_end= false;
+  bool filled_table= false;
 };
 
 struct ParentValue

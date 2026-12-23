@@ -62,7 +62,7 @@ public:
   static constexpr const char *kUnknown = "?";
 
   SourceTables() = default;
-  SourceTables(std::string start, std::string position, const std::vector<TableKey> &visible, bool folded);
+  SourceTables(std::string start, std::string position, const std::vector<TableKey> &missing, bool folded);
   static SourceTables Load(const std::string &stored, bool folded);
   std::string Store() const;
 
@@ -75,6 +75,14 @@ public:
   void ReachAnnounced();
   bool Follow(const DdlPlan &plan);
   void Check() const;
+  using Columns = std::pair<TableKey, std::vector<std::string>>;
+  void Expect(Columns columns) { expected_.push_back(std::move(columns)); }
+  void ForgetExpected() { expected_.clear(); }
+  const std::vector<Columns> &Expected() const
+  {
+    static const std::vector<Columns> none;
+    return waiting_.empty() ? expected_ : none;
+  }
 
 private:
   using Id = std::pair<std::string, std::string>;
@@ -84,7 +92,8 @@ private:
   std::set<uint32_t> waiting_;
   bool start_known_ = true;
   std::string ending_;
-  std::set<Id> visible_, hidden_;
+  std::set<Id> missing_, created_;
+  std::vector<Columns> expected_;
   bool folded_ = false;
 };
 
@@ -101,7 +110,7 @@ public:
   };
 
   Cascades() = default;
-  Cascades(std::vector<ForeignKey> keys, bool folded, Selected selected);
+  Cascades(std::vector<ForeignKey> keys, bool folded, Selected selected, bool complete = true);
   static Cascades Load(const std::string &stored, bool folded, Selected selected);
   std::string Store() const;
 
@@ -119,7 +128,10 @@ public:
   bool Reaches(const TableKey &parent, const std::vector<TableKey> &tables) const;
   void Replay(const ParentChange &change, Target &target) const;
 
+  static bool Acts(const std::string &rule);
   bool Follow(const DdlPlan &plan);
+  void Add(std::vector<ForeignKey> keys);
+  void NameKeys(const TableKey &child, const std::function<std::string(const ForeignKey &)> &find);
   void CheckCollations(const TableKey &child, const std::vector<ReferencedColumn> &columns);
   void Describe(const TableKey &parent, const std::vector<ReferencedColumn> &columns);
 

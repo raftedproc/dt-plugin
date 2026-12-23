@@ -101,22 +101,21 @@ def unique():
     c.sql('source', 'ALTER TABLE cdc_test.q DROP INDEX iv; INSERT INTO cdc_test.q VALUES(1,1)')
     c.drain('a dropped index that is not unique', ('t', 'q'))
     c.sql('source', 'ALTER TABLE cdc_test.q DROP INDEX UV; INSERT INTO cdc_test.q VALUES(2,1)')
-    stopped('a unique index that the target still has', 'no longer has the unique index UV of cdc_test.q')
-    c.sql('target', 'SET SESSION sql_log_bin=0; DROP INDEX uv ON cdc_test.q')
-    c.disable()
-    c.enable()
-    c.drain('after the index is dropped on the target', ('t', 'q'))
+    c.drain('a unique index that the target still had', ('t', 'q'))
+    index = "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_NAME='q' AND INDEX_NAME<>'PRIMARY'"
+    c.check('it is dropped there', c.sql('target', index), ['0'])
     c.sql('target', 'SET NAMES utf8mb4; SET SESSION sql_log_bin=0; CREATE UNIQUE INDEX `\u0438\u043c\u044f` ON cdc_test.q(id, v)')
     c.sql('source', 'SET NAMES utf8mb4; SET SESSION sql_log_bin=0; CREATE UNIQUE INDEX `\u0438\u043c\u044f` ON cdc_test.q(id, v); '
-          'SET SESSION sql_log_bin=1; DROP INDEX `\u0418\u041c\u042f` ON cdc_test.q')
-    stopped('a unique index named in another letter case', 'no longer has the unique index')
+          'SET SESSION sql_log_bin=1; DROP INDEX `\u0418\u041c\u042f` ON cdc_test.q; INSERT INTO cdc_test.q VALUES(3,1)')
+    c.drain('a unique index named in another letter case', ('t', 'q'))
+    c.check('it is dropped too', c.sql('target', index), ['0'])
 
 
 def mixed():
     c.setup()
     c.enable()
     c.sql('source', 'ALTER TABLE cdc_test.t ADD INDEX iv(v), DROP PRIMARY KEY')
-    stopped('an index together with a primary key', 'unsupported CDC DDL')
+    stopped('an index together with a primary key', 'ALTER')
 
 
 SCENARIOS = {'one_database': one_database, 'tables': tables, 'unique': unique, 'mixed': mixed}

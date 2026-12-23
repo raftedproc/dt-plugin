@@ -333,8 +333,8 @@ def rejection(scenario):
                      'selection boundary'),
         'rename-in': ('RENAME TABLE otherdb.ignored TO cdc_test.incoming', 'selection boundary'),
         'cross-schema': ('RENAME TABLE crm.w TO cdc_test.incoming', 'cross-schema'),
-        'modify': ('ALTER TABLE otherdb.ignored MODIFY COLUMN v BIGINT NOT NULL', 'unsupported'),
-        'prefix': ('ALTER TABLE otherdb.ignored MODIFY COLUMN v BIGINT NOT NULL', 'unsupported'),
+        'type': ('ALTER TABLE cdc_test.t ADD COLUMN g POINT', 'the type POINT'),
+        'prefix': ('ALTER TABLE cdc_test.t ADD COLUMN g POINT', 'the type POINT'),
     }
     statement, diagnostic = statements[scenario]
     source(statement)
@@ -448,7 +448,7 @@ if __name__ == '__main__':
                 c.SUMMARY['status'] = 'fail'
                 c.SUMMARY.setdefault('cleanup_errors', []).append(traceback.format_exc())
     if code == 0 and len(sys.argv) == 1:
-        for scenario in ('rename-out', 'swap-out', 'rename-in', 'cross-schema', 'modify', 'prefix',
+        for scenario in ('rename-out', 'swap-out', 'rename-in', 'cross-schema', 'type', 'prefix',
                          'ambiguous', 'folded', 'unverified'):
             env = dict(os.environ)
             env['CDC_TEST_SOURCE_CASE_MODE'] = env['CDC_TEST_TARGET_CASE_MODE'] = '1' if scenario == 'folded' else '0'

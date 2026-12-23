@@ -3,12 +3,21 @@
 #include "table_filter.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace myduck::cdc
 {
+
+struct DdlForeignKey
+{
+  std::string name;
+  std::vector<std::string> columns, referenced;
+  TableKey parent;
+  std::string on_delete, on_update;
+};
 
 struct DdlPlan
 {
@@ -33,36 +42,9 @@ struct DdlPlan
   bool literal_timestamp = false;
   bool nothing = false;
   bool if_exists = false;
-  bool existed = false;
   bool references = false;
-  std::vector<std::pair<std::string, std::string>> texts;
-  bool conditional = false, default_collation = false;
-  bool engine_without_keys = false, engine_named = false;
-  bool utf8_alias = false, utf8_table = false;
-  std::vector<std::string> utf8_columns;
-  std::vector<std::string> binary;
-  std::vector<std::string> dropped_columns;
-  struct Limit
-  {
-    std::string column;
-    uint64_t size = 0;
-    bool letters = false;
-  };
-  std::vector<Limit> shortened;
-  std::vector<std::string> before;
-  std::string collation;
-  std::string convert_charset;
   bool implicit_timestamp = false;
   std::string needs_empty;
-  int versioning = 0;
-  std::string row_start, row_end;
-  std::vector<std::string> compressed;
-  std::vector<TableKey> new_sequences, dropped_sequences;
-  std::vector<std::pair<TableKey, TableKey>> renamed_sequences;
-  std::string partition_change;
-  DdlPartitions partitions;
-  std::vector<std::string> partition_names;
-  bool missing_partitions = false;
   TableKey like;
   std::vector<TableKey> dropped;
   std::vector<DdlForeignKey> add_keys;
@@ -74,11 +56,17 @@ struct DdlPlan
   std::vector<std::pair<size_t, size_t>> swap_moves;
 };
 
+constexpr uint64_t kNoBackslashEscapes = uint64_t(1) << 20;
+
 struct DdlCollations
 {
   std::string table;
   std::string utf8mb4;
   bool utf8_names = false;
+  std::string utf8mb3 = {};
+  uint64_t sql_mode = kNoBackslashEscapes;
+  bool explicit_timestamp = true;
+  std::vector<std::string> timestamps = {};
 };
 
 size_t SkipComment(const std::string &query, size_t offset);

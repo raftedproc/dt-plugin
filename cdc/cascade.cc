@@ -39,8 +39,6 @@ std::string Lower(std::string text)
   return text;
 }
 
-bool Acts(const std::string &rule) { return rule == "CASCADE" || rule == "SET NULL"; }
-
 void Put(std::string &out, const std::string &value) { out += std::to_string(value.size()) + ":" + value; }
 
 class Cells
@@ -89,6 +87,13 @@ private:
   const std::string &text_;
   size_t offset_ = 0;
 };
+
+bool GeneratedName(const std::string &name)
+{
+  const auto part = name.rfind("_ibfk_");
+  const auto digits = part == std::string::npos ? name : name.substr(part + 6);
+  return !digits.empty() && digits.find_first_not_of("0123456789") == std::string::npos;
+}
 
 bool IsText(const ReferencedColumn &column)
 {
@@ -177,6 +182,8 @@ void CheckText(const ForeignKey &key, Cascades::Target &target)
 }
 }
 
+bool Cascades::Acts(const std::string &rule) { return rule == "CASCADE" || rule == "SET NULL"; }
+
 static std::map<uint32_t, uint64_t> Transactions(const std::string &position)
 {
   std::map<uint32_t, uint64_t> out;
@@ -199,7 +206,7 @@ static std::map<uint32_t, uint64_t> Transactions(const std::string &position)
   return out;
 }
 
-SourceTables::SourceTables(std::string start, std::string position, const std::vector<TableKey> &visible, bool folded)
+SourceTables::SourceTables(std::string start, std::string position, const std::vector<TableKey> &missing, bool folded)
     : last_(Transactions(position)), start_known_(start != kUnknown), folded_(folded)
 {
   const auto applied = Transactions(start_known_ ? start : std::string());
@@ -208,8 +215,7 @@ SourceTables::SourceTables(std::string start, std::string position, const std::v
     const auto found = applied.find(domain.first);
     if (found == applied.end() || found->second < domain.second) waiting_.insert(domain.first);
   }
-  if (!waiting_.empty())
-    for (const auto &table : visible) visible_.insert(Key(table));
+  for (const auto &table : missing) missing_.insert(Key(table));
 }
 
 SourceTables SourceTables::Load(const std::string &stored, bool folded)
@@ -225,12 +231,20 @@ SourceTables SourceTables::Load(const std::string &stored, bool folded)
   }
   out.start_known_ = cells.Number() != 0;
   out.ending_ = cells.Text();
-  for (auto *tables : {&out.visible_, &out.hidden_})
+  for (auto *tables : {&out.missing_, &out.created_})
     for (uint64_t count = cells.Number(); count; --count)
     {
       auto database = cells.Text();
       tables->emplace(std::move(database), cells.Text());
     }
+  for (uint64_t count = cells.Number(); count; --count)
+  {
+    Columns columns;
+    columns.first.database = cells.Text();
+    columns.first.table = cells.Text();
+    for (uint64_t names = cells.Number(); names; --names) columns.second.push_back(cells.Text());
+    out.expected_.push_back(std::move(columns));
+  }
   if (!cells.Done()) throw std::runtime_error("DT foreign keys: damaged list of source tables");
   return out;
 }
@@ -247,7 +261,7 @@ std::string SourceTables::Store() const
   }
   Put(out, start_known_ ? "1" : "0");
   Put(out, ending_);
-  for (const auto *tables : {&visible_, &hidden_})
+  for (const auto *tables : {&missing_, &created_})
   {
     Put(out, std::to_string(tables->size()));
     for (const auto &table : *tables)
@@ -255,6 +269,14 @@ std::string SourceTables::Store() const
       Put(out, table.first);
       Put(out, table.second);
     }
+  }
+  Put(out, std::to_string(expected_.size()));
+  for (const auto &columns : expected_)
+  {
+    Put(out, columns.first.database);
+    Put(out, columns.first.table);
+    Put(out, std::to_string(columns.second.size()));
+    for (const auto &name : columns.second) Put(out, name);
   }
   return out;
 }
@@ -296,26 +318,33 @@ void SourceTables::ReachAnnounced()
 bool SourceTables::Follow(const DdlPlan &plan)
 {
   if (waiting_.empty()) return false;
-  const auto before = hidden_;
-  if (plan.operation == "DROP") hidden_.erase(Key({plan.database, plan.table}));
+  const auto before = Store();
+  if (plan.operation == "CREATE" && plan.selected)
+  {
+    missing_.erase(Key({plan.database, plan.table}));
+    created_.insert(Key({plan.database, plan.table}));
+  }
+  for (const auto &table : plan.dropped) created_.erase(Key(table));
   for (const auto &rename : plan.renames)
   {
-    hidden_.erase(Key(rename.first));
-    if (selected(rename.second) && !visible_.count(Key(rename.second))) hidden_.insert(Key(rename.second));
+    const bool created = created_.erase(Key(rename.first)) != 0;
+    if (created) created_.insert(Key(rename.second));
+    if (missing_.erase(Key(rename.second)) && !created)
+      throw std::runtime_error("DT foreign keys: " + Name(rename.second) + " got its name before the foreign keys were "
+                               "read, so cascades before that cannot be repeated correctly; take a new snapshot");
   }
-  return hidden_ != before;
+  return Store() != before;
 }
 
 void SourceTables::Check() const
 {
-  if (!waiting_.empty() || hidden_.empty()) return;
-  const auto &table = *hidden_.begin();
-  throw std::runtime_error("DT foreign keys: " + table.first + "." + table.second + " got its name before the "
-                           "foreign keys were read, and the source account did not see it then, so its cascades "
-                           "are unknown; give the account REFERENCES on it and take a new snapshot");
+  if (!waiting_.empty()) return;
+  if (!missing_.empty())
+    throw std::runtime_error("DT foreign keys: " + missing_.begin()->first + "." + missing_.begin()->second + " has a cascading "
+                             "foreign key on the source and is missing on the target; take a new snapshot");
 }
 
-Cascades::Cascades(std::vector<ForeignKey> keys, bool folded, Selected selected)
+Cascades::Cascades(std::vector<ForeignKey> keys, bool folded, Selected selected, bool complete)
     : folded_(folded), selected_(std::move(selected))
 {
   std::vector<bool> kept(keys.size(), false);
@@ -334,10 +363,10 @@ Cascades::Cascades(std::vector<ForeignKey> keys, bool folded, Selected selected)
   {
     if (!kept[i]) continue;
     const auto &key = keys[i];
-    if (key.columns.empty() || key.columns.size() != key.referenced.size() || !key.parent_columns)
+    if (key.columns.empty() || key.columns.size() != key.referenced.size() || (complete && !key.parent_columns))
       Fail(key, "the definition of " + Name(key.parent) + " is not readable; " + kGrant);
     for (const auto &column : key.referenced)
-      if (!column.ordinal || column.ordinal > key.parent_columns)
+      if (key.parent_columns && (!column.ordinal || column.ordinal > key.parent_columns))
         Fail(key, "the definition of " + Name(key.parent) + " is not readable; " + kGrant);
     keys_.push_back(std::move(keys[i]));
   }
@@ -369,7 +398,7 @@ Cascades Cascades::Load(const std::string &stored, bool folded, Selected selecte
     }
     keys.push_back(std::move(key));
   }
-  return Cascades(std::move(keys), folded, std::move(selected));
+  return Cascades(std::move(keys), folded, std::move(selected), false);
 }
 
 std::string Cascades::Store() const
@@ -406,6 +435,7 @@ void Cascades::Index()
   for (const auto &key : keys_)
   {
     auto &watched = watched_[Key(key.parent)];
+    if (!key.parent_columns) continue;
     watched.count = key.parent_columns;
     for (const auto &column : key.referenced)
     {
@@ -443,7 +473,9 @@ bool Cascades::Unsettled(const DdlPlan &plan) const
   };
   for (const auto &rename : plan.renames)
     if (used(rename.first) || used(rename.second)) return true;
-  return (plan.operation == "DROP" || plan.operation == "CREATE") && used({plan.database, plan.table});
+  for (const auto &table : plan.dropped) if (used(table)) return true;
+  if (plan.operation == "ALTER" && plan.changed.empty() && plan.add_keys.empty() && plan.drop_keys.empty()) return false;
+  return (plan.operation == "ALTER" || plan.operation == "CREATE") && used({plan.database, plan.table});
 }
 
 bool Cascades::IsParent(const TableKey &table) const { return watched_.count(Key(table)) != 0; }
@@ -674,14 +706,50 @@ bool Cascades::Follow(const DdlPlan &plan)
   const TableKey table{plan.database, plan.table};
   bool changed = false;
   times_.clear();
-  if (plan.operation == "DROP")
-  {
-    const auto end = std::remove_if(keys_.begin(), keys_.end(),
-                                    [&](const ForeignKey &key) { return Same(key.child, table); });
-    changed = end != keys_.end();
+  const auto forget = [&](const TableKey &child) {
+    const auto end = std::remove_if(keys_.begin(), keys_.end(), [&](const ForeignKey &key) { return Same(key.child, child); });
+    changed |= end != keys_.end();
     keys_.erase(end, keys_.end());
+  };
+  for (const auto &child : plan.dropped) forget(child);
+  if (plan.operation == "CREATE" && (plan.replace || !plan.if_exists)) forget(table);
+  if (!plan.changed.empty())
+  {
+    const auto rename = [&](std::string &column) {
+      for (const auto &names : plan.changed)
+        if (Lower(names.first) == Lower(column))
+        {
+          changed |= names.second != column;
+          column = names.second;
+          return;
+        }
+    };
+    for (auto &key : keys_)
+    {
+      if (Same(key.child, table)) for (auto &column : key.columns) rename(column);
+      if (Same(key.parent, table)) for (auto &column : key.referenced) rename(column.name);
+    }
   }
-  else if (plan.operation == "RENAME")
+  for (const auto &name : plan.drop_keys)
+  {
+    const auto own = [&](const ForeignKey &key) { return Same(key.child, table) && Lower(key.name) == Lower(name); };
+    const auto end = std::remove_if(keys_.begin(), keys_.end(), own);
+    changed |= end != keys_.end();
+    if (end != keys_.end() || !GeneratedName(name))
+    {
+      keys_.erase(end, keys_.end());
+      continue;
+    }
+    const auto unnamed = [&](const ForeignKey &key) { return Same(key.child, table) && key.name.empty(); };
+    const auto count = std::count_if(keys_.begin(), keys_.end(), unnamed);
+    if (count > 1)
+      throw std::runtime_error("DT foreign keys: the source dropped the constraint " + name + " of " + Name(table) +
+                               ", and it is not known which of its foreign keys that were created without a name this is; "
+                               "take a new snapshot");
+    changed |= count != 0;
+    keys_.erase(std::remove_if(keys_.begin(), keys_.end(), unnamed), keys_.end());
+  }
+  if (!plan.renames.empty())
   {
     for (const auto &rename : plan.renames)
     {
@@ -698,11 +766,23 @@ bool Cascades::Follow(const DdlPlan &plan)
       Index();
     }
   }
-  else if ((plan.operation == "ALTER" || plan.operation == "CREATE") && !plan.selected && IsParent(table))
+  if ((plan.operation == "ALTER" || plan.operation == "CREATE") && !plan.selected && !plan.keeps_parent && IsParent(table))
     throw std::runtime_error("DT foreign keys: " + Name(table) + " is not transferred, but transferred tables "
                              "cascade from it, and its columns changed; take a new snapshot");
   if (changed) Index();
   return changed;
+}
+
+void Cascades::Add(std::vector<ForeignKey> keys)
+{
+  for (auto &key : keys) keys_.push_back(std::move(key));
+  *this = Cascades(std::move(keys_), folded_, std::move(selected_), false);
+}
+
+void Cascades::NameKeys(const TableKey &child, const std::function<std::string(const ForeignKey &)> &find)
+{
+  for (auto &key : keys_)
+    if (key.name.empty() && Same(key.child, child)) key.name = find(key);
 }
 
 void Cascades::CheckCollations(const TableKey &child, const std::vector<ReferencedColumn> &columns)

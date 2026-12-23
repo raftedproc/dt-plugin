@@ -191,6 +191,25 @@ constexpr const char *DDL_PROBE = "ddl_probe";
 
 std::string ServiceTable(const char *name) { return std::string("`_duckdb_cdc`.`") + name + "`"; }
 
+constexpr const char *kSessionMode = "'NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'";
+constexpr uint32_t kExplicitTimestamp = 1U << 24, kIfExists = 1U << 28;
+
+struct Statement
+{
+  std::string database, query, time_zone;
+  DdlCollations collations;
+  uint32_t timestamp = 0, microseconds = 0, options = 0;
+
+  uint64_t Mode() const
+  {
+    constexpr uint64_t engine_substitution = uint64_t(1) << 30;
+    uint64_t kept = 0;
+    for (unsigned bit : {1, 3, 6, 19, 21, 22, 23, 24, 25, 26, 29, 31, 32, 33, 34}) kept |= uint64_t(1) << bit;
+    return (collations.sql_mode & kept) | kNoBackslashEscapes | engine_substitution;
+  }
+};
+constexpr const char *kStatementFormat = "DT2:";
+
 constexpr size_t kDefinitionLimit = 64 * 1024 * 1024;
 
 void Cell(std::string &out, const std::string &value)
@@ -329,7 +348,11 @@ struct Link
     Sql("SET SESSION sql_big_selects=1");
     Sql("SET SESSION sql_select_limit=18446744073709551615");
     Sql("SET SESSION query_cache_type=OFF");
-    Sql("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
+    Sql("SET SESSION explicit_defaults_for_timestamp=1");
+    Sql(std::string("SET SESSION sql_mode=") + kSessionMode);
+    finds_equal_rows =
+        !Sql("SELECT 1 FROM information_schema.SYSTEM_VARIABLES WHERE VARIABLE_NAME='DUCKDB_LOCK_WAIT_TIMEOUT'", 1).empty();
+    if (finds_equal_rows) Sql("SET SESSION duckdb_lock_wait_timeout=2");
     Require(mysql_set_character_set(mysql, "utf8mb4") == 0, "cannot set SQL character set");
     auto rows = Sql("SELECT @@max_allowed_packet", 1);
     Require(rows.size() == 1, "missing packet limit");
@@ -708,6 +731,25 @@ struct Applier::Impl : Link
     Sql(std::string("INSERT INTO ") + KEYS + " VALUES (" + Hex(stream) + "," +
         std::to_string(cascades_since) + "," + Hex(source_tables.Store()) + "," + Hex(cascades.Store()) + ")");
   }
+  bool OtherOrder(const TableKey &table, std::vector<std::string> wanted)
+  {
+    std::vector<std::string> names;
+    for (const auto &column : TargetColumns(table)) names.push_back(Lower(column.name));
+    for (auto &name : wanted) name = Lower(name);
+    return names != wanted && std::is_permutation(names.begin(), names.end(), wanted.begin(), wanted.end());
+  }
+  void CheckSourceTables()
+  {
+    source_tables.Check();
+    if (source_tables.Expected().empty()) return;
+    for (const auto &source : source_tables.Expected())
+      if (OtherOrder(source.first, source.second))
+        throw std::runtime_error("DT: the columns of " + source.first.database + "." + source.first.table + " have "
+                                 "another order on the target than on the source, so values would go to wrong columns; "
+                                 "create the table with the order of the source and take a new snapshot");
+    source_tables.ForgetExpected();
+    StoreSourceTables();
+  }
   void AdoptForeignKeys(SourceSchema schema)
   {
     if (!schema.denied.empty())
@@ -718,21 +760,20 @@ struct Applier::Impl : Link
                                "REFERENCES ON `" + table.database + "`.* for this account on the source, with "
                                "sql_log_bin=0 in that session");
     }
-    Cascades read(std::move(schema.keys), folded, [this](const TableKey &table) { return Transferred(table); });
+    Cascades read(schema.keys, folded, [this](const TableKey &table) { return Transferred(table); });
+    std::vector<TableKey> missing;
     for (const auto &child : read.Children())
-      if (Snapshot(child.database, child.table).empty())
-        throw std::runtime_error("DT foreign keys: " + child.database + "." + child.table + " has a cascading "
-                                 "foreign key on the source and is missing on the target; take a new snapshot");
-    for (const auto &source : schema.columns)
+      if (Snapshot(child.database, child.table).empty()) missing.push_back(child);
+    if (!missing.empty())
     {
-      auto target = TargetColumns(source.first);
-      std::vector<std::string> names, wanted = source.second;
-      for (const auto &column : target) names.push_back(Lower(column.name));
-      for (auto &name : wanted) name = Lower(name);
-      if (names == wanted || !std::is_permutation(names.begin(), names.end(), wanted.begin(), wanted.end())) continue;
-      throw std::runtime_error("DT: the columns of " + source.first.database + "." + source.first.table + " have "
-                               "another order on the target than on the source, so values would go to wrong columns; "
-                               "create the table with the order of the source and take a new snapshot");
+      const auto absent = [&](const TableKey &table) {
+        return std::any_of(missing.begin(), missing.end(), [&](const TableKey &other) {
+          return other.database == table.database && other.table == table.table;
+        });
+      };
+      schema.keys.erase(std::remove_if(schema.keys.begin(), schema.keys.end(),
+                                       [&](const ForeignKey &key) { return absent(key.child); }), schema.keys.end());
+      read = Cascades(schema.keys, folded, [this](const TableKey &table) { return Transferred(table); });
     }
     for (const auto &parent : read.SelectedParents())
     {
@@ -743,7 +784,10 @@ struct Applier::Impl : Link
     }
     for (const auto &child : read.Children()) read.CheckCollations(child, TargetColumns(child));
     cascades = std::move(read);
-    source_tables = SourceTables(std::move(schema.start), std::move(schema.position), schema.visible, folded);
+    source_tables = SourceTables(std::move(schema.start), std::move(schema.position), missing, folded);
+    for (auto &source : schema.columns)
+      if (OtherOrder(source.first, source.second)) source_tables.Expect({source.first, std::move(source.second)});
+    CheckSourceTables();
     cascades_since = cascades.Empty() ? 0 : checkpoint.sequence;
     Sql("BEGIN");
     SaveForeignKeys();
@@ -781,6 +825,86 @@ struct Applier::Impl : Link
     SaveForeignKeys();
     Commit();
   }
+  ForeignKey NewForeignKey(const DdlPlan &plan, const DdlForeignKey &defined)
+  {
+    ForeignKey key;
+    key.child = plan.new_table.empty() ? TableKey{plan.database, plan.table} : TableKey{plan.new_database, plan.new_table};
+    key.parent = defined.parent;
+    const auto same = [&](const TableKey &a, const TableKey &b) {
+      return folded ? Lower(a.database) == Lower(b.database) && Lower(a.table) == Lower(b.table) :
+                      a.database == b.database && a.table == b.table;
+    };
+    if (same(key.parent, {plan.database, plan.table})) key.parent = key.child;
+  std::vector<ReferencedColumn> SourceColumns(const TableKey &table)
+  {
+    std::vector<ReferencedColumn> columns;
+    for (auto &row : Source("SELECT COLUMN_NAME,COLUMN_TYPE," + kTextComparison + " FROM information_schema.COLUMNS WHERE " +
+                            AnyCaseFilter(table.database, table.table) + " ORDER BY ORDINAL_POSITION", 3))
+      columns.push_back({row[0], row[1], row[2], columns.size() + 1});
+    return columns;
+  }
+    key.parent = defined.parent;
+    const auto same = [&](const TableKey &a, const TableKey &b) {
+      return folded ? FoldName(a.database) == FoldName(b.database) && FoldName(a.table) == FoldName(b.table) :
+                      a.database == b.database && a.table == b.table;
+    };
+    if (same(key.parent, {plan.database, plan.table})) key.parent = key.child;
+    key.name = defined.name;
+    key.on_delete = defined.on_delete;
+    key.on_update = defined.on_update;
+    key.columns = defined.columns;
+    const std::string name = key.parent.database + "." + key.parent.table;
+    std::vector<ReferencedColumn> columns;
+    if (Transferred(key.parent)) columns = TargetColumns(key.parent);
+    else
+    {
+      columns = SourceColumns(key.parent);
+      if (columns.empty() ||
+          !Source("SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=" + Hex(key.parent.database) +
+                  " AND TABLE_NAME=" + Hex(key.parent.table) + " AND (DELETE_RULE IN ('CASCADE','SET NULL') OR "
+                  "UPDATE_RULE IN ('CASCADE','SET NULL')) LIMIT 1", 1).empty())
+        throw std::runtime_error("DT foreign keys: " + key.child.database + "." + key.child.table + " got a cascading foreign "
+                                 "key to " + name + ", which is not transferred and " +
+                                 (columns.empty() ? "is not visible to the source account" : "has cascading foreign keys itself") +
+                                 "; take a new snapshot");
+    }
+    key.parent_columns = columns.size();
+    for (const auto &referenced : defined.referenced)
+    {
+      const auto found = std::find_if(columns.begin(), columns.end(), [&](const ReferencedColumn &column) {
+        return Lower(column.name) == Lower(referenced);
+      });
+      if (found != columns.end()) key.referenced.push_back(*found);
+      else if (columns.empty()) key.referenced.push_back({referenced, {}, {}, 0});
+      else throw std::runtime_error("DT foreign keys: " + name + " does not have the referenced column " + referenced);
+    }
+    return key;
+  }
+  void NameForeignKeys(const TableKey &child)
+  {
+    std::map<std::string, std::vector<std::vector<std::string>>> found;
+    bool asked = false;
+    cascades.NameKeys(child, [&](const ForeignKey &key) {
+      if (!asked)
+        for (auto &row : Source("SELECT CONSTRAINT_NAME,COLUMN_NAME,REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME,"
+                                "REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_NAME "
+                                "IS NOT NULL AND " + AnyCaseFilter(child.database, child.table) +
+                                " ORDER BY CONSTRAINT_NAME,ORDINAL_POSITION", 5))
+          found[row[0]].push_back({Lower(row[1]), Lower(row[2]), Lower(row[3]), Lower(row[4])});
+      asked = true;
+      std::vector<std::vector<std::string>> wanted;
+      for (size_t i = 0; i < key.columns.size(); ++i)
+        wanted.push_back({Lower(key.columns[i]), Lower(key.parent.database), Lower(key.parent.table), Lower(key.referenced[i].name)});
+      std::string name;
+      for (const auto &candidate : found)
+        if (candidate.second == wanted)
+        {
+          if (!name.empty()) return std::string();
+          name = candidate.first;
+        }
+      return name;
+    });
+  }
   void FollowDdl(const DdlPlan &plan)
   {
     bool changed = source_tables.Follow(plan, [this](const TableKey &table) { return Transferred(table); });
@@ -789,14 +913,36 @@ struct Applier::Impl : Link
       source_tables.ReachAnnounced();
       changed = true;
     }
-    if (cascades.Empty())
+    std::vector<ForeignKey> added;
+    if (cascades_on && plan.selected)
+      for (const auto &key : plan.add_keys)
+        if (Cascades::Acts(key.on_delete) || Cascades::Acts(key.on_update)) added.push_back(NewForeignKey(plan, key));
+    if (cascades.Empty() && added.empty())
     {
       if (changed) SaveForeignKeys();
       return;
     }
-    changed |= cascades.Follow(plan);
+    if (plan.operation == "ALTER" && !plan.selected && cascades.IsParent({plan.database, plan.table}))
+    {
+      auto known = plan;
+      known.keeps_parent = cascades.KeepsReferenced({plan.database, plan.table}, SourceColumns({plan.database, plan.table}));
+      cascades.Follow(known);
+      changed = true;
+    }
+    else changed |= cascades.Follow(plan);
+    if (!added.empty())
+    {
+      const TableKey child = added.front().child;
+      if (cascades.Empty())
+        cascades = Cascades({}, folded, [this](const TableKey &table) { return Transferred(table); });
+      cascades.Add(std::move(added));
+      cascades.CheckCollations(child, TargetColumns(child));
+      NameForeignKeys(child);
+      changed = true;
+    }
     std::vector<TableKey> tables;
-    if (plan.operation == "ALTER" || plan.operation == "CREATE") tables.push_back({plan.database, plan.table});
+    if ((plan.operation == "ALTER" && plan.new_table.empty()) || plan.operation == "CREATE")
+      tables.push_back({plan.database, plan.table});
     for (const auto &rename : plan.renames) tables.push_back(rename.second);
     for (const auto &table : tables)
     {
@@ -925,7 +1071,7 @@ struct Applier::Impl : Link
   }
   void VerifyDdl(const DdlPlan &plan, const std::string &current, const std::string &current_new)
   {
-    bool old_exists = plan.operation != "DROP" && plan.operation != "RENAME";
+    bool old_exists = plan.operation != "DROP" && plan.new_table.empty();
     Require(old_exists == !current.empty(), "DDL table presence mismatch");
     Require(plan.new_table.empty() == current_new.empty(), "DDL destination presence mismatch");
   }
@@ -951,6 +1097,7 @@ struct Applier::Impl : Link
       tables.push_back(rename.first);
       tables.push_back(rename.second);
     }
+    tables.insert(tables.end(), plan.dropped.begin(), plan.dropped.end());
     const auto touched = [&](const std::string &database, const std::string &table) {
       return std::any_of(tables.begin(), tables.end(), [&](const TableKey &key) {
         return !strcasecmp(key.database.c_str(), database.c_str()) && !strcasecmp(key.table.c_str(), table.c_str());
@@ -988,9 +1135,25 @@ struct Applier::Impl : Link
     const std::string error = ClearDdlMarker(ddl_directory);
     if (!error.empty()) WarnDdlMarkerClear(error.c_str());
   }
-  void ExecuteDdl(const DdlPlan &plan, const SpoolRecord &record, const std::string &marker)
+  void InContext(const Statement &statement, const std::string &sql)
   {
-    Sql(plan.sql);
+    const auto microseconds = std::to_string(1000000 + statement.microseconds).substr(1);
+    Sql("SET SESSION sql_mode=" + std::to_string(statement.Mode()) + ",timestamp=" + std::to_string(statement.timestamp) +
+        "." + microseconds + ",sql_if_exists=" + (statement.options & kIfExists ? "1" : "0") +
+        (statement.time_zone.empty() ? "" : ",time_zone=CONVERT(" + Hex(statement.time_zone) + " USING utf8mb4)"));
+    const std::string restore = std::string("SET SESSION sql_mode=") + kSessionMode +
+                                ",timestamp=DEFAULT,sql_if_exists=0,time_zone=DEFAULT";
+    try { Sql(sql); }
+    catch (...)
+    {
+      try { Sql(restore); } catch (...) {}
+      throw;
+    }
+    Sql(restore);
+  }
+  void ExecuteDdl(const Statement &statement, const DdlPlan &plan, const SpoolRecord &record, const std::string &marker)
+  {
+    InContext(statement, plan.sql);
     if (ddl_directory.fd >= 0 && !WriteDdlMarker(ddl_directory, marker))
       WarnDdlMarker(ddl_directory.path.c_str());
     CompleteDdl(plan, record);
@@ -1013,12 +1176,51 @@ struct Applier::Impl : Link
     for (const auto &table : plan.swap_tables) out.push_back(Snapshot(table.database, table.table));
     return out;
   }
-  void InsertJournal(const DdlPlan &plan, const SpoolRecord &record,
+  static std::string Journal(const Statement &statement)
+  {
+    std::string out = kStatementFormat;
+    for (const auto &cell : {std::to_string(statement.collations.sql_mode), std::to_string(statement.timestamp),
+                             std::to_string(statement.microseconds), std::to_string(statement.options),
+                             std::string(statement.collations.utf8_names ? "1" : "0"), statement.collations.table,
+                             statement.collations.utf8mb4, statement.collations.utf8mb3, statement.time_zone,
+                             statement.database, statement.query})
+      Cell(out, cell);
+    for (const auto &name : statement.collations.timestamps) Cell(out, name);
+    return out;
+  }
+  Statement ReadJournal(const std::string &text) const
+  {
+    Statement out;
+    if (text.rfind(kStatementFormat, 0) != 0)
+    {
+      out.query = text;
+      out.database = selection ? std::string() : database;
+      out.collations.utf8_names = true;
+      return out;
+    }
+    const auto cells = SplitCells(text.substr(std::string(kStatementFormat).size()));
+    Require(cells.size() >= 11, "damaged DDL journal");
+    out.collations.sql_mode = Number(cells[0]);
+    out.timestamp = static_cast<uint32_t>(Number(cells[1]));
+    out.microseconds = static_cast<uint32_t>(Number(cells[2]));
+    out.options = static_cast<uint32_t>(Number(cells[3]));
+    out.collations.explicit_timestamp = out.options & kExplicitTimestamp;
+    out.collations.utf8_names = cells[4] == "1";
+    out.collations.table = cells[5];
+    out.collations.utf8mb4 = cells[6];
+    out.collations.utf8mb3 = cells[7];
+    out.time_zone = cells[8];
+    out.database = cells[9];
+    out.query = cells[10];
+    out.collations.timestamps.assign(cells.begin() + 11, cells.end());
+    return out;
+  }
+  void InsertJournal(const std::string &journal, const SpoolRecord &record,
                      const std::string &before, const std::string &before_new)
   {
     Sql(std::string("INSERT INTO ") + JOURNAL + " VALUES (" + Hex(stream) + "," +
         std::to_string(record.sequence) + "," + Hex(record.source_file) + "," +
-        std::to_string(record.source_position) + "," + Hex(plan.journal) + "," + Hex(before) +
+        std::to_string(record.source_position) + "," + Hex(journal) + "," + Hex(before) +
         "," + Hex(before_new) + ",X'',X'',0)");
   }
   void ExecuteSwap(const DdlPlan &plan, const SpoolRecord &record, const std::string &after)
@@ -1036,7 +1238,7 @@ struct Applier::Impl : Link
     });
     FinishDdl(plan, record);
   }
-  void Swap(const DdlPlan &plan, const SpoolRecord &record)
+  void Swap(const Statement &statement, const DdlPlan &plan, const SpoolRecord &record)
   {
     const auto tables = SwapSnapshots(plan);
     const auto before = JoinTables(tables);
@@ -1044,7 +1246,7 @@ struct Applier::Impl : Link
     ClearMarker();
     Sql("DROP TABLE IF EXISTS " + ServiceTable(SWAP_PENDING) + ", " + ServiceTable(SWAP_FINISHED));
     Sql("CREATE TABLE " + ServiceTable(SWAP_PENDING) + " (`id` INT PRIMARY KEY) ENGINE=DuckDB");
-    InsertJournal(plan, record, before, after);
+    InsertJournal(Journal(statement), record, before, after);
     ExecuteSwap(plan, record, after);
   }
   void RecoverSwap(const DdlPlan &plan, const SpoolRecord &record,
@@ -1065,12 +1267,91 @@ struct Applier::Impl : Link
     else
       CompleteSwap(plan, record, after);
   }
-  bool LooksApplied(const DdlPlan &plan, const std::string &before, const std::string &current)
+  std::vector<std::vector<std::string>> Types(const std::string &table)
+  {
+    return Sql("SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COALESCE(COLLATION_NAME,'') FROM information_schema.COLUMNS "
+               "WHERE " + TableFilter("_duckdb_cdc", table), 4);
+  }
+  static bool ConvertsColumns(const DdlPlan &plan, const Rows &before, const Rows &after)
+  {
+    const auto find = [](const Rows &rows, const std::string &name) {
+      return std::find_if(rows.begin(), rows.end(), [&](const std::vector<std::string> &row) {
+        return !strcasecmp(row[0].c_str(), name.c_str());
+      });
+    };
+    for (const auto &column : plan.changed)
+    {
+      const auto old = find(before, column.first), now = find(after, column.second);
+      if (old == before.end() || now == after.end()) continue;
+      if ((*old)[1] != (*now)[1] || (*old)[3] != (*now)[3] || ((*old)[2] == "YES" && (*now)[2] == "NO")) return true;
+    }
+    return false;
+  }
+  bool ChangesTimestamps(const DdlPlan &plan, const Rows &before, const Rows &after)
+  {
+    const auto timestamp = [](const Rows &rows, const std::string &name) {
+      for (const auto &row : rows)
+        if (!strcasecmp(row[0].c_str(), name.c_str())) return row[1].rfind("timestamp", 0) == 0;
+      return false;
+    };
+    for (const auto &column : plan.changed)
+      if (timestamp(before, column.first) != timestamp(after, column.second)) return true;
+    return false;
+  }
+  void CheckFilledNulls(const Statement &statement, const DdlPlan &plan, const Rows &before, const Rows &after)
+  {
+    constexpr uint64_t strict = uint64_t(3) << 21;
+    if (!plan.adds || (statement.collations.sql_mode & strict)) return;
+    for (const auto &column : plan.changed)
+    {
+      const auto nullable = [](const Rows &rows, const std::string &name) {
+        for (const auto &row : rows)
+          if (!strcasecmp(row[0].c_str(), name.c_str())) return row[2] == "YES";
+        return false;
+      };
+      if (!nullable(before, column.first) || nullable(after, column.second)) continue;
+      if (!Sql("SELECT 1 FROM " + Quote(plan.database) + "." + Quote(plan.table) + " WHERE " + Quote(column.first) +
+               " IS NULL LIMIT 1", 1).empty())
+        throw std::runtime_error("DT: " + plan.database + "." + plan.table + " got a new column, and in the same ALTER `" +
+                                 column.first + "` became NOT NULL without a strict sql_mode; the values that replaced its "
+                                 "NULLs on the source are not known, take a new snapshot");
+    }
+  }
+  void Prepare(const Statement &statement, DdlPlan &plan, const std::string &before, bool *timestamps = nullptr)
+  {
+    if (plan.operation != "ALTER") return;
+    const auto definition = Lower(LastCell(before));
+    for (const auto &name : plan.dropped_indexes)
+      if (definition.find("unique key " + Lower(Quote(name)) + " (") != std::string::npos)
+        plan.body += (plan.body.empty() ? " DROP INDEX " : ", DROP INDEX ") + Quote(name);
+    if (!plan.converts && !plan.changed.empty())
+    {
+      const std::string probe = ServiceTable(DDL_PROBE), drop = "DROP TABLE IF EXISTS " + probe;
+      Sql(drop);
+      CreateProbe(LastCell(before));
+      const auto old = Types(DDL_PROBE);
+      InContext(statement, "ALTER TABLE " + probe + plan.body + ", ALGORITHM=COPY");
+      const auto now = Types(DDL_PROBE);
+      Sql(drop);
+      plan.converts = ConvertsColumns(plan, old, now);
+      if (timestamps)
+      {
+        *timestamps = ChangesTimestamps(plan, old, now);
+        CheckFilledNulls(statement, plan, old, now);
+      }
+    }
+    if (plan.converts) plan.body += ", ALGORITHM=COPY";
+    plan.sql = "ALTER TABLE " + Quote(plan.database) + "." + Quote(plan.table) + plan.body +
+               (plan.new_table.empty() ? "" : ", RENAME TO " + Quote(plan.new_database) + "." + Quote(plan.new_table));
+    plan.nothing = plan.body.empty();
+  }
+  bool LooksApplied(const Statement &statement, const DdlPlan &plan, const std::string &before, const std::string &current)
   {
     const std::string probe = ServiceTable(DDL_PROBE), drop = "DROP TABLE IF EXISTS " + probe;
     const bool create = plan.operation == "CREATE";
     Sql(drop);
-    Sql("CREATE TABLE " + probe + (create ? plan.body : LastCell(before)));
+    if (create) InContext(statement, "CREATE TABLE " + probe + plan.body);
+    else Sql("CREATE TABLE " + probe + LastCell(before));
     const auto copy = Snapshot("_duckdb_cdc", DDL_PROBE);
     if (create)
     {
@@ -1078,7 +1359,7 @@ struct Applier::Impl : Link
       return NeutralSequences(copy) == NeutralSequences(current) &&
              Sql("SELECT 1 FROM " + Quote(plan.database) + "." + Quote(plan.table) + " LIMIT 1", 1).empty();
     }
-    Sql("ALTER TABLE " + probe + plan.body);
+    InContext(statement, "ALTER TABLE " + probe + plan.body);
     const auto altered = Snapshot("_duckdb_cdc", DDL_PROBE);
     Sql(drop);
     return AlterApplied(before, copy, altered, current);
@@ -1100,14 +1381,23 @@ struct Applier::Impl : Link
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
             record.sequence == checkpoint.sequence + 1 && (row[8] == "0" || row[8] == "1"),
             "DDL journal checkpoint mismatch");
-    auto plan = Plan(row[3], selection ? std::string() : database, {{}, {}, true});
+    auto statement = ReadJournal(row[3]);
+    const bool old_format = row[3].rfind(kStatementFormat, 0) != 0;
+    auto plan = Plan(statement);
     Require(plan.selected, "DDL journal outside table selection");
-    Require(plan.journal == row[3], "noncanonical DDL journal");
+    Require(!old_format || plan.journal == row[3], "noncanonical DDL journal");
     if (!plan.swap_moves.empty())
     {
       RecoverSwap(plan, record, row);
       return;
     }
+    if (row[8] == "0" && (plan.dropped.size() > 1 || (plan.operation == "CREATE" && plan.replace)))
+    {
+      if (!plan.dropped.empty() && !plan.if_exists) plan.sql.replace(0, 10, "DROP TABLE IF EXISTS");
+      ExecuteDdl(statement, plan, record, MarkerText(record, row[3], row[4], row[5]));
+      return;
+    }
+    Prepare(statement, plan, row[4]);
     auto current = Snapshot(plan.database, plan.table);
     auto current_new = Snapshot(plan.new_database, plan.new_table);
     auto marker = MarkerText(record, row[3], row[4], row[5]);
@@ -1115,22 +1405,27 @@ struct Applier::Impl : Link
                      DdlMarkerMatches(ddl_directory, marker);
     auto action = RecoveryAction(plan.operation, row[8] == "1", row[4], row[5],
                                  row[6], row[7], current, current_new, ran);
-    CheckOldCreate(plan);
-    if (action == DdlRecoveryAction::Execute && plan.operation == "CREATE" && (plan.needs_utf8mb4 || plan.needs_table))
+    if (old_format) CheckOldCreate(plan);
+    if (old_format && action == DdlRecoveryAction::Execute && plan.operation == "CREATE" && (plan.needs_utf8mb4 || plan.needs_table))
     {
       const auto collation = TableCollation(Source("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE " +
                                                    AnyCaseFilter(plan.database, plan.table), 1));
       if (plan.text && !Utf8Collation(collation)) RefuseCollation(plan, collation);
-      plan = Plan(row[3], selection ? std::string() : database, {collation, collation, true});
+      statement.collations.table = statement.collations.utf8mb4 = collation;
+      plan = Plan(statement);
     }
     if (action == DdlRecoveryAction::Compare)
     {
-      if (!LooksApplied(plan, row[4], current)) AmbiguousDdl();
+      const bool renamed = plan.operation == "ALTER" && current.empty();
+      if (!LooksApplied(statement, plan, row[4], renamed ? current_new : current)) AmbiguousDdl();
+      if (!renamed && !plan.new_table.empty())
+        Sql("RENAME TABLE " + Quote(plan.database) + "." + Quote(plan.table) + " TO " + Quote(plan.new_database) + "." +
+            Quote(plan.new_table));
       action = DdlRecoveryAction::Finish;
     }
-    if (action == DdlRecoveryAction::Execute && plan.operation == "ALTER" && plan.text)
-      SourceCollations(plan, 0);
-    if (action == DdlRecoveryAction::Execute) ExecuteDdl(plan, record, marker);
+    if (old_format && action == DdlRecoveryAction::Execute && plan.operation == "ALTER" && plan.text)
+      SourceCollations(plan, {});
+    if (action == DdlRecoveryAction::Execute) ExecuteDdl(statement, plan, record, marker);
     else if (action == DdlRecoveryAction::Finish) CompleteDdl(plan, record);
     else
     {
@@ -1138,11 +1433,10 @@ struct Applier::Impl : Link
       FinishDdl(plan, record);
     }
   }
-  DdlPlan Plan(const std::string &query, const std::string &default_database,
-               const DdlCollations &collations = {}) const
+  DdlPlan Plan(const Statement &statement) const
   {
-    return selection ? PlanFilteredDdl(query, default_database, *selection, collations) :
-                       PlanDdl(query, default_database, database, folded, collations);
+    return selection ? PlanFilteredDdl(statement.query, statement.database, *selection, statement.collations) :
+                       PlanDdl(statement.query, statement.database, database, folded, statement.collations);
   }
   static bool Utf8Collation(const std::string &name)
   {
@@ -1162,15 +1456,21 @@ struct Applier::Impl : Link
     return found[0][0];
   }
   static std::string TableCollation(const Rows &rows) { return rows.size() == 1 ? rows[0][0] : std::string(); }
-  DdlCollations SourceCollations(const DdlPlan &plan, unsigned utf8mb4_collation)
+  std::string CollationName(const char *charset, unsigned id)
+  {
+    auto found = Sql("SELECT FULL_COLLATION_NAME FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
+                     "WHERE CHARACTER_SET_NAME='" + std::string(charset) + "' AND ID=" + std::to_string(id), 1);
+    if (found.size() != 1)
+      throw std::runtime_error("DT: the target does not know the default " + std::string(charset) + " collation of the source");
+    return found[0][0];
+  }
+  DdlCollations SourceCollations(const DdlPlan &plan, const QueryEvent &event)
   {
     DdlCollations out;
     if (plan.needs_utf8mb4)
     {
-      auto found = Sql("SELECT FULL_COLLATION_NAME FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
-                       "WHERE CHARACTER_SET_NAME='utf8mb4' AND ID=" + std::to_string(utf8mb4_collation), 1);
-      Require(found.size() == 1, "the target does not know the default utf8mb4 collation of the source");
-      out.utf8mb4 = found[0][0];
+      out.utf8mb4 = CollationName("utf8mb4", event.utf8mb4_collation);
+      out.utf8mb3 = CollationName("utf8mb3", event.utf8mb3_collation);
     }
     if (plan.needs_table)
     {
@@ -1210,82 +1510,227 @@ struct Applier::Impl : Link
                              "collation " + collation + ", and the target stores only UTF-8 text; convert the table on "
                              "the source to utf8mb4 and take a new snapshot");
   }
-  void SkipDdl(const struct SkippedDdl &skipped, const SpoolRecord &record)
+  void PassDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
-    if (!skipped.dropped_indexes.empty() && Transferred(skipped.table))
-      for (const auto &name : skipped.dropped_indexes)
-        if (!Sql("SELECT 1 FROM information_schema.STATISTICS WHERE NON_UNIQUE=0 AND INDEX_NAME<>'PRIMARY' AND "
-                 "INDEX_NAME=CONVERT(" + Hex(name) + " USING utf8mb4) AND " +
-                 AnyCaseFilter(skipped.table.database, skipped.table.table) + " LIMIT 1", 1).empty())
-          throw std::runtime_error("DT: the source no longer has the unique index " + name + " of " +
-                                     skipped.table.database + "." + skipped.table.table + ", and the target still "
-                                     "enforces it; drop it on the target and enable the transfer again");
     Sql("BEGIN");
     ++position_writes;
     Save(record);
-    FollowDdl({});
+    FollowDdl(plan);
     Commit();
     checkpoint = {record.sequence, record.source_file, record.source_position};
     staged = checkpoint;
-    if (!skipped.table.table.empty())
-    {
-      DdlPlan touched;
-      touched.database = skipped.table.database;
-      touched.table = skipped.table.table;
-      ForgetTables(touched);
-    }
-    ++skipped_ddl;
-    NoteSkippedDdl(skipped.what + " at " + record.source_file + ":" + std::to_string(record.source_position),
-                   skipped.changes_queries);
+    if (!plan.table.empty()) ForgetTables(plan);
   }
-  bool Utf8Client(const QueryEvent &ddl)
+  void NoteSkipped(const std::string &what, const SpoolRecord &record, bool changes_queries)
   {
-    if (std::none_of(ddl.query.begin(), ddl.query.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
-      return false;
-    return Sql("SELECT 1 FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
-               "WHERE CHARACTER_SET_NAME IN ('utf8mb3','utf8mb4') AND ID=" + std::to_string(ddl.client_collation), 1).size() == 1;
+    ++skipped_ddl;
+    NoteSkippedDdl(what + " at " + record.source_file + ":" + std::to_string(record.source_position), changes_queries);
   }
-  void Ddl(const SpoolRecord &record, const Effects &effects)
+  bool HasUniqueIndex(const TableKey &table, const std::string &name)
+  {
+    return !Sql("SELECT 1 FROM information_schema.STATISTICS WHERE NON_UNIQUE=0 AND INDEX_NAME<>'PRIMARY' AND "
+                "INDEX_NAME=CONVERT(" + Hex(name) + " USING utf8mb4) AND " +
+                AnyCaseFilter(table.database, table.table) + " LIMIT 1", 1).empty();
+  }
+  static bool Ascii(const std::string &text)
+  {
+    return std::none_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
+  }
+  void ToUtf8(Statement &statement, unsigned client_collation)
+  {
+    statement.collations.utf8_names = false;
+    if (Ascii(statement.query)) return;
+    const auto charset = Sql("SELECT CHARACTER_SET_NAME FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
+                             "WHERE ID=" + std::to_string(client_collation), 1);
+    if (charset.size() != 1) return;
+    const auto &name = charset[0][0];
+    if (name != "utf8mb4" && name != "utf8mb3" && name != "binary")
+    {
+      const std::string bytes = Hex(statement.query), text = "CONVERT(CONVERT(" + bytes + " USING " + name + ") USING utf8mb4)";
+      const auto converted = Sql("SELECT " + text + ",CAST(CONVERT(" + text + " USING " + name + ") AS BINARY)=" + bytes, 2);
+      if (converted.size() != 1 || converted[0][1] != "1") return;
+      statement.query = converted[0][0];
+    }
+    statement.collations.utf8_names = true;
+  }
+  Rows Offsets(const std::function<Rows(const std::string &, unsigned)> &ask)
+  {
+    return ask("WITH RECURSIVE a AS (SELECT 0 AS n UNION ALL SELECT n+1 FROM a WHERE n<899), "
+               "b AS (SELECT n*4+k AS w FROM a,(SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) AS part), "
+               "c AS (SELECT w,TIMEDIFF(CONVERT_TZ('1970-01-02 00:00:00' + INTERVAL w WEEK,'+00:00','SYSTEM'),"
+               "'1970-01-02 00:00:00' + INTERVAL w WEEK) AS o FROM b WHERE w<3500), "
+               "d AS (SELECT w,o,LAG(o) OVER (ORDER BY w) AS p FROM c) "
+               "SELECT CONCAT(w,' ',o) FROM d WHERE p IS NULL OR p<>o ORDER BY w", 1);
+  }
+  Rows source_offsets, target_offsets;
+  void UseTimeZone(Statement &statement, const DdlPlan &plan, bool timestamps)
+  {
+    if (statement.time_zone != "SYSTEM") return;
+    if (source_offsets.empty())
+    {
+      source_offsets = Offsets([this](const std::string &query, unsigned fields) { return Source(query, fields); });
+      target_offsets = Offsets([this](const std::string &query, unsigned fields) { return Sql(query, fields); });
+    }
+    if (source_offsets == target_offsets) return;
+    if (timestamps && source_offsets.size() != 1)
+      throw std::runtime_error("DT: " + plan.operation + " of " + plan.database + "." + plan.table + " converts between "
+                               "TIMESTAMP and another type in the system time zone of the source, and the target has "
+                               "another one; start the target in the same time zone");
+    const std::string moment = "'1970-01-01 00:00:00' + INTERVAL " + std::to_string(statement.timestamp) + " SECOND";
+    statement.time_zone = Source("SELECT TIME_FORMAT(TIMEDIFF(CONVERT_TZ(" + moment + ",'+00:00','SYSTEM')," + moment +
+                                 "),'%H:%i')", 1).at(0).at(0);
+    if (statement.time_zone.front() != '-') statement.time_zone.insert(0, "+");
+  }
+  bool DropMissingRenames(Statement &statement, const DdlPlan &plan)
+  {
+    std::map<std::pair<std::string, std::string>, bool> present;
+    const auto key = [&](const TableKey &table) {
+      return folded ? std::make_pair(Lower(table.database), Lower(table.table)) : std::make_pair(table.database, table.table);
+    };
+    std::string kept;
+    bool changed = false;
+    for (const auto &rename : plan.renames)
+    {
+      if (!Transferred(rename.first) && !Transferred(rename.second)) continue;
+      const auto known = present.find(key(rename.first));
+      const bool exists = known != present.end() ? known->second :
+                          !Transferred(rename.first) || !Snapshot(rename.first.database, rename.first.table).empty();
+      if (!exists)
+      {
+        changed = true;
+        continue;
+      }
+      present[key(rename.first)] = false;
+      present[key(rename.second)] = true;
+      kept += (kept.empty() ? "RENAME TABLE " : ", ") + Quote(rename.first.database) + "." + Quote(rename.first.table) +
+              " TO " + Quote(rename.second.database) + "." + Quote(rename.second.table);
+    }
+    if (changed) statement.query = kept;
+    return changed;
+  }
+  void FollowFilled(const DdlPlan &plan)
+  {
+    Sql("BEGIN");
+    FollowDdl(plan);
+    Commit();
+    ForgetTables(plan);
+  }
+  void Ddl(const SpoolRecord &record, const QueryEvent &event, bool filled)
   {
     Duration duration{timings.ddl_us};
-    const bool utf8 = Utf8Client(effects.ddl);
-    if (const auto skipped = myduck::cdc::SkipDdl(effects.ddl.query, effects.ddl.database, utf8))
+    Statement statement;
+    statement.database = event.database;
+    statement.query = event.query;
+    statement.time_zone = event.time_zone;
+    statement.timestamp = event.timestamp;
+    statement.microseconds = event.microseconds;
+    statement.options = event.options;
+    statement.collations.sql_mode = event.sql_mode;
+    statement.collations.explicit_timestamp = event.options & kExplicitTimestamp;
+    ToUtf8(statement, event.client_collation);
+    if (const auto skipped = myduck::cdc::SkipDdl(statement.query, statement.database, statement.collations.utf8_names))
     {
-      SkipDdl(*skipped, record);
-      return;
+      std::string drops;
+      if (!skipped->dropped_indexes.empty() && Transferred(skipped->table))
+        for (const auto &name : skipped->dropped_indexes)
+          if (HasUniqueIndex(skipped->table, name)) drops += (drops.empty() ? " DROP INDEX " : ", DROP INDEX ") + Quote(name);
+      if (drops.empty())
+      {
+        PassDdl({}, record);
+        DdlPlan touched;
+        touched.database = skipped->table.database;
+        touched.table = skipped->table.table;
+        if (!touched.table.empty()) ForgetTables(touched);
+        NoteSkipped(skipped->what, record, skipped->changes_queries);
+        return;
+      }
+      statement.query = "ALTER TABLE " + Quote(skipped->table.database) + "." + Quote(skipped->table.table) + drops;
+      statement.collations.sql_mode |= kNoBackslashEscapes;
     }
-    auto plan = Plan(effects.ddl.query, effects.ddl.database, {{}, {}, utf8});
+    auto plan = Plan(statement);
     CheckForeignKeysAt(plan, record.payload);
-    if (plan.selected && (plan.needs_utf8mb4 || plan.needs_table || plan.text))
-    {
-      auto collations = SourceCollations(plan, effects.ddl.utf8mb4_collation);
-      collations.utf8_names = utf8;
-      plan = Plan(effects.ddl.query, effects.ddl.database, collations);
-    }
     if (!plan.selected)
     {
-      Sql("BEGIN");
-      ++position_writes;
-      Save(record);
-      FollowDdl(plan);
-      Commit();
-      checkpoint = {record.sequence, record.source_file, record.source_position};
-      staged = checkpoint;
+      PassDdl(plan, record);
       return;
+    }
+    if (plan.implicit_timestamp && plan.operation == "ALTER")
+    {
+      for (const auto &row : Sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE DATA_TYPE='timestamp' AND " +
+                                 AnyCaseFilter(plan.database, plan.table) + " ORDER BY ORDINAL_POSITION", 1))
+        statement.collations.timestamps.push_back(row[0]);
+      plan = Plan(statement);
+    }
+    if (plan.needs_utf8mb4 || plan.needs_table || plan.text)
+    {
+      auto found = SourceCollations(plan, event);
+      statement.collations.table = std::move(found.table);
+      statement.collations.utf8mb4 = std::move(found.utf8mb4);
+      statement.collations.utf8mb3 = std::move(found.utf8mb3);
+      plan = Plan(statement);
+    }
+    const bool may_miss = plan.if_exists || (statement.options & kIfExists);
+    if (plan.operation == "RENAME" && may_miss && DropMissingRenames(statement, plan))
+    {
+      if (statement.query.empty())
+      {
+        PassDdl({}, record);
+        return;
+      }
+      statement.collations.utf8_names = true;
+      statement.collations.sql_mode |= kNoBackslashEscapes;
+      plan = Plan(statement);
     }
     if (!plan.swap_moves.empty())
     {
-      Swap(plan, record);
+      Swap(statement, plan, record);
       return;
     }
-    auto before = Snapshot(plan.database, plan.table);
-    auto before_new = Snapshot(plan.new_database, plan.new_table);
+    const auto before = Snapshot(plan.database, plan.table);
+    const auto before_new = Snapshot(plan.new_database, plan.new_table);
+    if (plan.operation == "ALTER" && may_miss && before.empty())
+    {
+      PassDdl({}, record);
+      return;
+    }
     if (plan.operation != "CREATE" && plan.operation != "DROP")
       Require(!before.empty(), "DDL target table is missing");
     Require(before_new.empty(), "DDL destination already exists");
+    if (plan.operation == "CREATE" && plan.if_exists && !before.empty()) plan.add_keys.clear();
+    if (plan.dropped.size() > 1 && !may_miss)
+      for (const auto &table : plan.dropped)
+        Require(!Transferred(table) || !Snapshot(table.database, table.table).empty(), "DDL target table is missing");
+    if (!plan.like.table.empty() && Snapshot(plan.like.database, plan.like.table).empty())
+      throw std::runtime_error("DT: " + plan.database + "." + plan.table + " was created LIKE " + plan.like.database + "." +
+                               plan.like.table + ", which the target does not have; take a new snapshot");
+    if (!plan.needs_empty.empty() &&
+        !Sql("SELECT 1 FROM " + Quote(plan.database) + "." + Quote(plan.table) + " LIMIT 1", 1).empty())
+      throw std::runtime_error("DT: cannot repeat " + plan.operation + " of " + plan.database + "." + plan.table + ": " +
+                               plan.needs_empty + "; take a new snapshot");
+    bool timestamps = false;
+    Prepare(statement, plan, before, &timestamps);
+    if (plan.nothing)
+    {
+      PassDdl(plan, record);
+      NoteSkipped("ALTER TABLE " + plan.database + "." + plan.table + " (nothing to change on the target)", record, false);
+      return;
+    }
+    if (plan.operation == "ALTER" || plan.operation == "CREATE") UseTimeZone(statement, plan, timestamps);
+    if (filled)
+    {
+      if (!before.empty() && !plan.replace && LooksApplied(statement, plan, {}, before))
+      {
+        FollowFilled(plan);
+        return;
+      }
+      InContext(statement, plan.sql);
+      FollowFilled(plan);
+      return;
+    }
+    const auto journal = Journal(statement);
     ClearMarker();
-    InsertJournal(plan, record, before, before_new);
-    ExecuteDdl(plan, record, MarkerText(record, plan.journal, before, before_new));
+    InsertJournal(journal, record, before, before_new);
+    ExecuteDdl(statement, plan, record, MarkerText(record, journal, before, before_new));
   }
   void DescribeNative(const std::string &db, const std::string &table)
   {
@@ -1627,7 +2072,7 @@ struct Applier::Impl : Link
         Settle();
         source_tables.Reach(domain);
         StoreSourceTables();
-        source_tables.Check();
+        CheckSourceTables();
       }
       const bool ends = identified && source_tables.Ends(domain, sequence);
       Effects effect;
@@ -1652,11 +2097,15 @@ struct Applier::Impl : Link
           source_tables.Announce(domain);
           StoreSourceTables();
         }
-        Ddl(record, effect);
-        checkpoint = {record.sequence, record.source_file, record.source_position};
-        staged = checkpoint;
-        source_tables.Check();
-        return end + 1;
+        const bool filled = !effect.statements.empty();
+        Ddl(record, effect.ddl, filled);
+        CheckSourceTables();
+        if (!filled)
+        {
+          checkpoint = {record.sequence, record.source_file, record.source_position};
+          staged = checkpoint;
+          return end + 1;
+        }
       }
       std::vector<ParentChange> parents;
       if (!cascades.Empty() && !effect.rollback)
@@ -1788,7 +2237,7 @@ struct Applier::Impl : Link
     checkpoint = {records[end - 1].sequence, records[end - 1].source_file,
                   records[end - 1].source_position};
     staged = checkpoint;
-    if (ending) source_tables.Check();
+    if (ending) CheckSourceTables();
     return end;
   }
 };
@@ -1898,7 +2347,7 @@ void Applier::Recover()
   try
   {
     impl_->Recover();
-    impl_->source_tables.Check();
+    impl_->CheckSourceTables();
     impl_->recovered = true;
   }
   catch (...)

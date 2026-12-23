@@ -230,7 +230,7 @@ def hiddenrename():
     c.sql('target', 'CREATE TABLE cdc_test.only_here(id INT PRIMARY KEY) ENGINE=DuckDB')
     c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
     values = c.wait_state('ERROR', allow_error=True)
-    c.check('with a role the rename itself is refused', 'missing on the target' in values['duckdb_cdc_error'])
+    c.check('with a role the rename itself is refused: ' + values['duckdb_cdc_error'], 'foreign keys were read' in values['duckdb_cdc_error'])
 
 
 def denied():
