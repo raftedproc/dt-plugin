@@ -390,8 +390,8 @@ def main():
           "WHERE TABLE_SCHEMA='cdc_test' AND TABLE_NAME='x'"), ['0'])
     before = snapshot('target')
     checkpoint = sql('target', 'SELECT sequence,file,position FROM _duckdb_cdc.checkpoints')
-    sql('source', 'ALTER TABLE cdc_test.t MODIFY COLUMN v BIGINT NOT NULL; '
-        'INSERT INTO cdc_test.t VALUES(9000,9000)')
+    sql('source', 'ALTER TABLE cdc_test.t ADD COLUMN g POINT; '
+        'INSERT INTO cdc_test.t VALUES(9000,9000,NULL)')
     values = wait_state('ERROR', allow_error=True)
     check('unsupported DDL reports error', bool(values.get('duckdb_cdc_error')))
     check('pending metric after stable error', int(values['duckdb_cdc_pending_records']),

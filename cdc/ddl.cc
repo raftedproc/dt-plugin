@@ -102,6 +102,23 @@ std::string TextValue(const std::string &s, size_t &i, bool escapes)
   return text;
 }
 
+size_t VersionedComment(const std::string &s, size_t i)
+{
+  const bool maria = s.compare(i, 4, "/*M!") == 0;
+  if (!maria && s.compare(i, 3, "/*!") != 0) return i;
+  size_t at = i + (maria ? 4 : 3);
+  const size_t digits = at;
+  while (at < s.size() && at - digits < 6 && Digit(s[at])) ++at;
+  constexpr int first_foreign = 50700, last_foreign = 99999, oldest_source = 110000;
+  const int version = at == digits ? 0 : std::stoi(s.substr(digits, at - digits));
+  if (!maria && version >= first_foreign && version <= last_foreign)
+  {
+    const size_t end = s.find("*/", at);
+    return end == std::string::npos ? 0 : end + 2;
+  }
+  return version < oldest_source ? at : 0;
+}
+
 std::vector<Token> Lex(const std::string &s, const DdlCollations &source)
 {
   const auto check = [&](const std::string &text) {
@@ -111,11 +128,25 @@ std::vector<Token> Lex(const std::string &s, const DdlCollations &source)
   if (s.empty() || s.size() > 1024 * 1024 || s.find('\0') != std::string::npos) Reject();
   const bool escapes = !(source.sql_mode & kNoBackslashEscapes);
   std::vector<Token> tokens;
-  bool glued = false;
+  bool glued = false, versioned = false;
   for (size_t i = 0; i < s.size();)
   {
     const char c = s[i];
     if (c == ' ' || (c >= '\t' && c <= '\r')) { ++i; glued = false; continue; }
+    if (versioned && s.compare(i, 2, "*/") == 0)
+    {
+      versioned = glued = false;
+      i += 2;
+      continue;
+    }
+    if (const size_t next = VersionedComment(s, i); next != i && !versioned)
+    {
+      if (next == 0) Reject();
+      versioned = s.compare(next - 2, 2, "*/") != 0;
+      i = next;
+      glued = false;
+      continue;
+    }
     if (const size_t next = SkipComment(s, i); next != i) { i = next; glued = false; continue; }
     if (static_cast<unsigned char>(c) < 32 || c == 127) Reject();
     const size_t start = i;
@@ -178,6 +209,7 @@ std::vector<Token> Lex(const std::string &s, const DdlCollations &source)
     glued = true;
     if (tokens.size() > 32768) Reject();
   }
+  if (versioned) Reject();
   tokens.push_back({'e', "", false});
   return tokens;
 }
@@ -533,6 +565,16 @@ class Parser
     return word == "CURRENT_TIMESTAMP" || word == "NOW" || word == "LOCALTIME" || word == "LOCALTIMESTAMP" ||
            word == "CURDATE" || word == "CURRENT_DATE" || word == "CURTIME" || word == "CURRENT_TIME";
   }
+  static bool Constant(const std::string &word)
+  {
+    for (const char *name : {"CONCAT", "CONCAT_WS", "REPEAT", "UPPER", "LOWER", "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "TRIM", "REPLACE",
+                             "ABS", "ROUND", "FLOOR", "CEIL", "CEILING", "MOD", "DIV", "POW", "POWER", "COALESCE", "IFNULL", "NULLIF", "IF",
+                             "HEX", "UNHEX", "CHAR", "MD5", "SHA1", "LENGTH", "CHAR_LENGTH", "CAST", "CONVERT", "AS", "USING", "SIGNED",
+                             "UNSIGNED", "DECIMAL", "BINARY", "JSON_OBJECT", "JSON_ARRAY", "INTERVAL", "DAY", "HOUR", "MINUTE", "SECOND",
+                             "MONTH", "YEAR", "WEEK", "DATE_ADD", "DATE_SUB", "AND", "OR", "NOT", "IS", "UTF8MB4"})
+      if (word == name) return true;
+    return false;
+  }
   std::string Default(bool &known, bool &null)
   {
     known = true;
@@ -578,7 +620,9 @@ class Parser
         out += Quote(Text(), '\'');
       }
       else if (Kind('(')) out += Balanced();
-      else if (word != "TRUE" && word != "FALSE" && !Now(word)) Unexpected();
+      else if (word == "SYSDATE") out += "()";
+      else if (word != "TRUE" && word != "FALSE" && !Now(word) && word != "CURRENT_USER" && word != "CURRENT_ROLE" &&
+               word.compare(0, 4, "UTC_") != 0) Unexpected();
     }
     else Unexpected();
     for (size_t i = start; i < pos; ++i)
@@ -587,7 +631,7 @@ class Parser
       {
         const auto word = Upper(tokens[i].text);
         known &= Now(word) || word == "NULL" || word == "TRUE" || word == "FALSE" || word == "DATE" || word == "TIME" ||
-                 word == "TIMESTAMP" || word[0] == '_';
+                 word == "TIMESTAMP" || word[0] == '_' || Constant(word);
       }
     return out;
   }
@@ -636,7 +680,7 @@ class Parser
     Need("CHECK");
     Balanced();
   }
-  Column Definition(bool existing_rows, const std::string &replaced = {})
+  Column Definition(bool existing_rows, bool added = false)
   {
     Column out;
     out.name = ColumnName();
@@ -707,7 +751,22 @@ class Parser
       {
         if (Take("GENERATED")) { Need("ALWAYS"); }
         Need("AS");
-        if (Is("ROW")) Unsupported("system versioning");
+        if (Take("ROW"))
+        {
+          if (type.compare(0, 6, "BIGINT") == 0)
+            throw VersionsByTransaction("DT: `" + out.name + "` of " + current.database + "." + current.table + " numbers the versions of a table by transactions, and the target cannot follow that; use "
+                                     "TIMESTAMP(6) for its period on the source, or leave the table out");
+          if (Take("START")) plan.row_start = out.name;
+          else
+          {
+            Need("END");
+            plan.row_end = out.name;
+          }
+          if (existing_rows) plan.needs_empty = "`" + out.name + "` gets the time of the ALTER, which is not in the log";
+          default_seen = true;
+          attributes += " NOT NULL";
+          continue;
+        }
         generated = true;
         attributes += " GENERATED ALWAYS AS " + Balanced();
         if (!TakeOne({"STORED", "PERSISTENT"}).empty()) attributes += " STORED";
@@ -728,10 +787,12 @@ class Parser
       else if (Take("COMPRESSED"))
       {
         if (Take('=')) ++pos;
+        plan.compressed.push_back(out.name);
       }
       else if (Is("WITH") || Is("WITHOUT"))
       {
         if (!Is("SYSTEM", 1)) Unexpected();
+        if (Is("WITH") && !existing_rows) plan.versioning = 1;
         pos += 2;
         Need("VERSIONING");
       }
@@ -754,7 +815,7 @@ class Parser
         const bool computed = !default_seen && attributes.find(" ON UPDATE ") == std::string::npos;
         plan.implicit_timestamp |= computed;
         if (computed)
-          attributes += timestamps || (!collations.timestamps.empty() && Upper(collations.timestamps[0]) != Upper(replaced)) ? " DEFAULT '0000-00-00 00:00:00'" :
+          attributes += (existing_rows ? !SameFolded(collations.first_timestamp, out.name) : timestamps) ? " DEFAULT '0000-00-00 00:00:00'" :
                         " DEFAULT CURRENT_TIMESTAMP" + Precision(type) + " ON UPDATE CURRENT_TIMESTAMP" + Precision(type);
       }
       timestamps = true;
@@ -766,6 +827,8 @@ class Parser
     out.attributes = std::move(attributes);
     out.position = plan.texts.size();
     plan.texts.emplace_back(out.name, "");
+    if (type.find("BLOB") != std::string::npos || type.find("BINARY") != std::string::npos || info.options.charset == "binary")
+      plan.binary.push_back(out.name);
     return out;
   }
   bool timestamps = false;
@@ -813,7 +876,7 @@ class Parser
   std::string TableKeySql()
   {
     std::string name;
-    if (Take("CONSTRAINT") && !Is("PRIMARY") && !Is("UNIQUE") && !Is("FOREIGN") && !Is("CHECK")) name = ColumnName();
+    if (Take("CONSTRAINT") && (IfExists(), true) && !Is("PRIMARY") && !Is("UNIQUE") && !Is("FOREIGN") && !Is("CHECK")) name = ColumnName();
     std::vector<std::string> names;
     if (Take("PRIMARY"))
     {
@@ -892,7 +955,13 @@ class Parser
       options.comment = " COMMENT=" + Quote(Text(), '\'');
       return true;
     }
-    if (Is("WITH") && Is("SYSTEM", 1)) Unsupported("system versioning");
+    if (Is("WITH") && Is("SYSTEM", 1))
+    {
+      pos += 2;
+      Need("VERSIONING");
+      plan.versioning = 1;
+      return true;
+    }
     if (Is("UNION")) Unsupported("UNION tables");
     if (Is("DATA") || Is("INDEX"))
     {
@@ -997,7 +1066,7 @@ class Parser
     const bool linear = Take("LINEAR");
     if (Take("HASH"))
     {
-      out.method = linear ? "OTHER" : "HASH";
+      out.method = linear ? "LINEAR HASH" : "HASH";
       out.expression = Balanced();
     }
     else
@@ -1024,7 +1093,7 @@ class Parser
       if (Take("SUBPARTITIONS")) Count();
     }
     if (Kind('(')) out.parts = PartitionList(out.columns.size());
-    if (out.method == "HASH") out.count = std::max<unsigned>({1, out.count, static_cast<unsigned>(out.parts.size())});
+    if (out.expression.size() && out.method.find("HASH") != std::string::npos) out.count = std::max<unsigned>({1, out.count, static_cast<unsigned>(out.parts.size())});
     return out;
   }
   void PartitionNames()
@@ -1066,7 +1135,12 @@ class Parser
     do
     {
       if (Is("LIKE")) Unsupported("CREATE TABLE (LIKE ...)");
-      if (Is("PERIOD")) Unsupported("PERIOD");
+      if (Is("PERIOD") && Is("FOR", 1))
+      {
+        pos += 3;
+        Balanced();
+        continue;
+      }
       const bool key = Is("PRIMARY") || Is("KEY") || Is("INDEX") || Is("UNIQUE") || Is("FULLTEXT") || Is("SPATIAL") ||
                        Is("CONSTRAINT") || Is("FOREIGN") || Is("CHECK") || (Is("VECTOR") && (Is("KEY", 1) || Is("INDEX", 1)));
       if (key) items.emplace_back(TableKeySql(), Column());
@@ -1170,18 +1244,33 @@ class Parser
         else plan.partitions.parts = PartitionList(std::max<size_t>(1, collations.partition_columns));
         return {};
       }
-      if (Is("SYSTEM") && Is("VERSIONING", 1)) Unsupported("system versioning");
-      if (Is("PERIOD")) Unsupported("PERIOD");
+      if (Is("SYSTEM") && Is("VERSIONING", 1))
+      {
+        pos += 2;
+        plan.versioning = 1;
+        return {};
+      }
+      if (Is("PERIOD") && Is("FOR", 1))
+      {
+        pos += 3;
+        Balanced();
+        return {};
+      }
       Take("COLUMN");
       const std::string exists = Is("IF") ? (IfExists(), "IF NOT EXISTS ") : "";
       if (Take('('))
       {
         std::string out;
-        do out += (out.empty() ? "" : ", ") + ("ADD COLUMN " + exists + Added()); while (Take(','));
+        do
+        {
+          out += (out.empty() ? "" : ", ") + ("ADD COLUMN " + exists + Added());
+          if (!exists.empty()) plan.only_new.push_back(plan.texts.back().first);
+        } while (Take(','));
         Need(')');
         return out;
       }
       auto column = Added();
+      if (!exists.empty()) plan.only_new.push_back(plan.texts.back().first);
       return "ADD COLUMN " + exists + column + Place();
     }
     if (Take("DROP"))
@@ -1216,7 +1305,17 @@ class Parser
         PartitionNames();
         return {};
       }
-      if (Is("SYSTEM") && Is("VERSIONING", 1)) Unsupported("system versioning");
+      if (Is("SYSTEM") && Is("VERSIONING", 1))
+      {
+        pos += 2;
+        plan.versioning = -1;
+        return {};
+      }
+      if (Is("PERIOD") && Is("FOR", 1))
+      {
+        pos += 3;
+        return {};
+      }
       Take("COLUMN");
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
       const auto name = ColumnName();
@@ -1227,8 +1326,7 @@ class Parser
     {
       Take("COLUMN");
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
-      const auto name = tokens[pos].text;
-      auto column = Definition(true, name);
+      auto column = Definition(true);
       plan.changed.push_back({column.name, column.name});
       return "MODIFY COLUMN " + exists + Sql(column, collations.table) + Place();
     }
@@ -1237,7 +1335,7 @@ class Parser
       Take("COLUMN");
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
       const auto name = ColumnName();
-      auto column = Definition(true, name);
+      auto column = Definition(true);
       plan.changed.push_back({name, column.name});
       return "CHANGE COLUMN " + exists + Quote(name) + " " + Sql(column, collations.table) + Place();
     }
@@ -1399,7 +1497,8 @@ class Parser
   bool BoundaryCrossed() const
   {
     size_t depth = 0;
-    for (size_t i = pos; i + 1 < tokens.size(); ++i)
+    const size_t first = pos + (Is("WAIT") ? 2 : Is("NOWAIT") ? 1 : 0);
+    for (size_t i = first; i + 1 < tokens.size(); ++i)
     {
       if (tokens[i].kind == '(') ++depth;
       if (tokens[i].kind == ')' && depth) --depth;
@@ -1407,7 +1506,7 @@ class Parser
       const auto word = Upper(tokens[i].text);
       const auto after = Upper(tokens[i + 1].text);
       if (word != "RENAME" && word != "EXCHANGE" && !(word == "CONVERT" && (after == "TABLE" || after == "PARTITION"))) continue;
-      if (i != pos && tokens[i - 1].kind != ',') continue;
+      if (i != first && tokens[i - 1].kind != ',') continue;
       if (word != "RENAME") return true;
       const auto next = Upper(tokens[i + 1].text);
       if (tokens[i + 1].kind == 'w' && (next == "COLUMN" || next == "INDEX" || next == "KEY")) continue;
@@ -1629,6 +1728,7 @@ public:
         DdlPlan renamed;
         renamed.operation = "RENAME";
         renamed.if_exists = plan.if_exists;
+        renamed.needs_empty = std::move(plan.needs_empty);
         renamed.dropped_indexes = std::move(plan.dropped_indexes);
         renamed.drop_keys = std::move(plan.drop_keys);
         renamed.add_keys = std::move(plan.add_keys);
@@ -1648,7 +1748,7 @@ public:
   DdlPlan Database(const std::string &verb)
   {
     plan.operation = verb + " DATABASE";
-    IfExists();
+    plan.if_exists = IfExists();
     plan.database = verb == "ALTER" && !Kind('`') && (Is("CHARACTER") || Is("CHARSET") || Is("COLLATE") || Is("DEFAULT") ||
                                                       Is("COMMENT")) ? context : Identifier();
     ValidDatabase(plan.database);

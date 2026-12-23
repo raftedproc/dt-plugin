@@ -41,6 +41,11 @@ Layouts Layouts::Load(const std::string &stored, bool folded)
     const auto name = Take(stored, offset);
     out.databases_[name] = Take(stored, offset);
   }
+  for (auto count = std::stoul("0" + Take(stored, offset)); count; --count)
+  {
+    auto database = Take(stored, offset);
+    out.sequences_.emplace(std::move(database), Take(stored, offset));
+  }
   while (offset < stored.size())
   {
     Id id;
@@ -54,6 +59,9 @@ Layouts Layouts::Load(const std::string &stored, bool folded)
       table.charsets[name] = Take(stored, offset);
     }
     const auto count = [&] { return std::stoul("0" + Take(stored, offset)); };
+    table.versioned = Take(stored, offset) == "1";
+    table.row_end = Take(stored, offset);
+    for (auto names = count(); names; --names) table.compressed.insert(Take(stored, offset));
     auto &partitions = table.partitions;
     partitions.method = Take(stored, offset);
     partitions.expression = Take(stored, offset);
@@ -81,6 +89,12 @@ std::string Layouts::Store() const
     Put(out, database.first);
     Put(out, database.second);
   }
+  Put(out, std::to_string(sequences_.size()));
+  for (const auto &sequence : sequences_)
+  {
+    Put(out, sequence.first);
+    Put(out, sequence.second);
+  }
   for (const auto &table : tables_)
   {
     Put(out, table.first.first);
@@ -92,6 +106,10 @@ std::string Layouts::Store() const
       Put(out, column.first);
       Put(out, column.second);
     }
+    Put(out, table.second.versioned ? "1" : "0");
+    Put(out, table.second.row_end);
+    Put(out, std::to_string(table.second.compressed.size()));
+    for (const auto &name : table.second.compressed) Put(out, name);
     const auto &partitions = table.second.partitions;
     Put(out, partitions.method);
     Put(out, partitions.expression);
@@ -201,7 +219,7 @@ bool TableLayout::PartitionRows(const DdlPlan &plan, std::string &condition) con
   for (const auto &column : partitions.columns) expressions.push_back(Column(column));
   if (expressions.empty()) expressions.push_back(partitions.expression);
   const bool range = partitions.method.compare(0, 5, "RANGE") == 0, list = partitions.method.compare(0, 4, "LIST") == 0,
-             hash = partitions.method == "HASH";
+             linear = partitions.method == "LINEAR HASH", hash = linear || partitions.method == "HASH";
   if (!range && !list && !hash) return false;
   for (const auto &name : plan.partition_names)
   {
@@ -212,7 +230,20 @@ bool TableLayout::PartitionRows(const DdlPlan &plan, std::string &condition) con
         place = std::stoul(name.substr(1));
       for (size_t i = 0; i < partitions.parts.size(); ++i) if (SameFolded(partitions.parts[i].first, name)) place = i;
       if (place >= partitions.count || (!partitions.parts.empty() && place >= partitions.parts.size())) return false;
-      condition += " OR COALESCE(ABS(" + partitions.expression + "%" + std::to_string(partitions.count) + "),0)=" + std::to_string(place);
+      if (linear)
+      {
+        unsigned mask = 1;
+        while (mask < partitions.count) mask <<= 1;
+        const auto part = [&](unsigned bits) { return "(" + partitions.expression + "&" + std::to_string(bits) + ")"; };
+        condition += " OR COALESCE(CASE WHEN " + part(mask - 1) + ">=" + std::to_string(partitions.count) + " THEN " +
+                     part((mask >> 1) - 1) + " ELSE " + part(mask - 1) + " END,0)=" + std::to_string(place);
+      }
+      else
+      {
+        const std::string count = std::to_string(partitions.count), &value = partitions.expression;
+        condition += " OR COALESCE(CASE WHEN " + value + ">9223372036854775807 THEN (18446744073709551615-" + value + "+1)%" + count +
+                     " ELSE ABS(" + value + "%" + count + ") END," + std::to_string((uint64_t(1) << 63) % partitions.count) + ")=" + std::to_string(place);
+      }
       continue;
     }
     size_t place = 0;
@@ -277,20 +308,30 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
   const auto before = Store();
   const TableKey table{plan.database, plan.table};
   for (const auto &dropped : plan.dropped) tables_.erase(Key(dropped));
+  for (const auto &sequence : plan.dropped_sequences) sequences_.erase(Key(sequence));
+  for (const auto &sequence : plan.new_sequences) sequences_.insert(Key(sequence));
+  for (const auto &sequence : plan.renamed_sequences) if (sequences_.erase(Key(sequence.first))) sequences_.insert(Key(sequence.second));
   if (plan.DropsDatabase()) ForgetDatabase(plan.database);
+  for (auto sequence = sequences_.begin(); sequence != sequences_.end();)
+    sequence = plan.Drops({sequence->first, sequence->second}, folded_) ? sequences_.erase(sequence) : std::next(sequence);
   for (auto table_layout = tables_.begin(); table_layout != tables_.end();)
     table_layout = plan.Drops({table_layout->first.first, table_layout->first.second}, folded_) ? tables_.erase(table_layout) :
                                                                                                   std::next(table_layout);
-  if ((plan.operation == "CREATE DATABASE" || plan.operation == "ALTER DATABASE") && !plan.collation.empty())
+  if ((plan.operation == "ALTER DATABASE" || (plan.operation == "CREATE DATABASE" && !(plan.if_exists && Database(plan.database)))) &&
+      !plan.collation.empty())
     SetDatabase(plan.database, plan.collation);
   if (plan.operation == "CREATE" && plan.selected && !exists)
   {
+    sequences_.erase(Key(table));
     TableLayout layout;
     const auto *like = plan.like.table.empty() ? nullptr : Find(plan.like);
     if (like) layout = *like;
     layout.collation = like ? layout.collation : plan.collation;
     for (const auto &column : plan.texts) layout.charsets[FoldName(column.first)] = column.second;
     if (!like) layout.partitions = plan.partitions;
+    if (!like) layout.versioned = plan.versioning > 0;
+    if (!like) layout.row_end = plan.row_end;
+    for (const auto &name : plan.compressed) layout.compressed.insert(FoldName(name));
     Set(table, std::move(layout));
   }
   if (plan.operation == "ALTER" && plan.selected)
@@ -306,6 +347,16 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
       layout.charsets.erase(found);
     }
     layout.charsets.insert(renamed.begin(), renamed.end());
+    std::set<std::string> compressed;
+    for (const auto &names : plan.changed)
+    {
+      if (!layout.row_end.empty() && SameFolded(layout.row_end, names.first)) layout.row_end = names.second;
+      if (layout.compressed.erase(FoldName(names.first))) compressed.insert(FoldName(names.second));
+    }
+    layout.compressed.insert(compressed.begin(), compressed.end());
+    if (plan.versioning) layout.versioned = plan.versioning > 0;
+    if (!plan.row_end.empty()) layout.row_end = plan.row_end;
+    if (!layout.versioned) layout.row_end.clear();
     if (!plan.convert_charset.empty())
     {
       if (Utf8Charset(plan.convert_charset))
@@ -314,6 +365,8 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
         for (const auto &name : text_columns(table)) layout.charsets[FoldName(name)] = plan.convert_charset;
     }
     for (const auto &column : plan.texts) layout.charsets[FoldName(column.first)] = column.second;
+    for (const auto &column : plan.texts) layout.compressed.erase(FoldName(column.first));
+    for (const auto &name : plan.compressed) layout.compressed.insert(FoldName(name));
     if (!plan.collation.empty()) layout.collation = plan.collation;
     auto &partitions = layout.partitions;
     const auto &change = plan.partition_change;
@@ -332,7 +385,9 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
     }
     if (change == "ADD")
     {
-      partitions.parts.insert(partitions.parts.end(), plan.partitions.parts.begin(), plan.partitions.parts.end());
+      for (const auto &part : plan.partitions.parts)
+        if (std::none_of(partitions.parts.begin(), partitions.parts.end(),
+                         [&](const auto &other) { return SameFolded(other.first, part.first); })) partitions.parts.push_back(part);
       partitions.count += plan.partitions.count ? plan.partitions.count : static_cast<unsigned>(plan.partitions.parts.size());
     }
     if (change == "COALESCE")

@@ -23,8 +23,14 @@ struct TableLayout
   std::map<std::string, std::string> charsets;
 
   DdlPartitions partitions;
+  bool versioned = false;
+  std::string row_end;
+  std::set<std::string> compressed;
 
-  bool Ordinary() const { return collation.empty() && charsets.empty() && partitions.method.empty(); }
+  bool Ordinary() const
+  {
+    return collation.empty() && charsets.empty() && partitions.method.empty() && !versioned && compressed.empty();
+  }
   bool PartitionRows(const DdlPlan &plan, std::string &condition) const;
 };
 
@@ -39,6 +45,8 @@ public:
 
   const TableLayout *Find(const TableKey &table) const;
   void Set(const TableKey &table, TableLayout layout);
+  bool IsSequence(const TableKey &table) const { return sequences_.count(Key(table)) != 0; }
+  void AddSequence(const TableKey &table) { sequences_.insert(Key(table)); }
   const std::string *Database(const std::string &name) const;
   void SetDatabase(const std::string &name, const std::string &collation);
   void ForgetDatabase(const std::string &name);
@@ -50,6 +58,7 @@ private:
 
   std::map<Id, TableLayout> tables_;
   std::map<std::string, std::string> databases_;
+  std::set<Id> sequences_;
   bool folded_ = false;
 };
 

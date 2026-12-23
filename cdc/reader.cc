@@ -562,8 +562,13 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
         schema.columns[found->second].charsets.push_back(std::move(row[3]));
       }
     }
-    for (const auto &row : rows("SELECT DISTINCT TABLE_SCHEMA,TABLE_NAME FROM information_schema.PARTITIONS "
-                                "WHERE PARTITION_NAME IS NOT NULL", 2)) {
+    for (const auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE TABLE_TYPE='SEQUENCE'", 2)) {
+      schema.sequences.push_back({row[0], row[1]});
+    }
+    for (const auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.PARTITIONS WHERE PARTITION_NAME IS NOT NULL "
+                                "UNION SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE TABLE_TYPE='SYSTEM VERSIONED' "
+                                "UNION SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.COLUMNS WHERE COLUMN_TYPE LIKE '%COMPRESSED%'",
+                                2)) {
       const auto found = wanted.find({lower(row[0]), lower(row[1])});
       if (found != wanted.end()) {
         for (auto &created : rows("SHOW CREATE TABLE " + quoted(row[0]) + "." + quoted(row[1]), 2)) {

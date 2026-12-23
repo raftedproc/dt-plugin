@@ -50,6 +50,9 @@ void Supported()
        "CREATE TABLE `app`.`t` (`id` BIGINT PRIMARY KEY, `a` DECIMAL(20,5) DEFAULT -12.50, "
        "`b` DATETIME(6) DEFAULT NULL, `c` VARCHAR(64) NULL, `d` BLOB, KEY `ix` (`c`, `id`)) ENGINE=DuckDB",
        "CREATE");
+  Good("CREATE TABLE t (id INT PRIMARY KEY) /*!50100 PARTITION BY HASH (id) PARTITIONS 2 */ /*!80000 X */",
+       "CREATE TABLE `app`.`t` (`id` INT PRIMARY KEY) ENGINE=DuckDB", "CREATE");
+  Good("DROP /*! TABLE */ /*M!100100 IF EXISTS */ t", "DROP TABLE IF EXISTS `app`.`t`", "DROP");
   Good("DROP TABLE IF EXISTS app.t", "DROP TABLE IF EXISTS `app`.`t`", "DROP");
   Good("RENAME TABLE t TO app.next", "RENAME TABLE `app`.`t` TO `app`.`next`", "RENAME", "t", "next");
   Good("truncate t", "TRUNCATE TABLE `app`.`t`", "TRUNCATE");
@@ -236,7 +239,9 @@ void Clauses()
   alter("REMOVE PARTITIONING", "");
   for (const std::string clause : {"ADD n INT AUTO_INCREMENT UNIQUE", "ADD u CHAR(36) DEFAULT uuid()"})
     Check(!PlanDdl("ALTER TABLE t " + clause, "app", "app").needs_empty.empty(), "needs an empty table: " + clause);
-  Check(PlanDdl("ALTER TABLE t ADD n DATETIME DEFAULT NOW()", "app", "app").needs_empty.empty(), "NOW() is known");
+  for (const std::string value : {"NOW()", "CONCAT('a', 'b')", "(1 + ABS(-2))"})
+    Check(PlanDdl("ALTER TABLE t ADD n TEXT DEFAULT " + value, "app", "app").needs_empty.empty(), value + " is known");
+  Check(!PlanDdl("ALTER IGNORE TABLE t ADD UNIQUE (a), RENAME TO n", "app", "app").needs_empty.empty(), "IGNORE and a new name");
   alter("ADD a REAL, ADD b VARCHAR2(5), ADD c DATE, ADD d NUMBER(5,2)",
         " ADD COLUMN `a` DOUBLE, ADD COLUMN `b` VARCHAR(5), ADD COLUMN `c` DATETIME, ADD COLUMN `d` DECIMAL(5,2)", 512);
   alter("ADD a REAL, ADD \"b c\" INT", " ADD COLUMN `a` FLOAT, ADD COLUMN `b c` INT", 5);
@@ -273,18 +278,18 @@ void Clauses()
   Check(PlanDdl("CREATE TABLE t (a TIMESTAMP, b TIMESTAMP, c TIMESTAMP NULL)", "app", "app", false, old).body ==
         " (`a` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, "
         "`b` TIMESTAMP NOT NULL DEFAULT '0000-00-00 00:00:00', `c` TIMESTAMP NULL) ENGINE=DuckDB", "implicit TIMESTAMP defaults");
-  old.timestamps = {"d", "e"};
   Check(PlanDdl("ALTER TABLE t ADD a TIMESTAMP, MODIFY d TIMESTAMP NOT NULL, MODIFY e TIMESTAMP", "app", "app", false, old).body ==
         " ADD COLUMN `a` TIMESTAMP NOT NULL DEFAULT '0000-00-00 00:00:00', MODIFY COLUMN `d` TIMESTAMP NOT NULL "
         "DEFAULT '0000-00-00 00:00:00', MODIFY COLUMN `e` TIMESTAMP NOT NULL DEFAULT '0000-00-00 00:00:00'", "TIMESTAMP after others");
+  old.first_timestamp = "D";
   Check(PlanDdl("ALTER TABLE t MODIFY d TIMESTAMP NOT NULL", "app", "app", false, old).body == " MODIFY COLUMN `d` TIMESTAMP NOT NULL "
         "DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP", "the first TIMESTAMP");
   Check(PlanDdl("CREATE TABLE t (a INT DEFAULT nextval(s), b INT DEFAULT NEXT VALUE FOR x.s)", "app", "app").body ==
         " (`a` INT, `b` INT) ENGINE=DuckDB", "defaults from a sequence");
   for (const std::string &query : std::vector<std::string>{"CREATE TABLE t (a POINT)", "CREATE TABLE t (a INT) ENGINE=CONNECT", "CREATE TABLE t (a FOO)",
-                                  "ALTER TABLE t EXCHANGE PARTITION p WITH TABLE u", "ALTER TABLE t ADD SYSTEM VERSIONING",
+                                  "ALTER TABLE t EXCHANGE PARTITION p WITH TABLE u",
                                   "ALTER TABLE t CONVERT PARTITION p TO TABLE u", "ALTER TABLE t ADD a INT ADD b INT",
-                                  "CREATE TABLE t (a INT) UNION=(u)", "CREATE TABLE t (a INT) WITH SYSTEM VERSIONING"})
+                                  "CREATE TABLE t (a INT) UNION=(u)"})
     Bad(query);
 }
 using Texts = std::vector<std::pair<std::string, std::string>>;
@@ -345,9 +350,30 @@ void Following()
   Check(charset("z", "w") == "cp1251" && layouts.Find({"app", "z"})->collation == "latin1_swedish_ci", "stored");
   Check(follow("ALTER TABLE z CONVERT TO CHARACTER SET utf8mb4") && charset("z", "w") == "*", "converted to UTF-8");
   Check(follow("ALTER TABLE z CONVERT TO CHARACTER SET latin1") && charset("z", "a") == "latin1", "converted back");
+  follow("CREATE TABLE v (id INT PRIMARY KEY, a TEXT COMPRESSED, s TIMESTAMP(6) GENERATED ALWAYS AS ROW START, "
+         "e TIMESTAMP(6) AS ROW END INVISIBLE, PERIOD FOR SYSTEM_TIME (s, e)) WITH SYSTEM VERSIONING");
+  follow("ALTER TABLE v CHANGE e f TIMESTAMP(6) GENERATED ALWAYS AS ROW END, RENAME COLUMN a TO b");
+  layouts = Layouts::Load(layouts.Store(), false);
+  const auto *versioned = layouts.Find({"app", "v"});
+  Check(versioned && versioned->versioned && versioned->row_end == "f" && versioned->compressed == std::set<std::string>{"b"}, "versioned table");
+  follow("ALTER TABLE v MODIFY b TEXT, DROP SYSTEM VERSIONING, DROP PERIOD FOR SYSTEM_TIME, DROP s, DROP f");
+  Check(!layouts.Find({"app", "v"}) && PlanDdl("ALTER TABLE v ADD SYSTEM VERSIONING", "app", "app").nothing &&
+        !PlanDdl("ALTER TABLE v ADD s TIMESTAMP(6) GENERATED ALWAYS AS ROW START", "app", "app").needs_empty.empty(), "no versions");
+  Check(PlanDdl("CREATE TABLE v (s TIMESTAMP(6) GENERATED ALWAYS AS ROW START, x INT WITH SYSTEM VERSIONING)", "app", "app").body ==
+        " (`s` TIMESTAMP(6) NOT NULL, `x` INT) ENGINE=DuckDB", "period column");
+  myduck::cdc::DdlPlan sequence;
+  sequence.new_sequences = {{"app", "s"}, {"app", "q"}};
+  Check(layouts.Follow(sequence, false, {}) && layouts.IsSequence({"app", "s"}), "sequence");
+  sequence = {};
+  sequence.dropped_sequences = {{"app", "q"}};
+  sequence.renamed_sequences = {{{"app", "s"}, {"app", "r"}}};
+  Check(layouts.Follow(sequence, false, {}) && !layouts.IsSequence({"app", "s"}) && !layouts.IsSequence({"app", "q"}) &&
+        Layouts::Load(layouts.Store(), false).IsSequence({"app", "r"}), "sequences moved");
   Check(follow("CREATE DATABASE app CHARSET latin1") && *layouts.Database("app") == "latin1_swedish_ci" &&
         Layouts::Load(layouts.Store(), false).Database("app") && follow("ALTER DATABASE app COLLATE utf8mb4_bin") &&
         *layouts.Database("app") == "utf8mb4_bin", "databases");
+  follow("CREATE DATABASE IF NOT EXISTS app CHARSET latin1");
+  Check(*layouts.Database("app") == "utf8mb4_bin", "a database that was there");
   auto emptied = layouts;
   Check(emptied.Follow(PlanDdl("DROP DATABASE app", "app", "app"), false, {}) && emptied.Store() == Layouts().Store(), "DROP DATABASE");
   follow("CREATE OR REPLACE DATABASE app COLLATE utf8mb4_bin");
@@ -403,6 +429,8 @@ void PartitionRows()
   const std::string hashed = "COALESCE(CASE WHEN (id)>9223372036854775807 THEN (18446744073709551615-(id)+1)%4 ELSE ABS((id)%4) END,0)=";
   same("TRUNCATE PARTITION p3", "FALSE OR " + hashed + "3");
   same("TRUNCATE PARTITION p4", "unknown");
+  follow("ALTER TABLE t PARTITION BY LINEAR HASH (id) PARTITIONS 5");
+  same("TRUNCATE PARTITION p2", "FALSE OR COALESCE(CASE WHEN ((id)&7)>=5 THEN ((id)&3) ELSE ((id)&7) END,0)=2");
   follow("ALTER TABLE t PARTITION BY KEY (id) PARTITIONS 3");
   same("TRUNCATE PARTITION p1", "unknown");
   follow("CREATE TABLE t (a INT, b INT) PARTITION BY RANGE (a + ABS(b)) (PARTITION x VALUES LESS THAN (3))");
@@ -467,8 +495,8 @@ void Rejected()
 {
   const std::vector<std::string> cases = {
       "", " ", ";", "DROP TABLE t;", "DROP TABLE t; DROP DATABASE app", "DROP TABLE t--x", "DROP /*x TABLE t",
-      "DROP /*!50000 TABLE */ t", "/*! DROP TABLE t */", "/* x */", "DROP TABLE t /*/", "DROP TABLE t /* x */ */",
-      "DROP TABLE t / * x */", "-- DROP TABLE t", "DROP /*M! TABLE */ t", "DROP TABLE t\nSELECT 1",
+      "DROP /*!120000 TABLE */ t", "/*! DROP TABLE t", "/* x */", "DROP TABLE t /*/", "DROP TABLE t /* x */ */",
+      "DROP TABLE t / * x */", "-- DROP TABLE t", "DROP /*M!110400 TABLE */ t", "DROP TABLE t\nSELECT 1",
       "DROP TEMPORARY TABLE t", "TRUNCATE TABLE t CASCADE", "RENAME TABLE t TO u, t TO v",
       "RENAME TABLE t TO u, x TO u", "RENAME TABLE t TO t", "RENAME TABLE t TO u, u TO u", "RENAME TABLE t TO u,",
       "RENAME TABLE t TO u, x", "RENAME TABLE t TO u x TO y", "RENAME TABLE t TO u, x TO other.y",
@@ -585,6 +613,7 @@ void Filtered()
            "CREATE OR REPLACE TABLE excluded.t (x INT) WITH SYSTEM VERSIONING", "DROP TABLE excluded.t CASCADE"})
     Check(!PlanFilteredDdl(query, "app", selection).selected, "excluded: " + query);
   FilteredBad("ALTER TABLE excluded.t ADD x JSON, RENAME TO app.next", selection, "", "crosses table selection boundary");
+  FilteredBad("ALTER TABLE excluded.t WAIT 5 RENAME TO app.next", selection, "", "crosses table selection boundary");
   FilteredBad("ALTER TABLE app.t RENAME TO excluded.t", selection, "", "crosses table selection boundary");
   const auto several = PlanFilteredDdl("DROP TABLE excluded.t, app.t, x.y, app.next", "", selection);
   Check(several.selected && several.sql == "DROP TABLE `app`.`t`, `app`.`next`" && several.table == "t" &&
@@ -755,7 +784,7 @@ void Skipped()
   for (const auto &query : {
            "", "CREATE", "CREATE TABLE view (x INT)", "CREATE TABLE t AS SELECT 1", "CREATE OR REPLACE TABLE t (x INT)",
            "DROP TABLE t", "DROP TABLE view", "TRUNCATE TABLE t", "RENAME TABLE user TO u", "CREATE DATABASE d",
-           "DROP DATABASE d", "ALTER DATABASE d CHARACTER SET latin1", "CREATE SEQUENCE s", "SET x = 1",
+           "DROP DATABASE d", "ALTER DATABASE d CHARACTER SET latin1", "SET x = 1",
            "REPAIR TABLE t", "ANALYZE DELETE FROM t", "INSERT INTO t VALUES (1)", "DELETE FROM t", "CALL p()",
            "CREATE UNIQUE VIEW v AS SELECT 1", "CREATE UNIQUE TABLE t (x INT)", "ALTER INDEX i ON t",
            "DROP INDEX `PRIMARY` ON t", "DROP INDEX i", "/*! CREATE */ VIEW v AS SELECT 1",

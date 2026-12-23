@@ -83,6 +83,15 @@ private:
   size_t offset_ = 0;
 };
 
+std::string GeneratedNumber(const std::string &name)
+{
+  const auto part = name.rfind("_ibfk_");
+  return part == std::string::npos ? std::string() : name.substr(part + 6);
+}
+bool SameConstraint(const std::string &a, const std::string &b)
+{
+  return SameFolded(a, b) || (!GeneratedNumber(a).empty() && GeneratedNumber(a) == GeneratedNumber(b));
+}
 bool GeneratedName(const std::string &name)
 {
   const auto part = name.rfind("_ibfk_");
@@ -475,8 +484,18 @@ bool Cascades::Unsettled(const DdlPlan &plan) const
   for (const auto &table : plan.dropped) if (used(table)) return true;
   if (plan.DropsDatabase())
     for (const auto &key : keys_) if (plan.Drops(key.child, folded_) || plan.Drops(key.parent, folded_)) return true;
-  if (plan.operation == "ALTER" && plan.changed.empty() && plan.add_keys.empty() && plan.drop_keys.empty()) return false;
-  return (plan.operation == "ALTER" || plan.operation == "CREATE") && used({plan.database, plan.table});
+  const TableKey table{plan.database, plan.table};
+  if (plan.operation == "CREATE") return used(table);
+  if (plan.operation != "ALTER") return false;
+  if (!plan.drop_keys.empty()) return true;
+  if (!plan.add_keys.empty()) return used(table);
+  for (const auto &names : plan.changed)
+    for (const auto &key : keys_)
+      for (size_t i = 0; i < key.columns.size(); ++i)
+        for (const auto &name : {names.first, names.second})
+          if ((Same(key.child, table) && SameFolded(key.columns[i], name)) ||
+              (Same(key.parent, table) && SameFolded(key.referenced[i].name, name))) return true;
+  return false;
 }
 
 bool Cascades::IsParent(const TableKey &table) const { return watched_.count(Key(table)) != 0; }
@@ -739,7 +758,7 @@ bool Cascades::Follow(const DdlPlan &plan)
   }
   for (const auto &name : plan.drop_keys)
   {
-    const auto own = [&](const ForeignKey &key) { return Same(key.child, table) && FoldName(key.name) == FoldName(name); };
+    const auto own = [&](const ForeignKey &key) { return Same(key.child, table) && SameConstraint(key.name, name); };
     const auto end = std::remove_if(keys_.begin(), keys_.end(), own);
     changed |= end != keys_.end();
     if (end != keys_.end() || !GeneratedName(name))
@@ -748,13 +767,10 @@ bool Cascades::Follow(const DdlPlan &plan)
       continue;
     }
     const auto unnamed = [&](const ForeignKey &key) { return Same(key.child, table) && key.name.empty(); };
-    const auto count = std::count_if(keys_.begin(), keys_.end(), unnamed);
-    if (count > 1)
+    if (std::any_of(keys_.begin(), keys_.end(), unnamed))
       throw std::runtime_error("DT foreign keys: the source dropped the constraint " + name + " of " + Name(table) +
-                               ", and it is not known which of its foreign keys that were created without a name this is; "
+                               ", and it is not known if this is its cascading foreign key that was created without a name; "
                                "take a new snapshot");
-    changed |= count != 0;
-    keys_.erase(std::remove_if(keys_.begin(), keys_.end(), unnamed), keys_.end());
   }
   if (!plan.renames.empty())
   {

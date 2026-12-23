@@ -56,6 +56,7 @@ struct SourceSchema
   };
   std::vector<Table> columns;
   std::vector<std::pair<std::string, std::string>> databases;
+  std::vector<TableKey> sequences;
 };
 
 struct SourceColumn

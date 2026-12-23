@@ -312,6 +312,16 @@ SkippedDdl Classify(const std::string &query, const std::string &database, bool 
     AlterTable(scan, out, database);
     return out;
   }
+  if (!online && (scan.Take("SEQUENCE") || (scan.Is("TEMPORARY") && drop)))
+  {
+    if (scan.Take("TEMPORARY")) scan.Need("SEQUENCE");
+    IfExists(scan);
+    out.what += "SEQUENCE";
+    out.replaces = replace;
+    auto &names = drop ? out.dropped_sequences : out.new_sequences;
+    do names.push_back(scan.Table(database)); while (drop && scan.Take(','));
+    return out;
+  }
   const bool special = create && !scan.TakeOne({"UNIQUE", "FULLTEXT", "SPATIAL", "VECTOR"}).empty();
   if (!alter && scan.Take("INDEX"))
   {

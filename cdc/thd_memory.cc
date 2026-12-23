@@ -6,6 +6,8 @@
 
 #include "thd_memory.h"
 
+#include <zlib.h>
+
 namespace myduck::cdc
 {
 
@@ -17,6 +19,33 @@ bool InitServerThread()
 void EndServerThread()
 {
   my_thread_end();
+}
+
+std::string Uncompressed(std::string_view value)
+{
+  if (value.empty()) return {};
+  const auto damaged = [] { return std::runtime_error("DT: a compressed value in the log cannot be read"); };
+  const unsigned char header = value[0];
+  value.remove_prefix(1);
+  if (!(header >> 4)) return std::string(value);
+  constexpr unsigned zlib = 8;
+  const unsigned bytes = header & 7;
+  if (header >> 4 != zlib || value.size() < bytes) throw damaged();
+  uLongf length = 0;
+  for (unsigned i = 0; i < bytes; ++i) length = length << 8 | static_cast<unsigned char>(value[i]);
+  value.remove_prefix(bytes);
+  std::string out(length, '\0');
+  z_stream stream{};
+  stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(value.data()));
+  stream.avail_in = static_cast<uInt>(value.size());
+  stream.next_out = reinterpret_cast<Bytef *>(&out[0]);
+  stream.avail_out = static_cast<uInt>(out.size());
+  if (inflateInit2(&stream, header & 8 ? -MAX_WBITS : MAX_WBITS) != Z_OK) throw damaged();
+  const int result = inflate(&stream, Z_FINISH);
+  const bool whole = result == Z_STREAM_END && stream.total_out == length;
+  inflateEnd(&stream);
+  if (!whole) throw damaged();
+  return out;
 }
 
 std::string FoldServerName(const std::string &name)

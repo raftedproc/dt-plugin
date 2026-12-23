@@ -251,6 +251,8 @@ int main()
   Cascades named({Link("items", "order_id", "orders", "CASCADE")}, false, all);
   Need(!named.Unsettled(PlanDdl("ALTER TABLE items ADD x INT", "db", "db")) &&
        named.Unsettled(PlanDdl("ALTER TABLE items DROP FOREIGN KEY other", "db", "db")), "ALTER of the keys");
+  Need(!named.Unsettled(PlanDdl("ALTER TABLE orders MODIFY note TEXT", "db", "db")) &&
+       named.Unsettled(PlanDdl("ALTER TABLE orders CHANGE id number INT", "db", "db")), "ALTER of the key columns");
   Need(named.Follow(PlanDdl("ALTER TABLE orders CHANGE id number INT", "db", "db")) &&
        named.Follow(PlanDdl("ALTER TABLE items RENAME COLUMN order_id TO `order`", "db", "db")) &&
        named.Store().find("6:number") != std::string::npos && named.Store().find("5:order") != std::string::npos, "renamed columns");
@@ -261,11 +263,15 @@ int main()
   named.Add({unnamed});
   Need(!named.Follow(PlanDdl("ALTER TABLE items DROP CONSTRAINT own", "db", "db")) &&
        !named.Follow(PlanDdl("ALTER TABLE orders DROP FOREIGN KEY `1`", "db", "db")) &&
-       named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY items_ibfk_1", "db", "db")) && named.Empty(), "generated name");
-  named.Add({unnamed, unnamed});
-  Reject("two keys without names", [&] { named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY `2`", "db", "db")); });
+       named.Size() == 1, "constraints of other tables");
+  Reject("a key without a known name", [&] { named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY `2`", "db", "db")); });
   named.NameKeys({"db", "items"}, [](const ForeignKey &) { return std::string("2"); });
   Need(named.Follow(PlanDdl("ALTER TABLE items DROP FOREIGN KEY `2`, RENAME TO goods", "db", "db")) && named.Empty(), "names found");
+  unnamed.name = "items_ibfk_1";
+  named.Add({unnamed});
+  Need(named.Follow(PlanDdl("RENAME TABLE items TO goods", "db", "db")) &&
+       !named.Follow(PlanDdl("ALTER TABLE goods DROP FOREIGN KEY goods_ibfk_2", "db", "db")) &&
+       named.Follow(PlanDdl("ALTER TABLE goods DROP FOREIGN KEY goods_ibfk_1", "db", "db")) && named.Empty(), "generated name of a renamed table");
   auto pending = Link("items", "order_id", "later", "CASCADE");
   pending.parent_columns = pending.referenced[0].ordinal = 0;
   named.Add({pending});

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +28,13 @@ struct DdlPartitions
   std::vector<std::string> columns;
   std::vector<std::pair<std::string, Values>> parts;
   unsigned count = 0;
+};
+
+constexpr const char *kPrimaryKey = "\nPRIMARY";
+
+struct VersionsByTransaction : std::runtime_error
+{
+  using std::runtime_error::runtime_error;
 };
 
 struct DdlPlan
@@ -55,10 +63,18 @@ struct DdlPlan
   bool existed = false;
   bool references = false;
   std::vector<std::pair<std::string, std::string>> texts;
+  std::vector<std::string> only_new;
+  std::vector<std::string> binary;
+  std::vector<std::string> before;
   std::string collation;
   std::string convert_charset;
   bool implicit_timestamp = false;
   std::string needs_empty;
+  int versioning = 0;
+  std::string row_start, row_end;
+  std::vector<std::string> compressed;
+  std::vector<TableKey> new_sequences, dropped_sequences;
+  std::vector<std::pair<TableKey, TableKey>> renamed_sequences;
   std::string partition_change;
   DdlPartitions partitions;
   std::vector<std::string> partition_names;
@@ -90,7 +106,7 @@ struct DdlCollations
   std::string utf8mb3 = {};
   uint64_t sql_mode = kNoBackslashEscapes;
   bool explicit_timestamp = true;
-  std::vector<std::string> timestamps = {};
+  std::string first_timestamp = {};
   size_t partition_columns = 1;
 };
 

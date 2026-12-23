@@ -93,7 +93,24 @@ def sequence():
     c.enable()
     c.sql('source', 'SET SESSION sql_log_bin=0; CREATE SEQUENCE cdc_test.s; SET SESSION sql_log_bin=1; '
           'INSERT INTO cdc_test.t VALUES(NEXTVAL(cdc_test.s)+100,1)')
-    stopped('a sequence', 'cdc_test.s, which the target does not have')
+    c.drain('a sequence that the log does not create')
+    c.sql('source', 'USE cdc_test; CREATE SEQUENCE q; CREATE TABLE w(id INT PRIMARY KEY, v INT DEFAULT NEXTVAL(q)); INSERT INTO w(id) VALUES(1),(2); '
+          'DO SETVAL(q,50); ALTER SEQUENCE q INCREMENT 5; RENAME TABLE u TO u2, q TO q2, s TO s2; INSERT INTO t VALUES(NEXTVAL(q2)+200,1); '
+          'CREATE OR REPLACE SEQUENCE q2; DO NEXTVAL(q2); DROP TABLE q2, u2; DROP SEQUENCE s2')
+    c.drain('sequences created, renamed and dropped', ('t', 'w'))
+    c.check('the tables of the source', c.sql('target', 'SHOW TABLES FROM cdc_test'), ['t', 'w'])
+
+
+def compressed():
+    c.setup()
+    c.sql('source', "SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.z(id INT PRIMARY KEY, v VARCHAR(300) COMPRESSED, w TEXT COMPRESSED) CHARSET=latin1")
+    c.sql('target', "CREATE TABLE cdc_test.z(id INT PRIMARY KEY, v VARCHAR(300), w TEXT) ENGINE=DuckDB")
+    c.enable()
+    rows = "(1,REPEAT('abc',60),REPEAT('\u00e9',300)),(2,'',''),(3,NULL,NULL),(4,'\u00e9','\u00fc')"
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; INSERT INTO z VALUES" + rows + "; UPDATE z SET w=REPEAT('z',5000) WHERE id=4; DELETE FROM z WHERE id=2; "
+          "ALTER TABLE z MODIFY v VARCHAR(300); INSERT INTO z VALUES(9,REPEAT('x',250),'q'); "
+          "CREATE TABLE y(id INT PRIMARY KEY, v VARCHAR(300) COMPRESSED, b BLOB COMPRESSED); INSERT INTO y VALUES" + rows)
+    c.drain('compressed columns', ('t', 'z', 'y'))
 
 
 def lost():
@@ -166,7 +183,7 @@ def reset():
     c.check('nothing of it was applied', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.t WHERE id>=100'), ['0'])
 
 
-SCENARIOS = {'reset': reset, 'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence,
+SCENARIOS = {'reset': reset, 'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence, 'compressed': compressed,
              'lost': lost, 'shortname': shortname}
 
 if __name__ == '__main__':

@@ -103,6 +103,7 @@ struct TableRewrite
 {
   static constexpr size_t kNone= static_cast<size_t>(-1);
   bool skip= false;
+  bool hidden_period= false;
   size_t columns= 0;
   std::map<size_t, ColumnRewrite> changed;
   size_t row_end= kNone;

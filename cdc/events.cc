@@ -318,7 +318,7 @@ static bool EmptiedMemoryTable(const std::string &query)
 
 static bool LoggedWithoutDdlFlag(const std::string &query)
 {
-  return EmptiedMemoryTable(query) || query.compare(0, 14, "DROP FUNCTION ") == 0 ||
+  return EmptiedMemoryTable(query) || query.compare(0, 14, "DROP FUNCTION ") == 0 || query.compare(0, 15, "ALTER SEQUENCE ") == 0 ||
          query.compare(0, 11, "DROP EVENT ") == 0;
 }
 
@@ -473,7 +473,13 @@ bool ColumnFromMap(uint8_t type, std::string_view event, size_t &offset, size_t 
     const unsigned length= byte(0) | byte(1) << 8;
     out.kind= Skip::Length; out.width= length > 255 ? 2 : 1; return true;
   }
-  case 252:
+  case 141:
+  {
+    if (!metadata(2)) return false;
+    const unsigned length= byte(0) | byte(1) << 8;
+    out.kind= Skip::Length; out.width= length > 255 ? 2 : 1; return true;
+  }
+  case 252: case 140:
     if (!metadata(1)) return false;
     out.kind= Skip::Length; out.width= byte(0); return true;
   case 255:
@@ -1097,8 +1103,7 @@ class RowRewriter
   struct Map
   {
     RowShape shape;
-    const TableRewrite *rewrite;
-    std::vector<std::string> metadata;
+    std::shared_ptr<const TableRewrite> rewrite;
   };
   const bool checksum;
   const std::function<const TableRewrite *(const TableKey &)> &find;
@@ -1134,14 +1139,35 @@ class RowRewriter
     return kept;
   }
 
+  static std::shared_ptr<const TableRewrite> Fitted(const RowShape &shape, const TableRewrite *rewrite)
+  {
+    if (!rewrite) return nullptr;
+    auto out= std::make_shared<TableRewrite>(*rewrite);
+    if (out->skip) return out;
+    size_t known= rewrite->columns;
+    if (rewrite->hidden_period && shape.known && shape.count >= known + 2 && shape.columns[known].type == 17 &&
+        shape.columns[known + 1].type == 17)
+    {
+      out->changed[known].drop= out->changed[known + 1].drop= true;
+      out->row_end= known + 1;
+      known+= 2;
+    }
+    bool same= shape.known && shape.count >= known;
+    constexpr uint8_t hidden_unique_hash= 8;
+    for (size_t c= known; same && c < shape.count; ++c) same= shape.columns[c].type == hidden_unique_hash;
+    if (!same || (rewrite->hidden_period && out->row_end == TableRewrite::kNone))
+      throw std::runtime_error("DT: the columns of " + shape.database + "." + shape.table + " in the log differ from the ones "
+                               "on the target or from the ones the source had when they were read; take a new snapshot");
+    return out;
+  }
   void TableMap(std::string_view event, size_t end)
   {
     size_t offset= 19;
     const auto id= Number(event, offset, end, 6);
-    Map map{BuildRowShape(event, end), nullptr, {}};
+    Map map{BuildRowShape(event, end), nullptr};
     Require(map.shape.named, "invalid table map");
-    map.rewrite= find({map.shape.database, map.shape.table});
-    const auto *rewrite= map.rewrite;
+    map.rewrite= Fitted(map.shape, find({map.shape.database, map.shape.table}));
+    const auto *rewrite= map.rewrite.get();
     if (!rewrite)
     {
       out+= event;
@@ -1150,9 +1176,6 @@ class RowRewriter
     }
     if (!rewrite->skip)
     {
-      if (!map.shape.known || map.shape.count != rewrite->columns)
-        throw std::runtime_error("DT: the columns of " + map.shape.database + "." + map.shape.table +
-                                 " in the log differ from the ones the source had when they were read; take a new snapshot");
       offset+= 2 + 4 + map.shape.database.size() + map.shape.table.size();
       const size_t start= out.size(), names= offset;
       out+= event.substr(0, names);

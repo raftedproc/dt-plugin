@@ -109,7 +109,14 @@ def latintable():
           "INSERT INTO lat.k VALUES(2,'\u044f'); CREATE TABLE lat.z(PRIMARY KEY(id)) AS SELECT * FROM lat.k; "
           "CREATE TABLE lat.j(id INT PRIMARY KEY, v VARCHAR(100)) CHARSET=sjis; INSERT INTO lat.j VALUES(1,'\u65e5\u672c'); "
           "CREATE TABLE lat.u(id INT PRIMARY KEY, v TEXT) CHARSET=utf16; INSERT INTO lat.u VALUES(1,'\U0001f600z')")
-    tables = ('cdc_test.w', 'lat.w', 'lat.k', 'lat.n', 'lat.z', 'lat.j', 'lat.u')
+    c.sql('source', "SET NAMES utf8mb4; SET sql_mode=''; CREATE TABLE lat.y(id INT PRIMARY KEY, v VARCHAR(9), x TEXT, e TIMESTAMP DEFAULT '2020-01-01' "
+          "ON UPDATE NOW()) CHARSET=utf8mb4; INSERT INTO lat.y(id,v,x) VALUES(1,'\u0416','\u0416'),(2,'\u00e9','\u00e9'); "
+          "ALTER TABLE lat.y CONVERT TO CHARACTER SET latin2; INSERT INTO lat.y(id,v,x) VALUES(3,'\u00e9','\u00e9'); "
+          "ALTER TABLE lat.y MODIFY v VARCHAR(9) CHARACTER SET cp1251; ALTER TABLE lat.y CONVERT TO CHARACTER SET utf8mb4; "
+          "INSERT INTO lat.y(id,v) VALUES(4,'\u0416'); CREATE DATABASE IF NOT EXISTS lat CHARACTER SET cp1251; "
+          "ALTER TABLE lat.w ADD COLUMN IF NOT EXISTS x TEXT CHARACTER SET cp1251; INSERT INTO lat.w(id,x) VALUES(5,'\u00e9'); "
+          "CREATE TABLE lat.g(id INT PRIMARY KEY, v VARCHAR(9)); INSERT INTO lat.g VALUES(1,'\u00e9')")
+    tables = ('lat.y', 'lat.g', 'cdc_test.w', 'lat.w', 'lat.k', 'lat.n', 'lat.z', 'lat.j', 'lat.u')
     text_arrives('tables with other character sets', *tables)
     c.stop('target')
     c.start('target')
@@ -154,10 +161,15 @@ def versioned():
     c.sql('source', "USE cdc_test; UPDATE x SET b='f' WHERE id=1; SET SESSION sql_log_bin=0; ALTER TABLE x DROP INDEX b")
     c.enable()
     c.drain('a hidden column whose key is gone on the source', ('t', 'x', 'ch'))
-    before = c.snapshot('target', ('h',))
-    refused('a table with system versioning', 'UPDATE cdc_test.h SET v=100 WHERE id=1; DELETE FROM cdc_test.h WHERE id=2',
-            'cdc_test.h has 4 columns on the source and 2 on the target')
-    c.check('its rows are not touched', c.snapshot('target', ('h',)), before)
+    c.sql('source', 'USE cdc_test; UPDATE h SET v=100 WHERE id=1; DELETE FROM h WHERE id=2; INSERT INTO h VALUES(3,3); '
+          'INSERT INTO h VALUES(3,3) ON DUPLICATE KEY UPDATE v=4; REPLACE INTO h VALUES(1,5); DELETE HISTORY FROM h')
+    c.drain('a table with system versioning', ('t', 'x', 'ch', 'h'))
+    c.sql('source', "USE cdc_test; SET system_versioning_alter_history=KEEP; ALTER TABLE h ADD COLUMN w VARCHAR(9) CHARACTER SET latin1 FIRST; "
+          "UPDATE h SET w='q'; ALTER TABLE h DROP SYSTEM VERSIONING; INSERT INTO h VALUES('a',7,7); UPDATE h SET v=1; "
+          "ALTER TABLE h ADD SYSTEM VERSIONING; INSERT INTO h VALUES('b',8,8); UPDATE h SET v=5; DELETE FROM h WHERE id=1")
+    c.drain('versioning switched off and on', ('t', 'x', 'ch', 'h'))
+    refused('a parent of cascades with versions', 'ALTER TABLE cdc_test.x ADD SYSTEM VERSIONING; UPDATE cdc_test.x SET c=5',
+            'cdc_test.x is WITH SYSTEM VERSIONING and has cascading foreign keys')
 
 
 def periods():
@@ -176,7 +188,12 @@ def period_columns(change):
     c.sql('target', "USE cdc_test; CREATE TABLE h(id INT PRIMARY KEY, s TIMESTAMP(6) NULL, e TIMESTAMP(6) NULL, v INT) "
           "ENGINE=DuckDB; INSERT INTO h VALUES(1,NULL,NULL,1)")
     c.enable()
-    refused('versioning with its columns on the target', change, 'is a table WITH SYSTEM VERSIONING')
+    c.sql('source', change)
+    c.sql('source', 'INSERT INTO cdc_test.h(id, v) VALUES(2,2),(3,3); UPDATE cdc_test.h SET v=9 WHERE id=2; DELETE FROM cdc_test.h WHERE id=3; '
+          'UPDATE cdc_test.t SET v=v+1')
+    c.drain('versioning with its columns on the target')
+    rows = "SET time_zone='+00:00'; SELECT id,v,e FROM cdc_test.h WHERE id>1"
+    c.check('only the present rows', c.sql('target', rows), c.sql('source', rows))
 
 
 def dates():
