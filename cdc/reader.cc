@@ -517,6 +517,21 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
       schema.denied.push_back(table);
     }
   }
+  {
+    std::map<std::pair<std::string, std::string>, size_t> wanted;
+    for (const auto &table : transferred) {
+      wanted.emplace(std::make_pair(lower(table.database), lower(table.table)), schema.columns.size());
+      schema.columns.push_back({table, {}});
+    }
+    for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS "
+                          "WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys') "
+                          "ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION", 3)) {
+      const auto found = wanted.find({lower(row[0]), lower(row[1])});
+      if (found != wanted.end()) {
+        schema.columns[found->second].second.push_back(std::move(row[2]));
+      }
+    }
+  }
   const auto changed = [] {
     throw ReaderError("DT reader: the source schema changed while foreign keys were read", 0, true);
   };

@@ -864,7 +864,10 @@ std::vector<ParentChange> ParentChanges(const std::string &payload, const Parent
       Require(mapped.shape.named, "invalid table map");
       mapped.table= {mapped.shape.database, mapped.shape.table};
       if (selection) mapped.selected= selection->Matches(mapped.table);
-      mapped.columns= parents.Columns(mapped.table, mapped.shape.count);
+      uint64_t hidden= 0;
+      const auto &columns= mapped.shape.columns;
+      while (hidden < columns.size() && columns[columns.size() - 1 - hidden].type == 8) ++hidden;
+      mapped.columns= parents.Columns(mapped.table, mapped.shape.count, hidden);
       auto found= maps.begin();
       while (found != maps.end() && found->first != id) ++found;
       if (found == maps.end()) maps.emplace_back(id, std::move(mapped));
@@ -935,6 +938,102 @@ std::vector<ParentChange> ParentChanges(const std::string &payload, const Parent
       written.clear();
       maps.clear();
       selected_rows= false;
+    }
+  }
+  return result;
+}
+
+namespace
+{
+Period PeriodEnd(const RowShape &shape, const ImageFields &fields)
+{
+  constexpr std::string_view day= "\x7f\xff\xff\xff\x0f\x42\x3f", later_day= "\xff\xff\xff\xff\x0f\x42\x3f",
+      number= "\xff\xff\xff\xff\xff\xff\xff\xff";
+  size_t times= 0, numbers= 0;
+  bool time= false, last= false;
+  for (size_t c= 0; c < shape.count; ++c)
+  {
+    if (shape.columns[c].type == 17 && shape.columns[c].width == day.size())
+    {
+      ++times;
+      time|= fields[c] == day || fields[c] == later_day;
+    }
+    else if (shape.columns[c].type == 8)
+    {
+      ++numbers;
+      last|= fields[c] == number;
+    }
+  }
+  if (times > 1 && time) return Period::Times;
+  return numbers > 1 && last ? Period::Transactions : Period::None;
+}
+}
+
+SourceColumns ReadColumns(const std::string &payload, const TableKey &table)
+{
+  SourceColumns result;
+  bool checksum= false, changed= false;
+  uint64_t id= 0;
+  RowShape shape;
+  for (auto event : EventRange(payload))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    if (type == 15 && event.size() >= 24)
+      checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+    const bool row= (type >= 23 && type <= 25) || (type >= 30 && type <= 32);
+    if (type != 19 && !row) continue;
+    const size_t end= event.size() - (checksum ? 4 : 0);
+    size_t offset= 19;
+    const uint64_t event_id= Number(event, offset, end, 6);
+    Number(event, offset, end, 2);
+    if (type == 19)
+    {
+      auto mapped= BuildRowShape(event, end);
+      if (mapped.table != table.table || mapped.database != table.database)
+      {
+        if (event_id == id) shape= RowShape();
+        continue;
+      }
+      if (result.types.empty())
+      {
+        offset+= 1 + mapped.database.size() + 1 + 1 + mapped.table.size() + 1;
+        const auto count= Packed(event, offset, end);
+        Require(count <= end - offset, "invalid table-map column count");
+        result.types.assign(event.begin() + offset, event.begin() + offset + count);
+      }
+      id= event_id;
+      shape= std::move(mapped);
+      if (!shape.known) return result;
+      continue;
+    }
+    if (event_id != id || !shape.known) continue;
+    if (type == 25 || type == 32)
+      result.only_deletes|= !changed && std::count_if(shape.columns.begin(), shape.columns.end(), [](const ColumnSkip &column) {
+        return column.type == 17 && column.width == 7;
+      }) > 1;
+    else
+    {
+      changed= true;
+      result.only_deletes= false;
+    }
+    if (type >= 30)
+    {
+      const auto extra= Number(event, offset, end, 2);
+      Require(extra >= 2 && extra - 2 <= end - offset, "invalid row extra data");
+      offset+= extra - 2;
+    }
+    Require(Packed(event, offset, end) == shape.count, "row column count differs from table map");
+    const size_t bitmaps= (type == 24 || type == 31 ? 2 : 1) * ((shape.count + 7) / 8);
+    Require(bitmaps <= end - offset, "truncated row column bitmap");
+    for (uint64_t c= 0; c < shape.count; ++c)
+      if (!(static_cast<unsigned char>(event[offset + c / 8]) & (1 << (c % 8)))) return result;
+    ImageFields fields;
+    for (offset+= bitmaps; offset < end;)
+    {
+      offset= SkipImage(event, offset, end, shape, &fields);
+      if (!offset) return result;
+      result.period= PeriodEnd(shape, fields);
+      if (result.period != Period::None) return result;
     }
   }
   return result;

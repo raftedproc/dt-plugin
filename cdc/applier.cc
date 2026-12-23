@@ -543,6 +543,38 @@ struct Applier::Impl : Link
     Require(static_cast<bool>(source_query), "the source cannot be queried");
     return source_query(query, fields);
   }
+  bool CheckColumns(const TableKey &table, const std::string &payload)
+  {
+    const auto source = ReadColumns(payload, table);
+    const auto &types = source.types;
+    if (types.empty()) return true;
+    const auto filter = TableFilter(table.database, table.table);
+    const auto target = Number(Sql("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + filter, 1).at(0).at(0));
+    constexpr uint8_t hidden_unique_hash = 8, timestamp = 17;
+    const std::string name = "DT: " + table.database + "." + table.table;
+    const auto extra = [&](uint8_t type) {
+      return types.size() > target && std::all_of(types.begin() + static_cast<std::ptrdiff_t>(target), types.end(),
+                                                  [type](uint8_t column) { return column == type; });
+    };
+    const auto hidden_hashes = [&] {
+      const auto now = Source("SELECT (SELECT COUNT(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS WHERE "
+                              "INDEX_TYPE='HASH' AND NON_UNIQUE=0 AND INDEX_NAME<>'PRIMARY' AND " + filter +
+                              "),(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + filter + ")", 2).at(0);
+      return Number(now[0]) >= types.size() - target || Number(now[1]) == target;
+    };
+    if (types.size() != target && !(extra(hidden_unique_hash) && hidden_hashes()))
+      throw std::runtime_error(name + " has " + std::to_string(types.size()) + " columns on the source and " +
+                               std::to_string(target) + " on the target" +
+                               (extra(timestamp) && types.size() == target + 2 ?
+                                "; a source table WITH SYSTEM VERSIONING has two more columns and is not supported" :
+                                "; take a new snapshot"));
+    if (source.period == Period::None && !source.only_deletes) return true;
+    const auto found = Source("SELECT TABLE_TYPE FROM information_schema.TABLES WHERE " + filter, 1);
+    if (found.empty() ? source.period == Period::Times : found[0][0] == "SYSTEM VERSIONED")
+      throw std::runtime_error(name + (found.empty() ? " looks like" : " is") + " a table WITH SYSTEM VERSIONING on the "
+                               "source, which is not supported");
+    return !found.empty() || source.period != Period::None;
+  }
   void Init(const std::string &db, const std::string &name, const std::string &binding,
             const std::string &file, uint64_t position, const TableSelection *filter,
             unsigned inject_requested, bool pipeline_requested)
@@ -677,6 +709,17 @@ struct Applier::Impl : Link
       if (Snapshot(child.database, child.table).empty())
         throw std::runtime_error("DT foreign keys: " + child.database + "." + child.table + " has a cascading "
                                  "foreign key on the source and is missing on the target; take a new snapshot");
+    for (const auto &source : schema.columns)
+    {
+      auto target = TargetColumns(source.first);
+      std::vector<std::string> names, wanted = source.second;
+      for (const auto &column : target) names.push_back(Lower(column.name));
+      for (auto &name : wanted) name = Lower(name);
+      if (names == wanted || !std::is_permutation(names.begin(), names.end(), wanted.begin(), wanted.end())) continue;
+      throw std::runtime_error("DT: the columns of " + source.first.database + "." + source.first.table + " have "
+                               "another order on the target than on the source, so values would go to wrong columns; "
+                               "create the table with the order of the source and take a new snapshot");
+    }
     for (const auto &parent : read.SelectedParents())
     {
       if (Snapshot(parent.database, parent.table).empty())
@@ -765,13 +808,13 @@ struct Applier::Impl : Link
   std::string PositionRow(const Checkpoint &at) const
   {
     return std::string("INSERT INTO ") + CP + " VALUES (" + Hex(stream) + "," + Hex(identity) + "," +
+    rows_sent = true;
         Hex(database) + "," + std::to_string(at.sequence) + "," + Hex(at.file) + "," +
         std::to_string(at.position) + ")";
   }
   static void CompactPosition(std::atomic<uint64_t> &writes)
   {
     if (writes.fetch_add(1) + 1 < PositionCompactWrites()) return;
-    rows_sent = true;
     char error[512] = {0};
     const int result = EngineApi()->compact_alone("_duckdb_cdc", "checkpoints", error, sizeof(error));
     if (result == DUCKDB_API_SKIPPED)
@@ -1502,6 +1545,11 @@ struct Applier::Impl : Link
           if (!validated.count(key))
           {
             Validate(table.database, table.table);
+            if (!CheckColumns(table, *payload))
+            {
+              if (native_on && !native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
+              continue;
+            }
             validated.insert(std::move(key));
           }
           found = checked.emplace(table, false).first;

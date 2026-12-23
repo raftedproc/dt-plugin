@@ -46,6 +46,7 @@ struct SourceSchema
   std::vector<TableKey> visible;
   std::string start;
   std::string position;
+  std::vector<std::pair<TableKey, std::vector<std::string>>> columns;
 };
 
 struct SourceColumn
@@ -110,7 +111,7 @@ public:
   std::vector<TableKey> SelectedParents() const;
   bool Unsettled(const DdlPlan &plan) const;
   bool IsParent(const TableKey &table) const;
-  const std::vector<size_t> *Columns(const TableKey &table, uint64_t count) const override;
+  const std::vector<size_t> *Columns(const TableKey &table, uint64_t count, uint64_t hidden = 0) const override;
 
   bool Relevant(const ParentChange &change) const;
   bool KeepsReferenced(const TableKey &parent, const std::vector<ReferencedColumn> &columns);

@@ -448,11 +448,11 @@ bool Cascades::Unsettled(const DdlPlan &plan) const
 
 bool Cascades::IsParent(const TableKey &table) const { return watched_.count(Key(table)) != 0; }
 
-const std::vector<size_t> *Cascades::Columns(const TableKey &table, uint64_t count) const
+const std::vector<size_t> *Cascades::Columns(const TableKey &table, uint64_t count, uint64_t hidden) const
 {
   auto found = watched_.find(Key(table));
   if (found == watched_.end()) return nullptr;
-  if (found->second.count != count)
+  if (count < found->second.count || count - found->second.count > hidden)
     throw std::runtime_error("DT foreign keys: the columns of " + Name(table) +
                              " differ from the definition read from the source");
   return &found->second.columns;

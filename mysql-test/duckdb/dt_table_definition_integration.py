@@ -95,6 +95,114 @@ def unseen():
     c.check('the collation of the source', c.sql('target', COLLATIONS), c.sql('source', COLLATIONS))
 
 
+def versioned():
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; USE cdc_test; CREATE TABLE h(id INT PRIMARY KEY, v INT) '
+          'WITH SYSTEM VERSIONING; INSERT INTO h VALUES(1,1),(2,2); '
+          'CREATE TABLE x(id INT PRIMARY KEY, b BLOB, UNIQUE(b)); '
+          'CREATE TABLE ch(id INT PRIMARY KEY, x INT, '
+          'FOREIGN KEY(x) REFERENCES x(id) ON DELETE CASCADE)')
+    c.sql('target', 'USE cdc_test; CREATE TABLE h(id INT PRIMARY KEY, v INT) ENGINE=DuckDB; '
+          'INSERT INTO h VALUES(1,1),(2,2); CREATE TABLE x(id INT PRIMARY KEY, b BLOB) ENGINE=DuckDB; '
+          'CREATE TABLE ch(id INT PRIMARY KEY, x INT) ENGINE=DuckDB')
+    c.enable()
+    c.sql('source', "USE cdc_test; INSERT INTO x VALUES(1,'a'),(2,'b'); INSERT INTO ch VALUES(1,1),(2,2); "
+          "UPDATE x SET b='c' WHERE id=1; DELETE FROM x WHERE id=2")
+    c.drain('a table with a hidden column', ('t', 'x', 'ch'))
+    c.disable()
+    c.sql('source', "USE cdc_test; UPDATE x SET b='d' WHERE id=1; ALTER TABLE x ADD COLUMN c INT; "
+          "UPDATE x SET b='e', c=1 WHERE id=1")
+    c.enable()
+    c.drain('a hidden column in changes older than an ALTER', ('t', 'x', 'ch'))
+    c.disable()
+    c.sql('source', "USE cdc_test; UPDATE x SET b='f' WHERE id=1; SET SESSION sql_log_bin=0; ALTER TABLE x DROP INDEX b")
+    c.enable()
+    c.drain('a hidden column whose key is gone on the source', ('t', 'x', 'ch'))
+    before = c.snapshot('target', ('h',))
+    refused('a table with system versioning', 'UPDATE cdc_test.h SET v=100 WHERE id=1; DELETE FROM cdc_test.h WHERE id=2',
+            'cdc_test.h has 4 columns on the source and 2 on the target')
+    c.check('its rows are not touched', c.snapshot('target', ('h',)), before)
+
+
+def periods():
+    period_columns('UPDATE cdc_test.h SET v=100')
+
+
+def history():
+    period_columns('DELETE HISTORY FROM cdc_test.h')
+
+
+def period_columns(change):
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; USE cdc_test; CREATE TABLE h(id INT PRIMARY KEY, '
+          's TIMESTAMP(6) GENERATED ALWAYS AS ROW START, e TIMESTAMP(6) GENERATED ALWAYS AS ROW END, v INT, '
+          'PERIOD FOR SYSTEM_TIME(s, e)) WITH SYSTEM VERSIONING; INSERT INTO h(id, v) VALUES(1,1); UPDATE h SET v=2')
+    c.sql('target', "USE cdc_test; CREATE TABLE h(id INT PRIMARY KEY, s TIMESTAMP(6) NULL, e TIMESTAMP(6) NULL, v INT) "
+          "ENGINE=DuckDB; INSERT INTO h VALUES(1,NULL,NULL,1)")
+    c.enable()
+    refused('versioning with its columns on the target', change, 'is a table WITH SYSTEM VERSIONING')
+
+
+def dates():
+    c.setup()
+    definition = 'CREATE TABLE cdc_test.d(id INT PRIMARY KEY, a TIMESTAMP(6) NULL, b TIMESTAMP(6) NULL, n BIGINT, m BIGINT)'
+    c.sql('source', 'SET SESSION sql_log_bin=0; ' + definition)
+    c.sql('target', definition + ' ENGINE=DuckDB')
+    c.enable()
+    c.sql('source', "SET time_zone='+00:00'; INSERT INTO cdc_test.d VALUES(1,'2020-01-01','2038-01-19 03:14:07.999999',-1,-1),"
+          "(2,NULL,NULL,1,NULL)")
+    c.drain('an ordinary table with the last possible date', ('t', 'd'))
+    c.disable()
+    c.enable()
+    c.sql('source', 'DELETE FROM cdc_test.d WHERE id=2')
+    c.drain('a table with two dates whose first change is a DELETE', ('t', 'd'))
+
+
+def order():
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.o(id INT PRIMARY KEY, name VARCHAR(9), city VARCHAR(9))')
+    c.sql('target', 'CREATE TABLE cdc_test.o(id INT PRIMARY KEY, City VARCHAR(9), Name VARCHAR(9)) ENGINE=DuckDB')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    refused('another order of columns', "INSERT INTO cdc_test.o VALUES(1,'Anna','Oslo')", 'the columns of cdc_test.o have another order')
+    c.check('no row was applied', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.o'), ['0'])
+    c.disable()
+    c.sql('target', 'DROP TABLE cdc_test.o; CREATE TABLE cdc_test.o(ID INT PRIMARY KEY, Name VARCHAR(9), City VARCHAR(9)) ENGINE=DuckDB')
+    c.enable()
+    c.drain('the same order in another letter case', ('t', 'o'))
+
+
+def order_behind():
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.o(id INT PRIMARY KEY, a INT, b INT)')
+    c.sql('target', 'CREATE TABLE cdc_test.o(id INT PRIMARY KEY, b INT, a INT) ENGINE=DuckDB')
+    c.sql('source', 'USE cdc_test; INSERT INTO o VALUES(5,5,6); ALTER TABLE o ADD c INT')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('another order and an ALTER before the first start', 'the columns of cdc_test.o have another order' in values['duckdb_cdc_error'])
+
+
+def several():
+    c.setup()
+    c.sql('source', 'USE cdc_test; ' + '; '.join(f'CREATE TABLE s{i}(id INT PRIMARY KEY, v INT)' for i in range(6)))
+    c.enable()
+    tables = ('t', 's0', 's1', 's2', 's3', 's4', 's5')
+    for change in ('ALTER TABLE s0 ADD COLUMN w INT DEFAULT 3', 'RENAME TABLE s1 TO x, s2 TO s1, x TO s2',
+                   'DROP TABLE s3; CREATE TABLE s3(id INT PRIMARY KEY, a VARCHAR(5), v INT)', 'TRUNCATE TABLE s4',
+                   'ALTER TABLE s1 DROP COLUMN v', 'RENAME TABLE s5 TO y, s0 TO s5, y TO s0'):
+        fill = '; '.join(f'REPLACE INTO s{i}(id) SELECT seq FROM seq_1_to_20' for i in range(6))
+        c.sql('source', f'USE cdc_test; {fill}; {change}; {fill}; DELETE FROM s5 WHERE id<5')
+        c.drain('rows of every table around ' + change, tables)
+
+
+def bigint():
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.k(id INT PRIMARY KEY, v INT, b BIGINT)')
+    c.sql('target', 'CREATE TABLE cdc_test.k(id INT PRIMARY KEY, v INT) ENGINE=DuckDB')
+    c.enable()
+    refused('a column missing on the target', 'INSERT INTO cdc_test.k VALUES(1,1,1)',
+            'cdc_test.k has 3 columns on the source and 2 on the target')
+
+
 def away():
     prepare('cdc_test.*,plain.*')
     c.wait_state('RUNNING')
@@ -119,7 +227,7 @@ def away():
     c.check('its collation', c.sql('target', COLLATIONS), c.sql('source', COLLATIONS))
 
 
-SCENARIOS = {'away': away, 'collations': collations, 'latin': latin, 'latintable': latintable, 'latinadd': latinadd, 'unseen': unseen}
+SCENARIOS = {'periods': periods, 'history': history, 'dates': dates, 'bigint': bigint, 'order': order, 'several': several, 'away': away, 'versioned': versioned, 'collations': collations, 'latin': latin, 'latintable': latintable, 'latinadd': latinadd, 'unseen': unseen}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:

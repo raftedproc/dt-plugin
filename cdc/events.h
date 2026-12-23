@@ -63,12 +63,21 @@ struct ParentChange
 struct ParentTables
 {
   virtual ~ParentTables()= default;
-  virtual const std::vector<size_t> *Columns(const TableKey &table, uint64_t count) const= 0;
+  virtual const std::vector<size_t> *Columns(const TableKey &table, uint64_t count,
+                                             uint64_t hidden= 0) const= 0;
 };
 
 std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
                                         const TableSelection *selection= nullptr);
 
+enum class Period { None, Transactions, Times };
+struct SourceColumns
+{
+  std::vector<uint8_t> types;
+  Period period= Period::None;
+  bool only_deletes= false;
+};
+SourceColumns ReadColumns(const std::string &payload, const TableKey &table);
 bool DropRolledBack(const std::string &payload, std::string &kept);
 bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence);
 

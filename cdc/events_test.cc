@@ -89,6 +89,32 @@ int main()
   Reject([&] { DecodeEffects(format + data, "db"); });
   Reject([&] { DecodeEffects(format + table, "db"); });
   Need(DecodeEffects(format + table + data + Query("ROLLBACK"), "db").statements.empty());
+  const auto periods= [&](const std::string &types, const std::string &metadata, const std::string &values,
+                          unsigned type= 23) {
+    auto columns= std::string(1, '\1') + std::string(7, '\0') + map.substr(8) + char(types.size()) + types +
+                  char(metadata.size()) + metadata + '\0';
+    std::string rows= std::string(1, '\1') + std::string(5, '\0') + std::string("\1\0", 2) + char(types.size()) + '\7' +
+                      '\0' + values;
+    return ReadColumns(format + Event(19, columns) + Event(type, rows), {"db", "t"});
+  };
+  const std::string id(4, '\1'), time= std::string("\x60\0\0\0\0\0\0", 7), number(8, '\1');
+  for (const std::string last : {"\x7f\xff\xff\xff\x0f\x42\x3f", "\xff\xff\xff\xff\x0f\x42\x3f"})
+  {
+    const auto found= periods("\x03\x11\x11", "\6\6", id + time + last);
+    Need(found.period == Period::Times && found.types == std::vector<uint8_t>{3, 17, 17});
+    Need(periods("\x03\x03\x11", "\6", id + id + last).period == Period::None);
+  }
+  Need(periods("\x03\x11\x11", "\6\6", id + time + time).period == Period::None);
+  Need(periods("\x03\x08\x08", "", id + number + std::string(8, '\xff')).period == Period::Transactions);
+  Need(periods("\x03\x08\x08", "", id + number + number).period == Period::None);
+  for (const std::string types : {"\x03\x11\x11", "\x03\x03\x11"})
+    for (unsigned type : {23, 25})
+    {
+      const bool times= types[1] == 0x11;
+      const auto found= periods(types, times ? "\6\6" : "\6", id + (times ? time : id) + time, type);
+      Need(found.period == Period::None && found.only_deletes == (times && type == 25));
+    }
+  Need(ReadColumns(format + table + data, {"db", "other"}).types.empty());
   const auto one= table + data;
   std::string kept;
   const auto drop= [&](const std::string &events) { return DropRolledBack(format + events, kept); };
