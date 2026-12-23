@@ -241,6 +241,7 @@ static std::thread worker;
 static std::atomic<bool> terminating{false};
 static std::atomic<bool> requested{false};
 static std::atomic<uint64_t> generation{0};
+static std::atomic<uint64_t> stops{0}, stops_at_start{0};
 static plugin_ref engine= nullptr;
 static const duckdb_engine_api_v1 *engine_api= nullptr;
 static std::mutex shutdown_lock;
@@ -332,7 +333,7 @@ static void State(const std::string &value)
 
 static bool Active()
 {
-  return requested.load() && !terminating.load();
+  return requested.load() && !terminating.load() && stops.load() == stops_at_start.load();
 }
 
 static void Pause(unsigned milliseconds)
@@ -1560,7 +1561,11 @@ static void Loop()
       Pause(100);
       continue;
     }
-    attempted= generation.load();
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      attempted= generation.load();
+      stops_at_start.store(stops.load());
+    }
     try
     {
       Run();
@@ -1599,6 +1604,7 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
     std::lock_guard<std::mutex> guard(lock);
     requested.store(value);
     generation.fetch_add(1);
+    if (!value) stops.fetch_add(1);
   }
   wake.notify_all();
 }
