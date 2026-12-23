@@ -551,6 +551,7 @@ public:
     plan.table = table.table;
     if (selection) plan.selected = selection->Matches(table);
     plan.sql = plan.journal = prefix + Target(table) + suffix;
+    plan.body = std::move(suffix);
     plan.text = text;
     plan.needs_utf8mb4 = charset_given;
     plan.needs_table = table_default;

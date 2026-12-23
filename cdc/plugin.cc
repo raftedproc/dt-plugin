@@ -282,7 +282,7 @@ void WarnDdlMarker(const char *directory)
 {
   sql_print_warning("DuckDB CDC: cannot record the finished DDL statement in %s; if the applier "
                     "stops before the DDL journal row is updated and the statement was a CREATE or "
-                    "an ALTER that changed the table, the next start reports ambiguous DDL recovery",
+                    "an ALTER that changed the table, the next start has to recognise it by its result",
                     directory);
 }
 

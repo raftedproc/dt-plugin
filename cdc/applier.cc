@@ -186,6 +186,7 @@ constexpr const char *JOURNAL = "`_duckdb_cdc`.`ddl_recovery`";
 constexpr const char *KEYS = "`_duckdb_cdc`.`foreign_keys`";
 constexpr const char *SWAP_PENDING = "rename_pending";
 constexpr const char *SWAP_FINISHED = "rename_finished";
+constexpr const char *DDL_PROBE = "ddl_probe";
 
 std::string ServiceTable(const char *name) { return std::string("`_duckdb_cdc`.`") + name + "`"; }
 
@@ -1028,6 +1029,24 @@ struct Applier::Impl : Link
     else
       CompleteSwap(plan, record, after);
   }
+  bool LooksApplied(const DdlPlan &plan, const std::string &before, const std::string &current)
+  {
+    const std::string probe = ServiceTable(DDL_PROBE), drop = "DROP TABLE IF EXISTS " + probe;
+    const bool create = plan.operation == "CREATE";
+    Sql(drop);
+    Sql("CREATE TABLE " + probe + (create ? plan.body : LastCell(before)));
+    const auto copy = Snapshot("_duckdb_cdc", DDL_PROBE);
+    if (create)
+    {
+      Sql(drop);
+      return NeutralSequences(copy) == NeutralSequences(current) &&
+             Sql("SELECT 1 FROM " + Quote(plan.database) + "." + Quote(plan.table) + " LIMIT 1", 1).empty();
+    }
+    Sql("ALTER TABLE " + probe + plan.body);
+    const auto altered = Snapshot("_duckdb_cdc", DDL_PROBE);
+    Sql(drop);
+    return AlterApplied(before, copy, altered, current);
+  }
   void Recover()
   {
     auto owners = Sql(std::string("SELECT `stream` FROM ") + JOURNAL, 1);
@@ -1060,6 +1079,21 @@ struct Applier::Impl : Link
                      DdlMarkerMatches(ddl_directory, marker);
     auto action = RecoveryAction(plan.operation, row[8] == "1", row[4], row[5],
                                  row[6], row[7], current, current_new, ran);
+    CheckOldCreate(plan);
+    if (action == DdlRecoveryAction::Execute && plan.operation == "CREATE" && (plan.needs_utf8mb4 || plan.needs_table))
+    {
+      const auto collation = TableCollation(Source("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE " +
+                                                   AnyCaseFilter(plan.database, plan.table), 1));
+      if (plan.text && !Utf8Collation(collation)) RefuseCollation(plan, collation);
+      plan = Plan(row[3], selection ? std::string() : database, {collation, collation});
+    }
+    if (action == DdlRecoveryAction::Compare)
+    {
+      if (!LooksApplied(plan, row[4], current)) AmbiguousDdl();
+      action = DdlRecoveryAction::Finish;
+    }
+    if (action == DdlRecoveryAction::Execute && plan.operation == "ALTER" && plan.text)
+      SourceCollations(plan, 0);
     if (action == DdlRecoveryAction::Execute) ExecuteDdl(plan, record, marker);
     else if (action == DdlRecoveryAction::Finish) CompleteDdl(plan, record);
     else
@@ -1122,6 +1156,17 @@ struct Applier::Impl : Link
       }
     }
     return out;
+  }
+  void CheckOldCreate(const DdlPlan &plan)
+  {
+    if (plan.operation != "CREATE" || (!plan.needs_utf8mb4 && !plan.needs_table)) return;
+    const std::string query = "SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE " +
+                              AnyCaseFilter(plan.database, plan.table);
+    const auto source = TableCollation(Source(query, 1)), target = TableCollation(Sql(query, 1));
+    if (source.empty() || (!target.empty() && source != target))
+      throw std::runtime_error("DT: an older version started to create " + plan.database + "." + plan.table +
+                               " without the collation of the source" + (source.empty() ? "" : " " + source) +
+                               "; take a new snapshot");
   }
   [[noreturn]] static void RefuseCollation(const DdlPlan &plan, const std::string &collation)
   {

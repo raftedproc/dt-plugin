@@ -16,9 +16,14 @@
 namespace myduck::cdc
 {
 
-enum class DdlRecoveryAction { Execute, Confirm, Finish };
+enum class DdlRecoveryAction { Execute, Confirm, Finish, Compare };
 
 constexpr const char *kDdlMarkerName = "ddl-done";
+
+[[noreturn]] inline void AmbiguousDdl()
+{
+  throw std::runtime_error("CDC applier: ambiguous DDL recovery; manual catalog reconciliation required");
+}
 
 inline DdlRecoveryAction RecoveryAction(const std::string &operation, bool done,
     const std::string &before, const std::string &before_new,
@@ -38,8 +43,10 @@ inline DdlRecoveryAction RecoveryAction(const std::string &operation, bool done,
       return DdlRecoveryAction::Execute;
     if (ran)
       return DdlRecoveryAction::Finish;
+    if ((operation == "CREATE" && before.empty()) || (operation == "ALTER" && !before.empty() && !current.empty()))
+      return DdlRecoveryAction::Compare;
   }
-  throw std::runtime_error("CDC applier: ambiguous DDL recovery; manual catalog reconciliation required");
+  AmbiguousDdl();
 }
 
 inline std::vector<std::string> SwappedTables(std::vector<std::string> tables,
@@ -69,7 +76,63 @@ inline DdlRecoveryAction SwapRecoveryAction(bool pending, bool finished,
 {
   if (pending && !finished && current == before) return DdlRecoveryAction::Execute;
   if (finished && !pending && current == after) return DdlRecoveryAction::Finish;
-  throw std::runtime_error("CDC applier: ambiguous DDL recovery; manual catalog reconciliation required");
+  AmbiguousDdl();
+}
+
+inline std::vector<std::string> SplitCells(const std::string &text)
+{
+  std::vector<std::string> cells;
+  for (size_t offset = 0; offset < text.size();)
+  {
+    const size_t colon = text.find(':', offset);
+    const std::string length = text.substr(offset, colon == std::string::npos ? 0 : colon - offset);
+    if (length.empty() || length.size() > 9 || length.find_first_not_of("0123456789") != std::string::npos ||
+        std::stoul(length) > text.size() - colon - 1)
+      throw std::runtime_error("CDC applier: damaged table description in the DDL journal");
+    cells.push_back(text.substr(colon + 1, std::stoul(length)));
+    offset = colon + 1 + cells.back().size();
+  }
+  return cells;
+}
+
+inline std::string LastCell(const std::string &text)
+{
+  const auto cells = SplitCells(text);
+  return cells.empty() ? std::string() : cells.back();
+}
+
+inline std::string NeutralSequences(const std::string &text)
+{
+  auto cells = SplitCells(text);
+  for (auto &cell : cells)
+    if (cell.rfind("Vnextval(", 0) == 0) cell = "Vnextval";
+  return JoinTables(cells);
+}
+
+inline bool SameColumns(const std::vector<std::string> &a, const std::vector<std::string> &b)
+{
+  constexpr size_t fields = 4, column_default = 3;
+  if (a.size() != b.size() || a.size() % fields != 1 || a.back() != b.back()) return false;
+  for (size_t i = 0; i + 1 < a.size(); ++i)
+    if (i % fields != column_default && a[i] != b[i]) return false;
+  return true;
+}
+
+inline bool AlterApplied(const std::string &before, const std::string &copy, const std::string &altered_copy,
+                         const std::string &current)
+{
+  constexpr size_t fields = 4, column_default = 3;
+  const auto old = SplitCells(NeutralSequences(before)), wanted = SplitCells(NeutralSequences(altered_copy)),
+             found = SplitCells(NeutralSequences(current));
+  if (!SameColumns(old, SplitCells(copy)) || !SameColumns(wanted, found)) return false;
+  for (size_t i = 0; i + 1 < found.size(); i += fields)
+  {
+    bool same = found[i + column_default] == wanted[i + column_default];
+    for (size_t j = 0; j + 1 < old.size(); j += fields)
+      same |= old[j] == found[i] && old[j + column_default] == found[i + column_default];
+    if (!same) return false;
+  }
+  return true;
 }
 
 inline std::string DdlMarkerText(const std::string &identity, const std::string &stream,

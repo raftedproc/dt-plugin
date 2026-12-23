@@ -307,6 +307,9 @@ void Swaps()
   Bad("CREATE TABLE t (id INT, v TEXT CHARSET latin1)");
   Bad("CREATE TABLE t (id INT CHARSET utf8mb4)");
   Check(PlanDdl("ALTER TABLE t ADD x MEDIUMTEXT", "app", "app").text, "text column added");
+  plan = PlanDdl("CREATE TABLE t (id INT)", "app", "app");
+  Check(plan.sql == "CREATE TABLE `app`.`t`" + plan.body &&
+        PlanDdl("ALTER TABLE t DROP COLUMN x", "app", "app").body == " DROP COLUMN `x`", "statement body");
   const TableSelection folded("App.T,App.R", 1);
   plan = PlanFilteredDdl("RENAME TABLE T TO Tmp, r TO t, TMP TO R", "APP", folded);
   Check(plan.selected && plan.swap_moves == Moves{{0, 1}, {2, 0}, {1, 2}}, "folded swap");

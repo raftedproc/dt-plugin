@@ -1,6 +1,7 @@
 #include "ddl_recovery.h"
 #include "spool.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -32,8 +33,40 @@ int main()
   Need(RecoveryAction("DROP", false, "a", "", "", "", "", "") == DdlRecoveryAction::Confirm);
   Need(RecoveryAction("RENAME", false, "a", "", "", "", "", "a") == DdlRecoveryAction::Confirm);
   Need(RecoveryAction("TRUNCATE", false, "a", "", "", "", "a", "") == DdlRecoveryAction::Execute);
-  Reject([] { RecoveryAction("CREATE", false, "", "", "", "", "a", ""); });
-  Reject([] { RecoveryAction("ALTER", false, "a", "", "", "", "b", ""); });
+  Need(RecoveryAction("CREATE", false, "", "", "", "", "a", "") == DdlRecoveryAction::Compare);
+  Reject([] { RecoveryAction("CREATE", false, "b", "", "", "", "a", ""); });
+  Need(RecoveryAction("ALTER", false, "a", "", "", "", "b", "") == DdlRecoveryAction::Compare);
+  Reject([] { RecoveryAction("ALTER", false, "a", "", "", "", "", ""); });
+  Need(LastCell("2:ab3:x:y") == "x:y" && LastCell("").empty());
+  Reject([] { LastCell("9:ab"); });
+  Reject([] { LastCell("ab"); });
+  Need(NeutralSequences(JoinTables({"Vid", "Vnextval('a.s1')", "x"})) ==
+       NeutralSequences(JoinTables({"Vid", "Vnextval('other.sequence')", "x"})));
+  Need(NeutralSequences("2:ab") == "2:ab" && NeutralSequences(JoinTables({"V1"})) != NeutralSequences(JoinTables({"V2"})));
+  const auto described = [](const std::vector<std::string> &columns, const std::string &definition) {
+    std::vector<std::string> cells;
+    for (const auto &column : columns)
+      for (size_t start = 0, end; start <= column.size(); start = end + 1)
+      {
+        end = std::min(column.find(' ', start), column.size());
+        cells.push_back(column.substr(start, end - start));
+      }
+    cells.push_back(definition);
+    return JoinTables(cells);
+  };
+  const auto before = described({"Vid VINT VNO Vnextval('a')", "Va VINT VYES VNULL"}, "old");
+  const auto copy = described({"Vid VINT VNO Vnextval('b')", "Va VINT VYES N"}, "old");
+  const auto altered = described({"Vid VINT VNO Vnextval('b')", "Va VINT VYES N", "Vb VINT VYES V5"}, "new");
+  const auto added = [&](const std::string &a, const std::string &b, const std::string &definition = "new") {
+    return AlterApplied(before, copy, altered, described({"Vid VINT VNO Vnextval('a')", a, b}, definition));
+  };
+  Need(added("Va VINT VYES VNULL", "Vb VINT VYES V5"));
+  Need(added("Va VINT VYES N", "Vb VINT VYES V5"));
+  Need(!added("Va VINT VYES V1", "Vb VINT VYES V5") && !added("Va VINT VYES VNULL", "Vb VINT VYES V6"));
+  Need(!added("Va VINT VNO VNULL", "Vb VINT VYES V5") && !added("Va VINT VYES VNULL", "Vb VTEXT VYES V5"));
+  Need(!added("Va VINT VYES VNULL", "Vc VINT VYES V5") && !added("Va VINT VYES VNULL", "Vb VINT VYES V5", "other"));
+  Need(!AlterApplied(before, copy, altered, before) && !AlterApplied(before, before + "1:x", altered, altered));
+  Need(!AlterApplied(before, described({"Vid VINT VNO N"}, "old"), altered, altered));
   Reject([] { RecoveryAction("RENAME", false, "a", "", "", "", "a", "a"); });
   Need(RecoveryAction("CREATE", false, "", "", "", "", "a", "", true) == DdlRecoveryAction::Finish);
   Need(RecoveryAction("ALTER", false, "a", "", "", "", "b", "", true) == DdlRecoveryAction::Finish);
@@ -44,8 +77,6 @@ int main()
   Need(RecoveryAction("RENAME", false, "a", "", "", "", "", "a", true) == DdlRecoveryAction::Confirm);
   Need(RecoveryAction("ALTER", true, "a", "", "b", "", "b", "", true) == DdlRecoveryAction::Confirm);
   Reject([] { RecoveryAction("ALTER", true, "a", "", "b", "", "c", "", true); });
-  Reject([] { RecoveryAction("CREATE", false, "", "", "", "", "a", "", false); });
-  Reject([] { RecoveryAction("ALTER", false, "a", "", "", "", "b", "", false); });
 
   using Tables = std::vector<std::string>;
   Need(SwappedTables({"a", "", "b"}, {{0, 1}, {2, 0}, {1, 2}}) == Tables{"b", "", "a"});

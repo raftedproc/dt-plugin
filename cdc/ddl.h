@@ -15,6 +15,7 @@ struct DdlPlan
   std::string sql;
   std::string journal;
   std::string operation;
+  std::string body;
   bool text = false;
   bool needs_utf8mb4 = false;
   bool needs_table = false;

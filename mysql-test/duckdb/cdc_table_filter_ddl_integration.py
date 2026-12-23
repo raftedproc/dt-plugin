@@ -286,11 +286,12 @@ def recovery(ambiguous=False):
     c.start('target')
     c.check('unmarked recovery journal persists', c.sql('target', 'SELECT done FROM _duckdb_cdc.ddl_recovery'), ['0'])
     if ambiguous:
+        c.sql('target', 'ALTER TABLE crm.w ALTER COLUMN unconfirmed SET DEFAULT 12')
         preserved = c.sql('target', JOURNAL)
         before_rows, before_catalog = f.rows('target'), catalog()
         c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
         values = c.wait_state('ERROR', allow_error=True)
-        c.check('unmarked ALTER fails closed', 'ambiguous DDL recovery' in values['duckdb_cdc_error'])
+        c.check('unmarked ALTER with another result fails closed', 'ambiguous DDL recovery' in values['duckdb_cdc_error'])
         c.check('ambiguous ALTER preserves checkpoint', f.checkpoint(), before)
         c.check('ambiguous ALTER preserves full journal', c.sql('target', JOURNAL), preserved)
         c.check('ambiguous ALTER preserves rows', f.rows('target'), before_rows)
