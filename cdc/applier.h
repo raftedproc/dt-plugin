@@ -53,6 +53,9 @@ inline std::string FailureCause(const std::string &error)
   if (error.find("No space left on device") != std::string::npos) return ": no space left on the disk of the target";
   if (OutOfMemory(error))
     return ": DuckDB has no free memory or temporary space (duckdb_memory_limit)";
+  if (error.find("Violates foreign key constraint") != std::string::npos)
+    return ": a table of the target has a FOREIGN KEY of its own; the source has already checked the rows, so create the "
+           "tables of the target without foreign keys and take a new snapshot";
   if (ChangedMeanwhile(error)) return ": another session changed the definition of this table on the target";
   if (error.find("IO Error") != std::string::npos || error.find("IO error") != std::string::npos)
     return ": DuckDB could not read or write its files";
@@ -160,6 +163,7 @@ public:
   void UseForeignKeys(bool enabled, bool folded);
   void UseSourceQuery(SourceQuery query);
   bool NeedsForeignKeys() const;
+  std::pair<std::string, uint32_t> SourceLog() const;
   const char *CascadeState() const;
   std::vector<TableKey> TransferredTables();
   void AdoptForeignKeys(SourceSchema schema);

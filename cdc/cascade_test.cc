@@ -304,7 +304,15 @@ int main()
   known.Check();
   known.Reach(0);
   Reject("a domain that may have no backlog does not delay the check", [&] { known.Check(); });
-  known = SourceTables("", "0-1-5", {{"db", "gone"}}, {{"db", "new"}, {"db", "gone"}}, false);
+  known = SourceTables(SourceTables::kUnknown, "0-1-5,2-1-9", {}, false);
+  known.Reach(0);
+  known = SourceTables::Load(known.Store(), false);
+  known.Check();
+  known.Enter(0);
+  Need(!plain(known, "CREATE TABLE later (id INT)"), "a new name after the definitions were read");
+  known.Enter(2);
+  Need(plain(known, "CREATE TABLE later (id INT)"), "a new name in the backlog of the other domain");
+  known = SourceTables("", "0-1-5", {{"db", "new"}, {"db", "gone"}}, false);
   Reject("another table takes the name", [&] { auto copy = known; plain(copy, "RENAME TABLE t TO gone"); });
   known.Expect({{"db", "a"}, {"x", "y"}});
   Need(plain(known, "CREATE TABLE new (id INT)") && known.Expected().empty(), "a table created in the backlog");

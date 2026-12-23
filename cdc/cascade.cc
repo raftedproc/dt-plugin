@@ -224,7 +224,9 @@ SourceTables SourceTables::Load(const std::string &stored, bool folded)
     out.last_[domain] = cells.Number();
     if (cells.Number()) out.waiting_.insert(domain);
   }
-  out.start_known_ = cells.Number() != 0;
+  const auto start = cells.Number();
+  out.start_known_ = start == 1;
+  out.reached_ = start == 2;
   out.ending_ = cells.Text();
   for (auto *tables : {&out.missing_, &out.created_})
     for (uint64_t count = cells.Number(); count; --count)
@@ -254,7 +256,7 @@ std::string SourceTables::Store() const
     Put(out, std::to_string(domain.second));
     Put(out, waiting_.count(domain.first) ? "1" : "0");
   }
-  Put(out, start_known_ ? "1" : "0");
+  Put(out, start_known_ ? "1" : reached_ ? "2" : "0");
   Put(out, ending_);
   for (const auto *tables : {&missing_, &created_})
   {
@@ -300,8 +302,7 @@ bool SourceTables::Ends(uint32_t domain, uint64_t sequence) const
 void SourceTables::Reach(uint32_t domain)
 {
   waiting_.erase(domain);
-  if (!start_known_) waiting_.clear();
-  if (waiting_.empty()) visible_.clear();
+  reached_ = true;
 }
 
 void SourceTables::ReachAnnounced()
@@ -312,7 +313,7 @@ void SourceTables::ReachAnnounced()
 
 bool SourceTables::Follow(const DdlPlan &plan)
 {
-  if (waiting_.empty()) return false;
+  if (waiting_.empty() || (current_ && !waiting_.count(*current_))) return false;
   const auto before = Store();
   if (plan.DropsDatabase())
     for (auto table = created_.begin(); table != created_.end();)
@@ -336,7 +337,7 @@ bool SourceTables::Follow(const DdlPlan &plan)
 
 void SourceTables::Check() const
 {
-  if (!waiting_.empty()) return;
+  if (!Settled()) return;
   if (!missing_.empty())
     throw std::runtime_error("DT foreign keys: " + missing_.begin()->first + "." + missing_.begin()->second + " has a cascading "
                              "foreign key on the source and is missing on the target; take a new snapshot");

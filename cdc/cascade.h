@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -79,6 +80,7 @@ public:
   bool Ends(uint32_t domain, uint64_t sequence) const;
   void Announce(uint32_t domain) { ending_ = std::to_string(domain); }
   bool Announced() const { return !ending_.empty(); }
+  void Enter(uint32_t domain) { current_ = domain; }
   void Reach(uint32_t domain);
   void ReachAnnounced();
   bool Follow(const DdlPlan &plan);
@@ -89,16 +91,18 @@ public:
   const std::vector<Columns> &Expected() const
   {
     static const std::vector<Columns> none;
-    return waiting_.empty() ? expected_ : none;
+    return Settled() ? expected_ : none;
   }
 
 private:
   using Id = std::pair<std::string, std::string>;
   Id Key(const TableKey &table) const;
+  bool Settled() const { return waiting_.empty() || (!start_known_ && reached_); }
 
   std::map<uint32_t, uint64_t> last_;
   std::set<uint32_t> waiting_;
-  bool start_known_ = true;
+  bool start_known_ = true, reached_ = false;
+  std::optional<uint32_t> current_;
   std::string ending_;
   std::set<Id> missing_, created_;
   std::vector<Columns> expected_;

@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import traceback
 
 import cdc_plugin_integration as c
@@ -115,7 +116,57 @@ def shortname():
     stopped('a short name of the binary log', 'shorter than 12 characters')
 
 
-SCENARIOS = {'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence,
+def comments():
+    c.setup()
+    c.enable()
+    result = c.run(c.client('source') + ['--comments', '-e', 'ALTER TABLE cdc_test.t /* a note */ ADD COLUMN b INT -- another\n; INSERT INTO cdc_test.t VALUES(12,1,2)'])
+    c.check('the source runs DDL with comments', result.returncode, 0)
+    c.drain('DDL with comments', ('t',))
+
+
+def reset_alike():
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.r(id INT PRIMARY KEY)')
+    c.sql('target', 'CREATE TABLE cdc_test.r(id INT PRIMARY KEY) ENGINE=DuckDB')
+    c.sql('source', 'RESET MASTER')
+    c.stop('target')
+    head = c.sql('source', 'SHOW MASTER STATUS')[0].split('\t')
+    c.COMMANDS['target'] = [flag for flag in c.COMMANDS['target'] if not flag.startswith(('--duckdb-cdc-source-file=', '--duckdb-cdc-source-position='))]
+    c.COMMANDS['target'] += ['--duckdb-cdc-source-file=' + head[0], '--duckdb-cdc-source-position=' + head[1]]
+    c.start('target')
+    c.enable()
+    c.sql('source', 'INSERT INTO cdc_test.r VALUES(1)')
+    deadline = time.monotonic() + 60
+    while c.sql('target', 'SELECT id FROM cdc_test.r') != ['1'] or c.status()['duckdb_cdc_received'] != c.status()['duckdb_cdc_applied']:
+        if time.monotonic() > deadline:
+            raise TimeoutError('a row before the reset')
+        time.sleep(0.1)
+    c.stop('target')
+    c.stop('source')
+    c.start('source')
+    c.sql('source', 'RESET MASTER')
+    c.sql('source', 'INSERT INTO cdc_test.r VALUES(2)')
+    c.sql('source', 'INSERT INTO cdc_test.r VALUES(3)')
+    c.start('target')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    stopped('RESET MASTER, and the new log fits the old position', 'anew (RESET MASTER)')
+
+
+def reset():
+    c.setup()
+    c.enable()
+    c.sql('source', 'FLUSH BINARY LOGS; INSERT INTO cdc_test.t VALUES(50,50); FLUSH BINARY LOGS; INSERT INTO cdc_test.t VALUES(51,51)')
+    c.drain('new files of the log')
+    c.disable()
+    time.sleep(1.1)
+    rows = '; '.join(f'INSERT INTO cdc_test.t VALUES({i},{i})' for i in range(100, 400))
+    c.sql('source', 'RESET MASTER; FLUSH BINARY LOGS; FLUSH BINARY LOGS; ' + rows)
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    stopped('RESET MASTER, and the new log is longer', 'take a new snapshot')
+    c.check('nothing of it was applied', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.t WHERE id>=100'), ['0'])
+
+
+SCENARIOS = {'reset': reset, 'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence,
              'lost': lost, 'shortname': shortname}
 
 if __name__ == '__main__':
