@@ -140,6 +140,7 @@ public:
   ApplyTimings Timings();
   void Recover();
   static void SetNativeDecode(bool enabled);
+  static uint64_t SkippedDdl();
   static uint64_t NativeBatches();
   static uint64_t NativeFallbacks();
   static uint64_t PositionCompactions();

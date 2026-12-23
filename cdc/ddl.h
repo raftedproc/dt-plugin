@@ -80,6 +80,8 @@ struct DdlCollations
   std::string utf8mb4;
 };
 
+size_t SkipComment(const std::string &query, size_t offset);
+
 DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
                 const std::string &allowed_database, bool folded = false,
                 const DdlCollations &collations = {});

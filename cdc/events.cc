@@ -287,6 +287,12 @@ static bool EmptiedMemoryTable(const std::string &query)
          query.compare(query.size() - marker.size(), marker.size(), marker) == 0;
 }
 
+static bool LoggedWithoutDdlFlag(const std::string &query)
+{
+  return EmptiedMemoryTable(query) || query.compare(0, 14, "DROP FUNCTION ") == 0 ||
+         query.compare(0, 11, "DROP EVENT ") == 0;
+}
+
 struct SelectedMap
 {
   TableKey table;
@@ -1243,7 +1249,7 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
       if (type == 16) Require(end == 27, "invalid XID event");
       if (query != "BEGIN" && query != "COMMIT" && query != "ROLLBACK")
       {
-        Require(gtid && (ddl_gtid || EmptiedMemoryTable(query)) && standalone && !begun && !activity,
+        Require(gtid && (ddl_gtid || LoggedWithoutDdlFlag(query)) && standalone && !begun && !activity,
                 "mixed or non-DDL query with table selection");
         if (!alter_not_done) result.ddl= std::move(query_event);
         result.transaction_end= true;

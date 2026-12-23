@@ -70,8 +70,6 @@ The account also needs to see the foreign keys of the transferred tables (see [F
 GRANT REFERENCES ON `shop`.* TO 'duckdb_cdc'@'192.0.2.20';
 ```
 
-On a source whose changes are already being transferred, run `SET SESSION sql_log_bin=0` in that session first: `GRANT` is not in the DDL whitelist and stops the stream.
-
 The current reader allows exactly `mysql_native_password`. These are privileges for reading the binary log, not for a separate snapshot export. Do not store the real password in shared scripts, shell history or the repository.
 
 Binary log retention must cover the bootstrap time and any possible DT downtime or lag. The async reader does not tell the source that the binary log can already be deleted. Do not purge needed files or run RESET MASTER while a stream is active.
@@ -225,8 +223,21 @@ Do not set `duckdb-cdc-database` and `duckdb-cdc-include-tables` together. If in
 - The source and the target must have the same actual `lower_case_table_names`. With one configured database (`duckdb-cdc-database`) this is checked too when the target value is not 0: a stream that ran with different values stops with ERROR after the upgrade. The reader checks it before the first filtered apply and before replaying the pending DDL journal, so the source must be reachable at start/restart even when a local backlog exists. Until journal recovery finishes, metrics_ready=0 and apply_stage=RECOVERING. Unicode case folding is not implemented; an ambiguous comparison ends with an error.
 - In a mixed transaction the selected changes are committed together with the checkpoint; a fully excluded transaction advances the checkpoint with no user writes. The applied/lag counters describe the processed source cursor, including skipped changes, not the number of written rows.
 - DDL is first fully parsed by the existing whitelist: CREATE/DROP TABLE, TRUNCATE, RENAME of one or several tables and ALTER ADD/DROP COLUMN. Selected objects go through the barrier/journal; for objects proven excluded, only the checkpoint is written, without changing the target catalog. An explicit `db.table` takes precedence over the default database of the Query event.
-- **Unsupported or ambiguous SQL stops the stream even for an excluded table**: for example MODIFY, CREATE SELECT/LIKE, database-wide DDL, DROP of several tables, DEFAULT expressions other than literals, FK/UNIQUE/generated and arbitrary ALTER. This is not a universal SQL classifier. ANALYZE, OPTIMIZE, REPAIR and FLUSH stop the stream too: on the source run them as `ANALYZE NO_WRITE_TO_BINLOG TABLE ...` and so on, which keeps them out of the log.
-- Comments in DDL are allowed, except `/*! ... */` and `/*M! ... */`, whose content the source runs. An ALTER that the source logs in two phases runs on the target when the source has finished it. A MEMORY table is emptied on the target after a restart of the source, as the source logs it.
+- **Unsupported or ambiguous SQL stops the stream even for an excluded table**: for example MODIFY, CREATE SELECT/LIKE, database-wide DDL, DROP of several tables, DEFAULT expressions other than literals, FK/UNIQUE/generated and arbitrary ALTER. This is not a universal SQL classifier.
+- **DDL that changes no rows is skipped.** It is not run on the target, the stream goes on, and the error log of the target names each statement and its place in the source log. `Duckdb_cdc_skipped_ddl` counts them since the server start.
+
+  | Statement on the source | What it means for the target |
+  |---|---|
+  | GRANT, REVOKE, SET PASSWORD, SET DEFAULT ROLE, and CREATE, ALTER, DROP, RENAME of USER and ROLE | Accounts of the target are managed separately. The log shows only the kind of statement, without names or passwords. |
+  | ANALYZE, OPTIMIZE, FLUSH | Nothing to do. |
+  | CREATE, ALTER, DROP of VIEW, PROCEDURE, FUNCTION, PACKAGE | A warning in the log. If queries on the target use such an object, change it there too, otherwise they keep the old definition. `RENAME TABLE` of a view still stops the stream. |
+  | CREATE, ALTER, DROP of TRIGGER and EVENT | Rows that they change on the source, also in other tables, arrive as rows. Do not create them on the target: the changes would be made twice. |
+  | CREATE INDEX, DROP INDEX, and an ALTER TABLE with nothing but indexes, COMMENT, AUTO_INCREMENT, ENGINE=InnoDB, ROW_FORMAT, ALGORITHM and LOCK | Unique indexes too: the source has already checked the rows. If the source drops, renames or replaces a unique index that the target has, the stream stops, because the target would refuse rows that the source accepts. Drop it on the target and enable the data transfer again. |
+
+  Convert a table of the engines CONNECT, FEDERATED or MERGE to InnoDB only before the snapshot: its rows are not in the source log.
+
+  An ALTER that also changes something else, for example the primary key or a foreign key, stops the stream as before. So does REPAIR, which can remove rows.
+- Comments in DDL are allowed, except `/*! ... */` and `/*M! ... */`, whose content the source runs; in statements that are skipped, versions below 50700, as in dumps, are allowed too. An ALTER that the source logs in two phases runs on the target when the source has finished it. A MEMORY table is emptied on the target after a restart of the source, as the source logs it.
 - These source events stop the stream with ERROR:
   - a SEQUENCE in a selected database: its first `NEXTVAL` changes a table that the target does not have. List the tables one by one in `duckdb-cdc-include-tables`, or keep sequences in another database;
   - `ADD COLUMN` with a zero date as the default on a table with rows, and `COMPRESSED` columns;

@@ -1,0 +1,22 @@
+#pragma once
+
+#include "table_filter.h"
+
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace myduck::cdc
+{
+
+struct SkippedDdl
+{
+  std::string what;
+  bool changes_queries = false;
+  TableKey table;
+  std::vector<std::string> dropped_indexes;
+};
+
+std::optional<SkippedDdl> SkipDdl(const std::string &query, const std::string &default_database);
+
+}

@@ -149,6 +149,7 @@ struct Statistics
   ulonglong clear_us= 0;
   ulonglong commit_calls= 0;
   ulonglong commit_failures= 0;
+  ulonglong skipped_ddl= 0;
   ulonglong flush_only_us= 0;
   ulonglong merge_us= 0;
   ulonglong last_flush_only_us= 0;
@@ -260,6 +261,18 @@ void WarnPositionCompaction(const char *error)
   if (before != 0 && now - before < 60) return;
   if (!last.compare_exchange_strong(before, now)) return;
   sql_print_warning("DuckDB CDC: compaction of the CDC position table failed: %s", error);
+}
+
+void NoteSkippedDdl(const std::string &statement, bool changes_queries)
+static std::mutex warned_lock;
+static std::set<std::string> warned;
+
+{
+  if (changes_queries)
+    sql_print_warning("DuckDB DT: not run on the target: %s; if queries on the target use this object, change it "
+                      "there too", statement.c_str());
+  else
+    sql_print_information("DuckDB DT: not run on the target: %s; it changes no rows", statement.c_str());
 }
 
 void NoteForeignKeys(const std::string &message, bool warning)
@@ -1173,6 +1186,7 @@ static void Run()
     statistics.wait_committer_us+= stages.wait_committer_us;
     statistics.flush_us+= checkpoint;
     statistics.commit_us+= commit;
+    statistics.skipped_ddl= Applier::SkippedDdl();
     statistics.native_batches= Applier::NativeBatches();
     statistics.native_fallbacks= Applier::NativeFallbacks();
     statistics.position_compactions= Applier::PositionCompactions();
@@ -2077,6 +2091,7 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_clear_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::clear_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_commit_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_calls>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_skipped_ddl", reinterpret_cast<char *>(ShowCounter<&Statistics::skipped_ddl>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_commit_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_src_transactions", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::transactions>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_row_events", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::row_events>), SHOW_SIMPLE_FUNC},

@@ -1,5 +1,6 @@
 #include "applier.h"
 #include "ddl.h"
+#include "skip_ddl.h"
 #include "ddl_recovery.h"
 #include "events.h"
 #include "table_filter.h"
@@ -228,6 +229,7 @@ struct TableKeyLess
     return database ? database < 0 : a.table < b.table;
   }
 };
+static std::atomic<uint64_t> skipped_ddl{0};
 static std::atomic<uint64_t> native_batches{0}, native_fallbacks{0};
 static std::atomic<uint64_t> position_compactions{0}, position_compaction_skips{0}, position_compaction_failures{0};
 constexpr uint64_t kPositionCompactWrites = 1024;
@@ -1181,9 +1183,38 @@ struct Applier::Impl : Link
                              "collation " + collation + ", and the target stores only UTF-8 text; convert the table on "
                              "the source to utf8mb4 and take a new snapshot");
   }
+  void SkipDdl(const struct SkippedDdl &skipped, const SpoolRecord &record)
+  {
+    if (!skipped.dropped_indexes.empty() && Transferred(skipped.table))
+      for (const auto &index : Sql("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE NON_UNIQUE=0 "
+                                   "AND INDEX_NAME<>'PRIMARY' AND " +
+                                   AnyCaseFilter(skipped.table.database, skipped.table.table), 1))
+        for (const auto &name : skipped.dropped_indexes)
+          if (Lower(name) == Lower(index[0]))
+            throw std::runtime_error("DT: the source no longer has the unique index " + name + " of " +
+                                     skipped.table.database + "." + skipped.table.table + ", and the target still "
+                                     "enforces it; drop it on the target and enable the transfer again");
+    Sql("BEGIN");
+    ++position_writes;
+    Save(record);
+    FollowDdl({});
+    Commit();
+    checkpoint = {record.sequence, record.source_file, record.source_position};
+    staged = checkpoint;
+    validated.clear();
+    checked.clear();
+    ++skipped_ddl;
+    NoteSkippedDdl(skipped.what + " at " + record.source_file + ":" + std::to_string(record.source_position),
+                   skipped.changes_queries);
+  }
   void Ddl(const SpoolRecord &record, const Effects &effects)
   {
     Duration duration{timings.ddl_us};
+    if (const auto skipped = myduck::cdc::SkipDdl(effects.ddl.query, effects.ddl.database))
+    {
+      SkipDdl(*skipped, record);
+      return;
+    }
     auto plan = Plan(effects.ddl.query, effects.ddl.database);
     CheckForeignKeysAt(plan, record.payload);
     if (plan.selected && (plan.needs_utf8mb4 || plan.needs_table || plan.text))
@@ -1735,6 +1766,7 @@ std::vector<TableKey> Applier::TransferredTables() { return impl_->TransferredTa
 void Applier::AdoptForeignKeys(SourceSchema schema) { impl_->AdoptForeignKeys(std::move(schema)); }
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
+uint64_t Applier::SkippedDdl() { return skipped_ddl.load(); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
 uint64_t Applier::NativeFallbacks() { return native_fallbacks.load(); }
 uint64_t Applier::PositionCompactions() { return position_compactions.load(); }

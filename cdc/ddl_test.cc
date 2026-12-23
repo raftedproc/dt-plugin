@@ -1,4 +1,5 @@
 #include "ddl.h"
+#include "skip_ddl.h"
 #include "table_filter.h"
 
 #include <iostream>
@@ -343,6 +344,78 @@ void Boundaries()
     }
   }
 }
+void Skipped()
+{
+  const auto skip = [](const std::string &query, const std::string &what, bool queries = false,
+                       const std::vector<std::string> &indexes = {}) {
+    const auto found = myduck::cdc::SkipDdl(query, "app");
+    Check(found.has_value(), "not skipped: " + query);
+    Check(found->what == what && found->changes_queries == queries && found->dropped_indexes == indexes,
+          query + " -> " + found->what);
+  };
+  const std::string options = " (only indexes or options)";
+  skip("GRANT SELECT ON *.* TO 'u'@'%' IDENTIFIED BY 'secret'", "GRANT");
+  skip("/* \xc3\xa9 */ REVOKE ALL PRIVILEGES, GRANT OPTION FROM u", "REVOKE");
+  skip("CREATE USER 'u'@'%' IDENTIFIED BY 'secret'", "CREATE USER");
+  skip("CREATE OR REPLACE ROLE r", "CREATE ROLE");
+  skip("ALTER USER u ACCOUNT LOCK", "ALTER USER");
+  skip("DROP USER IF EXISTS u", "DROP USER");
+  skip("RENAME USER a TO b", "RENAME USER");
+  skip("SET PASSWORD FOR u = 'secret'", "SET PASSWORD or SET DEFAULT ROLE");
+  skip("set default role r for u", "SET PASSWORD or SET DEFAULT ROLE");
+  skip("FLUSH TABLES", "FLUSH");
+  skip("ANALYZE TABLE t PERSISTENT FOR ALL", "ANALYZE TABLE");
+  skip("optimize table a, b", "OPTIMIZE TABLE");
+  skip("CREATE VIEW v AS SELECT * FROM t WHERE x > 1", "CREATE VIEW app.v", true);
+  skip("CREATE OR REPLACE ALGORITHM=MERGE DEFINER=`a``b`@`%` SQL SECURITY INVOKER VIEW shop.v (`\xc3\xa9`) AS SELECT 1",
+       "CREATE VIEW shop.v", true);
+  skip("/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50013 DEFINER=root@localhost SQL SECURITY DEFINER */ "
+       "/*!50001 VIEW `v` AS select 1 */", "CREATE VIEW app.v", true);
+  skip("ALTER VIEW v AS SELECT 1", "ALTER VIEW app.v", true);
+  skip("DROP VIEW IF EXISTS v, w", "DROP VIEW app.v", true);
+  skip("CREATE DEFINER=root@my-host.example TRIGGER tr AFTER INSERT ON t FOR EACH ROW DELETE FROM u", "CREATE TRIGGER app.tr");
+  skip("CREATE DEFINER=CURRENT_USER() PROCEDURE p() DROP TABLE t", "CREATE PROCEDURE app.p", true);
+  skip("CREATE OR REPLACE AGGREGATE FUNCTION f(x INT) RETURNS INT RETURN 1", "CREATE FUNCTION app.f", true);
+  skip("CREATE PACKAGE BODY shop.pb AS END", "CREATE PACKAGE BODY shop.pb", true);
+  skip("ALTER EVENT e DISABLE", "ALTER EVENT app.e");
+  skip("DROP TRIGGER shop.tr", "DROP TRIGGER shop.tr");
+  skip("CREATE INDEX i USING BTREE ON t (a(5), b DESC) COMMENT 'x'", "CREATE INDEX i ON app.t");
+  skip("CREATE UNIQUE INDEX IF NOT EXISTS i ON shop.t (a)", "CREATE INDEX i ON shop.t");
+  skip("CREATE OR REPLACE UNIQUE INDEX i ON t (a)", "CREATE INDEX i ON app.t", false, {"i"});
+  skip("DROP INDEX `i x` ON t", "DROP INDEX i x ON app.t", false, {"i x"});
+  skip("ALTER TABLE t ADD INDEX (a, b(3)) COMMENT 'a, b', ADD UNIQUE KEY u (c), ADD FULLTEXT f (d), "
+       "ADD CONSTRAINT c UNIQUE (e), ADD CONSTRAINT UNIQUE (g) USING HASH KEY_BLOCK_SIZE=4 NOT IGNORED, "
+       "ADD INDEX IF NOT EXISTS z USING BTREE (a DESC), ADD FULLTEXT KEY y (d) WITH PARSER n, ADD VECTOR INDEX (e) M=8 DISTANCE=cosine, DROP INDEX i, DROP KEY IF EXISTS `k`",
+       "ALTER TABLE app.t" + options, false, {"i", "k"});
+  skip("ALTER ONLINE TABLE IF EXISTS shop.t WAIT 5 RENAME INDEX a TO b, ALTER INDEX b NOT IGNORED, ALGORITHM=INPLACE, "
+       "LOCK=NONE", "ALTER TABLE shop.t" + options, false, {"a"});
+  skip("ALTER TABLE t COMMENT='x' AUTO_INCREMENT=5, ENGINE = InnoDB, FORCE, DISABLE KEYS", "ALTER TABLE app.t" + options);
+  for (const auto &query : {
+           "", "CREATE", "CREATE TABLE view (x INT)", "CREATE TABLE t AS SELECT 1", "CREATE OR REPLACE TABLE t (x INT)",
+           "DROP TABLE t", "DROP TABLE view", "TRUNCATE TABLE t", "RENAME TABLE user TO u", "CREATE DATABASE d",
+           "DROP DATABASE d", "ALTER DATABASE d CHARACTER SET latin1", "CREATE SEQUENCE s", "SET x = 1",
+           "REPAIR TABLE t", "ANALYZE DELETE FROM t", "INSERT INTO t VALUES (1)", "DELETE FROM t", "CALL p()",
+           "CREATE UNIQUE VIEW v AS SELECT 1", "CREATE UNIQUE TABLE t (x INT)", "ALTER INDEX i ON t",
+           "DROP INDEX `PRIMARY` ON t", "DROP INDEX i", "/*! CREATE */ VIEW v AS SELECT 1",
+           "/*!100000 CREATE */ VIEW v AS SELECT 1", "/*!50700 CREATE */ VIEW v AS SELECT 1", "/* CREATE VIEW v AS SELECT 1",
+           "/*!!50001 CREATE */ VIEW v AS SELECT 1", "/*M!100001 CREATE */ VIEW v AS SELECT 1",
+           "ALTER TABLE t", "ALTER TABLE t ADD COLUMN x INT", "ALTER TABLE t ADD x INT", "ALTER TABLE t ADD `key` INT",
+           "ALTER TABLE t ADD INDEX i (a), ADD x INT", "ALTER TABLE t ADD INDEX i (a), DROP x",
+           "ALTER TABLE t ADD PRIMARY KEY (a)", "ALTER TABLE t DROP PRIMARY KEY", "ALTER TABLE t DROP KEY `primary`",
+           "ALTER TABLE t ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES u (a)", "ALTER TABLE t DROP CONSTRAINT c",
+           "ALTER TABLE t ADD CONSTRAINT c PRIMARY KEY (a)", "ALTER TABLE t DROP FOREIGN KEY c",
+           "ALTER TABLE t ADD vector INT", "ALTER TABLE t ADD vector INT(11)", "ALTER TABLE t ADD vector VARCHAR(10) DEFAULT 'a'",
+           "ALTER TABLE t ADD INDEX i (a), ADD vector INT AFTER id", "ALTER TABLE t ADD INDEX i (a) AFTER b",
+           "ALTER TABLE t ADD INDEX i (a /*M!999999 ( */ ), DROP COLUMN b /*M!999999 ) */", "CREATE VIEW `a\nb` AS SELECT 1",
+           "ALTER TABLE t ADD INDEX i (a) PARTITION BY HASH (a)", "ALTER TABLE t REMOVE PARTITIONING",
+           "ALTER TABLE t ADD INDEX i (a", "ALTER TABLE t ADD INDEX i (a))", "ALTER TABLE t ADD INDEX i (a);DROP TABLE t",
+           "ALTER TABLE t ENGINE=MyISAM", "ALTER TABLE t COMMENT='x' DEFAULT CHARSET=latin1", "ALTER TABLE t COMMENT='a\\'b'",
+           "ALTER TABLE t CONVERT TO CHARACTER SET latin1", "ALTER TABLE t RENAME TO u", "ALTER TABLE t RENAME u",
+           "ALTER TABLE t RENAME COLUMN a TO b", "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1", "ALTER TABLE t ALTER a DROP DEFAULT",
+           "ALTER IGNORE TABLE t ADD UNIQUE (a)", "ALTER TABLE t MODIFY a INT", "ALTER TABLE t ORDER BY a",
+           "ALTER TABLE t DROP PARTITION p", "ALTER TABLE t DISCARD TABLESPACE", "ALTER TABLE t FORCE, DROP COLUMN a"})
+    Check(!myduck::cdc::SkipDdl(query, "app"), std::string("skipped: ") + query);
+}
 }
 
 int main()
@@ -354,6 +427,7 @@ int main()
     Filtered();
     Swaps();
     Boundaries();
+    Skipped();
     std::cout << "CDC DDL tests passed\n";
     return 0;
   }
