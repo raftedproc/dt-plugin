@@ -555,21 +555,50 @@ SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string 
   }
   {
     std::map<std::pair<std::string, std::string>, size_t> wanted;
+    std::set<std::pair<size_t, std::string>> period_ends;
     for (const auto *tables : {&transferred, static_cast<const std::vector<TableKey> *>(&schema.visible)}) {
       for (const auto &table : *tables) {
         if (wanted.emplace(std::make_pair(lower(table.database), lower(table.table)), schema.columns.size()).second) {
-          schema.columns.push_back({table, {}, {}, {}, {}});
+          schema.columns.push_back({table, {}, {}, {}, {}, {}});
         }
       }
     }
+    const auto place = [&](const std::string &database, const std::string &table) {
+      const auto found = wanted.find({lower(database), lower(table)});
+      if (found == wanted.end() || config.expected_lower_case_table_names > 0) {
+        return found;
+      }
+      const auto &name = schema.columns[found->second].name;
+      return name.database == database && name.table == table ? found : wanted.end();
+    };
     for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,"
-                          "IF(DATA_TYPE IN ('enum','set'),'',IFNULL(CHARACTER_SET_NAME,'')) FROM information_schema.COLUMNS "
+                          "IF(DATA_TYPE IN ('enum','set'),'',IFNULL(CHARACTER_SET_NAME,'')),IFNULL(GENERATION_EXPRESSION,'') "
+                          "FROM information_schema.COLUMNS "
                           "WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys') "
-                          "ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION", 4)) {
-      const auto found = wanted.find({lower(row[0]), lower(row[1])});
+                          "ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION", 5)) {
+      const auto found = place(row[0], row[1]);
       if (found != wanted.end()) {
+        if (row[4] == "ROW END") {
+          period_ends.emplace(found->second, row[2]);
+        }
         schema.columns[found->second].columns.push_back(std::move(row[2]));
         schema.columns[found->second].charsets.push_back(std::move(row[3]));
+      }
+    }
+    std::map<std::pair<size_t, std::string>, std::pair<bool, std::vector<std::string>>> unique;
+    for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,INDEX_NAME,COLUMN_NAME,IF(NULLABLE='YES','1','') FROM information_schema.STATISTICS "
+                          "WHERE NON_UNIQUE=0 AND TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys') "
+                          "ORDER BY TABLE_SCHEMA,TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX", 5)) {
+      const auto found = place(row[0], row[1]);
+      if (found != wanted.end() && !period_ends.count({found->second, row[3]})) {
+        auto &index = unique[{found->second, row[2]}];
+        index.first |= !row[4].empty();
+        index.second.push_back(std::move(row[3]));
+      }
+    }
+    for (auto &index : unique) {
+      if (!index.second.first) {
+        schema.columns[index.first.first].uniques.push_back(std::move(index.second.second));
       }
     }
     for (const auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE TABLE_TYPE='SEQUENCE'", 2)) {
@@ -579,7 +608,7 @@ SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string 
                                 "UNION SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE TABLE_TYPE='SYSTEM VERSIONED' "
                                 "UNION SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.COLUMNS WHERE COLUMN_TYPE LIKE '%COMPRESSED%'",
                                 2)) {
-      const auto found = wanted.find({lower(row[0]), lower(row[1])});
+      const auto found = place(row[0], row[1]);
       if (found != wanted.end()) {
         for (auto &created : rows("SHOW CREATE TABLE " + quoted(row[0]) + "." + quoted(row[1]), 2)) {
           auto &definition = schema.columns[found->second].definition;
@@ -598,7 +627,7 @@ SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string 
     }
     for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_COLLATION FROM information_schema.TABLES "
                           "WHERE TABLE_COLLATION IS NOT NULL AND TABLE_TYPE IN ('BASE TABLE','SYSTEM VERSIONED')", 3)) {
-      const auto found = wanted.find({lower(row[0]), lower(row[1])});
+      const auto found = place(row[0], row[1]);
       if (found != wanted.end()) {
         schema.columns[found->second].collation = std::move(row[2]);
       }
@@ -728,7 +757,11 @@ static std::string Fingerprint(const SourceSchema &schema) {
     put(table.name.table);
     put(table.collation);
     put(table.definition);
-    for (const auto *names : {&table.columns, &table.charsets}) {
+    std::vector<const std::vector<std::string> *> lists{&table.columns, &table.charsets};
+    for (const auto &index : table.uniques) {
+      lists.push_back(&index);
+    }
+    for (const auto *names : lists) {
       put(std::to_string(names->size()));
       for (const auto &name : *names) {
         put(name);

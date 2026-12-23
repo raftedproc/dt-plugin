@@ -53,6 +53,7 @@ struct SourceSchema
     TableKey name;
     std::string collation, definition;
     std::vector<std::string> columns, charsets;
+    std::vector<std::vector<std::string>> uniques;
   };
   std::vector<Table> columns;
   std::vector<std::pair<std::string, std::string>> databases;

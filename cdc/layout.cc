@@ -58,6 +58,19 @@ Layouts Layouts::Load(const std::string &stored, bool folded)
     auto database = Take(stored, offset);
     out.sequences_.emplace(std::move(database), Take(stored, offset));
   }
+  for (auto count = total(); count; --count)
+  {
+    auto database = Take(stored, offset);
+    out.guessed_.emplace(std::move(database), Take(stored, offset));
+  }
+  for (auto count = total(); count; --count)
+  {
+    Columns columns;
+    columns.first.database = Take(stored, offset);
+    columns.first.table = Take(stored, offset);
+    for (auto names = total(); names; --names) columns.second.push_back(Take(stored, offset));
+    out.expected_.push_back(std::move(columns));
+  }
   while (offset < stored.size())
   {
     Id id;
@@ -119,6 +132,20 @@ std::string Layouts::Store() const
   {
     Put(out, sequence.first);
     Put(out, sequence.second);
+  }
+  Put(out, std::to_string(guessed_.size()));
+  for (const auto &table : guessed_)
+  {
+    Put(out, table.first);
+    Put(out, table.second);
+  }
+  Put(out, std::to_string(expected_.size()));
+  for (const auto &columns : expected_)
+  {
+    Put(out, columns.first.database);
+    Put(out, columns.first.table);
+    Put(out, std::to_string(columns.second.size()));
+    for (const auto &name : columns.second) Put(out, name);
   }
   for (const auto &table : tables_)
   {
@@ -365,13 +392,24 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
   const TableKey table{plan.database, plan.table};
   if (plan.backlog)
   {
-    for (const auto &dropped : plan.dropped) created_.erase(Key(dropped));
+    for (const auto &dropped : plan.dropped)
+    {
+      created_.erase(Key(dropped));
+      guessed_.erase(Key(dropped));
+    }
     if (plan.operation == "CREATE" && plan.selected && !exists)
     {
+      const bool guessed = plan.like.table.empty() ? plan.default_collation : !Certain(plan.like, true) || Guessed(plan.like);
       created_.erase(Key(table));
+      guessed_.erase(Key(table));
+      if (guessed) guessed_.insert(Key(table));
       if (plan.like.table.empty() || Certain(plan.like, true)) created_.insert(Key(table));
     }
-    for (const auto &rename : plan.renames) if (created_.erase(Key(rename.first))) created_.insert(Key(rename.second));
+    for (const auto &rename : plan.renames)
+    {
+      if (created_.erase(Key(rename.first))) created_.insert(Key(rename.second));
+      if (guessed_.erase(Key(rename.first))) guessed_.insert(Key(rename.second));
+    }
   }
   for (const auto &dropped : plan.dropped) tables_.erase(Key(dropped));
   for (const auto &sequence : plan.dropped_sequences) sequences_.erase(Key(sequence));

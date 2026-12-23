@@ -1887,7 +1887,7 @@ public:
     plan.nothing = plan.operation == "ALTER" && suffix.empty() && plan.needs_empty.empty();
     plan.body = std::move(suffix);
     plan.needs_utf8mb4 = charset_given;
-    plan.needs_table = table_default;
+    plan.needs_table = plan.default_collation = table_default;
     return std::move(plan);
   }
   DdlPlan Database(const std::string &verb)

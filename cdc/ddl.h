@@ -64,7 +64,7 @@ struct DdlPlan
   bool existed = false;
   bool references = false;
   std::vector<std::pair<std::string, std::string>> texts;
-  bool conditional = false;
+  bool conditional = false, default_collation = false;
   bool engine_without_keys = false, engine_named = false;
   bool utf8_alias = false, utf8_table = false;
   std::vector<std::string> utf8_columns;

@@ -1005,25 +1005,52 @@ struct Applier::Impl : Link
     Sql(std::string("INSERT INTO ") + KEYS + " VALUES (" + Hex(stream) + "," +
         std::to_string(cascades_since) + "," + Hex(source_tables.Store()) + "," + Hex(cascades.Store()) + ")");
   }
-  bool OtherOrder(const TableKey &table, std::vector<std::string> wanted)
+  static std::vector<std::string> Described(const SourceSchema::Table &source)
   {
+    auto out = source.columns;
+    for (const auto &index : source.uniques)
+    {
+      out.push_back("\n");
+      out.insert(out.end(), index.begin(), index.end());
+    }
+    return out;
+  }
+  bool SameColumns(const SourceSchema::Table &source)
+  {
+    const auto columns = TargetColumns(source.name);
+    return std::equal(columns.begin(), columns.end(), source.columns.begin(), source.columns.end(),
+                      [](const ReferencedColumn &column, const std::string &name) { return SameFolded(column.name, name); });
+  }
+  std::string Difference(const TableKey &table, std::vector<std::string> wanted)
+  {
+    for (auto &name : wanted) name = FoldName(name);
+    if (wanted.empty()) return {};
+    const auto indexes = std::find(wanted.begin(), wanted.end(), "\n");
     std::vector<std::string> names;
     for (const auto &column : TargetColumns(table)) names.push_back(FoldName(column.name));
-    for (auto &name : wanted) name = FoldName(name);
-    return names != wanted && std::is_permutation(names.begin(), names.end(), wanted.begin(), wanted.end());
-  }
-  [[noreturn]] static void RefuseOrder(const TableKey &table)
-  {
-    throw std::runtime_error("DT: the columns of " + table.database + "." + table.table + " have another order on the "
-                             "target than on the source, so values would go to wrong columns; create the table with the "
-                             "order of the source and take a new snapshot");
+    if (!std::equal(names.begin(), names.end(), wanted.begin(), indexes) &&
+        std::is_permutation(names.begin(), names.end(), wanted.begin(), indexes))
+      return "the columns of " + table.database + "." + table.table + " have another order on the target than on the source, so "
+             "values would go to wrong columns; create the table with the order of the source and take a new snapshot";
+    std::set<std::string> key;
+    for (const auto &row : Sql("SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE INDEX_NAME='PRIMARY' AND " +
+                               AnyCaseFilter(table.database, table.table), 1)) key.insert(FoldName(row[0]));
+    if (key.empty()) return {};
+    for (auto index = indexes; index != wanted.end();)
+    {
+      const auto next = std::find(index + 1, wanted.end(), "\n");
+      if (std::all_of(index + 1, next, [&](const std::string &name) { return key.count(name) != 0; })) return {};
+      index = next;
+    }
+    return "the PRIMARY KEY of " + table.database + "." + table.table + " on the target is not unique on the source, so rows would "
+           "replace each other; create the table with the key of the source, or without one if it has none, and take a new snapshot";
   }
   void CheckSourceTables()
   {
     source_tables.Check();
     if (source_tables.Expected().empty()) return;
     for (const auto &source : source_tables.Expected())
-      if (OtherOrder(source.first, source.second)) RefuseOrder(source.first);
+      if (const auto difference = Difference(source.first, source.second); !difference.empty()) throw std::runtime_error("DT: " + difference);
     source_tables.ForgetExpected();
     StoreSourceTables();
   }
@@ -1036,9 +1063,13 @@ struct Applier::Impl : Link
   {
     if (!layouts_known)
     {
-      if (!cascades_on && schema.start == schema.position)
+      if (!cascades_on)
         for (const auto &source : schema.columns)
-          if (OtherOrder(source.name, source.columns)) RefuseOrder(source.name);
+        {
+          const auto difference = Difference(source.name, Described(source));
+          if (schema.start != schema.position && (!difference.empty() || !SameColumns(source))) layouts.Expect({source.name, Described(source)});
+          else if (!difference.empty()) throw std::runtime_error("DT: " + difference);
+        }
       for (const auto &source : schema.columns)
       {
         TableLayout layout;
@@ -1112,7 +1143,7 @@ struct Applier::Impl : Link
     cascades = std::move(read);
     source_tables = SourceTables(std::move(schema.start), std::move(schema.position), missing, folded);
     for (auto &source : schema.columns)
-      if (OtherOrder(source.name, source.columns)) source_tables.Expect({source.name, std::move(source.columns)});
+      if (!SameColumns(source) || !Difference(source.name, Described(source)).empty()) source_tables.Expect({source.name, Described(source)});
     CheckSourceTables();
     cascades_since = cascades.Empty() ? 0 : checkpoint.sequence;
     Sql("BEGIN");
@@ -1278,10 +1309,11 @@ struct Applier::Impl : Link
       else if (text || checked) column.convert = [](std::string_view value) { return std::string(value); };
       if (checked)
       {
-        if (!text || charset->second == TableLayout::kOtherLength)
-          column.convert = [then = column.convert, name = table.database + "." + table.table](std::string_view value) {
+        const bool other = text && charset->second != TableLayout::kOtherLength;
+        if (!other || layouts.Guessed(table))
+          column.convert = [then = column.convert, other, name = table.database + "." + table.table](std::string_view value) {
             const std::string checked_text(value);
-            if (!Ascii(checked_text) && !NameLength(checked_text, true))
+            if ((!Ascii(checked_text) && (NameLength(checked_text, true) != 0) == other) || (!other && TwoBytes(checked_text)))
               throw std::runtime_error("DT: a text of " + name + " is not in the character set that the table had when the tables of "
                                        "the source were read; it was changed after the snapshot and before the first start, take a new snapshot");
             return then(value);
@@ -2722,6 +2754,18 @@ struct Applier::Impl : Link
     commit_pending = true;
     committer->Submit(finish);
   }
+  void FinishWindow()
+  {
+    window_end = 0;
+    Settle();
+    layouts.Finish();
+    for (const auto &source : layouts.TakeExpected())
+      if (const auto difference = Difference(source.first, source.second); !difference.empty()) throw std::runtime_error("DT: " + difference);
+    rewrites.clear();
+    Sql("BEGIN");
+    SaveLayouts();
+    Commit();
+  }
   void Poll()
   {
     if (inject_pending && !InjectBusy()) JoinInject();
@@ -3207,14 +3251,10 @@ struct Applier::Impl : Link
       if (identified && layouts.Pending() && !layouts.Backlog(domain, sequence))
       {
         if (end != begin) break;
-        Settle();
-        layouts.Finish();
-        rewrites.clear();
-        Sql("BEGIN");
-        SaveLayouts();
-        Commit();
+        FinishWindow();
       }
       backlog = identified && layouts.Backlog(domain, sequence);
+      if (identified && layouts.Ends(domain, sequence)) window_end = record.sequence;
       if (identified && source_tables.Before(domain, sequence))
       {
         if (end != begin) break;
@@ -3363,7 +3403,11 @@ Checkpoint Applier::Staged()
 }
 void Applier::Settle()
 {
-  try { impl_->Settle(); }
+  try
+  {
+    impl_->Settle();
+    if (impl_->window_end && impl_->checkpoint.sequence >= impl_->window_end && impl_->layouts.Pending()) impl_->FinishWindow();
+  }
   catch (...)
   {
     impl_->failed = true;
