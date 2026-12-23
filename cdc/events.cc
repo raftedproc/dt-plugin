@@ -223,7 +223,7 @@ static bool ParseSelectedFormat(std::string_view event)
   return checksum;
 }
 
-static unsigned Utf8mb4Collation(std::string_view status)
+static unsigned Utf8mb4Collation(std::string_view status, unsigned &client)
 {
   constexpr unsigned utf8mb4= 45;
   size_t at= 0;
@@ -237,7 +237,10 @@ static unsigned Utf8mb4Collation(std::string_view status)
     case 0: case 3: case 10: at+= 4; break;
     case 1: case 9: case 129: at+= 8; break;
     case 2: text(); ++at; break;
-    case 4: at+= 6; break;
+    case 4:
+      if (left(2)) client= unsigned(byte(at) | byte(at + 1) << 8);
+      at+= 6;
+      break;
     case 5: case 6: text(); break;
     case 7: case 8: at+= 2; break;
     case 11: text(); if (at < status.size()) text(); break;
@@ -266,9 +269,10 @@ static QueryEvent ReadQuery(std::string_view event, size_t end)
   size_t offset= 32 + status;
   Require(offset < end && length < end - offset && event.find('\0', offset) == offset + length,
           "invalid query database");
-  return {std::string(event.substr(offset, length)),
-          std::string(event.substr(offset + length + 1, end - offset - length - 1)),
-          Utf8mb4Collation(event.substr(32, status))};
+  QueryEvent query{std::string(event.substr(offset, length)),
+                   std::string(event.substr(offset + length + 1, end - offset - length - 1))};
+  query.utf8mb4_collation= Utf8mb4Collation(event.substr(32, status), query.client_collation);
+  return query;
 }
 
 constexpr unsigned kStartAlter= 2, kCommitAlter= 4, kRollbackAlter= 8;
@@ -1392,8 +1396,8 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
           event[db_offset + db_length] != 0)
         throw std::runtime_error("CDC: invalid query database");
       QueryEvent query{std::string(event.substr(db_offset, db_length)),
-                       std::string(event.substr(db_offset + db_length + 1, end - db_offset - db_length - 1)),
-                       Utf8mb4Collation(event.substr(32, status_length))};
+                       std::string(event.substr(db_offset + db_length + 1, end - db_offset - db_length - 1))};
+      query.utf8mb4_collation= Utf8mb4Collation(event.substr(32, status_length), query.client_collation);
       auto upper= NormalizeQuery(query);
       if (upper == "BEGIN")
         continue;

@@ -1100,7 +1100,7 @@ struct Applier::Impl : Link
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
             record.sequence == checkpoint.sequence + 1 && (row[8] == "0" || row[8] == "1"),
             "DDL journal checkpoint mismatch");
-    auto plan = Plan(row[3], selection ? std::string() : database);
+    auto plan = Plan(row[3], selection ? std::string() : database, {{}, {}, true});
     Require(plan.selected, "DDL journal outside table selection");
     Require(plan.journal == row[3], "noncanonical DDL journal");
     if (!plan.swap_moves.empty())
@@ -1121,7 +1121,7 @@ struct Applier::Impl : Link
       const auto collation = TableCollation(Source("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE " +
                                                    AnyCaseFilter(plan.database, plan.table), 1));
       if (plan.text && !Utf8Collation(collation)) RefuseCollation(plan, collation);
-      plan = Plan(row[3], selection ? std::string() : database, {collation, collation});
+      plan = Plan(row[3], selection ? std::string() : database, {collation, collation, true});
     }
     if (action == DdlRecoveryAction::Compare)
     {
@@ -1213,12 +1213,11 @@ struct Applier::Impl : Link
   void SkipDdl(const struct SkippedDdl &skipped, const SpoolRecord &record)
   {
     if (!skipped.dropped_indexes.empty() && Transferred(skipped.table))
-      for (const auto &index : Sql("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE NON_UNIQUE=0 "
-                                   "AND INDEX_NAME<>'PRIMARY' AND " +
-                                   AnyCaseFilter(skipped.table.database, skipped.table.table), 1))
-        for (const auto &name : skipped.dropped_indexes)
-          if (Lower(name) == Lower(index[0]))
-            throw std::runtime_error("DT: the source no longer has the unique index " + name + " of " +
+      for (const auto &name : skipped.dropped_indexes)
+        if (!Sql("SELECT 1 FROM information_schema.STATISTICS WHERE NON_UNIQUE=0 AND INDEX_NAME<>'PRIMARY' AND "
+                 "INDEX_NAME=CONVERT(" + Hex(name) + " USING utf8mb4) AND " +
+                 AnyCaseFilter(skipped.table.database, skipped.table.table) + " LIMIT 1", 1).empty())
+          throw std::runtime_error("DT: the source no longer has the unique index " + name + " of " +
                                      skipped.table.database + "." + skipped.table.table + ", and the target still "
                                      "enforces it; drop it on the target and enable the transfer again");
     Sql("BEGIN");
@@ -1239,18 +1238,30 @@ struct Applier::Impl : Link
     NoteSkippedDdl(skipped.what + " at " + record.source_file + ":" + std::to_string(record.source_position),
                    skipped.changes_queries);
   }
+  bool Utf8Client(const QueryEvent &ddl)
+  {
+    if (std::none_of(ddl.query.begin(), ddl.query.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
+      return false;
+    return Sql("SELECT 1 FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
+               "WHERE CHARACTER_SET_NAME IN ('utf8mb3','utf8mb4') AND ID=" + std::to_string(ddl.client_collation), 1).size() == 1;
+  }
   void Ddl(const SpoolRecord &record, const Effects &effects)
   {
     Duration duration{timings.ddl_us};
-    if (const auto skipped = myduck::cdc::SkipDdl(effects.ddl.query, effects.ddl.database))
+    const bool utf8 = Utf8Client(effects.ddl);
+    if (const auto skipped = myduck::cdc::SkipDdl(effects.ddl.query, effects.ddl.database, utf8))
     {
       SkipDdl(*skipped, record);
       return;
     }
-    auto plan = Plan(effects.ddl.query, effects.ddl.database);
+    auto plan = Plan(effects.ddl.query, effects.ddl.database, {{}, {}, utf8});
     CheckForeignKeysAt(plan, record.payload);
     if (plan.selected && (plan.needs_utf8mb4 || plan.needs_table || plan.text))
-      plan = Plan(effects.ddl.query, effects.ddl.database, SourceCollations(plan, effects.ddl.utf8mb4_collation));
+    {
+      auto collations = SourceCollations(plan, effects.ddl.utf8mb4_collation);
+      collations.utf8_names = utf8;
+      plan = Plan(effects.ddl.query, effects.ddl.database, collations);
+    }
     if (!plan.selected)
     {
       Sql("BEGIN");

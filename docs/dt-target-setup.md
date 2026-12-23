@@ -237,6 +237,7 @@ Do not set `duckdb-cdc-database` and `duckdb-cdc-include-tables` together. If in
   Convert a table of the engines CONNECT, FEDERATED or MERGE to InnoDB only before the snapshot: its rows are not in the source log.
 
   An ALTER that also changes something else, for example the primary key or a foreign key, stops the stream as before. So does REPAIR, which can remove rows.
+- Names of columns and keys may have any characters except a backslash and control characters, for example Cyrillic letters, `.` or `#`. For letters outside ASCII the client on the source must use UTF-8 (`SET NAMES utf8mb4`). Names of tables and databases may have only ASCII characters without `/`, `.` and `#`, and a text `DEFAULT` only ASCII characters. Otherwise the stream stops, and the error names the reason.
 - Comments in DDL are allowed, except `/*! ... */` and `/*M! ... */`, whose content the source runs; in statements that are skipped, versions below 50700, as in dumps, are allowed too. An ALTER that the source logs in two phases runs on the target when the source has finished it. A MEMORY table is emptied on the target after a restart of the source, as the source logs it.
 - These source events stop the stream with ERROR:
   - a SEQUENCE in a selected database: its first `NEXTVAL` changes a table that the target does not have. List the tables one by one in `duckdb-cdc-include-tables`, or keep sequences in another database;

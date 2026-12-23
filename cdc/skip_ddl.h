@@ -17,6 +17,7 @@ struct SkippedDdl
   std::vector<std::string> dropped_indexes;
 };
 
-std::optional<SkippedDdl> SkipDdl(const std::string &query, const std::string &default_database);
+std::optional<SkippedDdl> SkipDdl(const std::string &query, const std::string &default_database,
+                                  bool utf8_names = false);
 
 }

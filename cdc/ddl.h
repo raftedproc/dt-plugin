@@ -78,6 +78,7 @@ struct DdlCollations
 {
   std::string table;
   std::string utf8mb4;
+  bool utf8_names = false;
 };
 
 size_t SkipComment(const std::string &query, size_t offset);

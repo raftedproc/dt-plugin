@@ -22,6 +22,7 @@ struct QueryEvent
   std::string database;
   std::string query;
   unsigned utf8mb4_collation= 45;
+  unsigned client_collation= 0;
 };
 
 struct RowCounts

@@ -32,6 +32,10 @@ STATEMENTS = [
     "INSERT INTO x VALUES(1,'a'),(2,'b')",
     "UPDATE x SET b='c' WHERE id=1",
     'ALTER TABLE t DROP INDEX uv, DROP KEY iv',
+    "SET NAMES utf8mb4; ALTER TABLE x ADD COLUMN `\u0438\u043c\u044f` INT",
+    "SET NAMES utf8mb4; ALTER TABLE x ADD INDEX `\u043f\u043e \u0438\u043c\u0435\u043d\u0438`(\u0438\u043c\u044f) COMMENT '\u0438\u043d\u0434\u0435\u043a\u0441'",
+    'INSERT INTO x VALUES(3,3,3)',
+    "SET NAMES utf8mb4; DROP INDEX `\u043f\u043e \u0438\u043c\u0435\u043d\u0438` ON x",
     'DROP TRIGGER tr',
     'DROP VIEW w',
     'DROP PROCEDURE p',
@@ -41,7 +45,7 @@ STATEMENTS = [
     'DROP ROLE reader',
     'UPDATE t SET v=v+1',
 ]
-ROWS = ('INSERT', 'UPDATE', 'CALL')
+ROWS = ('INSERT', 'UPDATE', 'CALL', 'SET NAMES utf8mb4; ALTER TABLE x ADD COLUMN')
 
 
 def stopped(label, message):
@@ -102,6 +106,10 @@ def unique():
     c.disable()
     c.enable()
     c.drain('after the index is dropped on the target', ('t', 'q'))
+    c.sql('target', 'SET NAMES utf8mb4; SET SESSION sql_log_bin=0; CREATE UNIQUE INDEX `\u0438\u043c\u044f` ON cdc_test.q(id, v)')
+    c.sql('source', 'SET NAMES utf8mb4; SET SESSION sql_log_bin=0; CREATE UNIQUE INDEX `\u0438\u043c\u044f` ON cdc_test.q(id, v); '
+          'SET SESSION sql_log_bin=1; DROP INDEX `\u0418\u041c\u042f` ON cdc_test.q')
+    stopped('a unique index named in another letter case', 'no longer has the unique index')
 
 
 def mixed():

@@ -24,6 +24,14 @@ class Scan
   const std::string &query;
   size_t at = 0;
   bool versioned = false;
+  const bool utf8_names;
+
+  bool Named(char c) const { return Word(c) || (utf8_names && static_cast<unsigned char>(c) >= 0x80); }
+  bool Refused(char c) const
+  {
+    const auto byte = static_cast<unsigned char>(c);
+    return byte < 32 || byte == 127 || (byte > 127 && !utf8_names);
+  }
 
   void Space()
   {
@@ -53,13 +61,13 @@ class Scan
     text.clear();
     if (at == query.size()) return;
     const char c = query[at];
-    if (static_cast<unsigned char>(c) < 32 || static_cast<unsigned char>(c) > 126) throw Unknown();
+    if (Refused(c)) throw Unknown();
     if (c == '`' || c == '\'' || c == '"')
     {
       kind = c;
       for (++at;; ++at)
       {
-        if (at >= query.size() || query[at] == '\\' || query[at] < 32 || query[at] > 126) throw Unknown();
+        if (at >= query.size() || query[at] == '\\' || Refused(query[at])) throw Unknown();
         if (query[at] == c)
         {
           if (at + 1 >= query.size() || query[at + 1] != c) break;
@@ -70,10 +78,10 @@ class Scan
       ++at;
       return;
     }
-    if (Word(c))
+    if (Named(c))
     {
       kind = 'w';
-      while (at < query.size() && Word(query[at])) text += query[at++];
+      while (at < query.size() && Named(query[at])) text += query[at++];
       return;
     }
     kind = c;
@@ -84,7 +92,7 @@ public:
   char kind = 'e';
   std::string text;
 
-  explicit Scan(const std::string &sql) : query(sql) { Read(); }
+  Scan(const std::string &sql, bool utf8_names) : query(sql), utf8_names(utf8_names) { Read(); }
   bool Is(const char *word) const { return kind == 'w' && Upper(text) == word; }
   bool Take(const char *word)
   {
@@ -253,9 +261,9 @@ void AlterTable(Scan &scan, SkippedDdl &out, const std::string &database)
   if (scan.kind != 'e') throw Unknown();
 }
 
-SkippedDdl Classify(const std::string &query, const std::string &database)
+SkippedDdl Classify(const std::string &query, const std::string &database, bool utf8_names)
 {
-  Scan scan(query);
+  Scan scan(query, utf8_names);
   SkippedDdl out;
   const auto account = scan.TakeOne({"GRANT", "REVOKE"});
   if (!account.empty())
@@ -352,9 +360,9 @@ SkippedDdl Classify(const std::string &query, const std::string &database)
 }
 }
 
-std::optional<SkippedDdl> SkipDdl(const std::string &query, const std::string &default_database)
+std::optional<SkippedDdl> SkipDdl(const std::string &query, const std::string &default_database, bool utf8_names)
 {
-  try { return Classify(query, default_database); }
+  try { return Classify(query, default_database, utf8_names); }
   catch (const Unknown &) { return std::nullopt; }
   catch (const std::runtime_error &) { return std::nullopt; }
 }

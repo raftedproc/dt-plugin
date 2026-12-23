@@ -194,6 +194,42 @@ def several():
         c.drain('rows of every table around ' + change, tables)
 
 
+NAMED = ("SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,COLUMN_KEY FROM information_schema.COLUMNS "
+         "WHERE TABLE_SCHEMA='cdc_test' AND TABLE_NAME IN ('n','m') ORDER BY 1,ORDINAL_POSITION")
+
+
+def names():
+    c.setup()
+    parent = '`\u043a\u043b\u044e\u0447 #1` INT PRIMARY KEY, v INT'
+    child = 'id INT PRIMARY KEY, `\u0440\u043e\u0434."a"` INT, `\u0438 b` INT'
+    keys = (', FOREIGN KEY(`\u0440\u043e\u0434."a"`) REFERENCES p(`\u043a\u043b\u044e\u0447 #1`) ON DELETE CASCADE ON UPDATE CASCADE, '
+            'FOREIGN KEY(`\u0438 b`) REFERENCES p(`\u043a\u043b\u044e\u0447 #1`) ON DELETE SET NULL')
+    rows = '; INSERT INTO p VALUES(1,1),(2,2),(3,3),(4,4); INSERT INTO f VALUES(1,1,2),(2,2,3),(3,3,1),(4,4,4)'
+    c.sql('source', 'SET NAMES utf8mb4; SET SESSION sql_log_bin=0; USE cdc_test; CREATE TABLE p(' + parent +
+          '); CREATE TABLE f(' + child + keys + ')' + rows)
+    c.sql('target', 'SET NAMES utf8mb4; USE cdc_test; CREATE TABLE p(' + parent + ') ENGINE=DuckDB; CREATE TABLE f(' + child +
+          ') ENGINE=DuckDB' + rows)
+    c.enable()
+    c.sql('source', 'SET NAMES utf8mb4; USE cdc_test; DELETE FROM p WHERE `\u043a\u043b\u044e\u0447 #1`=1')
+    c.ORDER_BY['p'] = 'v'
+    c.drain('cascades over keys with names outside ASCII', ('t', 'p', 'f'))
+    c.check('both actions ran', c.sql('target', 'SELECT * FROM cdc_test.f ORDER BY id'), ['2\t2\t3', '3\t3\tNULL', '4\t4\t4'])
+    c.sql('source', 'SET NAMES utf8mb4; USE cdc_test; CREATE TABLE n(`\u2116` INT, `\u0418\u043c\u044f` VARCHAR(9), `a.b/c#d` INT, id INT, '
+          'PRIMARY KEY(`\u2116`), KEY `k.\u0438`(`a.b/c#d`)); '
+          "INSERT INTO n VALUES(1,'a',1,1),(2,'b',2,2); ALTER TABLE n ADD COLUMN `\u0446\u0435\u043d\u0430 #1` DECIMAL(5,2) DEFAULT 1.5; "
+          "INSERT INTO n VALUES(3,'c',3,3,3); UPDATE n SET `\u0418\u043c\u044f`='d',`a.b/c#d`=9 WHERE `\u2116`=1; "
+          'ALTER TABLE n DROP COLUMN `a.b/c#d`; DELETE FROM n WHERE `\u2116`=2; '
+          'ALTER TABLE n ADD COLUMN \u0433\u043e\u0440\u043e\u0434 CHAR(5); UPDATE n SET \u0433\u043e\u0440\u043e\u0434=\'x\' WHERE id=3')
+    c.drain('columns with names outside ASCII', ('t', 'n'))
+    named = 'SET NAMES utf8mb4; ' + NAMED
+    c.check('their definitions', c.sql('target', named), c.sql('source', named))
+    c.check('the names arrived', '\u0418\u043c\u044f' in ' '.join(c.sql('target', named)))
+    result = c.run(c.client('source') + ['--default-character-set=latin1', '-e', 'CREATE TABLE cdc_test.m(id INT PRIMARY KEY, `\u00e9` INT)'])
+    c.check('a client without UTF-8', result.returncode, 0)
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('it is refused with a reason', 'did not use UTF-8' in values['duckdb_cdc_error'])
+
+
 def bigint():
     c.setup()
     c.sql('source', 'SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.k(id INT PRIMARY KEY, v INT, b BIGINT)')
@@ -227,7 +263,7 @@ def away():
     c.check('its collation', c.sql('target', COLLATIONS), c.sql('source', COLLATIONS))
 
 
-SCENARIOS = {'periods': periods, 'history': history, 'dates': dates, 'bigint': bigint, 'order': order, 'several': several, 'away': away, 'versioned': versioned, 'collations': collations, 'latin': latin, 'latintable': latintable, 'latinadd': latinadd, 'unseen': unseen}
+SCENARIOS = {'periods': periods, 'history': history, 'dates': dates, 'bigint': bigint, 'order': order, 'order_behind': order_behind, 'names': names, 'several': several, 'away': away, 'versioned': versioned, 'collations': collations, 'latin': latin, 'latintable': latintable, 'latinadd': latinadd, 'unseen': unseen}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:

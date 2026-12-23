@@ -236,6 +236,8 @@ def main():
     c.sql('source', 'RENAME TABLE cdc_test.m TO cdc_test.m2; ALTER TABLE cdc_test.m2 ADD COLUMN e DATETIME')
     unmarked('ALTER TABLE cdc_test.m2 ADD COLUMN f BIGINT UNSIGNED DEFAULT 7', ('t', 'm2'))
     unmarked('ALTER TABLE cdc_test.m2 DROP COLUMN a', ('t', 'm2'))
+    unmarked('SET NAMES utf8mb4; CREATE TABLE cdc_test.r2(id INT PRIMARY KEY, `\u0438.\u043c#\u044f` INT) ENGINE=InnoDB', ('t', 'r2'))
+    unmarked('SET NAMES utf8mb4; ALTER TABLE cdc_test.r2 ADD COLUMN `\u0446\u0435\u043d\u0430` INT DEFAULT 3', ('t', 'r2'))
     c.sql('source', 'CREATE TABLE cdc_test.k(a INT, id INT PRIMARY KEY, b INT) ENGINE=InnoDB; '
           'ALTER TABLE cdc_test.k ADD COLUMN c INT; INSERT INTO cdc_test.k VALUES(1,1,1,1)')
     unmarked('ALTER TABLE cdc_test.k DROP COLUMN a', ('t', 'k'))

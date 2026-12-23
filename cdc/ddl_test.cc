@@ -80,6 +80,50 @@ void Supported()
   for (const auto &type : types)
     Check(!PlanDdl("CREATE TABLE t (x " + type + ")", "app", "app").sql.empty(), type);
 }
+void Names()
+{
+  myduck::cdc::DdlCollations utf8;
+  utf8.utf8_names = true;
+  const std::string name = "\xd0\x98\xd0\xbc\xd1\x8f";
+  const auto good = [&](const std::string &query, const std::string &expected) {
+    const auto plan = PlanDdl(query, "app", "app", false, utf8);
+    Check(plan.sql == expected, query + " -> " + plan.sql);
+    Check(PlanDdl(plan.sql, "app", "app", false, utf8).sql == plan.sql, "canonical: " + query);
+  };
+  good("ALTER TABLE t ADD `a#b.c/d` INT", "ALTER TABLE `app`.`t` ADD COLUMN `a#b.c/d` INT");
+  good("ALTER TABLE t ADD COLUMN `" + name + "` INT", "ALTER TABLE `app`.`t` ADD COLUMN `" + name + "` INT");
+  good("ALTER TABLE t ADD " + name + " INT", "ALTER TABLE `app`.`t` ADD COLUMN `" + name + "` INT");
+  good("ALTER TABLE t DROP COLUMN `#`", "ALTER TABLE `app`.`t` DROP COLUMN `#`");
+  good("CREATE TABLE t (`№` INT, `x.y` INT, PRIMARY KEY(`№`), KEY `k." + name + "` (`x.y`))",
+       "CREATE TABLE `app`.`t` (`№` INT, `x.y` INT, PRIMARY KEY (`№`), KEY `k." + name + "` (`x.y`)) ENGINE=DuckDB");
+  good("CREATE TABLE t (`" + name + "` INT, PRIMARY KEY(`\xd0\xb8\xd0\xbc\xd1\x8f`))",
+       "CREATE TABLE `app`.`t` (`" + name + "` INT, PRIMARY KEY (`\xd0\xb8\xd0\xbc\xd1\x8f`)) ENGINE=DuckDB");
+  std::string longest;
+  for (unsigned i = 0; i < 64; ++i) longest += "\xd1\x8f";
+  good("ALTER TABLE t DROP `" + longest + "`", "ALTER TABLE `app`.`t` DROP COLUMN `" + longest + "`");
+  const auto bad = [&](const std::string &query, const std::string &reason, bool client = true) {
+    utf8.utf8_names = client;
+    try { PlanDdl(query, "app", "app", false, utf8); }
+    catch (const std::runtime_error &error)
+    {
+      utf8.utf8_names = true;
+      Check(std::string(error.what()).find(reason) != std::string::npos, query + " -> " + error.what());
+      return;
+    }
+    throw std::runtime_error("accepted: " + query);
+  };
+  bad("ALTER TABLE t ADD `" + name + "` INT", "did not use UTF-8", false);
+  bad("ALTER TABLE t ADD " + name + " INT", "did not use UTF-8", false);
+  bad("ALTER TABLE t ADD `a\\b` INT", "`a\\b` has a control character or a backslash");
+  bad("ALTER TABLE t ADD `a\nb` INT", "the name has a control character");
+  bad("ALTER TABLE t ADD `#mdb_row_no` INT", "reserved");
+  bad("DROP TABLE `" + name + "`", "`" + name + "` of a table");
+  bad("DROP TABLE `a#b`", "`a#b` of a table");
+  for (const auto &broken : {"\xd0", "\xff", "\xc0\xaf", "\xed\xa0\x80", "\xe0\x80\x80", "\xf0\x9f\x98\x80"})
+    bad("ALTER TABLE t ADD `x" + std::string(broken) + "` INT", "unsupported CDC DDL");
+  bad("ALTER TABLE t DROP `" + longest + "a`", "unsupported CDC DDL");
+  bad("ALTER TABLE t ADD x TEXT DEFAULT '" + name + "'", "a text value has letters outside ASCII");
+}
 void Rejected()
 {
   const std::vector<std::string> cases = {
@@ -390,6 +434,17 @@ void Skipped()
   skip("ALTER ONLINE TABLE IF EXISTS shop.t WAIT 5 RENAME INDEX a TO b, ALTER INDEX b NOT IGNORED, ALGORITHM=INPLACE, "
        "LOCK=NONE", "ALTER TABLE shop.t" + options, false, {"a"});
   skip("ALTER TABLE t COMMENT='x' AUTO_INCREMENT=5, ENGINE = InnoDB, FORCE, DISABLE KEYS", "ALTER TABLE app.t" + options);
+  const std::string name = "\xd0\xb8\xd0\xbc\xd1\x8f";
+  for (const std::string query : {"ALTER TABLE t ADD INDEX `" + name + "` (`" + name + "`) COMMENT '" + name + "'",
+                                  "ALTER TABLE t ADD UNIQUE " + name + " (" + name + "), DROP KEY `" + name + "`",
+                                  "CREATE INDEX " + name + " ON t (a)", "DROP VIEW `" + name + "`"})
+  {
+    Check(!myduck::cdc::SkipDdl(query, "app"), "skipped without UTF-8: " + query);
+    Check(myduck::cdc::SkipDdl(query, "app", true).has_value(), "not skipped: " + query);
+  }
+  for (const std::string query : {"ALTER TABLE t ADD " + name + " INT", "ALTER TABLE t ADD INDEX (" + name + "), DROP " + name,
+                                  "ALTER TABLE t ADD INDEX (" + name + ") " + name, "CREATE TABLE " + name + " (a INT)"})
+    Check(!myduck::cdc::SkipDdl(query, "app", true), "skipped: " + query);
   for (const auto &query : {
            "", "CREATE", "CREATE TABLE view (x INT)", "CREATE TABLE t AS SELECT 1", "CREATE OR REPLACE TABLE t (x INT)",
            "DROP TABLE t", "DROP TABLE view", "TRUNCATE TABLE t", "RENAME TABLE user TO u", "CREATE DATABASE d",
@@ -424,6 +479,7 @@ int main()
   {
     Supported();
     Rejected();
+    Names();
     Filtered();
     Swaps();
     Boundaries();

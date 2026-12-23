@@ -80,6 +80,16 @@ int main()
     for (unsigned i= 0; i < 4; ++i) query[9 + i]= (length >> (8 * i)) & 255;
     return DecodeEffects(format + query, "db").ddl.utf8mb4_collation;
   };
+  {
+    auto query= Query("CREATE TABLE t (id INT)");
+    const std::string status= std::string(5, 0) + std::string("\x04\x33\x00\x2d\x00\x08\x00", 7);
+    query[30]= char(status.size());
+    query.insert(32, status);
+    const unsigned length= query.size();
+    for (unsigned i= 0; i < 4; ++i) query[9 + i]= (length >> (8 * i)) & 255;
+    Need(DecodeEffects(format + query, "db").ddl.client_collation == 51);
+    Need(DecodeEffects(format + Query("CREATE TABLE t (id INT)"), "db").ddl.client_collation == 0);
+  }
   const std::string flags(5, 0), mode= std::string(1, 1) + std::string(8, 2);
   Need(collated("") == 45 && collated(flags + mode) == 45);
   Need(collated(flags + mode + std::string("\x06\x03std\x83\x02\x21\x00\x22\x00\x2d\x00\xe0\x00\x04", 15) +
