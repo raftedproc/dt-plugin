@@ -217,9 +217,36 @@ def nulls():
     refused('a column with NULLs', "SET sql_mode=''; ALTER TABLE cdc_test.x ADD b INT, MODIFY w INT NOT NULL", '`w` became NOT NULL')
 
 
+def without_a_key():
+    c.setup()
+    c.enable()
+    refused('the default of the target', 'CREATE TABLE cdc_test.x(a INT)', 'duckdb_require_primary_key=OFF')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=OFF')
+    c.wait_state('STOPPED', allow_error=True)
+    c.sql('target', 'SET GLOBAL duckdb_require_primary_key=OFF')
+    c.enable()
+    for count, case in enumerate((
+            "INSERT INTO x VALUES(1),(1),(NULL),(NULL); DELETE FROM x WHERE a=1 LIMIT 1; UPDATE x SET a=5 WHERE a IS NULL LIMIT 1",
+            "CREATE TABLE y(id INT PRIMARY KEY, v INT); INSERT INTO y VALUES(1,1),(2,2); BEGIN; UPDATE y SET v=9; INSERT INTO x VALUES(7),(7); "
+            "DELETE FROM y WHERE id=1; UPDATE x SET a=8 WHERE a=7 LIMIT 1; COMMIT",
+            "CREATE TABLE z(a FLOAT, d DECIMAL(30,10), s VARCHAR(20), e ENUM('a','b'), t DATETIME(6), b BLOB, j TEXT); "
+            "INSERT INTO z VALUES(0.1,1.5,'ёж','a','2024-01-02 03:04:05.678','q','я'),(0.1,1.5,'ёж','a','2024-01-02 03:04:05.678','q','я'); "
+            "UPDATE z SET a=a*3 LIMIT 1; DELETE FROM z WHERE s='ёж' LIMIT 1",
+            "CREATE TABLE w(id INT PRIMARY KEY, v INT); INSERT INTO w VALUES(1,1),(2,1); ALTER TABLE w DROP PRIMARY KEY; INSERT INTO w VALUES(1,1); "
+            "DELETE FROM w WHERE id=1 LIMIT 1; ALTER TABLE w ADD PRIMARY KEY(id); UPDATE w SET v=5",
+            "CREATE TABLE p(id INT PRIMARY KEY); CREATE TABLE k(p INT, FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE); "
+            "INSERT INTO p VALUES(1),(2); INSERT INTO k VALUES(1),(1),(2),(NULL); UPDATE p SET id=5 WHERE id=1; DELETE FROM p WHERE id=2")):
+        c.sql('source', NAMES + 'USE cdc_test; ' + case)
+        compare('a table without a key ' + str(count), count)
+    c.sql('source', 'USE cdc_test; CREATE TABLE r(rowid INT); INSERT INTO r VALUES(1),(1)')
+    compare('a column named rowid', 9)
+    c.sql('source', 'DELETE FROM cdc_test.r LIMIT 1')
+    c.check('a row that cannot be named stops', c.wait_state('ERROR', allow_error=True)['duckdb_cdc_state'], 'ERROR')
+
+
 SCENARIOS = {'alters': lambda: apply(ALTERS), 'creates': lambda: apply(CREATES), 'keys': lambda: apply(KEYS), 'names': lambda: apply(TABLE_NAMES), 'partitions': lambda: apply(PARTITIONS),
              'old_partitions': old_partitions,
-             'nulls': nulls, 'databases': databases, 'unlogged': rows_not_in_the_log}
+             'nulls': nulls, 'databases': databases, 'unlogged': rows_not_in_the_log, 'keyless': without_a_key}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:

@@ -282,7 +282,13 @@ static const char *Hint(unsigned code)
 {
   switch (code)
   {
-  case 1173: return ": the table has no PRIMARY KEY, which the target needs";
+  case 1032: return ": a row that the source changed is not on the target, because another session changed it there or the "
+                    "target was not a copy of the source at the start";
+  case 1071: return ": the key is too long for the target, where every letter counts as 4 bytes; use a shorter key on the source, or leave the table out";
+  case 1118: return ": the row is too long for the target, where every letter counts as 4 bytes; use TEXT for long columns on the source";
+  case 1298: return ": the source ran the statement in a time zone that the target does not know by name; load the time zone tables there "
+                    "with mariadb-tzinfo-to-sql, then switch the data transfer OFF and ON";
+  case 1173: return ": the table has no PRIMARY KEY; set duckdb_require_primary_key=OFF on the target to allow such tables";
   case 1478: case 1910: return ": the DuckDB engine does not support an option or a column of the table";
   case 4025: return ": a row that the table already had breaks a CHECK or is not valid JSON";
   }
@@ -293,6 +299,7 @@ struct Link
 {
   MYSQL *mysql = nullptr;
   bool connected = false;
+  bool finds_equal_rows = false;
   std::string tables;
   uint64_t packet = std::numeric_limits<unsigned long>::max();
 
@@ -516,6 +523,7 @@ struct Applier::Impl : Link
   std::set<std::pair<std::string, std::string>> validated;
   std::map<TableKey, bool, TableKeyLess> checked;
   std::map<TableKey, NativeTableMeta, TableKeyLess> described;
+  std::map<TableKey, bool, TableKeyLess> keyless;
   NativeBatch native;
   RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
@@ -586,6 +594,21 @@ struct Applier::Impl : Link
   {
     return "TABLE_SCHEMA=" + Hex(db) + " AND TABLE_NAME=" + Hex(table);
   }
+  bool Keyless(const TableKey &table)
+  {
+    const auto known = keyless.find(table);
+    if (known != keyless.end()) return known->second;
+    const auto filter = TableFilter(table.database, table.table);
+    const bool out = Sql("SELECT 1 FROM information_schema.STATISTICS WHERE " + filter + " AND INDEX_NAME='PRIMARY' LIMIT 1", 1).empty();
+    keyless.emplace(table, out);
+    return out;
+  }
+  bool AnyKeyless(const Effects &effect)
+  {
+    bool out = false;
+    for (const auto &table : effect.tables) out |= Keyless(table);
+    return out;
+  }
   void Validate(const std::string &db, const std::string &table, bool primary = true)
   {
     Quote(table);
@@ -597,7 +620,7 @@ struct Applier::Impl : Link
     if (!primary) return;
     rows = Sql("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE " + filter +
                " AND INDEX_NAME='PRIMARY'", 1);
-    Require(rows.size() == 1 && Number(rows[0][0]) > 0, "target table requires a primary key");
+    Require(rows.size() == 1 && Number(rows[0][0]) > 0, "target table requires a primary key with this version of the engine");
   }
   Rows Source(const std::string &query, unsigned fields)
   {
@@ -1162,6 +1185,7 @@ struct Applier::Impl : Link
   }
   void Binlog(const std::string &bytes)
   {
+    CheckActive();
     Duration duration{timings.injection_us};
     CheckBinlog(bytes);
     SendBinlog(bytes);
@@ -1304,6 +1328,7 @@ struct Applier::Impl : Link
     for (auto entry = described.begin(); entry != described.end();)
       entry = touched(entry->first.database, entry->first.table) ? described.erase(entry) : std::next(entry);
     checked.clear();
+    keyless.clear();
     rewrites.clear();
     native.Forget();
   }
@@ -1887,6 +1912,7 @@ struct Applier::Impl : Link
     PassDdl(plan, record);
     validated.clear();
     described.clear();
+    keyless.clear();
   }
   void PassDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
@@ -2634,7 +2660,7 @@ struct Applier::Impl : Link
         auto key = std::make_pair(table.database, table.table);
         if (!validated.count(key))
         {
-          Validate(table.database, table.table);
+          Validate(table.database, table.table, !finds_equal_rows);
           if (!CheckColumns(table, payload))
           {
             if (native_on && !native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
@@ -2653,7 +2679,7 @@ struct Applier::Impl : Link
   }
   void CheckActive() const
   {
-    if (!active()) throw LockConflict(0, "DT: stopped in the middle of a big transaction, which is repeated later");
+    if (!active()) throw LockConflict(0, "DT: stopped in the middle of a transaction, which is repeated later");
   }
   void FlushRows()
   {
@@ -2712,6 +2738,8 @@ struct Applier::Impl : Link
   {
     Repeat repeat(*this);
     size_t applied = 0;
+    constexpr uint64_t searched_bytes = 8192;
+    const bool keyless_rows = AnyKeyless(effect);
     if (pending && cascades.Reaches(pending->table, effect.tables)) RunCascade(pending, chunk);
     auto change = changes.begin();
     auto cascade = [&] {
@@ -2740,9 +2768,15 @@ struct Applier::Impl : Link
     for (const auto &statement : effect.statements)
     {
       timings.staged_statement_bytes+= statement.size();
-      for (const auto &part : Parts(statement, effect.format, budget))
+      const auto events = keyless_rows ? Events(statement) : std::vector<std::string>();
+      const bool searches = std::any_of(events.begin(), events.end(), [](const std::string &event) {
+        const unsigned type = static_cast<unsigned char>(event[4]);
+        return type == 24 || type == 25 || type == 31 || type == 32;
+      });
+      const uint64_t limit = searches ? std::min(budget, searched_bytes) : budget;
+      for (const auto &part : Parts(statement, effect.format, limit))
       {
-        if (part.size() > budget - std::min<uint64_t>(budget, chunk.size()))
+        if (part.size() > limit - std::min<uint64_t>(limit, chunk.size()))
         {
           if (!chunk.empty()) Binlog(chunk);
           chunk.clear();
@@ -2934,12 +2968,13 @@ struct Applier::Impl : Link
       }
       RewriteText(effect);
       auto parents = Parents(effect, *payload);
-      if (staging && !effects.empty() && cascading != (ends || !parents.empty())) break;
+      const bool alone = ends || !parents.empty() || AnyKeyless(effect);
+      if (staging && !effects.empty() && cascading != alone) break;
       auto key = FormatKey(effect.format);
       if (!effects.empty() && key != format) break;
       if (!effect.rollback) AddRows(rows, effect.rows);
       format = std::move(key);
-      cascading |= ends || !parents.empty();
+      cascading |= alone;
       changes.push_back(std::move(parents));
       CheckTables(effect, *payload);
       effects.push_back(std::move(effect));
