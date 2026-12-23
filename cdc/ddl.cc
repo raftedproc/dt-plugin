@@ -236,6 +236,7 @@ class Parser
   bool increment_unique = false;
   bool charset_given = false;
   bool table_default = false;
+  std::string table_collation;
 
   bool Is(const char *word, size_t ahead = 0) const
   {
@@ -377,7 +378,11 @@ class Parser
     if (tokens[pos].kind != 'w' && tokens[pos].kind != '\'' && tokens[pos].kind != '`') Unexpected();
     name = tokens[pos++].text;
     for (char &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    if (name == "utf8") name = "utf8mb3";
+    if (name == "utf8")
+    {
+      name = collations.utf8;
+      plan.utf8_alias = true;
+    }
     if (name == "default") name.clear();
     return true;
   }
@@ -648,7 +653,24 @@ class Parser
     std::string type = column.type, text;
     if (column.text)
       text = TextSql(column.options, type, column.list, table_collation, plan.texts[column.position].second);
-    return Quote(column.name) + " " + type + text + column.attributes;
+    std::string attributes = column.attributes;
+    const auto &charset = plan.texts[column.position].second;
+    if (wide && column.text && !column.list && !charset.empty() && type.compare(0, 8, "VARCHAR(") == 0 &&
+        std::stoull(type.substr(8)) > 63 && !keyed.count(Upper(column.name)) && !indexed.count(Upper(column.name)))
+      type = "MEDIUMTEXT";
+    const auto literal = attributes.find(" DEFAULT ");
+    if (!charset.empty() && literal != std::string::npos && literal + 10 < attributes.size() && attributes[literal + 10] == '\'')
+      attributes.insert(literal + 9, "_" + charset + " ");
+    if (column.text && !column.list && type != column.type && !charset.empty())
+    {
+      constexpr uint64_t tiny = 255, plain = 65535, medium = 16777215;
+      const auto open = column.type.find('(');
+      const uint64_t size = open == std::string::npos ? 0 : std::stoull(column.type.substr(open + 1));
+      const bool letters = column.type.compare(0, 7, "VARCHAR") == 0;
+      plan.shortened.push_back({column.name, letters ? size : column.type == "TINYTEXT" || (size && size <= tiny) ? tiny :
+                                column.type == "MEDIUMTEXT" || size > plain ? medium : plain, letters});
+    }
+    return Quote(column.name) + " " + type + text + attributes;
   }
   void Reference(std::vector<std::string> columns, std::string name)
   {
@@ -715,6 +737,10 @@ class Parser
         if (added && !known)
           plan.needs_empty = "the DEFAULT of `" + out.name + "` is computed for each row, and the log does not have the values";
         default_seen = true;
+        const auto word = value.substr(0, value.find('('));
+        const bool now_only = Now(word) && (word.size() == value.size() || value.find(')') + 1 == value.size());
+        plan.literal_timestamp |= existing_rows && type.compare(0, 9, "TIMESTAMP") == 0 && !value.empty() && !null && !now_only &&
+                                  value.compare(0, 5, "'0000") != 0;
         if (!value.empty()) attributes += " DEFAULT " + value;
       }
       else if (Is("ON") && Is("UPDATE", 1))
@@ -1198,7 +1224,7 @@ class Parser
     auto column = Definition(true, true);
     if (!increment.empty())
       plan.needs_empty = "AUTO_INCREMENT column `" + column.name + "` numbers the rows that exist, and the log does not have the numbers";
-    return Sql(column, collations.table);
+    return Sql(column, table_collation);
   }
   std::string Place()
   {
@@ -1320,6 +1346,7 @@ class Parser
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
       const auto name = ColumnName();
       TakeOne({"RESTRICT", "CASCADE"});
+      plan.dropped_columns.push_back(name);
       return "DROP COLUMN " + exists + Quote(name);
     }
     if (Take("MODIFY"))
@@ -1328,7 +1355,7 @@ class Parser
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
       auto column = Definition(true);
       plan.changed.push_back({column.name, column.name});
-      return "MODIFY COLUMN " + exists + Sql(column, collations.table) + Place();
+      return "MODIFY COLUMN " + exists + Sql(column, table_collation) + Place();
     }
     if (Take("CHANGE"))
     {
@@ -1337,7 +1364,7 @@ class Parser
       const auto name = ColumnName();
       auto column = Definition(true);
       plan.changed.push_back({name, column.name});
-      return "CHANGE COLUMN " + exists + Quote(name) + " " + Sql(column, collations.table) + Place();
+      return "CHANGE COLUMN " + exists + Quote(name) + " " + Sql(column, table_collation) + Place();
     }
     if (Take("RENAME"))
     {
@@ -1481,6 +1508,19 @@ class Parser
     return out;
   }
   std::string AlterBody()
+  {
+    const auto start = pos;
+    const auto before = plan;
+    table_collation = collations.table;
+    auto body = AlterClauses();
+    if (plan.collation.empty() || CharsetOf(plan.collation) == CharsetOf(collations.table)) return body;
+    table_collation = plan.collation;
+    pos = start;
+    plan = before;
+    timestamps = charset_given = false;
+    return AlterClauses();
+  }
+  std::string AlterClauses()
   {
     if (!TakeOne({"WAIT"}).empty()) ++pos;
     else Take("NOWAIT");

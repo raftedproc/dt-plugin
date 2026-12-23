@@ -318,6 +318,9 @@ void Charsets()
        {{"a", "latin1"}, {"b", "latin1"}});
   Check(plan("ALTER TABLE t CONVERT TO CHARACTER SET cp1251", "", " CONVERT TO CHARACTER SET utf8mb4 COLLATE `utf8mb4_general_ci`",
              {}).convert_charset == "cp1251", "converted table");
+  plan("ALTER TABLE t ADD a TEXT, DEFAULT CHARSET=utf8mb4", "latin1_swedish_ci", " ADD COLUMN `a` TEXT, DEFAULT CHARACTER SET utf8mb4", {{"a", ""}});
+  plan("ALTER TABLE t CONVERT TO CHARACTER SET latin1, ADD a TINYTEXT DEFAULT x'E9'", "utf8mb4_bin",
+       " CONVERT TO CHARACTER SET utf8mb4 COLLATE `utf8mb4_swedish_ci`, ADD COLUMN `a` TEXT DEFAULT _latin1 x'E9'", {{"a", "latin1"}});
   Check(plan("ALTER TABLE t DEFAULT CHARSET latin1", "", " DEFAULT CHARACTER SET utf8mb4 COLLATE `utf8mb4_swedish_ci`",
              {}).collation == "latin1_swedish_ci", "new default");
 }
@@ -342,6 +345,10 @@ void Following()
         charset("t", "w").empty(), "a latin1 table");
   Check(follow("ALTER TABLE t CHANGE v w TEXT CHARSET cp1251, CHANGE w v INT, ADD x CHAR(3)", "latin1_swedish_ci") &&
         charset("t", "w") == "cp1251" && charset("t", "v").empty() && charset("t", "x") == "latin1", "changed columns");
+  follow("CREATE TABLE w (a TEXT, c TEXT CHARSET latin1 COMPRESSED)");
+  follow("ALTER TABLE w DROP COLUMN c");
+  follow("ALTER TABLE w RENAME COLUMN a TO c");
+  Check(charset("w", "c") == "none", "a dropped column leaves nothing behind");
   Check(follow("ALTER TABLE t RENAME COLUMN x TO y") && charset("t", "y") == "latin1" && charset("t", "x").empty(), "renamed column");
   Check(follow("CREATE TABLE n LIKE t") && charset("n", "y") == "latin1", "LIKE");
   Check(follow("RENAME TABLE t TO o, n TO t, o TO n") == false && follow("ALTER TABLE t RENAME TO z") && charset("z", "y") == "latin1" &&
@@ -374,6 +381,29 @@ void Following()
         *layouts.Database("app") == "utf8mb4_bin", "databases");
   follow("CREATE DATABASE IF NOT EXISTS app CHARSET latin1");
   Check(*layouts.Database("app") == "utf8mb4_bin", "a database that was there");
+  {
+    Layouts source;
+    myduck::cdc::TableLayout latin;
+    latin.charsets["v"] = "latin1";
+    source.Set({"app", "x"}, latin);
+    source.ReadAt("0-1-9,3-2-4");
+    source = Layouts::Load(source.Store(), false);
+    Check(source.Pending() && source.Backlog(0, 9) && !source.Backlog(0, 10) && source.Backlog(3, 4) && !source.Backlog(1, 1), "backlog");
+    const auto old = [&](const std::string &query) {
+      auto plan = PlanDdl(query, "app", "app");
+      plan.backlog = true;
+      return source.Follow(plan, false, {});
+    };
+    old("RENAME TABLE x TO y");
+    old("CREATE TABLE n (v TEXT CHARSET cp1251)");
+    old("RENAME TABLE n TO m");
+    Check(source.Find({"app", "y"}) && !source.Certain({"app", "y"}, true) && source.Certain({"app", "m"}, true) &&
+          source.Certain({"app", "y"}, false), "tables of the backlog");
+    source = Layouts::Load(source.Store(), false);
+    source.Finish();
+    Check(source.Find({"app", "x"}) && !source.Find({"app", "y"}) && !source.Find({"app", "m"}) && !source.Pending() && source.Backlog(0, 9) &&
+          !old("RENAME TABLE x TO y") && source.Find({"app", "x"}), "the state that was read");
+  }
   auto emptied = layouts;
   Check(emptied.Follow(PlanDdl("DROP DATABASE app", "app", "app"), false, {}) && emptied.Store() == Layouts().Store(), "DROP DATABASE");
   follow("CREATE OR REPLACE DATABASE app COLLATE utf8mb4_bin");
@@ -429,6 +459,9 @@ void PartitionRows()
   const std::string hashed = "COALESCE(CASE WHEN (id)>9223372036854775807 THEN (18446744073709551615-(id)+1)%4 ELSE ABS((id)%4) END,0)=";
   same("TRUNCATE PARTITION p3", "FALSE OR " + hashed + "3");
   same("TRUNCATE PARTITION p4", "unknown");
+  follow("ALTER TABLE t PARTITION BY HASH (id) (PARTITION aa, PARTITION bb)");
+  follow("ALTER TABLE t ADD PARTITION PARTITIONS 2");
+  same("TRUNCATE PARTITION p2, bb", "FALSE OR " + hashed + "2 OR " + hashed + "1");
   follow("ALTER TABLE t PARTITION BY LINEAR HASH (id) PARTITIONS 5");
   same("TRUNCATE PARTITION p2", "FALSE OR COALESCE(CASE WHEN ((id)&7)>=5 THEN ((id)&3) ELSE ((id)&7) END,0)=2");
   follow("ALTER TABLE t PARTITION BY KEY (id) PARTITIONS 3");

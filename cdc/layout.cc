@@ -36,6 +36,18 @@ Layouts Layouts::Load(const std::string &stored, bool folded)
   Layouts out(folded);
   size_t offset = 0;
   if (stored.empty()) return out;
+  const auto total = [&] { return std::stoull("0" + Take(stored, offset)); };
+  out.final_ = Take(stored, offset);
+  for (auto count = total(); count; --count)
+  {
+    const auto domain = static_cast<uint32_t>(total());
+    out.last_[domain] = total();
+  }
+  for (auto count = total(); count; --count)
+  {
+    auto database = Take(stored, offset);
+    out.created_.emplace(std::move(database), Take(stored, offset));
+  }
   for (auto count = std::stoul("0" + Take(stored, offset)); count; --count)
   {
     const auto name = Take(stored, offset);
@@ -83,6 +95,19 @@ Layouts Layouts::Load(const std::string &stored, bool folded)
 std::string Layouts::Store() const
 {
   std::string out;
+  Put(out, final_);
+  Put(out, std::to_string(last_.size()));
+  for (const auto &domain : last_)
+  {
+    Put(out, std::to_string(domain.first));
+    Put(out, std::to_string(domain.second));
+  }
+  Put(out, std::to_string(created_.size()));
+  for (const auto &table : created_)
+  {
+    Put(out, table.first);
+    Put(out, table.second);
+  }
   Put(out, std::to_string(databases_.size()));
   for (const auto &database : databases_)
   {
@@ -303,10 +328,50 @@ void Layouts::Set(const TableKey &table, TableLayout layout)
   else tables_[Key(table)] = std::move(layout);
 }
 
+void Layouts::ReadAt(const std::string &position)
+{
+  final_ = Store();
+  created_.clear();
+  last_.clear();
+  for (size_t offset = 0; offset < position.size();)
+  {
+    const size_t end = std::min(position.find(',', offset), position.size());
+    const size_t first = position.find('-', offset), second = position.find('-', first == std::string::npos ? first : first + 1);
+    if (second == std::string::npos || second > end) throw std::runtime_error("DT: invalid position of the source");
+    last_[static_cast<uint32_t>(std::stoull(position.substr(offset, first - offset)))] = std::stoull(position.substr(second + 1, end - second - 1));
+    offset = end + 1;
+  }
+}
+
+bool Layouts::Backlog(uint32_t domain, uint64_t sequence) const
+{
+  const auto found = last_.find(domain);
+  return found != last_.end() && sequence <= found->second;
+}
+
+void Layouts::Finish()
+{
+  if (final_.empty()) return;
+  auto settled = Load(final_, folded_);
+  settled.last_ = last_;
+  *this = std::move(settled);
+}
+
 bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_columns)
 {
+  if (plan.backlog && final_.empty()) return false;
   const auto before = Store();
   const TableKey table{plan.database, plan.table};
+  if (plan.backlog)
+  {
+    for (const auto &dropped : plan.dropped) created_.erase(Key(dropped));
+    if (plan.operation == "CREATE" && plan.selected && !exists)
+    {
+      created_.erase(Key(table));
+      if (plan.like.table.empty() || Certain(plan.like, true)) created_.insert(Key(table));
+    }
+    for (const auto &rename : plan.renames) if (created_.erase(Key(rename.first))) created_.insert(Key(rename.second));
+  }
   for (const auto &dropped : plan.dropped) tables_.erase(Key(dropped));
   for (const auto &sequence : plan.dropped_sequences) sequences_.erase(Key(sequence));
   for (const auto &sequence : plan.new_sequences) sequences_.insert(Key(sequence));
@@ -338,22 +403,23 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
   {
     const auto *known = Find(table);
     TableLayout layout = known ? *known : TableLayout();
-    std::map<std::string, std::string> renamed;
-    for (const auto &names : plan.changed)
+    std::map<std::string, std::string> names;
+    for (const auto &changed : plan.changed)
     {
-      const auto found = layout.charsets.find(FoldName(names.first));
-      if (found == layout.charsets.end()) continue;
-      renamed[FoldName(names.second)] = found->second;
-      layout.charsets.erase(found);
+      names[FoldName(changed.first)] = FoldName(changed.second);
+      if (!layout.row_end.empty() && SameFolded(layout.row_end, changed.first)) layout.row_end = changed.second;
     }
-    layout.charsets.insert(renamed.begin(), renamed.end());
+    for (const auto &dropped : plan.dropped_columns) names[FoldName(dropped)].clear();
+    const auto moved = [&](const std::string &name) {
+      const auto found = names.find(name);
+      return found == names.end() ? name : found->second;
+    };
+    std::map<std::string, std::string> charsets;
+    for (const auto &column : layout.charsets) if (!moved(column.first).empty()) charsets[moved(column.first)] = column.second;
+    layout.charsets = std::move(charsets);
     std::set<std::string> compressed;
-    for (const auto &names : plan.changed)
-    {
-      if (!layout.row_end.empty() && SameFolded(layout.row_end, names.first)) layout.row_end = names.second;
-      if (layout.compressed.erase(FoldName(names.first))) compressed.insert(FoldName(names.second));
-    }
-    layout.compressed.insert(compressed.begin(), compressed.end());
+    for (const auto &column : layout.compressed) if (!moved(column).empty()) compressed.insert(moved(column));
+    layout.compressed = std::move(compressed);
     if (plan.versioning) layout.versioned = plan.versioning > 0;
     if (!plan.row_end.empty()) layout.row_end = plan.row_end;
     if (!layout.versioned) layout.row_end.clear();
@@ -370,6 +436,11 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
     if (!plan.collation.empty()) layout.collation = plan.collation;
     auto &partitions = layout.partitions;
     const auto &change = plan.partition_change;
+    if (change != "SET")
+    {
+      partitions.expression = RenameColumns(partitions.expression, names);
+      for (auto &column : partitions.columns) if (!moved(FoldName(column)).empty()) column = moved(FoldName(column));
+    }
     if (change == "SET") partitions = plan.partitions;
     const auto named = [&](const std::string &name) {
       for (const auto &other : plan.partition_names) if (SameFolded(name, other)) return true;
@@ -388,6 +459,8 @@ bool Layouts::Follow(const DdlPlan &plan, bool exists, const TextColumns &text_c
       for (const auto &part : plan.partitions.parts)
         if (std::none_of(partitions.parts.begin(), partitions.parts.end(),
                          [&](const auto &other) { return SameFolded(other.first, part.first); })) partitions.parts.push_back(part);
+      if (!partitions.parts.empty())
+        for (unsigned i = 0; i < plan.partitions.count; ++i) partitions.parts.emplace_back("p" + std::to_string(partitions.count + i), DdlPartitions::Values());
       partitions.count += plan.partitions.count ? plan.partitions.count : static_cast<unsigned>(plan.partitions.parts.size());
     }
     if (change == "COALESCE")

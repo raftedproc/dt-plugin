@@ -39,6 +39,7 @@ struct VersionsByTransaction : std::runtime_error
 
 struct DdlPlan
 {
+  bool utf8_alias = false;
   std::string sql;
   std::string journal;
   std::string operation;
@@ -116,6 +117,7 @@ struct DdlCollations
   bool explicit_timestamp = true;
   std::string first_timestamp = {};
   size_t partition_columns = 1;
+  std::string utf8 = "utf8mb3";
 };
 
 size_t SkipComment(const std::string &query, size_t offset);

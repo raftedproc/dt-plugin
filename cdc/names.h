@@ -26,13 +26,13 @@ inline std::string FoldName(std::string name)
 
 inline bool SameFolded(const std::string &a, const std::string &b) { return a == b || FoldName(a) == FoldName(b); }
 
-inline size_t NameLength(const std::string &name)
+inline size_t NameLength(const std::string &name, bool long_letters = false)
 {
   size_t count = 0;
   for (size_t i = 0; i < name.size(); ++count)
   {
     const unsigned char c = name[i];
-    const size_t length = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : 0;
+    const size_t length = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : long_letters && c >= 0xf0 && c < 0xf5 ? 4 : 0;
     if (!length || length > name.size() - i) return 0;
     for (size_t k = 1; k < length; ++k) if ((static_cast<unsigned char>(name[i + k]) & 0xc0) != 0x80) return 0;
     const unsigned char next = length > 1 ? name[i + 1] : 0;

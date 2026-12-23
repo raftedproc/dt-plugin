@@ -206,12 +206,15 @@ struct Statement
   std::string database, query, time_zone;
   DdlCollations collations;
   uint32_t timestamp = 0, microseconds = 0, options = 0;
+  bool converts = false, backlog = false, system_time_zone = false;
 
   uint64_t Mode() const
   {
     constexpr uint64_t engine_substitution = uint64_t(1) << 30;
+    constexpr uint64_t strict = uint64_t(3) << 21, zero_dates = uint64_t(3) << 23;
     uint64_t kept = 0;
-    for (unsigned bit : {1, 3, 6, 19, 21, 22, 23, 24, 25, 26, 29, 31, 32, 33, 34}) kept |= uint64_t(1) << bit;
+    for (unsigned bit : {1, 3, 6, 19, 25, 29, 31, 32, 33, 34}) kept |= uint64_t(1) << bit;
+    if (converts && !(collations.sql_mode & strict)) kept |= zero_dates;
     return (collations.sql_mode & kept) | kNoBackslashEscapes | engine_substitution;
   }
 };
@@ -522,6 +525,9 @@ struct Applier::Impl : Link
   uint64_t cascades_since = 0;
   SourceTables source_tables;
   Layouts layouts;
+  bool inside_transaction = false, rows_sent = false;
+  bool backlog = false, rewrites_backlog = false;
+  std::vector<uint8_t> *map_types = nullptr;
   std::string log_file;
   uint32_t log_created = 0;
   bool layouts_known = true;
@@ -623,13 +629,13 @@ struct Applier::Impl : Link
       throw std::runtime_error(name + " has " + std::to_string(types.size()) + " columns on the source and " +
                                std::to_string(target) + " on the target" +
                                (extra(timestamp) && types.size() == target + 2 ?
-                                "; a source table WITH SYSTEM VERSIONING has two more columns and is not supported" :
+                                "; a source table WITH SYSTEM VERSIONING has two more columns, and this one got them before the tables were read; take a new snapshot" :
                                 "; take a new snapshot"));
     if (source.period == Period::None && !source.only_deletes) return true;
     const auto found = Source("SELECT TABLE_TYPE FROM information_schema.TABLES WHERE " + filter, 1);
     if (found.empty() ? source.period == Period::Times : found[0][0] == "SYSTEM VERSIONED")
       throw std::runtime_error(name + (found.empty() ? " looks like" : " is") + " a table WITH SYSTEM VERSIONING on the "
-                               "source, which is not supported");
+                               "source, and it was not when the tables were read; take a new snapshot");
     return !found.empty() || source.period != Period::None;
   }
   void Init(const std::string &db, const std::string &name, const std::string &binding,
@@ -829,6 +835,7 @@ struct Applier::Impl : Link
       }
       for (const auto &sequence : schema.sequences) if (Transferred(sequence)) layouts.AddSequence(sequence);
       for (const auto &source : schema.databases) layouts.SetDatabase(source.first, source.second);
+      layouts.ReadAt(schema.position);
       Sql("BEGIN");
       SaveLayouts();
       Commit();
@@ -1018,20 +1025,35 @@ struct Applier::Impl : Link
       return rewrite.get();
     }
     const auto *layout = layouts.Find(table);
-    if (!layout || (layout->charsets.empty() && !layout->versioned && layout->compressed.empty())) return nullptr;
+    const bool doubted = backlog;
+    if (!doubted && (!layout || (layout->charsets.empty() && !layout->versioned && layout->compressed.empty()))) return nullptr;
+    static const TableLayout ordinary;
+    if (!layout) layout = &ordinary;
     auto out = std::make_unique<TableRewrite>();
     out->hidden_period = layout->versioned && layout->row_end.empty();
-    for (const auto &row : Sql("SELECT COLUMN_NAME,DATA_TYPE,IFNULL(CHARACTER_OCTET_LENGTH,0) FROM information_schema.COLUMNS WHERE " +
-                               TableFilter(table.database, table.table) + " ORDER BY ORDINAL_POSITION", 3))
+    for (const auto &row : Sql("SELECT COLUMN_NAME,DATA_TYPE,IFNULL(CHARACTER_OCTET_LENGTH,0),IFNULL(CHARACTER_SET_NAME,'') FROM information_schema.COLUMNS WHERE " +
+                               TableFilter(table.database, table.table) + " ORDER BY ORDINAL_POSITION", 4))
     {
       const size_t place = out->columns++;
       const auto charset = layout->charsets.find(FoldName(row[0]));
       if (layout->versioned && !layout->row_end.empty() && SameFolded(row[0], layout->row_end)) out->row_end = place;
       const bool compressed = layout->compressed.count(FoldName(row[0])) != 0, text = charset != layout->charsets.end();
-      if (!text && !compressed) continue;
+      const bool checked = doubted && !compressed && !row[3].empty() && row[1] != "enum" && row[1] != "set";
+      if (!text && !compressed && !checked) continue;
       ColumnRewrite column;
       if (text && charset->second != TableLayout::kOtherLength) column.convert = Utf8Converter(charset->second);
-      else if (text) column.convert = [](std::string_view value) { return std::string(value); };
+      else if (text || checked) column.convert = [](std::string_view value) { return std::string(value); };
+      if (checked)
+      {
+        if (!text || charset->second == TableLayout::kOtherLength)
+          column.convert = [then = column.convert, name = table.database + "." + table.table](std::string_view value) {
+            const std::string checked_text(value);
+            if (!Ascii(checked_text) && !NameLength(checked_text, true))
+              throw std::runtime_error("DT: a text of " + name + " is not in the character set that the table had when the tables of "
+                                       "the source were read; it was changed after the snapshot and before the first start, take a new snapshot");
+            return then(value);
+          };
+      }
       if (compressed)
         column.convert = [then = column.convert](std::string_view value) {
           auto plain = Uncompressed(value);
@@ -1060,6 +1082,7 @@ struct Applier::Impl : Link
                                  "column there or take a new snapshot");
       out->changed.emplace(place, std::move(column));
     }
+    if (!out->columns) return nullptr;
     if (layout->versioned && !out->hidden_period && out->row_end == TableRewrite::kNone)
       throw std::runtime_error("DT: " + table.database + "." + table.table + " does not have the column " + layout->row_end +
                                " of the source on the target; take a new snapshot");
@@ -1068,6 +1091,8 @@ struct Applier::Impl : Link
   }
   void RewriteText(Effects &effect)
   {
+    if (rewrites_backlog != backlog) rewrites.clear();
+    rewrites_backlog = backlog;
     if (std::none_of(effect.tables.begin(), effect.tables.end(), [&](const TableKey &table) { return Rewrite(table) != nullptr; }))
       return;
     for (auto &statement : effect.statements)
@@ -1366,11 +1391,12 @@ struct Applier::Impl : Link
              std::accumulate(layout->partitions.columns.begin(), layout->partitions.columns.end(), std::string("''"),
                              [](const std::string &list, const std::string &name) { return list + "," + Hex(FoldName(name)); }) +
              ") LIMIT 1", 1).empty();
-    if (!layout || text || !layout->PartitionRows(plan, condition))
+    if (!layout || text || !layouts.Certain({plan.database, plan.table}, plan.backlog) || !layout->PartitionRows(plan, condition))
     {
       if (Sql("SELECT 1 FROM " + table + " LIMIT 1", 1).empty()) return false;
       throw std::runtime_error("DT: the source removed partitions of " + plan.database + "." + plan.table + ", and it is not "
-                               "known which rows were in them; take a new snapshot");
+                               "known which rows were in them" + (plan.backlog ? ", because it did so before the partitions were read" : "") +
+                               "; take a new snapshot");
     }
     Sql("BEGIN");
     if (condition != "FALSE")
@@ -1425,6 +1451,9 @@ struct Applier::Impl : Link
                              statement.database, statement.query})
       Cell(out, cell);
     Cell(out, statement.collations.first_timestamp);
+    Cell(out, statement.backlog ? "1" : "0");
+    Cell(out, statement.collations.utf8);
+    Cell(out, statement.system_time_zone ? "1" : "0");
     return out;
   }
   Statement ReadJournal(const std::string &text) const
@@ -1438,7 +1467,7 @@ struct Applier::Impl : Link
       return out;
     }
     const auto cells = SplitCells(text.substr(std::string(kStatementFormat).size()));
-    Require(cells.size() == 12, "damaged DDL journal");
+    Require(cells.size() == 15, "damaged DDL journal");
     out.collations.sql_mode = Number(cells[0]);
     out.timestamp = static_cast<uint32_t>(Number(cells[1]));
     out.microseconds = static_cast<uint32_t>(Number(cells[2]));
@@ -1452,6 +1481,9 @@ struct Applier::Impl : Link
     out.database = cells[9];
     out.query = cells[10];
     out.collations.first_timestamp = cells[11];
+    out.backlog = cells[12] == "1";
+    out.collations.utf8 = cells[13];
+    out.system_time_zone = cells[14] == "1";
     return out;
   }
   void InsertJournal(const std::string &journal, const SpoolRecord &record,
@@ -1556,13 +1588,14 @@ struct Applier::Impl : Link
                                  "NULLs on the source are not known, take a new snapshot");
     }
   }
-  void DropAddedAgain(DdlPlan &plan)
+  void DropAddedAgain(DdlPlan &plan, const std::string &before)
   {
     if (plan.only_new.empty()) return;
     std::vector<std::string> present;
-    for (const auto &row : Sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE " +
-                               AnyCaseFilter(plan.database, plan.table), 1))
-      for (const auto &name : plan.only_new) if (SameFolded(row[0], name)) present.push_back(name);
+    constexpr size_t fields = 4;
+    const auto cells = SplitCells(before);
+    for (size_t i = 0; i + 1 < cells.size(); i += fields)
+      for (const auto &name : plan.only_new) if (SameFolded(cells[i].substr(1), name)) present.push_back(name);
     const auto known = [&](const std::string &name) {
       return std::any_of(present.begin(), present.end(), [&](const std::string &other) { return SameFolded(name, other); });
     };
@@ -1614,7 +1647,6 @@ struct Applier::Impl : Link
         continue;
       }
       const auto before = old(row[0]);
-      if (before == found->second) continue;
       const bool bytes = row[2].find("blob") != std::string::npos || row[2].find("binary") != std::string::npos;
       const auto text = [&](const std::string &charset) { return "CONVERT(CONVERT(" + column + " USING " + charset + ") USING utf8mb4)"; };
       const bool to_bytes = std::any_of(plan.changed.begin(), plan.changed.end(), [&](const auto &names) {
@@ -1626,16 +1658,26 @@ struct Applier::Impl : Link
                (bytes ? "LENGTH(" : "CHAR_LENGTH(") + column + ") LIMIT 1", 1).empty() && (to_bytes != bytes))
         throw std::runtime_error("DT: `" + row[0] + "` of " + plan.database + "." + plan.table + " changes between bytes and text that "
                                  "is not UTF-8, which cannot be repeated for letters outside ASCII; take a new snapshot");
+      for (const auto &limit : plan.shortened)
+        if (first && !bytes && !row[1].empty() &&
+            std::any_of(plan.changed.begin(), plan.changed.end(), [&](const auto &names) {
+              return SameFolded(names.first, row[0]) && SameFolded(names.second, limit.column);
+            }) &&
+            !Sql("SELECT 1 FROM " + table + " WHERE " + (limit.letters ? "CHAR_LENGTH(" + column + ")" :
+                 "LENGTH(CONVERT(" + column + " USING " + found->second + "))") + ">" + std::to_string(limit.size) + " LIMIT 1", 1).empty())
+          throw std::runtime_error("DT: the source has cut texts in `" + row[0] + "` of " + plan.database + "." + plan.table +
+                                   " to a shorter type, which cannot be repeated exactly; take a new snapshot");
+      if (before == found->second) continue;
       if (bytes || row[1].empty() || found->second.empty()) continue;
       set += (set.empty() ? "" : ",") + column + "=" + text(found->second);
       where += (where.empty() ? "" : " OR ") + ("BINARY " + column + "<>BINARY " + text(found->second));
     }
     if (!set.empty()) plan.before.push_back("UPDATE " + table + " SET " + set + times + " WHERE " + where);
   }
-  void Prepare(const Statement &statement, DdlPlan &plan, const std::string &before, bool *timestamps = nullptr)
+  void Prepare(Statement &statement, DdlPlan &plan, const std::string &before, bool *timestamps = nullptr)
   {
     if (plan.operation != "ALTER") return;
-    DropAddedAgain(plan);
+    DropAddedAgain(plan, before);
     LoseLetters(plan, timestamps != nullptr);
     const auto definition = FoldName(LastCell(before));
     for (const auto &name : plan.dropped_indexes)
@@ -1658,6 +1700,7 @@ struct Applier::Impl : Link
         CheckFilledNulls(statement, plan, old, now);
       }
     }
+    statement.converts = plan.converts;
     if (plan.converts) plan.body += ", ALGORITHM=COPY";
     plan.sql = "ALTER TABLE " + Quote(plan.database) + "." + Quote(plan.table) + plan.body +
                (plan.new_table.empty() ? "" : ", RENAME TO " + Quote(plan.new_database) + "." + Quote(plan.new_table));
@@ -1764,8 +1807,11 @@ struct Applier::Impl : Link
   }
   DdlPlan Plan(const Statement &statement) const
   {
-    return selection ? PlanFilteredDdl(statement.query, statement.database, *selection, statement.collations) :
-                       PlanDdl(statement.query, statement.database, database, folded, statement.collations);
+    auto plan = selection ? PlanFilteredDdl(statement.query, statement.database, *selection, statement.collations) :
+                            PlanDdl(statement.query, statement.database, database, folded, statement.collations);
+    plan.backlog = statement.backlog;
+    plan.timestamp = statement.timestamp;
+    return plan;
   }
   std::string SourceCollation(const DdlPlan &plan)
   {
@@ -1860,6 +1906,13 @@ struct Applier::Impl : Link
   }
   bool HasUniqueIndex(const TableKey &table, const std::string &name)
   {
+  static bool TwoBytes(const std::string &text)
+  {
+    bool out = !text.empty() && text.size() % 2 == 0;
+    for (size_t i = 0; out && i < text.size(); i += 2)
+      out = static_cast<unsigned char>(text[i]) < 0x20 && text[i] != '\t' && text[i] != '\n' && text[i] != '\r';
+    return out;
+  }
     return !Sql("SELECT 1 FROM information_schema.STATISTICS WHERE NON_UNIQUE=0 AND INDEX_NAME<>'PRIMARY' AND "
                 "INDEX_NAME=CONVERT(" + Hex(name) + " USING utf8mb4) AND " +
                 AnyCaseFilter(table.database, table.table) + " LIMIT 1", 1).empty();
@@ -1916,9 +1969,9 @@ struct Applier::Impl : Link
       target_offsets = Offsets([this](const std::string &query, unsigned fields) { return Sql(query, fields); });
     }
     if (source_offsets == target_offsets) return;
-    if (timestamps && source_offsets.size() != 1)
-      throw std::runtime_error("DT: " + plan.operation + " of " + plan.database + "." + plan.table + " converts between "
-                               "TIMESTAMP and another type in the system time zone of the source, and the target has "
+    if ((timestamps || (plan.operation == "ALTER" && plan.literal_timestamp)) && source_offsets.size() != 1)
+      throw std::runtime_error("DT: " + plan.operation + " of " + plan.database + "." + plan.table + " has or converts "
+                               "TIMESTAMP values in the system time zone of the source, and the target has "
                                "another one; start the target in the same time zone");
     statement.system_time_zone = true;
     const std::string moment = "'1970-01-01 00:00:00' + INTERVAL " + std::to_string(statement.timestamp) + " SECOND";
@@ -1953,6 +2006,7 @@ struct Applier::Impl : Link
       }
     if (dropped.empty() && renamed.empty()) return false;
     DdlPlan sequences;
+    sequences.backlog = backlog;
     sequences.dropped_sequences = std::move(dropped);
     sequences.renamed_sequences = std::move(renamed);
     if (!kept.empty())
@@ -2009,14 +2063,38 @@ struct Applier::Impl : Link
       const auto *layout = layouts.Find(table);
       return layout && !layout->charsets.empty();
     };
-    bool doubtful = !plan.convert_charset.empty() && !Utf8Charset(plan.convert_charset);
-    for (const auto &names : plan.changed)
-      for (const auto &column : plan.texts) doubtful |= SameFolded(column.first, names.second) && !column.second.empty();
+    const TableKey altered{plan.database, plan.table};
+    bool doubtful = false;
+    if (plan.operation == "ALTER" && !layouts.Certain(altered, true))
+    {
+      const auto columns = TextColumns(altered);
+      const auto *layout = layouts.Find(altered);
+      const auto other = [&](const std::string &name) { return layout && layout->charsets.count(FoldName(name)); };
+      const bool any_other = layout && (!layout->charsets.empty() || !layout->collation.empty());
+      if (!columns.empty() && (!plan.convert_charset.empty() || !plan.collation.empty()))
+        doubtful = any_other || !Utf8Charset(plan.convert_charset) || !Utf8Charset(CollationCharset(plan.collation));
+      for (const auto &names : plan.changed)
+      {
+        const auto text = std::find_if(plan.texts.begin(), plan.texts.end(),
+                                       [&](const auto &column) { return SameFolded(column.first, names.second); });
+        if (text == plan.texts.end()) doubtful |= !SameFolded(names.first, names.second) && (other(names.first) || other(names.second));
+        else doubtful |= !text->second.empty() ||
+            (any_other && std::any_of(columns.begin(), columns.end(), [&](const auto &column) { return SameFolded(column, names.first); }));
+      }
+    }
     for (const auto &rename : plan.renames) doubtful |= (text(rename.first) || text(rename.second)) && !layouts.Certain(rename.first, true);
     if (doubtful)
       throw std::runtime_error("DT: " + plan.operation + " of " + plan.database + "." + plan.table + " ran on the source after the snapshot "
-                               "and before the tables of the source were read, and it concerns text that is not UTF-8, so the "
-                               "character set of earlier rows is not known; take a new snapshot");
+                               "and before the tables of the source were read, and it may have changed the character set of text, so "
+                               "the character set of earlier rows is not known; take a new snapshot now, after this statement");
+  }
+  bool Utf8IsUtf8mb4(const DdlPlan &plan)
+  {
+    const auto columns = "(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + AnyCaseFilter(plan.database, plan.table) +
+                         " AND CHARACTER_SET_NAME='utf8mb";
+    const auto found = Source("SELECT @@global.old_mode LIKE '%UTF8_IS_UTF8MB3%'," + columns + "3')," + columns + "4')", 3).at(0);
+    const bool three = Number(found[1]) != 0, four = Number(found[2]) != 0;
+    return three == four ? found[0] != "1" : four;
   }
   void Ddl(const SpoolRecord &record, const QueryEvent &event, bool filled)
   {
@@ -2030,6 +2108,7 @@ struct Applier::Impl : Link
     statement.options = event.options;
     statement.collations.sql_mode = event.sql_mode;
     statement.collations.explicit_timestamp = event.options & kExplicitTimestamp;
+    statement.backlog = backlog;
     ToUtf8(statement, event.client_collation);
     const auto sequence_replaces = [](const TableKey &table) {
       throw std::runtime_error("DT: a sequence of the source took the name of the table " + table.database + "." + table.table + "; drop the table on "
@@ -2051,6 +2130,7 @@ struct Applier::Impl : Link
       if (drops.empty())
       {
         DdlPlan touched;
+        touched.backlog = backlog;
         touched.new_sequences = Selected(skipped->new_sequences);
         touched.dropped_sequences = skipped->dropped_sequences;
         PassDdl(touched, record);
@@ -2064,6 +2144,11 @@ struct Applier::Impl : Link
       statement.collations.sql_mode |= kNoBackslashEscapes;
     }
     auto plan = Plan(statement);
+    if (plan.selected && plan.utf8_alias && Utf8IsUtf8mb4(plan))
+    {
+      statement.collations.utf8 = "utf8mb4";
+      plan = Plan(statement);
+    }
     CheckForeignKeysAt(plan, record.payload);
     if (plan.operation.size() > 9 && plan.operation.compare(plan.operation.size() - 9, 9, " DATABASE") == 0)
     {
@@ -2787,6 +2872,17 @@ struct Applier::Impl : Link
       uint32_t domain = 0;
       uint64_t sequence = 0;
       const bool identified = TransactionId(record.payload, domain, sequence);
+      if (identified && layouts.Pending() && !layouts.Backlog(domain, sequence))
+      {
+        if (end != begin) break;
+        Settle();
+        layouts.Finish();
+        rewrites.clear();
+        Sql("BEGIN");
+        SaveLayouts();
+        Commit();
+      }
+      backlog = identified && layouts.Backlog(domain, sequence);
       if (identified && source_tables.Before(domain, sequence))
       {
         if (end != begin) break;

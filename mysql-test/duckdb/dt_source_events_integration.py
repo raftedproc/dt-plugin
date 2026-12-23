@@ -120,6 +120,29 @@ def lost():
 def shortname():
     c.setup()
     c.stop('target')
+def recoded():
+    c.setup()
+    c.sql('source', "SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.e(id INT PRIMARY KEY, a TEXT, b VARCHAR(20)) COLLATE utf8mb4_general_ci")
+    c.sql('target', 'CREATE TABLE cdc_test.e(id INT PRIMARY KEY, a TEXT, b VARCHAR(20)) ENGINE=DuckDB COLLATE utf8mb4_general_ci')
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; INSERT INTO e VALUES(1,'é','я'); ALTER TABLE e CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin; "
+          "ALTER TABLE e MODIFY b VARCHAR(40), MODIFY a MEDIUMTEXT; INSERT INTO e VALUES(2,'é','я')")
+    c.enable()
+    c.drain('text that stays UTF-8 before the first start', ('t', 'e'))
+
+
+def recoded_from_ucs2():
+    recoded_from_latin1('ucs2', '\u0416')
+
+
+def recoded_from_latin1(charset='latin1', letter='\u00e9'):
+    c.setup()
+    c.sql('source', f"SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.e(id INT PRIMARY KEY, b VARCHAR(20)) CHARSET={charset}")
+    c.sql('target', 'CREATE TABLE cdc_test.e(id INT PRIMARY KEY, b VARCHAR(20)) ENGINE=DuckDB')
+    c.sql('source', f"SET NAMES utf8mb4; USE cdc_test; INSERT INTO e VALUES(1,'{letter}'); ALTER TABLE e CONVERT TO CHARACTER SET utf8mb4")
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    stopped(charset + ' text before the first start', 'is not in the character set')
+
+
     c.COMMANDS['target'] = [flag for flag in c.COMMANDS['target'] if not flag.startswith('--duckdb-cdc-source-file=')]
     c.COMMANDS['target'].append('--duckdb-cdc-source-file=abcd.000001')
     c.start('target')

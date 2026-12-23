@@ -3,6 +3,7 @@
 #include "ddl.h"
 #include "table_filter.h"
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <set>
@@ -52,6 +53,17 @@ public:
   void ForgetDatabase(const std::string &name);
   bool Follow(const DdlPlan &plan, bool exists, const TextColumns &text_columns);
 
+  void ReadAt(const std::string &position);
+  bool Backlog(uint32_t domain, uint64_t sequence) const;
+  bool Pending() const { return !final_.empty(); }
+  void Finish();
+  bool CreatedIn(const std::string &database) const
+  {
+    for (const auto &table : created_) if (table.first == (folded_ ? FoldName(database) : database)) return true;
+    return false;
+  }
+  bool Certain(const TableKey &table, bool backlog) const { return !backlog || created_.count(Key(table)); }
+
 private:
   using Id = std::pair<std::string, std::string>;
   Id Key(const TableKey &table) const;
@@ -59,6 +71,9 @@ private:
   std::map<Id, TableLayout> tables_;
   std::map<std::string, std::string> databases_;
   std::set<Id> sequences_;
+  std::map<uint32_t, uint64_t> last_;
+  std::set<Id> created_;
+  std::string final_;
   bool folded_ = false;
 };
 
