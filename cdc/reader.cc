@@ -1,4 +1,5 @@
 #include "reader.h"
+#include "crc32.h"
 #include "names.h"
 
 #include <mysql.h>
@@ -92,6 +93,30 @@ uint64_t LittleEndian(const unsigned char *data, unsigned length) {
 bool ValidFile(const std::string &file) {
   return !file.empty() && file.size() <= 512 &&
          file.find('\0') == std::string::npos;
+}
+
+bool ShortRows(const MYSQL &mysql, bool checksum, MARIADB_RPL_EVENT &event) {
+  constexpr size_t header = 19, status = 1, trailer = 4;
+  const unsigned char *packet = mysql.net.read_pos, *end = mysql.net.buff_end;
+  if (!packet || packet < mysql.net.buff || end < packet || size_t(end - packet) < status + header) {
+    return false;
+  }
+  const unsigned char *data = packet + status;
+  const size_t length = LittleEndian(data + 9, 4);
+  const unsigned type = data[4];
+  if (packet[0] || type < WRITE_ROWS_EVENT_V1 || type > DELETE_ROWS_EVENT_V1 || !checksum || length < header + trailer ||
+      length > size_t(end - data) || Crc32({reinterpret_cast<const char *>(data), length - trailer}) != LittleEndian(data + length - trailer, trailer)) {
+    return false;
+  }
+  event = {};
+  event.raw_data = const_cast<unsigned char *>(packet);
+  event.raw_data_ofs = status;
+  event.raw_data_size = status + length;
+  event.event_type = static_cast<mariadb_rpl_event>(type);
+  event.event_length = static_cast<unsigned>(length);
+  event.next_event_pos = static_cast<unsigned>(LittleEndian(data + 13, 4));
+  event.flags = static_cast<unsigned short>(LittleEndian(data + 17, 2));
+  return true;
 }
 
 RawEvent DecodeEvent(const MARIADB_RPL_EVENT &event,
@@ -337,6 +362,14 @@ bool Reader::Next(RawEvent &event) {
   errno = 0;
   auto *raw = api.rpl_fetch(state.rpl, nullptr);
   const int fetch_errno = errno;
+  MARIADB_RPL_EVENT short_rows;
+  if (!raw && api.rpl_errno(state.rpl) == CR_BINLOG_ERROR && ShortRows(*state.mysql, state.rpl->use_checksum, short_rows)) {
+    state.rpl->error_no = 0;
+    event = DecodeEvent(short_rows, state.file, state.position, state.rpl->use_checksum || state.rpl->artificial_checksum);
+    state.file = event.file;
+    state.position = event.next_position;
+    return true;
+  }
   if (!raw) {
     const unsigned rpl_error = api.rpl_errno(state.rpl);
     const unsigned connection_error = api.error_number(state.mysql);
