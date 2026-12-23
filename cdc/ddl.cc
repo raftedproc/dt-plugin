@@ -235,6 +235,9 @@ class Parser
   std::vector<std::string> extra_keys;
   bool increment_unique = false;
   bool charset_given = false;
+  bool alias = false;
+  std::vector<std::string> added;
+  bool defines_primary = false, wide = false;
   bool table_default = false;
   std::string table_collation;
 
@@ -320,11 +323,11 @@ class Parser
     std::string first = Identifier();
     if (Take('.'))
     {
-      ValidDatabase(first);
+      selection ? ValidName(first) : ValidDatabase(first);
       if (allowed && !SameName(first, *allowed)) Reject();
       return {std::move(first), Identifier()};
     }
-    ValidDatabase(context);
+    selection ? ValidName(context) : ValidDatabase(context);
     if (allowed && !SameName(context, *allowed)) Reject();
     return {context, std::move(first)};
   }
@@ -364,7 +367,7 @@ class Parser
   struct TextOptions
   {
     std::string charset, collate;
-    bool binary = false;
+    bool binary = false, alias = false;
   };
   bool Charset(std::string &name)
   {
@@ -381,7 +384,7 @@ class Parser
     if (name == "utf8")
     {
       name = collations.utf8;
-      plan.utf8_alias = true;
+      plan.utf8_alias = alias = true;
     }
     if (name == "default") name.clear();
     return true;
@@ -394,6 +397,11 @@ class Parser
     else name = Identifier();
     ValidName(name);
     if (Upper(name) == "DEFAULT") name.clear();
+    if (Upper(name.substr(0, 5)) == "UTF8_")
+    {
+      name = collations.utf8 + name.substr(4);
+      plan.utf8_alias = alias = true;
+    }
     return true;
   }
   std::string DefaultCollation(const std::string &charset) const
@@ -464,7 +472,12 @@ class Parser
   };
   bool TextOption(TextOptions &options)
   {
-    if (Charset(options.charset) || Collate(options.collate)) return true;
+    alias = false;
+    if (Charset(options.charset) || Collate(options.collate))
+    {
+      options.alias |= alias;
+      return true;
+    }
     if (Take("BINARY")) return options.binary = true;
     if (Take("ASCII")) Unsupported("the character set ascii");
     if (Take("UNICODE")) Unsupported("the character set ucs2");
@@ -651,6 +664,7 @@ class Parser
   std::string Sql(const Column &column, const std::string &table_collation)
   {
     std::string type = column.type, text;
+    if (column.options.alias) plan.utf8_columns.push_back(column.name);
     if (column.text)
       text = TextSql(column.options, type, column.list, table_collation, plan.texts[column.position].second);
     std::string attributes = column.attributes;
@@ -704,6 +718,7 @@ class Parser
   }
   Column Definition(bool existing_rows, bool added = false)
   {
+    defines_primary = false;
     Column out;
     out.name = ColumnName();
     TypeInfo info;
@@ -760,11 +775,13 @@ class Parser
         Take("KEY");
         primary = true;
         attributes += " PRIMARY KEY";
+        defines_primary = true;
       }
       else if (Take("KEY"))
       {
         primary = true;
         attributes += " PRIMARY KEY";
+        defines_primary = true;
       }
       else if (Take("UNIQUE"))
       {
@@ -965,8 +982,9 @@ class Parser
   bool TableOption(Options &options)
   {
     if (Is("DEFAULT") && (Is("CHARSET", 1) || Is("CHARACTER", 1) || Is("CHAR", 1) || Is("COLLATE", 1))) ++pos;
-    if (Charset(options.text.charset)) return options.charset = true;
-    if (Collate(options.text.collate)) return options.collate = true;
+    alias = false;
+    if (Charset(options.text.charset)) return plan.utf8_table |= alias, options.charset = true;
+    if (Collate(options.text.collate)) return plan.utf8_table |= alias, options.collate = true;
     if (Take("ENGINE") || (Is("TYPE") && Kind('=', 1) && Take("TYPE")))
     {
       Take('=');
@@ -975,6 +993,7 @@ class Parser
       bool ordinary = false;
       for (const char *name : {"INNODB", "MYISAM", "ARIA", "MEMORY", "HEAP", "DUCKDB", "ROCKSDB", "TOKUDB"}) ordinary |= engine == name;
       if (!ordinary) Unsupported("the storage engine " + engine);
+      plan.engine_named = true;
       plan.engine_without_keys = engine != "INNODB";
       return options.engine = true;
     }
@@ -1056,6 +1075,7 @@ class Parser
       out.emplace_back(ColumnName(), DdlPartitions::Values());
       auto &values = out.back().second;
       if (Take("DEFAULT")) values.push_back({"DEFAULT"});
+      else if (Take("CURRENT")) values.push_back({"CURRENT"});
       else if (Take("VALUES"))
       {
         if (Take("LESS"))
@@ -1235,10 +1255,37 @@ class Parser
     if (Take("AFTER")) return " AFTER " + Quote(ColumnName());
     return {};
   }
-  void DropIndexName()
+  bool DropIndexName()
   {
-    IfExists();
+    const bool exists = IfExists();
     plan.dropped_indexes.push_back(ColumnName());
+    return exists;
+  }
+  bool Unused(bool conditional, const std::string &name, bool wanted)
+  {
+    if (!conditional) return false;
+    plan.conditional = true;
+    if (collations.columns.empty()) return false;
+    const auto same = [&](const std::string &column) { return SameFolded(column, name); };
+    return wanted != (std::any_of(collations.columns.begin(), collations.columns.end(), same) ||
+                      (!wanted && std::any_of(added.begin(), added.end(), same)));
+  }
+  std::string KeysOnly(DdlPlan &before, const std::string &column)
+  {
+    std::vector<DdlForeignKey> keys(plan.add_keys.begin() + static_cast<std::ptrdiff_t>(before.add_keys.size()), plan.add_keys.end());
+    Restore(before);
+    plan.add_keys.insert(plan.add_keys.end(), keys.begin(), keys.end());
+    if (!defines_primary) return {};
+    plan.converts = true;
+    return "ADD PRIMARY KEY (" + Quote(column) + ")";
+  }
+  std::string DropsPrimary(bool exists)
+  {
+    if (Upper(plan.dropped_indexes.back()) != "PRIMARY") return {};
+    plan.dropped_indexes.pop_back();
+    if (Unused(exists, kPrimaryKey, true)) return {};
+    plan.converts = true;
+    return "DROP PRIMARY KEY";
   }
   void SkipRest()
   {
@@ -1249,6 +1296,12 @@ class Parser
       if (Kind('(')) ++depth;
       if (Kind(')') && !depth--) Unexpected();
     }
+  }
+  std::string Restore(DdlPlan &before)
+  {
+    plan = std::move(before);
+    plan.conditional = true;
+    return {};
   }
   std::string AlterClause()
   {
@@ -1292,15 +1345,22 @@ class Parser
         std::string out;
         do
         {
-          out += (out.empty() ? "" : ", ") + ("ADD COLUMN " + exists + Added());
-          if (!exists.empty()) plan.only_new.push_back(plan.texts.back().first);
+          auto before = plan;
+          const auto column = Added();
+          const auto name = plan.texts.back().first;
+          const auto clause = Unused(!exists.empty(), name, false) ? KeysOnly(before, name) : "ADD COLUMN " + exists + column;
+          added.push_back(name);
+          if (!clause.empty()) out += (out.empty() ? "" : ", ") + clause;
         } while (Take(','));
         Need(')');
         return out;
       }
-      auto column = Added();
-      if (!exists.empty()) plan.only_new.push_back(plan.texts.back().first);
-      return "ADD COLUMN " + exists + column + Place();
+      auto before = plan;
+      const auto column = Added(), place = Place();
+      const auto name = plan.texts.back().first;
+      const bool unused = Unused(!exists.empty(), name, false);
+      added.push_back(name);
+      return unused ? KeysOnly(before, name) : "ADD COLUMN " + exists + column + place;
     }
     if (Take("DROP"))
     {
@@ -1310,7 +1370,11 @@ class Parser
         plan.converts = true;
         return "DROP PRIMARY KEY";
       }
-      if (Is("KEY") || Is("INDEX")) { ++pos; DropIndexName(); return {}; }
+      if (Is("KEY") || Is("INDEX"))
+      {
+        ++pos;
+        return DropsPrimary(DropIndexName());
+      }
       if (Take("FOREIGN"))
       {
         Need("KEY");
@@ -1320,11 +1384,11 @@ class Parser
       }
       if (Take("CONSTRAINT"))
       {
-        IfExists();
+        const bool exists = IfExists();
         const auto name = ColumnName();
         plan.drop_keys.push_back(name);
         plan.dropped_indexes.push_back(name);
-        return {};
+        return DropsPrimary(exists);
       }
       if (Is("PARTITION"))
       {
@@ -1349,6 +1413,7 @@ class Parser
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
       const auto name = ColumnName();
       TakeOne({"RESTRICT", "CASCADE"});
+      if (Unused(!exists.empty(), name, true)) return {};
       plan.dropped_columns.push_back(name);
       return "DROP COLUMN " + exists + Quote(name);
     }
@@ -1356,18 +1421,24 @@ class Parser
     {
       Take("COLUMN");
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
+      auto before = plan;
       auto column = Definition(true);
       plan.changed.push_back({column.name, column.name});
-      return "MODIFY COLUMN " + exists + Sql(column, table_collation) + Place();
+      const auto sql = Sql(column, table_collation), place = Place();
+      if (Unused(!exists.empty(), column.name, true)) return Restore(before);
+      return "MODIFY COLUMN " + exists + sql + place;
     }
     if (Take("CHANGE"))
     {
       Take("COLUMN");
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
       const auto name = ColumnName();
+      auto before = plan;
       auto column = Definition(true);
       plan.changed.push_back({name, column.name});
-      return "CHANGE COLUMN " + exists + Quote(name) + " " + Sql(column, table_collation) + Place();
+      const auto sql = Sql(column, table_collation), place = Place();
+      if (Unused(!exists.empty(), name, true)) return Restore(before);
+      return "CHANGE COLUMN " + exists + Quote(name) + " " + sql + place;
     }
     if (Take("RENAME"))
     {
@@ -1377,6 +1448,11 @@ class Parser
         const auto name = ColumnName();
         Need("TO");
         plan.changed.push_back({name, ColumnName()});
+        if (Unused(!exists.empty(), name, true))
+        {
+          plan.changed.pop_back();
+          return {};
+        }
         return "RENAME COLUMN " + exists + Quote(name) + " TO " + Quote(plan.changed.back().second);
       }
       if (Is("KEY") || Is("INDEX"))
@@ -1399,15 +1475,18 @@ class Parser
       Take("COLUMN");
       const std::string exists = Is("IF") ? (IfExists(), "IF EXISTS ") : "";
       const auto name = ColumnName();
+      const bool unused = Unused(!exists.empty(), name, true);
       if (Take("DROP"))
       {
         Need("DEFAULT");
+        if (unused) return {};
         return "ALTER COLUMN " + exists + Quote(name) + " DROP DEFAULT";
       }
       Need("SET");
       Need("DEFAULT");
       bool known = true, null = false;
       const auto value = Default(known, null);
+      if (unused) return {};
       if (value.empty()) return "ALTER COLUMN " + exists + Quote(name) + " DROP DEFAULT";
       return "ALTER COLUMN " + exists + Quote(name) + " SET DEFAULT " + value;
     }
@@ -1417,8 +1496,10 @@ class Parser
     {
       Need("TO");
       TextOptions options;
+      alias = false;
       if (!Charset(options.charset)) Unexpected();
       Collate(options.collate);
+      plan.utf8_table |= alias;
       if (options.charset.empty()) Unsupported("CONVERT TO CHARACTER SET DEFAULT");
       if (options.charset == "binary") Unsupported("CONVERT TO CHARACTER SET binary");
       const bool utf8 = Utf8(options.charset);
@@ -1527,6 +1608,7 @@ class Parser
   {
     if (!TakeOne({"WAIT"}).empty()) ++pos;
     else Take("NOWAIT");
+    added.clear();
     std::string out;
     do
     {
@@ -1715,6 +1797,26 @@ public:
     {
       plan.operation = "DROP";
       if (!TakeOne({"DATABASE", "SCHEMA"}).empty()) return Database("DROP");
+      if (Take("INDEX"))
+      {
+        plan.operation = "ALTER";
+        const bool exists = IfExists();
+        if (Upper(ColumnName()) != "PRIMARY") Unexpected();
+        Need("ON");
+        current = Table();
+        if (!TakeOne({"WAIT"}).empty()) ++pos;
+        else Take("NOWAIT");
+        while (!Kind('e') && (Is("ALGORITHM") || Is("LOCK"))) AlterClause();
+        if (!Kind('e')) Unexpected();
+        plan.database = current.database;
+        plan.table = current.table;
+        plan.selected = Selected(current);
+        plan.nothing = Unused(exists, kPrimaryKey, true);
+        plan.converts = !plan.nothing;
+        if (!plan.nothing) plan.body = " DROP PRIMARY KEY";
+        plan.sql = plan.journal = "ALTER TABLE " + Target(current) + plan.body;
+        return std::move(plan);
+      }
       if (TakeOne({"TABLE", "TABLES"}).empty()) Unexpected();
       prefix = "DROP TABLE ";
       if ((plan.if_exists = IfExists())) prefix += "IF EXISTS ";
@@ -1832,6 +1934,41 @@ public:
     return std::move(plan);
   }
 };
+}
+
+std::string WithoutSetStatement(const std::string &query, bool *sets_mode)
+{
+  size_t at = 0;
+  std::string word;
+  const auto next = [&] {
+    word.clear();
+    while (at < query.size())
+    {
+      if (query[at] == ' ' || (query[at] >= '\t' && query[at] <= '\r')) { ++at; continue; }
+      const size_t after = SkipComment(query, at);
+      if (after == at) break;
+      at = after;
+    }
+    const size_t start = at;
+    if (at < query.size() && (query[at] == '\'' || query[at] == '"' || query[at] == '`'))
+    {
+      const char quote = query[at++];
+      for (; at < query.size() && query[at] != quote; ++at) if (query[at] == '\\' && quote != '`') ++at;
+      at = std::min(at + 1, query.size());
+      return start < query.size();
+    }
+    while (at < query.size() && Word(query[at])) ++at;
+    word = Upper(query.substr(start, at - start));
+    if (at == start && at < query.size()) ++at;
+    return start < query.size();
+  };
+  if (!next() || word != "SET" || !next() || word != "STATEMENT") return query;
+  while (next())
+  {
+    if (sets_mode) *sets_mode |= word == "SQL_MODE";
+    if (word == "FOR") return query.substr(at);
+  }
+  return query;
 }
 
 size_t SkipComment(const std::string &s, size_t i)

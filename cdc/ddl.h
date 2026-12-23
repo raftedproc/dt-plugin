@@ -64,10 +64,10 @@ struct DdlPlan
   bool existed = false;
   bool references = false;
   std::vector<std::pair<std::string, std::string>> texts;
-  std::vector<std::string> only_new;
-  std::vector<std::pair<std::string, std::string>> only_old;
-  bool engine_without_keys = false;
-  bool utf8_alias = false;
+  bool conditional = false;
+  bool engine_without_keys = false, engine_named = false;
+  bool utf8_alias = false, utf8_table = false;
+  std::vector<std::string> utf8_columns;
   std::vector<std::string> binary;
   std::vector<std::string> dropped_columns;
   struct Limit
@@ -121,9 +121,11 @@ struct DdlCollations
   std::string first_timestamp = {};
   size_t partition_columns = 1;
   std::string utf8 = "utf8mb3";
+  std::vector<std::string> columns = {};
 };
 
 size_t SkipComment(const std::string &query, size_t offset);
+std::string WithoutSetStatement(const std::string &query, bool *sets_mode = nullptr);
 
 DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
                 const std::string &allowed_database, bool folded = false,

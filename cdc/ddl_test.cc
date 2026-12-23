@@ -473,9 +473,36 @@ void PartitionRows()
   layouts = Layouts::Load(layouts.Store(), false);
   same("TRUNCATE PARTITION h", "FALSE");
   same("TRUNCATE PARTITION h, C", "TRUE");
+  same("DROP PARTITION c", "FALSE");
+  follow("ALTER TABLE t REORGANIZE PARTITION c INTO (PARTITION h2 HISTORY, PARTITION c2 CURRENT)");
+  same("TRUNCATE PARTITION c2", "TRUE");
+  follow("CREATE TABLE t (a INT) WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME LIMIT 100 PARTITIONS 3");
+  follow("ALTER TABLE t ADD PARTITION (PARTITION p9 HISTORY)");
+  same("TRUNCATE PARTITION p9", "FALSE");
+  same("TRUNCATE PARTITION pn", "TRUE");
   same("TRUNCATE PARTITION ALL", "TRUE");
+  follow("ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 3");
+  Check(rows("TRUNCATE PARTITION p2").find("END,2)=2") != std::string::npos, "NULL in HASH");
   follow("ALTER TABLE t DROP SYSTEM VERSIONING, REMOVE PARTITIONING");
   Check(!layouts.Find({"app", "t"}), "REMOVE PARTITIONING");
+  const auto bare = [](const std::string &query, const std::string &expected) {
+    Check(myduck::cdc::WithoutSetStatement(query) == expected, query);
+  };
+  bare("SET /* x */ STATEMENT a='FOR ''', b=(1), `for`=2 FOR ALTER TABLE t FORCE", " ALTER TABLE t FORCE");
+  bare("SET PASSWORD FOR x = 'y'", "SET PASSWORD FOR x = 'y'");
+  myduck::cdc::DdlCollations modern;
+  modern.utf8 = "utf8mb4";
+  const auto alias = PlanDdl("CREATE TABLE t (a TEXT CHARSET utf8 COLLATE utf8_bin)", "app", "app", false, modern);
+  Check(alias.utf8_alias && alias.body.find("CHARACTER SET utf8mb4") != std::string::npos, "the alias utf8");
+  myduck::cdc::DdlCollations known;
+  known.columns = {"id", "b"};
+  const auto clauses = PlanDdl("ALTER TABLE t ADD IF NOT EXISTS (c TEXT, B TEXT), MODIFY IF EXISTS c INT DEFAULT (UUID()), "
+                               "CHANGE COLUMN IF EXISTS b d TEXT, DROP INDEX IF EXISTS `PRIMARY`, DROP COLUMN IF EXISTS x", "app", "app", false, known);
+  Check(clauses.body == " ADD COLUMN IF NOT EXISTS `c` TEXT, CHANGE COLUMN IF EXISTS `b` `d` TEXT" && clauses.needs_empty.empty() &&
+        clauses.changed.size() == 1 && clauses.conditional, "clauses of missing columns: " + clauses.body);
+  Check(PlanDdl("DROP INDEX IF EXISTS `PRIMARY` ON t WAIT 5", "app", "app", false, known).nothing, "no key to drop");
+  Check(PlanDdl("ALTER TABLE t DROP INDEX `primary`, ADD KEY (a)", "app", "app").body == " DROP PRIMARY KEY" &&
+        PlanDdl("DROP INDEX `PRIMARY` ON t", "app", "app").body == " DROP PRIMARY KEY", "the primary key by its name");
 }
 void Names()
 {
@@ -609,7 +636,8 @@ void Filtered()
   Check(!PlanFilteredDdl("DROP TABLE third.t", "app", selection).selected, "third database same name");
   Check(PlanFilteredDdl("DROP TABLE whole.anything", "", selection).selected, "schema wildcard");
   FilteredBad("DROP TABLE t", selection, "");
-  FilteredBad("DROP TABLE t", selection, "sys");
+  for (const char *query : {"DROP TABLE t", "TRUNCATE TABLE mysql.x", "CREATE OR REPLACE TABLE mysql.x (a GEOMETRY)", "ALTER TABLE t ADD x INT"})
+    Check(!PlanFilteredDdl(query, "sys", selection).selected, query);
   FilteredBad("RENAME TABLE app.t TO excluded.next", selection, "", "crosses table selection boundary");
   FilteredBad("RENAME TABLE excluded.t TO app.next", selection, "", "crosses table selection boundary");
   FilteredBad("RENAME TABLE app.t TO other.t", selection, "", "cross-schema");
@@ -635,7 +663,7 @@ void Filtered()
         PlanFilteredDdl("ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "app", selection).database == "app", "ALTER DATABASE");
   const std::vector<std::string> unsupported = {
       "UPDATE excluded.t SET x=1", "ALTER TABLE excluded.t EXCHANGE PARTITION p WITH TABLE app.t", "CALL p()",
-      "DROP DATABASE mysql", "DROP TABLE sys.t", "DROP TABLE mysql.user", "DROP TABLE excluded.t.x"};
+      "DROP DATABASE mysql", "DROP TABLE excluded.t.x"};
   for (const auto &query : unsupported) FilteredBad(query, selection);
   for (const std::string &query : std::vector<std::string>{
            "CREATE TABLE excluded.t AS SELECT 1", "CREATE TABLE excluded.t (x INT) AS SELECT 1 FROM a WHERE b % 2",

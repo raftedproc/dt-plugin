@@ -199,6 +199,7 @@ constexpr const char *DDL_PROBE = "ddl_probe";
 std::string ServiceTable(const char *name) { return std::string("`_duckdb_cdc`.`") + name + "`"; }
 
 constexpr const char *kSessionMode = "'NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'";
+constexpr uint64_t kOracleMode = 512;
 constexpr uint32_t kExplicitTimestamp = 1U << 24, kIfExists = 1U << 28;
 
 struct Statement
@@ -1335,10 +1336,40 @@ struct Applier::Impl : Link
   }
   bool KeepsForeignKeys(const DdlPlan &plan)
   {
-    if (plan.engine_without_keys) return false;
+    if (plan.engine_named) return !plan.engine_without_keys;
     const auto &table = plan.new_table.empty() ? TableKey{plan.database, plan.table} : TableKey{plan.new_database, plan.new_table};
-    const auto engine = Source("SELECT IFNULL(ENGINE,'') FROM information_schema.TABLES WHERE " + AnyCaseFilter(table.database, table.table), 1);
-    return engine.empty() || engine[0][0].empty() || SameFolded(engine[0][0], "InnoDB");
+    const auto found = Source("SELECT IFNULL(ENGINE,''),IFNULL(UNIX_TIMESTAMP(CREATE_TIME),0)<=" + std::to_string(uint64_t(plan.timestamp) + 1) +
+                              ",EXISTS(SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS r WHERE r.CONSTRAINT_SCHEMA=t.TABLE_SCHEMA AND "
+                              "r.TABLE_NAME=t.TABLE_NAME) FROM information_schema.TABLES t WHERE " + AnyCaseFilter(table.database, table.table), 3);
+    if (!found.empty() && SameFolded(found[0][0], "InnoDB") && found[0][2] == "1") return true;
+    if (!found.empty() && !SameFolded(found[0][0], "InnoDB") && found[0][1] == "1") return false;
+    if (SameFolded(Source("SELECT @@global.default_storage_engine", 1).at(0).at(0), "InnoDB")) return true;
+    throw std::runtime_error("DT foreign keys: " + plan.operation + " of " + table.database + "." + table.table + " defines a foreign key and names no "
+                             "engine, the table was changed since, and the source uses another default engine than InnoDB, so it is not known if the "
+                             "key is followed; take a new snapshot");
+  }
+  bool KeyExists(const DdlPlan &plan, const DdlForeignKey &wanted)
+  {
+    const TableKey table{plan.database, plan.table};
+    if (!wanted.unless_exists || wanted.name.empty()) return false;
+    if (cascades.Named(table, wanted.name)) return true;
+    std::vector<std::string> columns;
+    for (const auto &row : Source("SELECT k.COLUMN_NAME,k.REFERENCED_TABLE_SCHEMA,k.REFERENCED_TABLE_NAME,k.REFERENCED_COLUMN_NAME,r.DELETE_RULE,"
+                                  "r.UPDATE_RULE FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON "
+                                  "r.CONSTRAINT_SCHEMA=k.TABLE_SCHEMA AND r.TABLE_NAME=k.TABLE_NAME AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME WHERE "
+                                  "k.TABLE_SCHEMA=" + Hex(table.database) + " AND k.TABLE_NAME=" + Hex(table.table) + " AND LOWER(k.CONSTRAINT_NAME)=" +
+                                  Hex(FoldName(wanted.name)) + " ORDER BY k.ORDINAL_POSITION", 6))
+    {
+      const size_t at = columns.size();
+      const auto rule = [](const std::string &text) { return text.empty() || text == "NO ACTION" ? std::string("RESTRICT") : text; };
+      if (at >= wanted.columns.size() || !SameFolded(row[0], wanted.columns[at]) || !SameFolded(row[1], wanted.parent.database) ||
+          !SameFolded(row[2], wanted.parent.table) || !SameFolded(row[3], wanted.referenced[at]) || rule(row[4]) != rule(wanted.on_delete) ||
+          rule(row[5]) != rule(wanted.on_update))
+        throw std::runtime_error("DT foreign keys: " + table.database + "." + table.table + " has a foreign key " + wanted.name + " on the source that "
+                                 "differs from the one in ADD ... IF NOT EXISTS, and it is not known if it was there before; take a new snapshot");
+      columns.push_back(row[0]);
+    }
+    return false;
   }
   void FollowDdl(const DdlPlan &plan)
   {
@@ -1610,7 +1641,7 @@ struct Applier::Impl : Link
         for (auto &value : row)
         {
           const size_t sign = value[0] == '-';
-          if (value == "MAXVALUE" || value == "NULL" || value == "DEFAULT" || value[0] == '\'' ||
+          if (value == "MAXVALUE" || value == "NULL" || value == "DEFAULT" || value == "CURRENT" || value[0] == '\'' ||
               (value.size() > sign && value.find_first_not_of("0123456789", sign) == std::string::npos)) continue;
           const std::string read = "SELECT CAST(" + value + " AS CHAR)";
           const auto found = statement.system_time_zone ?
@@ -1834,19 +1865,14 @@ struct Applier::Impl : Link
                                  "NULLs on the source are not known, take a new snapshot");
     }
   }
-  void DropAddedAgain(DdlPlan &plan, const std::string &before)
+  static std::vector<std::string> ColumnsIn(const std::string &before)
   {
-    if (plan.only_new.empty()) return;
-    std::vector<std::string> present;
+    std::vector<std::string> out;
     constexpr size_t fields = 4;
     const auto cells = SplitCells(before);
-    for (size_t i = 0; i + 1 < cells.size(); i += fields)
-      for (const auto &name : plan.only_new) if (SameFolded(cells[i].substr(1), name)) present.push_back(name);
-    const auto known = [&](const std::string &name) {
-      return std::any_of(present.begin(), present.end(), [&](const std::string &other) { return SameFolded(name, other); });
-    };
-    plan.texts.erase(std::remove_if(plan.texts.begin(), plan.texts.end(), [&](const auto &text) { return known(text.first); }), plan.texts.end());
-    plan.compressed.erase(std::remove_if(plan.compressed.begin(), plan.compressed.end(), known), plan.compressed.end());
+    for (size_t i = 0; i + 1 < cells.size(); i += fields) out.push_back(cells[i].substr(1));
+    if (!before.empty() && FoldName(LastCell(before)).find("primary key (") != std::string::npos) out.push_back(kPrimaryKey);
+    return out;
   }
   void CreateProbe(const std::string &definition)
   {
@@ -1923,7 +1949,6 @@ struct Applier::Impl : Link
   void Prepare(Statement &statement, DdlPlan &plan, const std::string &before, bool *timestamps = nullptr)
   {
     if (plan.operation != "ALTER") return;
-    DropAddedAgain(plan, before);
     LoseLetters(plan, timestamps != nullptr);
     const auto definition = FoldName(LastCell(before));
     for (const auto &name : plan.dropped_indexes)
@@ -1992,6 +2017,11 @@ struct Applier::Impl : Link
     auto statement = ReadJournal(row[3]);
     const bool old_format = row[3].rfind(kStatementFormat, 0) != 0;
     auto plan = Plan(statement);
+    if (plan.conditional)
+    {
+      statement.collations.columns = ColumnsIn(row[4]);
+      plan = Plan(statement);
+    }
     Require(plan.selected, "DDL journal outside table selection");
     Require(!old_format || plan.journal == row[3], "noncanonical DDL journal");
     if (!plan.swap_moves.empty())
@@ -2339,9 +2369,13 @@ struct Applier::Impl : Link
   }
   bool Utf8IsUtf8mb4(const DdlPlan &plan)
   {
-    const auto columns = "(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + AnyCaseFilter(plan.database, plan.table) +
-                         " AND CHARACTER_SET_NAME='utf8mb";
-    const auto found = Source("SELECT @@global.old_mode LIKE '%UTF8_IS_UTF8MB3%'," + columns + "3')," + columns + "4')", 3).at(0);
+    const auto filter = AnyCaseFilter(plan.database, plan.table);
+    std::string names;
+    for (const auto &name : plan.utf8_columns) names += (names.empty() ? "" : ",") + Hex(FoldName(name));
+    const auto columns = plan.utf8_table ? "(SELECT COUNT(*) FROM information_schema.TABLES WHERE " + filter + " AND TABLE_COLLATION LIKE 'utf8mb" :
+                         "(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + filter + " AND LOWER(COLUMN_NAME) IN (" +
+                             (names.empty() ? "''" : names) + ") AND COLLATION_NAME LIKE 'utf8mb";
+    const auto found = Source("SELECT @@global.old_mode LIKE '%UTF8_IS_UTF8MB3%'," + columns + "3%')," + columns + "4%')", 3).at(0);
     const bool three = Number(found[1]) != 0, four = Number(found[2]) != 0;
     return three == four ? found[0] != "1" : four;
   }
@@ -2350,7 +2384,8 @@ struct Applier::Impl : Link
     Duration duration{timings.ddl_us};
     Statement statement;
     statement.database = event.database;
-    statement.query = event.query;
+    bool sets_mode = false;
+    statement.query = WithoutSetStatement(event.query, &sets_mode);
     statement.time_zone = event.time_zone;
     statement.timestamp = event.timestamp;
     statement.microseconds = event.microseconds;
@@ -2408,6 +2443,18 @@ struct Applier::Impl : Link
       statement.collations.utf8 = "utf8mb4";
       plan = Plan(statement);
     }
+    if (plan.selected && plan.conditional)
+    {
+      statement.collations.columns = ColumnsIn(Snapshot(plan.database, plan.table));
+      plan = Plan(statement);
+    }
+    if (plan.selected && plan.operation == "ALTER" && !Snapshot(plan.database, plan.table).empty() &&
+        !Sql("SELECT 1 FROM " + Quote(plan.database) + "." + Quote(plan.table) + " LIMIT 1", 1).empty())
+      CheckGenerated({plan.database, plan.table});
+    if (plan.selected && sets_mode && (statement.query.find_first_of("\\\"") != std::string::npos || (event.sql_mode & kOracleMode)))
+      throw std::runtime_error("DT: SET STATEMENT sql_mode=... in front of " + plan.operation + " of " + plan.database + "." + plan.table +
+                               ": the source read the statement in the mode that the session had before, which the log does not say, and "
+                               "its text or types depend on it; take a new snapshot");
     CheckForeignKeysAt(plan, record.payload);
     if (plan.operation.size() > 9 && plan.operation.compare(plan.operation.size() - 9, 9, " DATABASE") == 0)
     {
@@ -2457,6 +2504,7 @@ struct Applier::Impl : Link
       statement.collations.utf8mb3 = std::move(found.utf8mb3);
       plan = Plan(statement);
     }
+    if (plan.operation == "DROP" && plan.dropped.size() > 1) statement.options |= kIfExists;
     if ((!plan.dropped.empty() || plan.operation == "RENAME") && SeparateSequences(statement, plan))
     {
       PassDdl(plan, record);
@@ -2512,7 +2560,7 @@ struct Applier::Impl : Link
     if (DropPartitions(plan, record)) return;
     bool timestamps = false;
     Prepare(statement, plan, before, &timestamps);
-    if (!plan.partitions.parts.empty() && plan.partitions.method != "SYSTEM_TIME")
+    if (!plan.partitions.parts.empty())
     {
       UseTimeZone(statement, plan, timestamps);
       ResolvePartitions(statement, plan);

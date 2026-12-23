@@ -1,5 +1,7 @@
 #include "events.h"
 #include "crc32.h"
+#include "ddl.h"
+#include "skip_ddl.h"
 
 #include <algorithm>
 #include <cctype>
@@ -318,8 +320,7 @@ static bool EmptiedMemoryTable(const std::string &query)
 
 static bool LoggedWithoutDdlFlag(const std::string &query)
 {
-  return EmptiedMemoryTable(query) || query.compare(0, 14, "DROP FUNCTION ") == 0 || query.compare(0, 15, "ALTER SEQUENCE ") == 0 ||
-         query.compare(0, 11, "DROP EVENT ") == 0;
+  return EmptiedMemoryTable(query) || SkipDdl(WithoutSetStatement(query), {}, true).has_value();
 }
 
 struct SelectedMap
