@@ -321,7 +321,8 @@ const TableLayout *Layouts::Find(const TableKey &table) const
 
 void Layouts::Set(const TableKey &table, TableLayout layout)
 {
-  if (Utf8Charset(CollationCharset(layout.collation))) layout.collation.clear();
+  const auto charset = CollationCharset(layout.collation);
+  if (charset != "binary" && Utf8Charset(charset)) layout.collation.clear();
   for (auto column = layout.charsets.begin(); column != layout.charsets.end();)
     column = Utf8Charset(column->second) ? layout.charsets.erase(column) : std::next(column);
   if (layout.Ordinary()) tables_.erase(Key(table));

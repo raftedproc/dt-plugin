@@ -13,6 +13,10 @@ def stopped(label, message):
     c.check(label + ': ' + values['duckdb_cdc_error'], message in values['duckdb_cdc_error'])
 
 
+def warned(message):
+    c.check('the log warns once: ' + message, (c.ROOT / 'target.err').read_text().count(message), 1)
+
+
 def columns(node):
     return c.sql(node, "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='cdc_test' "
                  "AND TABLE_NAME='t' ORDER BY ORDINAL_POSITION")
@@ -105,6 +109,179 @@ def compressed():
           "ALTER TABLE z MODIFY v VARCHAR(300); INSERT INTO z VALUES(9,REPEAT('x',250),'q'); "
           "CREATE TABLE y(id INT PRIMARY KEY, v VARCHAR(300) COMPRESSED, b BLOB COMPRESSED); INSERT INTO y VALUES" + rows)
     c.drain('compressed columns', ('t', 'z', 'y'))
+
+
+def wide():
+    c.setup()
+    c.enable()
+    names = ', '.join(f'c{i} INT' for i in range(40))
+    c.sql('source', f'USE cdc_test; CREATE TABLE f(id INT PRIMARY KEY, {names}); INSERT INTO f(id,c1) VALUES(1,1); INSERT INTO f(id) VALUES(2),(3); '
+          'UPDATE f SET c39=5 WHERE id=2; UPDATE f SET c39=NULL,c1=NULL; DELETE FROM f WHERE id=1; BEGIN; INSERT INTO f(id) VALUES(4); '
+          'DELETE FROM f WHERE id=3; COMMIT')
+    c.drain('rows with fewer bytes than columns', ('t', 'f'))
+
+
+def wide_latin1():
+    c.setup()
+    c.enable()
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; CREATE TABLE f(id INT PRIMARY KEY, k VARCHAR(100) NOT NULL DEFAULT '\u00e9', " +
+          ', '.join(f'c{i} VARCHAR(500)' for i in range(40)) + ") CHARSET=latin1; INSERT INTO f(id,c1,c39) VALUES(1,REPEAT('\u00e9',500),'x'); UPDATE f SET c2='\u00fc'; "
+          "ALTER TABLE f MODIFY c3 VARCHAR(600), ADD d VARCHAR(100); INSERT INTO f(id,k,c3) VALUES(2,'q',REPEAT('\u00fc',600))")
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; CREATE TABLE e(id INT PRIMARY KEY, e ENUM('\u0435','\u0451') CHARACTER SET cp1251, s SET('u','\u00fc') CHARACTER SET latin1); "
+          "INSERT INTO e VALUES(1,'\u0451','\u00fc'),(2,'\u0435','u')")
+    c.drain('a row that is longer in UTF-8, and members that differ in an accent', ('t', 'f', 'e'))
+
+
+def engines():
+    c.setup()
+    c.enable()
+    c.sql('source', 'USE cdc_test; CREATE TABLE p(id INT PRIMARY KEY); CREATE TABLE m(id INT PRIMARY KEY) ENGINE=MyISAM; '
+          'INSERT INTO p VALUES(1),(2),(3),(4)')
+    c.drain('parents', ('t', 'p', 'm'))
+    c.sql('source', 'USE cdc_test; CREATE TABLE k(id INT PRIMARY KEY, p INT, CONSTRAINT a FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE); '
+          'INSERT INTO k VALUES(1,1),(2,2),(3,3); BEGIN; INSERT INTO m VALUES(1); DELETE FROM p WHERE id=1; COMMIT; '
+          'ALTER TABLE k ADD CONSTRAINT a FOREIGN KEY IF NOT EXISTS (id) REFERENCES m(id) ON DELETE CASCADE; '
+          'SET default_storage_engine=MyISAM; CREATE TABLE l(id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE); '
+          'INSERT INTO l VALUES(1,2); DELETE FROM p WHERE id=2; ALTER TABLE l ENGINE=InnoDB; '
+          'SET foreign_key_checks=0; CREATE TABLE n(id INT PRIMARY KEY, q INT, FOREIGN KEY(q) REFERENCES q(id) ON DELETE CASCADE) ENGINE=InnoDB; '
+          'CREATE TABLE q(id INT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 2; INSERT INTO q VALUES(1); INSERT INTO n VALUES(1,1); DELETE FROM q')
+    c.drain('foreign keys that only InnoDB follows', ('t', 'p', 'm', 'k', 'l', 'n', 'q'))
+
+
+def old_times():
+    c.setup()
+    c.sql('source', 'SET GLOBAL mysql56_temporal_format=0')
+    c.enable()
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; CREATE TABLE o(id INT PRIMARY KEY, a DATETIME, b DATETIME(3), d TIME, e TIME(6), "
+          "f TIMESTAMP NULL, g TIMESTAMP(4) NULL, s VARCHAR(9)) CHARSET=latin1; INSERT INTO o VALUES(1,'2024-02-03 04:05:06','2024-02-03 04:05:06.123',"
+          "'-11:12:13','10:11:12.123456','2024-01-01 01:02:03','2024-01-01 01:02:03.1234','é'),(2,NULL,NULL,NULL,NULL,NULL,NULL,NULL); "
+          "UPDATE o SET s='ü' WHERE id=1; CREATE TABLE p(id INT PRIMARY KEY, a DATETIME, f TIMESTAMP(2) NOT NULL DEFAULT NOW(2)); "
+          "CREATE TABLE k(id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE); "
+          "INSERT INTO p(id,a) VALUES(1,NOW()),(2,NULL); INSERT INTO k VALUES(1,1),(2,2); DELETE FROM p WHERE id=1; UPDATE p SET id=9")
+    c.drain('dates and times in the format of an upgraded server', ('t', 'o', 'p', 'k'))
+
+
+def partial():
+    c.setup()
+    c.enable()
+    c.sql('source', "USE cdc_test; CREATE TABLE i(id INT PRIMARY KEY, a INT, s VARCHAR(9)) CHARSET=latin1; INSERT INTO i VALUES(1,1,'x')")
+    c.drain('whole rows', ('t', 'i'))
+    c.sql('source', 'SET SESSION binlog_row_image=MINIMAL; UPDATE cdc_test.i SET a=7')
+    stopped('a row without all columns', 'other than FULL')
+    c.check('the row is as it was', c.sql('target', 'SELECT * FROM cdc_test.i'), ['1\t1\tx'])
+
+
+def stored():
+    c.setup()
+    c.enable()
+    c.sql('source', "USE cdc_test; CREATE TABLE g(id INT PRIMARY KEY, a DATETIME, y INT AS (YEAR(a)) STORED); INSERT INTO g(id,a) VALUES(1,'2024-01-01')")
+    c.sql('source', "USE cdc_test; CREATE TABLE s(id INT PRIMARY KEY, d TIMESTAMP NULL, "
+          "live INT AS (IF(d IS NULL,1,NULL)) STORED, q DECIMAL(30,20) AS (id/3) STORED); INSERT INTO s(id) VALUES(1),(2); UPDATE s SET d=NOW() WHERE id=1")
+    c.sql('source', "INSERT INTO cdc_test.s(id) VALUES(5)")
+    c.drain('stored columns that every session computes alike', ('t', 'g', 's'))
+    c.sql('source', "USE cdc_test; CREATE TABLE h(id INT PRIMARY KEY, a TIMESTAMP NULL, v INT AS (HOUR(a)) VIRTUAL, w INT AS (v+1) STORED, "
+          "s VARCHAR(20), y DATE AS (CAST(s AS DATE)) STORED); INSERT INTO h(id,a,s) VALUES(1,'2024-01-02 01:30:00','2024-02-03')")
+    c.sql('source', "INSERT INTO cdc_test.h(id,a) VALUES(2,'2024-01-02 01:30:00')")
+    c.drain('a stored column that depends on the time zone, and the same one on both servers', ('t', 'h'))
+    warned('the stored column w of cdc_test.h depends on the time zone')
+    c.sql('source', "SET GLOBAL time_zone='+09:00'")
+    c.sql('source', 'USE cdc_test; ALTER TABLE h ADD k INT; INSERT INTO h(id,a) VALUES(3,NOW())')
+    stopped('another time zone on the source', 'the global time_zone is +09:00 on the source')
+
+
+def date_modes():
+    c.setup()
+    c.enable()
+    c.sql('source', "SET GLOBAL sql_mode='STRICT_TRANS_TABLES,NO_ZERO_DATE'")
+    c.sql('source', "USE cdc_test; CREATE TABLE h(id INT PRIMARY KEY, s VARCHAR(20), y DATE AS (CAST(s AS DATE)) STORED); INSERT INTO h(id,s) VALUES(1,'2024-02-03')")
+    stopped('another sql_mode on the source', 'has NO_ZERO_DATE')
+
+
+def other_bytes():
+    c.setup()
+    c.enable()
+    c.sql('source', "USE cdc_test; CREATE TABLE b(id INT PRIMARY KEY, u VARCHAR(50), n INT AS (CHAR_LENGTH(u)) STORED) CHARSET=latin1; "
+          "INSERT INTO b(id,u) VALUES(1,CONVERT(x'636166C3A9' USING utf8mb4)); CREATE TABLE d(id INT PRIMARY KEY) CHARSET=binary; "
+          "ALTER TABLE d ADD c VARCHAR(10); INSERT INTO d VALUES(1,'a'),(2,x'FF41'); UPDATE d SET c=x'FE' WHERE id=1")
+    c.sql('source', "USE cdc_test; CREATE TABLE e(id INT PRIMARY KEY, u VARCHAR(50)) CHARSET=latin1; INSERT INTO e SELECT id,u FROM b; "
+          "ALTER TABLE e CONVERT TO CHARACTER SET utf8mb4, ADD h CHAR(32) AS (MD5(u)) VIRTUAL")
+    c.drain('letters of latin1 and a table with CHARSET=binary', ('t', 'b', 'e'))
+    c.check('its bytes', c.sql('target', 'SELECT id,HEX(c) FROM cdc_test.d ORDER BY id'), c.sql('source', 'SELECT id,HEX(c) FROM cdc_test.d ORDER BY id'))
+    c.sql('source', 'ALTER TABLE cdc_test.b ADD h CHAR(32) AS (MD5(u)) VIRTUAL')
+    stopped('a generated column over the bytes of latin1 text', 'the generated column h')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=OFF')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    stopped('the same after OFF and ON', 'the generated column h')
+
+
+def alike():
+    c.setup()
+    c.enable()
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; CREATE TABLE l(id INT, c VARCHAR(10), PRIMARY KEY(id,c)) CHARSET=cp1251 PARTITION BY LIST COLUMNS(c)"
+          "(PARTITION a VALUES IN('е'), PARTITION b VALUES IN('ё')); INSERT INTO l VALUES(1,'е'),(2,'ё'); ALTER TABLE l DROP PARTITION a")
+    stopped('a partition by letters that UTF-8 compares in another way', 'not known which rows were in them')
+
+
+def zones():
+    os.environ['TZ'] = 'Europe/Berlin'
+    c.setup()
+    c.stop('target')
+    os.environ['TZ'] = 'UTC'
+    c.start('target')
+    c.enable()
+    c.sql('source', "USE cdc_test; CREATE TABLE a(id INT, s TIMESTAMP NOT NULL, PRIMARY KEY(id,s)) PARTITION BY RANGE(UNIX_TIMESTAMP(s))"
+          "(PARTITION p VALUES LESS THAN(UNIX_TIMESTAMP('2024-01-10 00:00:00')), PARTITION q VALUES LESS THAN(UNIX_TIMESTAMP('2024-07-10 00:00:00')), "
+          "PARTITION r VALUES LESS THAN MAXVALUE); INSERT INTO a VALUES(1,'2024-01-09 23:30:00'),(2,'2024-01-10 00:30:00'),(3,'2024-07-09 23:30:00'),"
+          "(4,'2024-07-10 00:30:00'),(5,'2024-07-10 02:30:00'); ALTER TABLE a DROP PARTITION p; ALTER TABLE a DROP PARTITION q")
+    c.drain('partitions by time and servers in two time zones', ('t',))
+    c.check('the same rows stay', c.sql('target', 'SELECT id FROM cdc_test.a ORDER BY id'), c.sql('source', 'SELECT id FROM cdc_test.a ORDER BY id'))
+
+
+def precision():
+    c.setup()
+    c.enable()
+    c.sql('source', 'SET GLOBAL div_precision_increment=15')
+    c.sql('source', 'USE cdc_test; CREATE TABLE q(id INT PRIMARY KEY, x DECIMAL(30,20) AS (id/7) STORED); INSERT INTO q(id) VALUES(2)')
+    c.sql('source', "USE cdc_test; CREATE TABLE d(id INT PRIMARY KEY, s VARCHAR(9) DEFAULT 'a/b'); INSERT INTO d(id) VALUES(1)")
+    c.drain('another precision of quotients', ('t', 'd'))
+    warned('div_precision_increment=15')
+
+
+def hidden():
+    c.setup()
+    c.enable()
+    c.sql('source', "SET GLOBAL time_zone='+09:00'")
+    c.sql('source', "USE cdc_test; CREATE TABLE p(id INT PRIMARY KEY); INSERT INTO p VALUES(1),(2); CREATE TABLE k(id INT PRIMARY KEY, p INT, "
+          "FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE); INSERT INTO k VALUES(1,1),(2,2); CREATE TABLE h(id INT PRIMARY KEY, a TIMESTAMP NULL, "
+          "w INT AS (HOUR(a)) STORED); BEGIN; DELETE FROM p WHERE id=1; INSERT INTO h(id,a) VALUES(1,'2024-01-02 01:30:00'); COMMIT")
+    stopped('a stored column next to a cascade', 'the stored column w')
+
+
+def converted():
+    c.setup()
+    c.enable()
+    c.sql('source', 'USE cdc_test; CREATE TABLE p(id INT PRIMARY KEY); INSERT INTO p VALUES(1),(2); SET default_storage_engine=MyISAM; '
+          'CREATE TABLE l(id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE); ALTER TABLE l ENGINE=InnoDB; '
+          'INSERT INTO l VALUES(1,2); DELETE FROM p WHERE id=2')
+    stopped('an empty table that becomes InnoDB', 'names the engine InnoDB')
+
+
+def packed():
+    c.setup()
+    c.sql('source', 'SET GLOBAL log_bin_compress=ON')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    stopped('a compressed log', 'log_bin_compress=OFF')
+
+
+def early():
+    c.setup()
+    c.sql('source', "SET SESSION sql_log_bin=0; CREATE TABLE cdc_test.e(id INT PRIMARY KEY, a TEXT, b VARCHAR(20) CHARACTER SET latin1)")
+    c.sql('target', 'CREATE TABLE cdc_test.e(id INT PRIMARY KEY, a TEXT, b VARCHAR(20)) ENGINE=DuckDB')
+    c.sql('source', "INSERT INTO cdc_test.e VALUES(1,CONCAT('s:6:\"',CHAR(0),'*',CHAR(0),'bar\"'),_latin1 x'C3A9')")
+    c.enable()
+    c.drain('unusual texts written before the first start', ('t',))
+    text = 'SELECT id,HEX(a),HEX(CONVERT(b USING utf8mb4)) FROM cdc_test.e'
+    c.check('they are the same', c.sql('target', text), c.sql('source', text))
 
 
 def lost():
@@ -200,7 +377,7 @@ def reset():
     c.check('nothing of it was applied', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.t WHERE id>=100'), ['0'])
 
 
-SCENARIOS = {'reset': reset, 'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence, 'compressed': compressed,
+SCENARIOS = {'reset': reset, 'one_database': one_database, 'tables': tables, 'memory': memory, 'big': big, 'sequence': sequence, 'compressed': compressed, 'wide': wide, 'engines': engines, 'old_times': old_times, 'partial': partial, 'stored': stored, 'precision': precision, 'hidden': hidden, 'converted': converted, 'packed': packed, 'early': early,
              'lost': lost, 'shortname': shortname}
 
 if __name__ == '__main__':

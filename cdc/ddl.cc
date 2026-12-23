@@ -19,7 +19,7 @@ namespace
 [[noreturn]] void RejectName(const std::string &name, const std::string &reason)
 {
   const bool shown = NameLength(name) && std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
-  throw std::runtime_error("unsupported CDC DDL: the name " + (shown ? "`" + name + "` " : std::string()) + reason);
+  throw std::runtime_error("DT: unsupported DDL: the name " + (shown ? "`" + name + "` " : std::string()) + reason);
 }
 
 bool Letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
@@ -263,7 +263,7 @@ class Parser
   }
   [[noreturn]] void Unsupported(const std::string &what) const
   {
-    throw std::runtime_error("unsupported CDC DDL: " + what);
+    throw std::runtime_error("DT: unsupported DDL: " + what);
   }
   [[noreturn]] void Unexpected() const
   {

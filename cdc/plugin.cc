@@ -411,7 +411,7 @@ public:
     }
     mark_= now;
     if (started && !lock_held)
-      sql_print_warning("DuckDB CDC: the applier cannot go on for now; %s until it can: %s", retry, error.c_str());
+      sql_print_warning("DuckDB DT: the applier cannot go on for now; %s until it can: %s", retry, error.c_str());
     else if (started)
       sql_print_warning("DuckDB CDC: a lock held by another session blocks the applier; %s "
                         "until the lock is released: %s", retry, error.c_str());

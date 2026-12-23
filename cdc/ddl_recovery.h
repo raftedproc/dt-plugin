@@ -89,7 +89,7 @@ inline std::vector<std::string> SplitCells(const std::string &text)
     const std::string length = text.substr(offset, colon == std::string::npos ? 0 : colon - offset);
     if (length.empty() || length.size() > 9 || length.find_first_not_of("0123456789") != std::string::npos ||
         std::stoul(length) > text.size() - colon - 1)
-      throw std::runtime_error("CDC applier: damaged table description in the DDL journal");
+      throw std::runtime_error("DT: damaged table description in the DDL journal");
     cells.push_back(text.substr(colon + 1, std::stoul(length)));
     offset = colon + 1 + cells.back().size();
   }

@@ -524,6 +524,8 @@ struct Applier::Impl : Link
   std::map<TableKey, bool, TableKeyLess> checked;
   std::map<TableKey, NativeTableMeta, TableKeyLess> described;
   std::map<TableKey, bool, TableKeyLess> keyless;
+  bool divides_like_source = false, other_engine = false, filled_ddl = false;
+  uint64_t window_end = 0;
   std::map<TableKey, TemporalPrecisions, TableKeyLess> precisions;
   NativeBatch native;
   RowShapeCache shapes;
@@ -536,7 +538,8 @@ struct Applier::Impl : Link
   Layouts layouts;
   bool inside_transaction = false, rows_sent = false;
   bool backlog = false, rewrites_backlog = false;
-  std::vector<uint8_t> *map_types = nullptr;
+  std::optional<bool> source_case;
+  std::set<TableKey, TableKeyLess> warned_stored;
   std::string log_file;
   uint32_t log_created = 0;
   bool layouts_known = true;
@@ -613,6 +616,190 @@ struct Applier::Impl : Link
                                TableFilter(table.database, table.table), 2))
       out[Number(row[0]) - 1] = static_cast<unsigned>(Number(row[1]));
     return out;
+  }
+  Rows Generated(const TableKey &table)
+  {
+    auto rows = Sql("SELECT COLUMN_NAME,DATA_TYPE,LOWER(IFNULL(GENERATION_EXPRESSION,'')),EXTRA,IFNULL(CHARACTER_SET_NAME,'') FROM "
+                    "information_schema.COLUMNS WHERE " + TableFilter(table.database, table.table) + " ORDER BY ORDINAL_POSITION", 5);
+    if (std::all_of(rows.begin(), rows.end(), [](const auto &row) { return row[2].empty(); })) return {};
+    const auto *layout = layouts.Find(table);
+    if (!layout || layout->charsets.empty()) return rows;
+    const auto reads_bytes = [](const std::vector<std::string> &row) {
+      if (row[1].find("binary") != std::string::npos || row[1].find("blob") != std::string::npos ||
+          row[2].find(" charset binary") != std::string::npos) return true;
+      for (const std::string name : {"length", "octet_length", "lengthb", "bit_length", "hex", "md5", "sha", "sha1", "sha2", "crc32", "crc32c",
+                                     "to_base64", "ord", "ascii", "weight_string", "compress", "password", "old_password", "encode", "encrypt",
+                                     "des_encrypt", "aes_encrypt", "kdf"})
+        for (size_t at = 0; (at = row[2].find(name + "(", at)) != std::string::npos; ++at)
+          if (!at || !(std::isalnum(static_cast<unsigned char>(row[2][at - 1])) || row[2][at - 1] == '_')) return true;
+      return false;
+    };
+    for (const auto &row : rows)
+      if (!row[2].empty() && reads_bytes(row))
+        for (const auto &column : layout->charsets)
+          if (column.second != TableLayout::kOtherLength && row[2].find(Quote(column.first)) != std::string::npos)
+            throw std::runtime_error("DT: the generated column " + row[0] + " of " + table.database + "." + table.table + " uses the bytes of " +
+                                     column.first + ", which is not UTF-8 on the source, and the target stores it as UTF-8; change " + column.first +
+                                     " to utf8mb4 on the source, or leave the table out, and take a new snapshot");
+    return rows;
+  }
+  void CheckGenerated(const TableKey &table)
+  {
+    const auto rows = Generated(table);
+    if (rows.empty()) return;
+    std::vector<std::string> dependent{"from_unixtime(", "unix_timestamp("}, modes{"str_to_date("};
+    for (const auto &row : rows)
+    {
+      const auto name = Quote(FoldName(row[0]));
+      if (row[1] == "timestamp") dependent.push_back(name);
+      if (!row[4].empty())
+        for (const char *type : {" as date)", " as datetime", " as time"}) modes.push_back("cast(" + name + type);
+    }
+    std::vector<std::string> texts;
+    for (const auto &row : rows) if (!row[4].empty()) texts.push_back(Quote(FoldName(row[0])));
+    const auto temporal = [](const std::string &type) { return type == "date" || type == "datetime" || type == "time"; };
+    const auto compared = [&](std::string text) {
+      for (const auto &name : texts)
+      {
+        for (const char *test : {" = ", " <> ", " <=> ", " < ", " > ", " <= ", " >= ", " in (", " not in (", " like ", " not like "})
+          for (size_t at; (at = text.find(name + test)) != std::string::npos;) text.erase(at, name.size());
+        for (const char *test : {" = ", " <> ", " <=> ", " < ", " > ", " <= ", " >= ", "case "})
+          for (size_t at; (at = text.find(test + name)) != std::string::npos;) text.erase(at + std::strlen(test), name.size());
+      }
+      return text;
+    };
+    const auto uses = [](std::string text, const std::vector<std::string> &names) {
+      for (const auto &name : names)
+      {
+        for (const char *test : {" is null", " is not null"})
+          for (size_t at; (at = text.find(name + test)) != std::string::npos;) text.erase(at, name.size());
+        if (text.find(name) != std::string::npos) return true;
+      }
+      return false;
+    };
+    std::vector<char> found(rows.size());
+    bool divides = false;
+    for (bool more = true; more;)
+    {
+      more = false;
+      for (size_t i = 0; i < rows.size(); ++i)
+      {
+        divides |= Unquoted(rows[i][2]).find(" / ") != std::string::npos;
+        const bool mode = uses(rows[i][2], modes) || (temporal(rows[i][1]) && uses(compared(rows[i][2]), texts));
+        if (found[i] || rows[i][2].empty() || (!mode && rows[i][1] != "timestamp" && !uses(rows[i][2], dependent))) continue;
+        if (rows[i][3].find("STORED") != std::string::npos)
+        {
+          const bool zone = rows[i][1] == "timestamp" || uses(rows[i][2], dependent);
+          const std::string what = "the stored column " + rows[i][0] + " of " + table.database + "." + table.table + " depends on the " +
+                                   (mode && zone ? "sql_mode and the time zone" : mode ? "sql_mode" : "time zone") +
+                                   " of the session that wrote the row, and the target computes it again";
+          auto difference = mode ? ModeDifference() : std::string();
+          if (difference.empty() && zone) difference = ZoneDifference();
+          if (!difference.empty())
+            throw std::runtime_error("DT: " + what + "; " + difference + ", so it would get other values: use the same setting on both servers, "
+                                     "make the column VIRTUAL or an ordinary one on the source, or leave the table out, and take a new snapshot");
+          if (warned_stored.insert(table).second)
+            WarnOnce(what + ": the global settings are the same, but rows of a session that sets another one for itself can get another value there");
+        }
+        found[i] = more = true;
+        dependent.push_back(Quote(FoldName(rows[i][0])));
+      }
+    }
+    if (divides) CheckDivision();
+    if (std::none_of(rows.begin(), rows.end(), [&](const auto &row) {
+          return row[3].find("STORED") != std::string::npos && temporal(row[1]);
+        })) return;
+    if (Source("SELECT @@global.sql_mode LIKE '%ALLOW_INVALID_DATES%'", 1).at(0).at(0) == "1")
+      throw std::runtime_error("DT: the source allows invalid dates (sql_mode), and " + table.database + "." + table.table + " has a stored column computed "
+                               "from a date, which the target would compute in another way; make it VIRTUAL or an ordinary column on the source, or "
+                               "leave the table out, and take a new snapshot");
+  }
+  static std::string Unquoted(const std::string &expression)
+  {
+    std::string out;
+    char quote = 0;
+    for (char c : expression)
+      if (quote) { if (c == quote) quote = 0; }
+      else if (c == '\'' || c == '`') quote = c;
+      else out += c;
+    return out;
+  }
+  std::string ZoneDifference()
+  {
+    const auto source = Source("SELECT @@global.time_zone", 1).at(0).at(0), target = Sql("SELECT @@session.time_zone", 1).at(0).at(0);
+    if (source == target && source != "SYSTEM") return {};
+    if (Offsets([this](const std::string &query, unsigned fields) { return Source(query, fields); }, source) ==
+        Offsets([this](const std::string &query, unsigned fields) { return Sql(query, fields); }, target)) return {};
+    return "the global time_zone is " + source + " on the source and " + target + " on the target, and they are not the same time";
+  }
+  std::string ModeDifference()
+  {
+    const auto mode = Source("SELECT @@global.sql_mode", 1).at(0).at(0);
+    for (const char *flag : {"NO_ZERO_IN_DATE", "NO_ZERO_DATE", "ALLOW_INVALID_DATES"})
+      if (mode.find(flag) != std::string::npos) return std::string("the global sql_mode of the source has ") + flag + ", which applying does not use";
+    return {};
+  }
+  void CheckDivision()
+  {
+    if (std::exchange(divides_like_source, true)) return;
+    const auto source = Source("SELECT @@global.div_precision_increment", 1).at(0).at(0),
+               target = Sql("SELECT @@session.div_precision_increment", 1).at(0).at(0);
+    if (source != target)
+      WarnOnce("generated columns with a division can get other digits: the source has div_precision_increment=" + source + " and the target " +
+               target + "; set it to " + source + " in the configuration of the target and restart it");
+  }
+  void RefuseNames(const std::string &query)
+  {
+    const auto found = Source(query, 2);
+    if (!found.empty())
+      throw std::runtime_error("DT: the source distinguishes " + found[0][0] + " and " + found[0][1] + ", and the target keeps both under one name "
+                               "(lower_case_table_names); use one spelling on the source and take a new snapshot");
+  }
+  static std::string SpelledLike(const TableKey &table)
+  {
+    return "BINARY LOWER(TABLE_SCHEMA)=" + Hex(FoldName(table.database)) + " AND BINARY LOWER(TABLE_NAME)=" + Hex(FoldName(table.table));
+  }
+  bool NamesDiffer()
+  {
+    if (!folded || selection) return false;
+    if (!source_case)
+    {
+      const bool differ = Source("SELECT @@global.lower_case_table_names", 1).at(0).at(0) == "0";
+      if (differ)
+      {
+        const std::string name = Hex(FoldName(database));
+        RefuseNames("SELECT MIN(BINARY SCHEMA_NAME),MAX(BINARY SCHEMA_NAME) FROM information_schema.SCHEMATA WHERE BINARY LOWER(SCHEMA_NAME)=" + name + " HAVING COUNT(*)>1");
+        RefuseNames("SELECT MIN(BINARY TABLE_NAME),MAX(BINARY TABLE_NAME) FROM information_schema.TABLES WHERE BINARY LOWER(TABLE_SCHEMA)=" + name +
+                    " GROUP BY HEX(LOWER(TABLE_NAME)) HAVING COUNT(*)>1 LIMIT 1");
+        WarnOnce("the source distinguishes letter case in names of tables (lower_case_table_names=0) and the target does not; the stream stops if "
+                 "two names of the source become one");
+      }
+      source_case = differ;
+    }
+    return *source_case;
+  }
+  void CheckNames(const TableKey &table)
+  {
+    if (NamesDiffer())
+      RefuseNames("SELECT MIN(BINARY TABLE_NAME),MAX(BINARY TABLE_NAME) FROM information_schema.TABLES WHERE " +
+                  SpelledLike(table) + " HAVING COUNT(*)>1");
+  }
+  void CheckNames(const DdlPlan &plan)
+  {
+    if (!NamesDiffer()) return;
+    std::vector<TableKey> names(plan.dropped);
+    for (const auto &rename : plan.renames) names.insert(names.end(), {rename.first, rename.second});
+    names.push_back({plan.database, plan.table});
+    names.push_back({plan.new_database, plan.new_table});
+    for (const auto &name : names)
+    {
+      if (!SameFolded(name.database, database)) continue;
+      RefuseNames("SELECT SCHEMA_NAME," + Hex(name.database) + " FROM information_schema.SCHEMATA WHERE BINARY LOWER(SCHEMA_NAME)=" + Hex(FoldName(name.database)) +
+                  " AND BINARY SCHEMA_NAME<>" + Hex(name.database) + " LIMIT 1");
+      if (!name.table.empty())
+        RefuseNames("SELECT TABLE_NAME," + Hex(name.table) + " FROM information_schema.TABLES WHERE " + SpelledLike(name) +
+                    " AND BINARY TABLE_NAME<>" + Hex(name.table) + " LIMIT 1");
+    }
   }
   bool AnyKeyless(const Effects &effect)
   {
@@ -1363,6 +1550,8 @@ struct Applier::Impl : Link
     Save(record);
     Sql(std::string("DELETE FROM ") + JOURNAL + predicate);
     FollowDdl(plan);
+    if (plan.operation == "ALTER" && plan.selected)
+      Generated(plan.new_table.empty() ? TableKey{plan.database, plan.table} : TableKey{plan.new_database, plan.new_table});
     Commit();
     checkpoint = {record.sequence, record.source_file, record.source_position};
     staged = checkpoint;
@@ -2001,11 +2190,12 @@ struct Applier::Impl : Link
     }
     statement.collations.utf8_names = true;
   }
-  Rows Offsets(const std::function<Rows(const std::string &, unsigned)> &ask)
+  Rows Offsets(const std::function<Rows(const std::string &, unsigned)> &ask, const std::string &zone = "SYSTEM")
   {
+    const auto name = Hex(zone);
     return ask("WITH RECURSIVE a AS (SELECT 0 AS n UNION ALL SELECT n+1 FROM a WHERE n<899), "
                "b AS (SELECT n*4+k AS w FROM a,(SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) AS part), "
-               "c AS (SELECT w,TIMEDIFF(CONVERT_TZ('1970-01-02 00:00:00' + INTERVAL w WEEK,'+00:00','SYSTEM'),"
+               "c AS (SELECT w,TIMEDIFF(CONVERT_TZ('1970-01-02 00:00:00' + INTERVAL w WEEK,'+00:00'," + name + "),"
                "'1970-01-02 00:00:00' + INTERVAL w WEEK) AS o FROM b WHERE w<3500), "
                "d AS (SELECT w,o,LAG(o) OVER (ORDER BY w) AS p FROM c) "
                "SELECT CONCAT(w,' ',o) FROM d WHERE p IS NULL OR p<>o ORDER BY w", 1);
@@ -2195,6 +2385,17 @@ struct Applier::Impl : Link
       statement.collations.sql_mode |= kNoBackslashEscapes;
     }
     auto plan = Plan(statement);
+    filled_ddl = filled;
+    if (plan.selected && layouts.IsSequence(plan.like) && plan.replace && !Snapshot(plan.database, plan.table).empty())
+      sequence_replaces({plan.database, plan.table});
+    if (plan.selected && layouts.IsSequence(plan.like))
+    {
+      DdlPlan sequence;
+      sequence.new_sequences.push_back({plan.database, plan.table});
+      PassDdl(sequence, record);
+      return;
+    }
+    CheckNames(plan);
     if (plan.selected && plan.utf8_alias && Utf8IsUtf8mb4(plan))
     {
       statement.collations.utf8 = "utf8mb4";
@@ -2686,7 +2887,9 @@ struct Applier::Impl : Link
         auto key = std::make_pair(table.database, table.table);
         if (!validated.count(key))
         {
+          CheckNames(table);
           Validate(table.database, table.table, !finds_equal_rows);
+          CheckGenerated(table);
           if (!CheckColumns(table, payload))
           {
             if (native_on && !native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
@@ -2731,7 +2934,6 @@ struct Applier::Impl : Link
         const bool last = part.size() < page;
         std::move(part.begin(), part.end(), std::back_inserter(rows));
         if (last) return rows;
-          CheckNames(table);
       }
     }
     void Run(const std::string &statement) override
@@ -2885,7 +3087,7 @@ struct Applier::Impl : Link
         }
       }
       else if (type != 2 && type != 15 && type != 16 && type != 29 && type != 160 && type != 162)
-        throw std::runtime_error("CDC: unsupported event type " + std::to_string(type) + " in a big transaction");
+        throw std::runtime_error("DT: unsupported event type " + std::to_string(type) + " in a big transaction");
       seen |= type == 19;
     }
     begin();
