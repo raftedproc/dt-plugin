@@ -524,7 +524,15 @@ bool ColumnFromMap(uint8_t type, std::string_view event, size_t &offset, size_t 
   }
 }
 
-RowShape BuildRowShape(std::string_view event, size_t end)
+bool OldTemporal(uint8_t type) { return type == 7 || type == 11 || type == 12; }
+
+uint8_t OldTemporalWidth(uint8_t type, unsigned precision)
+{
+  static const uint8_t stamps[]= {4, 5, 5, 6, 6, 7, 7}, times[]= {3, 4, 4, 5, 5, 5, 6}, moments[]= {8, 6, 6, 7, 7, 7, 8};
+  return (type == 7 ? stamps : type == 11 ? times : moments)[std::min(precision, 6u)];
+}
+
+RowShape BuildRowShape(std::string_view event, size_t end, const TemporalPrecisions *precisions= nullptr)
 {
   RowShape shape;
   try
@@ -554,7 +562,13 @@ RowShape BuildRowShape(std::string_view event, size_t end)
     for (uint8_t type : types)
     {
       ColumnSkip column;
-      if (!ColumnFromMap(type, event, offset, metadata_end, column))
+      const auto old= precisions && OldTemporal(type) ? precisions->find(shape.columns.size()) : TemporalPrecisions::const_iterator();
+      if (precisions && OldTemporal(type) && old != precisions->end())
+      {
+        column.kind= Skip::Fixed;
+        column.width= OldTemporalWidth(type, old->second);
+      }
+      else if (!ColumnFromMap(type, event, offset, metadata_end, column))
         return shape;
       column.type= type;
       shape.columns.push_back(column);
@@ -885,7 +899,8 @@ bool SameValues(const std::vector<ParentValue> &a, const std::vector<ParentValue
 }
 
 std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
-                                        const TableSelection *selection)
+                                        const TableSelection *selection,
+                                        const std::function<TemporalPrecisions(const TableKey &)> &precisions)
 {
   struct Mapped
   {
@@ -920,6 +935,11 @@ std::vector<ParentChange> ParentChanges(const std::string &payload, const Parent
       Mapped mapped{{}, BuildRowShape(event, end), nullptr, true};
       Require(mapped.shape.named, "invalid table map");
       mapped.table= {mapped.shape.database, mapped.shape.table};
+      if (!mapped.shape.known && precisions)
+      {
+        const auto found= precisions(mapped.table);
+        mapped.shape= BuildRowShape(event, end, &found);
+      }
       if (selection) mapped.selected= selection->Matches(mapped.table);
       uint64_t hidden= 0;
       const auto &columns= mapped.shape.columns;
@@ -1166,7 +1186,9 @@ class RowRewriter
     const auto id= Number(event, offset, end, 6);
     Map map{BuildRowShape(event, end), nullptr};
     Require(map.shape.named, "invalid table map");
-    map.rewrite= Fitted(map.shape, find({map.shape.database, map.shape.table}));
+    const auto *wanted= find({map.shape.database, map.shape.table});
+    if (wanted && !map.shape.known) map.shape= BuildRowShape(event, end, &wanted->precisions);
+    map.rewrite= Fitted(map.shape, wanted);
     const auto *rewrite= map.rewrite.get();
     if (!rewrite)
     {
@@ -1190,7 +1212,8 @@ class RowRewriter
       {
         ColumnSkip ignored;
         const size_t from= offset;
-        Require(ColumnFromMap(static_cast<uint8_t>(event[types + c]), event, offset, metadata_end, ignored),
+        const auto type= static_cast<uint8_t>(event[types + c]);
+        Require(OldTemporal(type) || ColumnFromMap(type, event, offset, metadata_end, ignored),
                 "unsupported column type");
         const auto change= rewrite->changed.find(c);
         if (change != rewrite->changed.end() && change->second.drop) continue;
@@ -1283,7 +1306,12 @@ class RowRewriter
     const size_t header= offset;
     Require(Packed(event, offset, end) == map.shape.count, "row column count differs from table map");
     const bool update= type == 24 || type == 31, history= map.rewrite->row_end != TableRewrite::kNone;
-    offset+= (update ? 2 : 1) * ((map.shape.count + 7) / 8);
+    for (unsigned image= 0; image < (update ? 2u : 1u); ++image, offset+= (map.shape.count + 7) / 8)
+      for (size_t c= 0; c < map.shape.count; ++c)
+        if (offset + c / 8 >= end || !(static_cast<unsigned char>(event[offset + c / 8]) & (1 << (c % 8))))
+          throw std::runtime_error("DT: a session of the source changed " + map.shape.database + "." + map.shape.table +
+                                   " with a binlog_row_image other than FULL, so the log does not have the whole row; set FULL "
+                                   "for all sessions and take a new snapshot");
     unsigned pending= type;
     std::string rows;
     ImageFields before, after;

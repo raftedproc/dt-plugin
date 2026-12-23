@@ -524,6 +524,7 @@ struct Applier::Impl : Link
   std::map<TableKey, bool, TableKeyLess> checked;
   std::map<TableKey, NativeTableMeta, TableKeyLess> described;
   std::map<TableKey, bool, TableKeyLess> keyless;
+  std::map<TableKey, TemporalPrecisions, TableKeyLess> precisions;
   NativeBatch native;
   RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
@@ -603,6 +604,16 @@ struct Applier::Impl : Link
     keyless.emplace(table, out);
     return out;
   }
+  const TemporalPrecisions &Precisions(const TableKey &table)
+  {
+    const auto known = precisions.find(table);
+    if (known != precisions.end()) return known->second;
+    auto &out = precisions[table];
+    for (const auto &row : Sql("SELECT ORDINAL_POSITION,DATETIME_PRECISION FROM information_schema.COLUMNS WHERE DATETIME_PRECISION IS NOT NULL AND " +
+                               TableFilter(table.database, table.table), 2))
+      out[Number(row[0]) - 1] = static_cast<unsigned>(Number(row[1]));
+    return out;
+  }
   bool AnyKeyless(const Effects &effect)
   {
     bool out = false;
@@ -637,6 +648,17 @@ struct Applier::Impl : Link
     const auto filter = TableFilter(table.database, table.table);
     const auto target = Number(Sql("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE " + filter, 1).at(0).at(0));
     constexpr uint8_t hidden_unique_hash = 8, timestamp = 17;
+    if (std::any_of(types.begin(), types.end(), [](uint8_t type) { return type == 7 || type == 11 || type == 12; }))
+      for (const auto &row : Source("SELECT ORDINAL_POSITION,DATETIME_PRECISION FROM information_schema.COLUMNS WHERE DATETIME_PRECISION IS NOT NULL AND " +
+                                    filter, 2))
+      {
+        const auto &here = Precisions(table);
+        const auto found = here.find(Number(row[0]) - 1);
+        if (found != here.end() && found->second != Number(row[1]))
+          throw std::runtime_error("DT: column " + row[0] + " of " + table.database + "." + table.table + " has " + row[1] + " digits of a second on "
+                                   "the source and " + std::to_string(found->second) + " on the target, and the log has the old format of times, "
+                                   "which does not say it; use the same type and take a new snapshot");
+      }
     const std::string name = "DT: " + table.database + "." + table.table;
     const auto extra = [&](uint8_t type) {
       return types.size() > target && std::all_of(types.begin() + static_cast<std::ptrdiff_t>(target), types.end(),
@@ -1106,6 +1128,7 @@ struct Applier::Impl : Link
       out->changed.emplace(place, std::move(column));
     }
     if (!out->columns) return nullptr;
+    out->precisions = Precisions(table);
     if (layout->versioned && !out->hidden_period && out->row_end == TableRewrite::kNone)
       throw std::runtime_error("DT: " + table.database + "." + table.table + " does not have the column " + layout->row_end +
                                " of the source on the target; take a new snapshot");
@@ -1329,6 +1352,7 @@ struct Applier::Impl : Link
       entry = touched(entry->first.database, entry->first.table) ? described.erase(entry) : std::next(entry);
     checked.clear();
     keyless.clear();
+    precisions.clear();
     rewrites.clear();
     native.Forget();
   }
@@ -1913,6 +1937,7 @@ struct Applier::Impl : Link
     validated.clear();
     described.clear();
     keyless.clear();
+    precisions.clear();
   }
   void PassDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
@@ -2641,7 +2666,8 @@ struct Applier::Impl : Link
           throw std::runtime_error("DT foreign keys: " + table.database + "." + table.table + " is WITH SYSTEM VERSIONING and has "
                                    "cascading foreign keys, whose changes cannot be repeated; leave such tables out");
       Duration duration{timings.decode_us};
-      for (auto &change : ParentChanges(payload, cascades, selection.get()))
+      for (auto &change : ParentChanges(payload, cascades, selection.get(),
+                                        [this](const TableKey &table) { return Precisions(table); }))
         if (cascades.Relevant(change)) parents.push_back(std::move(change));
     }
     if (parents.empty())

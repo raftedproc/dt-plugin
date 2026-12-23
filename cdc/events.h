@@ -79,8 +79,10 @@ struct ParentTables
                                              uint64_t hidden= 0) const= 0;
 };
 
+using TemporalPrecisions= std::map<size_t, unsigned>;
 std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
-                                        const TableSelection *selection= nullptr);
+                                        const TableSelection *selection= nullptr,
+                                        const std::function<TemporalPrecisions(const TableKey &)> &precisions= {});
 
 enum class Period { None, Transactions, Times };
 struct SourceColumns
@@ -107,6 +109,7 @@ struct TableRewrite
   size_t columns= 0;
   std::map<size_t, ColumnRewrite> changed;
   size_t row_end= kNone;
+  TemporalPrecisions precisions;
 };
 std::string RewriteRows(const std::string &statement, const std::string &format,
                         const std::function<const TableRewrite *(const TableKey &)> &find);

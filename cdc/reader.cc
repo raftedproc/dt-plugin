@@ -108,11 +108,14 @@ RawEvent DecodeEvent(const MARIADB_RPL_EVENT &event,
       LittleEndian(data + 17, 2) != event.flags) {
     throw std::runtime_error("CDC reader: inconsistent raw event header");
   }
-  if (event.event_type == UNKNOWN_EVENT ||
-      event.event_type == START_ENCRYPTION_EVENT ||
-      event.event_type == QUERY_COMPRESSED_EVENT ||
+  if (event.event_type == QUERY_COMPRESSED_EVENT ||
       (event.event_type >= WRITE_ROWS_COMPRESSED_EVENT_V1 &&
        event.event_type <= DELETE_ROWS_COMPRESSED_EVENT)) {
+    throw std::runtime_error("DT reader: the source compressed a part of its log, which cannot be read; set log_bin_compress=OFF "
+                             "there and take a new snapshot");
+  }
+  if (event.event_type == UNKNOWN_EVENT ||
+      event.event_type == START_ENCRYPTION_EVENT) {
     throw std::runtime_error("CDC reader: unsupported binlog event format");
   }
 
@@ -274,18 +277,22 @@ void Reader::Open(const std::string &file, uint64_t pos) {
   try {
     const auto &config = state.config;
     state.Connect(5);
-    if (api.query(state.mysql, "SELECT @@global.binlog_format,@@global.binlog_row_image,@@global.binlog_checksum,@@global.lower_case_table_names")) {
+    if (api.query(state.mysql, "SELECT @@global.binlog_format,@@global.binlog_row_image,@@global.binlog_checksum,@@global.lower_case_table_names,@@global.log_bin_compress")) {
       Fail("source settings check failed", api.error_number(state.mysql));
     }
     {
       std::unique_ptr<MYSQL_RES, decltype(api.free_result)> settings(
           api.store_result(state.mysql), api.free_result);
-      auto row = settings && api.num_fields(settings.get()) == 4 ? api.fetch_row(settings.get()) : nullptr;
+      auto row = settings && api.num_fields(settings.get()) == 5 ? api.fetch_row(settings.get()) : nullptr;
       if (!row || !row[0] || !row[1] || !row[2] || std::string(row[0]) != "ROW" ||
           std::string(row[1]) != "FULL" || std::string(row[2]) != "CRC32") {
         throw std::runtime_error("CDC reader: source requires ROW, FULL and CRC32");
       }
-      if (config.expected_lower_case_table_names >= 0 &&
+      if (row[4] && std::string(row[4]) == "1") {
+        throw std::runtime_error("DT reader: the source compresses its log, which cannot be read; set log_bin_compress=OFF "
+                                 "there and take a new snapshot");
+      }
+      if (config.same_case && config.expected_lower_case_table_names >= 0 &&
           (!row[3] || std::string(row[3]) != std::to_string(config.expected_lower_case_table_names))) {
         throw std::runtime_error("CDC reader: source lower_case_table_names does not match target");
       }
