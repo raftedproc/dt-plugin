@@ -139,7 +139,17 @@ def limits():
     c.drain('limits of the target server do not touch the transfer', ('t', 'u', 'p', 'k', 'n'))
 
 
-SCENARIOS = {'connections': connections, 'handshake': handshake, 'limits': limits}
+def one_connection():
+    c.setup()
+    c.sql('source', "SET SESSION sql_log_bin=0; ALTER USER 'cdc'@'127.0.0.1' WITH MAX_USER_CONNECTIONS 1")
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    c.sql('source', 'INSERT INTO cdc_test.t VALUES(90,90)')
+    c.drain('a first start with one allowed connection', timeout=60)
+    c.wait_state('RUNNING')
+    c.check('no error is left', c.status()['duckdb_cdc_error'], '')
+
+
+SCENARIOS = {'connections': connections, 'one_connection': one_connection, 'handshake': handshake, 'limits': limits}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:

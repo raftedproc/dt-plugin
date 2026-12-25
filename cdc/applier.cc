@@ -38,6 +38,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -544,6 +545,7 @@ struct Applier::Impl : Link
   std::string log_file;
   uint32_t log_created = 0;
   bool layouts_known = true;
+  bool source_state_ready = false;
   std::map<TableKey, std::unique_ptr<TableRewrite>, TableKeyLess> rewrites;
   bool folded = false;
   SourceQuery source_query;
@@ -911,28 +913,23 @@ struct Applier::Impl : Link
         " `file` BLOB NOT NULL, `position` BIGINT UNSIGNED NOT NULL, `ddl` LONGBLOB NOT NULL,"
         " `before_table` LONGBLOB NOT NULL, `before_new` LONGBLOB NOT NULL,"
         " `after_table` LONGBLOB NOT NULL, `after_new` LONGBLOB NOT NULL, `done` INT NOT NULL) ENGINE=DuckDB");
-    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + KEYS +
-        " (`stream` VARBINARY(255) PRIMARY KEY, `since` BIGINT UNSIGNED NOT NULL,"
-        " `read_at` LONGBLOB NOT NULL, `definition` LONGBLOB NOT NULL) ENGINE=DuckDB");
-    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + LAYOUTS +
-        " (`stream` VARBINARY(255) PRIMARY KEY, `definition` LONGBLOB NOT NULL) ENGINE=DuckDB");
-    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + LOG +
-        " (`stream` VARBINARY(255) PRIMARY KEY, `file` LONGBLOB NOT NULL, `created` BIGINT UNSIGNED NOT NULL) ENGINE=DuckDB");
     Validate("_duckdb_cdc", "checkpoints");
     Validate("_duckdb_cdc", "ddl_intents");
     Validate("_duckdb_cdc", "ddl_recovery");
-    Validate("_duckdb_cdc", "foreign_keys");
-    Validate("_duckdb_cdc", "source_columns");
-    Validate("_duckdb_cdc", "source_log");
     Require(Sql(std::string("SELECT `stream` FROM ") + INTENT + " LIMIT 1", 1).empty(),
             "unresolved DDL intent from legacy format; manual catalog reconciliation required");
+    if (!Sql("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA='_duckdb_cdc' AND TABLE_NAME IN "
+             "('foreign_keys','source_columns','source_log') LIMIT 1", 1).empty()) PrepareSourceState();
     auto rows = Sql(std::string("SELECT `identity`,`source_database`,`sequence`,`file`,`position` FROM ") +
                CP + predicate, 5);
     if (rows.empty())
     {
-      Sql(std::string("DELETE FROM ") + KEYS + predicate);
-      Sql(std::string("DELETE FROM ") + LAYOUTS + predicate);
-      Sql(std::string("DELETE FROM ") + LOG + predicate);
+      if (source_state_ready)
+      {
+        Sql(std::string("DELETE FROM ") + KEYS + predicate);
+        Sql(std::string("DELETE FROM ") + LAYOUTS + predicate);
+        Sql(std::string("DELETE FROM ") + LOG + predicate);
+      }
       Sql(std::string("INSERT INTO ") + CP + " VALUES (" + Hex(stream) + "," + Hex(identity) +
           "," + Hex(database) + ",0," + Hex(file) + "," + std::to_string(position) + ")");
       checkpoint = {0, file, position};
@@ -945,15 +942,31 @@ struct Applier::Impl : Link
     }
     Require(checkpoint.file.size() <= 4096 && checkpoint.position >= 4,
             "invalid stored checkpoint coordinates");
-    for (const auto &row : Sql(std::string("SELECT `file`,`created` FROM ") + LOG + predicate, 2))
-    {
-      log_file = row[0];
-      log_created = static_cast<uint32_t>(Number(row[1]));
-    }
+    if (source_state_ready)
+      for (const auto &row : Sql(std::string("SELECT `file`,`created` FROM ") + LOG + predicate, 2))
+      {
+        log_file = row[0];
+        log_created = static_cast<uint32_t>(Number(row[1]));
+      }
     inject_count = inject_requested;
     pipeline = pipeline_requested;
     staged = checkpoint;
     if (inject_count > 1 || pipeline) ClearStage();
+  }
+  void PrepareSourceState()
+  {
+    if (source_state_ready) return;
+    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + KEYS +
+        " (`stream` VARBINARY(255) PRIMARY KEY, `since` BIGINT UNSIGNED NOT NULL,"
+        " `read_at` LONGBLOB NOT NULL, `definition` LONGBLOB NOT NULL) ENGINE=DuckDB");
+    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + LAYOUTS +
+        " (`stream` VARBINARY(255) PRIMARY KEY, `definition` LONGBLOB NOT NULL) ENGINE=DuckDB");
+    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + LOG +
+        " (`stream` VARBINARY(255) PRIMARY KEY, `file` LONGBLOB NOT NULL, `created` BIGINT UNSIGNED NOT NULL) ENGINE=DuckDB");
+    Validate("_duckdb_cdc", "foreign_keys");
+    Validate("_duckdb_cdc", "source_columns");
+    Validate("_duckdb_cdc", "source_log");
+    source_state_ready = true;
   }
   bool Transferred(const TableKey &table) const
   {
@@ -965,6 +978,13 @@ struct Applier::Impl : Link
     folded = fold;
     foreign_keys_known = true;
     cascades_on = enabled;
+    if (!source_state_ready)
+    {
+      layouts_known = false;
+      layouts = Layouts(folded);
+      foreign_keys_known = !enabled;
+      return;
+    }
     const auto stored = Sql(std::string("SELECT `definition` FROM ") + LAYOUTS + predicate, 1, kDefinitionLimit);
     layouts_known = !stored.empty();
     layouts = layouts_known ? Layouts::Load(stored[0][0], folded) : Layouts(folded);
@@ -1059,8 +1079,14 @@ struct Applier::Impl : Link
     Sql(std::string("DELETE FROM ") + LAYOUTS + predicate);
     Sql(std::string("INSERT INTO ") + LAYOUTS + " VALUES (" + Hex(stream) + "," + Hex(layouts.Store()) + ")");
   }
-  void AdoptSource(SourceSchema schema)
+  void SaveLog(const std::string &file, uint32_t created)
   {
+    Sql(std::string("DELETE FROM ") + LOG + predicate);
+    Sql(std::string("INSERT INTO ") + LOG + " VALUES (" + Hex(stream) + "," + Hex(file) + "," + std::to_string(created) + ")");
+  }
+  void AdoptSource(SourceSchema schema, const std::pair<std::string, uint32_t> &log)
+  {
+    PrepareSourceState();
     if (!layouts_known)
     {
       if (!cascades_on)
@@ -1100,14 +1126,18 @@ struct Applier::Impl : Link
       for (const auto &sequence : schema.sequences) if (Transferred(sequence)) layouts.AddSequence(sequence);
       for (const auto &source : schema.databases) layouts.SetDatabase(source.first, source.second);
       layouts.ReadAt(schema.position);
-      Sql("BEGIN");
-      SaveLayouts();
-      Commit();
-      layouts_known = true;
     }
-    if (!foreign_keys_known) AdoptForeignKeys(std::move(schema));
+    if (!foreign_keys_known)
+    {
+      AdoptForeignKeys(std::move(schema), log);
+      return;
+    }
+    Sql("BEGIN");
+    SaveLayouts();
+    Commit();
+    layouts_known = true;
   }
-  void AdoptForeignKeys(SourceSchema schema)
+  void AdoptForeignKeys(SourceSchema schema, const std::pair<std::string, uint32_t> &log)
   {
     if (!schema.denied.empty())
     {
@@ -1144,12 +1174,16 @@ struct Applier::Impl : Link
     source_tables = SourceTables(std::move(schema.start), std::move(schema.position), missing, folded);
     for (auto &source : schema.columns)
       if (!SameColumns(source) || !Difference(source.name, Described(source)).empty()) source_tables.Expect({source.name, Described(source)});
-    CheckSourceTables();
     cascades_since = cascades.Empty() ? 0 : checkpoint.sequence;
+    CheckSourceTables();
     Sql("BEGIN");
+    if (!layouts_known) SaveLayouts();
     SaveForeignKeys();
+    const bool first_log = log_file.empty() && log.second;
+    if (first_log) SaveLog(log.first, log.second);
     Commit();
-    foreign_keys_known = true;
+    if (first_log) std::tie(log_file, log_created) = log;
+    layouts_known = foreign_keys_known = true;
     if (cascades.Empty()) return;
     NoteForeignKeys(std::to_string(cascades.Size()) + " foreign keys with cascades are repeated on the target", false);
     if (cascades_since)
@@ -2041,6 +2075,7 @@ struct Applier::Impl : Link
       ClearMarker();
       return;
     }
+    PrepareSourceState();
     const auto &row = rows.front();
     SpoolRecord record{Number(row[0]), row[1], Number(row[2]), {}};
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
@@ -2949,9 +2984,7 @@ struct Applier::Impl : Link
     const uint32_t created = EventLength(record.payload.data());
     if (!created) return;
     Sql("BEGIN");
-    Sql(std::string("DELETE FROM ") + LOG + predicate);
-    Sql(std::string("INSERT INTO ") + LOG + " VALUES (" + Hex(stream) + "," + Hex(record.source_file) + "," +
-        std::to_string(created) + ")");
+    SaveLog(record.source_file, created);
     Commit();
     log_file = record.source_file;
     log_created = created;
@@ -3307,7 +3340,8 @@ struct Applier::Impl : Link
       }
       RewriteText(effect);
       auto parents = Parents(effect, *payload);
-      const bool alone = ends || !parents.empty() || AnyKeyless(effect);
+      const bool checks = ends && source_tables.Unchecked();
+      const bool alone = checks || !parents.empty() || AnyKeyless(effect);
       if (staging && !effects.empty() && cascading != alone) break;
       auto key = FormatKey(effect.format);
       if (!effects.empty() && key != format) break;
@@ -3318,7 +3352,7 @@ struct Applier::Impl : Link
       CheckTables(effect, *payload);
       effects.push_back(std::move(effect));
       next = record.sequence;
-      if (ends)
+      if (checks)
       {
         ending = domain;
         ++end;
@@ -3387,8 +3421,12 @@ const char *Applier::CascadeState() const
 std::pair<std::string, uint32_t> Applier::SourceLog() const { return {impl_->log_file, impl_->log_created}; }
 void Applier::WhileActive(std::function<bool()> active) { impl_->active = std::move(active); }
 bool Applier::NeedsForeignKeys() const { return !impl_->foreign_keys_known || !impl_->layouts_known; }
+void Applier::PrepareSourceState() { impl_->PrepareSourceState(); }
 std::vector<TableKey> Applier::TransferredTables() { return impl_->TransferredTables(); }
-void Applier::AdoptForeignKeys(SourceSchema schema) { impl_->AdoptSource(std::move(schema)); }
+void Applier::AdoptForeignKeys(SourceSchema schema, const std::pair<std::string, uint32_t> &log)
+{
+  impl_->AdoptSource(std::move(schema), log);
+}
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
 uint64_t Applier::SkippedDdl() { return skipped_ddl.load(); }

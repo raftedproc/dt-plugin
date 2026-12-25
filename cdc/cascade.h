@@ -93,6 +93,7 @@ public:
   using Columns = std::pair<TableKey, std::vector<std::string>>;
   void Expect(Columns columns) { expected_.push_back(std::move(columns)); }
   void ForgetExpected() { expected_.clear(); }
+  bool Unchecked() const { return !missing_.empty() || !expected_.empty(); }
   const std::vector<Columns> &Expected() const
   {
     static const std::vector<Columns> none;

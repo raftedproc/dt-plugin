@@ -11,8 +11,10 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -436,37 +438,12 @@ std::vector<std::vector<std::string>> QuerySource(const ReaderConfig &config, co
   return out;
 }
 
-SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string &file, uint64_t position,
+SourceSchema ReadSourceSchemaOnce(Reader::Impl &state, const std::string &file, uint64_t position,
                               const std::vector<TableKey> &transferred,
-                              const std::function<bool(const TableKey &)> &selected,
-                              const std::function<bool()> &active) {
+                              const std::function<bool(const TableKey &)> &selected) {
   using Cells = std::vector<std::string>;
-  Reader::Impl state(config);
-  struct Closing {
-    Reader::Impl &state;
-    ~Closing() { state.Close(); }
-  } closing{state};
-  state.Connect(120);
+  const auto &config = state.config;
   auto &api = *state.connector;
-  struct Watcher {
-    std::atomic<bool> done{false};
-    std::thread thread;
-    ~Watcher() {
-      done = true;
-      if (thread.joinable()) {
-        thread.join();
-      }
-    }
-  } watcher;
-  const auto socket = api.get_socket(state.mysql);
-  watcher.thread = std::thread([&watcher, &active, socket] {
-    while (!watcher.done && active()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    if (!watcher.done) {
-      shutdown(socket, SHUT_RDWR);
-    }
-  });
   auto rows = [&](const std::string &query, unsigned fields) {
     if (api.query(state.mysql, query.c_str())) {
       Fail("reading foreign keys failed", api.error_number(state.mysql));
@@ -489,12 +466,6 @@ SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string 
     }
     return out;
   };
-  if (api.set_charset(state.mysql, "utf8mb4")) {
-    Fail("reading foreign keys failed", api.error_number(state.mysql));
-  }
-  if (api.query(state.mysql, "SET SESSION sql_mode=''")) {
-    Fail("reading foreign keys failed", api.error_number(state.mysql));
-  }
   SourceSchema schema;
   const auto lower = [](const std::string &name) { return FoldName(name); };
   std::map<std::pair<std::string, std::string>, bool> visible;
@@ -506,8 +477,9 @@ SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string 
       visible[{lower(row[0]), lower(row[1])}] |= row[2] == "1";
     }
   };
-  look("");
-  for (auto &row : rows("SELECT DISTINCT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLE_CONSTRAINTS", 2)) {
+  const std::string user_tables = " WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys')";
+  look(user_tables);
+  for (auto &row : rows("SELECT DISTINCT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLE_CONSTRAINTS" + user_tables, 2)) {
     visible[{lower(row[0]), lower(row[1])}] = true;
   }
   auto hex = [](const std::string &text) {
@@ -634,12 +606,12 @@ SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string 
         schema.columns[index.first.first].uniques.push_back(std::move(index.second.second));
       }
     }
-    for (const auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE TABLE_TYPE='SEQUENCE'", 2)) {
+    for (const auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES" + user_tables + " AND TABLE_TYPE='SEQUENCE'", 2)) {
       schema.sequences.push_back({row[0], row[1]});
     }
-    for (const auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.PARTITIONS WHERE PARTITION_NAME IS NOT NULL "
-                                "UNION SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE TABLE_TYPE='SYSTEM VERSIONED' "
-                                "UNION SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.COLUMNS WHERE COLUMN_TYPE LIKE '%COMPRESSED%'",
+    for (const auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.PARTITIONS" + user_tables + " AND PARTITION_NAME IS NOT NULL "
+                                "UNION SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES" + user_tables + " AND TABLE_TYPE='SYSTEM VERSIONED' "
+                                "UNION SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.COLUMNS" + user_tables + " AND COLUMN_TYPE LIKE '%COMPRESSED%'",
                                 2)) {
       const auto found = place(row[0], row[1]);
       if (found != wanted.end()) {
@@ -658,8 +630,8 @@ SourceSchema ReadSourceSchemaOnce(const ReaderConfig &config, const std::string 
                           "SCHEMA_NAME NOT IN ('information_schema','performance_schema','mysql','sys')", 2)) {
       schema.databases.emplace_back(std::move(row[0]), std::move(row[1]));
     }
-    for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_COLLATION FROM information_schema.TABLES "
-                          "WHERE TABLE_COLLATION IS NOT NULL AND TABLE_TYPE IN ('BASE TABLE','SYSTEM VERSIONED')", 3)) {
+    for (auto &row : rows("SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_COLLATION FROM information_schema.TABLES" + user_tables +
+                          " AND TABLE_COLLATION IS NOT NULL AND TABLE_TYPE IN ('BASE TABLE','SYSTEM VERSIONED')", 3)) {
       const auto found = place(row[0], row[1]);
       if (found != wanted.end()) {
         schema.columns[found->second].collation = std::move(row[2]);
@@ -812,8 +784,47 @@ SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &fil
                               const std::vector<TableKey> &transferred,
                               const std::function<bool(const TableKey &)> &selected,
                               const std::function<bool()> &active) {
-  auto schema = ReadSourceSchemaOnce(config, file, position, transferred, selected, active);
-  const auto again = ReadSourceSchemaOnce(config, file, position, transferred, selected, active);
+  Reader::Impl state(config);
+  struct Closing {
+    Reader::Impl &state;
+    ~Closing() { state.Close(); }
+  } closing{state};
+  state.Connect(120);
+  auto &api = *state.connector;
+  struct Watcher {
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool done = false;
+    std::thread thread;
+    ~Watcher() {
+      {
+        std::lock_guard<std::mutex> guard(mutex);
+        done = true;
+      }
+      wake.notify_all();
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  } watcher;
+  const auto socket = api.get_socket(state.mysql);
+  watcher.thread = std::thread([&watcher, &active, socket] {
+    std::unique_lock<std::mutex> guard(watcher.mutex);
+    while (!watcher.done && active()) {
+      watcher.wake.wait_for(guard, std::chrono::milliseconds(50));
+    }
+    if (!watcher.done) {
+      shutdown(socket, SHUT_RDWR);
+    }
+  });
+  if (api.set_charset(state.mysql, "utf8mb4")) {
+    Fail("reading foreign keys failed", api.error_number(state.mysql));
+  }
+  if (api.query(state.mysql, "SET SESSION sql_mode=''")) {
+    Fail("reading foreign keys failed", api.error_number(state.mysql));
+  }
+  auto schema = ReadSourceSchemaOnce(state, file, position, transferred, selected);
+  const auto again = ReadSourceSchemaOnce(state, file, position, transferred, selected);
   if (Fingerprint(schema) != Fingerprint(again)) {
     throw ReaderError("DT reader: the source schema changed while it was read", 0, true);
   }

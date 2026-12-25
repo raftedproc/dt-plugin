@@ -971,8 +971,44 @@ static void Run()
   };
   const std::string resume_file= last.sequence ? last.source_file : checkpoint.file;
   const uint64_t resume_position= last.sequence ? last.source_position : checkpoint.position;
-  std::pair<std::string, uint32_t> log_file= applier->SourceLog();
+  std::pair<std::string, uint32_t> log_file= applier->SourceLog(), received_log;
+  struct SchemaRead
+  {
+    std::atomic<bool> dropped{false};
+    std::future<void> done;
+    bool Running() const { return done.valid() && done.wait_for(std::chrono::seconds(0)) != std::future_status::ready; }
+    ~SchemaRead()
+    {
+      dropped.store(true);
+      if (done.valid()) done.wait();
+    }
+  };
   std::thread reader([&] {
+    SchemaRead schema_read;
+    bool schema_read_alone= false;
+    auto read_schema= [&] {
+      const auto wanted= [&] { return !schema_read.dropped.load() && reading.load() && Active(); };
+      while (!schema_wanted.load() && wanted()) Pause(20);
+      if (!schema_wanted.load() || !wanted()) return;
+      source_schema= ReadSourceSchema(config, schema_start.file, schema_start.position, transferred, [&](const TableKey &table) {
+        if (!selection)
+          return lower_case_table_names ? SameFolded(table.database, Value(database)) :
+                                          table.database == Value(database);
+        return selection->Matches(table);
+      }, wanted);
+      schema_known.store(true);
+      {
+        StatsLock guard;
+        if (statistics.source_connected && statistics.state == "CONNECTING") statistics.state= "RUNNING";
+      }
+      wake.notify_all();
+    };
+    auto finish_schema_read= [&] {
+      if (!schema_read.done.valid() || schema_read.Running()) return;
+      schema_read_alone= true;
+      schema_read.done.get();
+      schema_read_alone= false;
+    };
     try
     {
       std::string file= resume_file;
@@ -980,7 +1016,7 @@ static void Run()
       while (reading.load() && Active())
       {
         flush_due();
-        if (source_verified.load() && schema_known.load() && backpressure())
+        if (source_verified.load() && (schema_known.load() || schema_read.Running()) && backpressure())
         {
           flush_group();
           State("BACKPRESSURE");
@@ -989,24 +1025,25 @@ static void Run()
         }
         try
         {
+          finish_schema_read();
+          if (!schema_known.load() && schema_read_alone)
+          {
+            read_schema();
+            if (!schema_known.load()) continue;
+          }
           Reader connection(config);
           connection.Open(file, position);
           connected_before.store(true);
           source_verified.store(true);
-          if (!schema_known.load())
+          wake.notify_all();
+          if (!schema_known.load() && !schema_read.done.valid())
           {
-            while (!schema_wanted.load() && reading.load() && Active()) Pause(20);
-            if (!schema_wanted.load()) continue;
-            connection.Close();
-            source_schema= ReadSourceSchema(config, schema_start.file, schema_start.position, transferred, [&](const TableKey &table) {
-              if (!selection)
-                return lower_case_table_names ? SameFolded(table.database, Value(database)) :
-                                                table.database == Value(database);
-              return selection->Matches(table);
-            }, [&] { return reading.load() && Active(); });
-            schema_known.store(true);
-            wake.notify_all();
-            continue;
+            try { schema_read.done= std::async(std::launch::async, read_schema); }
+            catch (const std::system_error &)
+            {
+              schema_read_alone= true;
+              continue;
+            }
           }
           const bool full= backpressure();
           {
@@ -1014,7 +1051,7 @@ static void Run()
             statistics.error.clear();
             if (!full)
             {
-              statistics.state= "RUNNING";
+              if (schema_known.load()) statistics.state= "RUNNING";
               statistics.source_connected= 1;
             }
           }
@@ -1029,6 +1066,7 @@ static void Run()
           while (reading.load() && Active())
           {
             flush_due();
+            finish_schema_read();
             if (!connection.Next(event)) break;
             failures= 0;
             if (event.bytes.size() < 19)
@@ -1043,7 +1081,12 @@ static void Run()
               if (created && event.file == log_file.first && log_file.second && created != log_file.second)
                 throw std::runtime_error("DT: the source has started its log " + event.file + " anew (RESET MASTER), so changes "
                                          "may be missing; take a new snapshot");
-              if (created) log_file= {event.file, created};
+              if (created)
+              {
+                log_file= {event.file, created};
+                std::lock_guard<std::mutex> guard(reader_lock);
+                received_log= log_file;
+              }
               continue;
             }
             if (type == 28) continue;
@@ -1138,7 +1181,7 @@ static void Run()
               transaction.clear();
               {
                 StatsLock guard;
-                if (statistics.state == "CONNECTING" || statistics.state == "BACKPRESSURE")
+                if (schema_known.load() && (statistics.state == "CONNECTING" || statistics.state == "BACKPRESSURE"))
                   statistics.state= "RUNNING";
               }
               if (backpressure())
@@ -1174,11 +1217,13 @@ static void Run()
     {
       std::string message= *error.what() ? error.what() : "CDC: unexpected reader failure";
       try { flush_group(); } catch (...) {}
+      if (schema_read.done.valid()) schema_read.done.wait();
       PublishReaderFailure(message);
     }
     catch (...)
     {
       try { flush_group(); } catch (...) {}
+      if (schema_read.done.valid()) schema_read.done.wait();
       PublishReaderFailure("CDC: unexpected reader failure");
     }
     {
@@ -1341,6 +1386,8 @@ static void Run()
           transferred= applier->TransferredTables();
           schema_start= applier->Current();
           schema_wanted.store(true);
+          wake.notify_all();
+          applier->PrepareSourceState();
         }
         if (apply_hold_now.load(std::memory_order_relaxed) && recovery_ready)
         {
@@ -1380,7 +1427,10 @@ static void Run()
         if (applier->NeedsForeignKeys())
         {
           if (!schema_known.load()) { Pause(20); continue; }
-          applier->AdoptForeignKeys(source_schema);
+          std::unique_lock<std::mutex> reading_log(reader_lock);
+          const auto first_log= received_log;
+          reading_log.unlock();
+          applier->AdoptForeignKeys(source_schema, first_log);
           StatsLock guard;
           statistics.cascades= applier->CascadeState();
         }
@@ -1566,7 +1616,7 @@ static void Run()
           ++statistics.batches;
           publish_flushes();
         });
-        pending= false;
+        pending= count < records.size();
         wake.notify_all();
       }
       catch (const LockConflict &error)

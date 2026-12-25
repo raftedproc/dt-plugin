@@ -334,6 +334,7 @@ int main()
   Need(plain(known, "CREATE TABLE later (id INT)"), "a new name in the backlog of the other domain");
   known = SourceTables("", "0-1-5", {{"db", "new"}, {"db", "gone"}}, false);
   Reject("another table takes the name", [&] { auto copy = known; plain(copy, "RENAME TABLE t TO gone"); });
+  Need(known.Unchecked() && !SourceTables("", "0-1-5", {}, false).Unchecked(), "tables left to check");
   known.Expect({{"db", "a"}, {"x", "y"}});
   Need(plain(known, "CREATE TABLE new (id INT)") && known.Expected().empty(), "a table created in the backlog");
   known = SourceTables::Load(known.Store(), false);

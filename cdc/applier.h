@@ -181,8 +181,9 @@ public:
   void WhileActive(std::function<bool()> active);
   std::pair<std::string, uint32_t> SourceLog() const;
   const char *CascadeState() const;
+  void PrepareSourceState();
   std::vector<TableKey> TransferredTables();
-  void AdoptForeignKeys(SourceSchema schema);
+  void AdoptForeignKeys(SourceSchema schema, const std::pair<std::string, uint32_t> &log);
   Checkpoint Current();
   Checkpoint Staged();
   void Settle();

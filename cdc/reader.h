@@ -62,16 +62,15 @@ class Reader {
   void Close();
 
  private:
+  struct Impl;
   friend std::vector<std::vector<std::string>> QuerySource(const ReaderConfig &, const std::string &, unsigned);
   friend SourceSchema ReadSourceSchema(const ReaderConfig &, const std::string &, uint64_t,
                                        const std::vector<TableKey> &,
                                        const std::function<bool(const TableKey &)> &,
                                        const std::function<bool()> &);
-  friend SourceSchema ReadSourceSchemaOnce(const ReaderConfig &, const std::string &, uint64_t,
-                                       const std::vector<TableKey> &,
-                                       const std::function<bool(const TableKey &)> &,
-                                       const std::function<bool()> &);
-  struct Impl;
+  friend SourceSchema ReadSourceSchemaOnce(Impl &, const std::string &, uint64_t,
+                                           const std::vector<TableKey> &,
+                                           const std::function<bool(const TableKey &)> &);
   std::unique_ptr<Impl> impl_;
 };
 
