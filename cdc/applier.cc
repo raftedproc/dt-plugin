@@ -1345,13 +1345,20 @@ struct Applier::Impl : Link
       {
         const bool other = text && charset->second != TableLayout::kOtherLength;
         if (!other || layouts.Guessed(table))
-          column.convert = [then = column.convert, other, name = table.database + "." + table.table](std::string_view value) {
+        {
+          column.check = [other, name = table.database + "." + table.table](std::string_view value) {
+            if (!other && Plain(value)) return;
             const std::string checked_text(value);
             if ((!Ascii(checked_text) && (NameLength(checked_text, true) != 0) == other) || (!other && TwoBytes(checked_text)))
               throw std::runtime_error("DT: a text of " + name + " is not in the character set that the table had when the tables of "
                                        "the source were read; it was changed after the snapshot and before the first start, take a new snapshot");
+          };
+          column.convert = [then = column.convert, check = column.check](std::string_view value) {
+            check(value);
             return then(value);
           };
+          if (other) column.check = nullptr;
+        }
       }
       if (compressed)
         column.convert = [then = column.convert](std::string_view value) {
@@ -1383,6 +1390,9 @@ struct Applier::Impl : Link
     }
     if (!out->columns) return nullptr;
     out->precisions = Precisions(table);
+    out->only_checks = !layout->versioned && std::all_of(out->changed.begin(), out->changed.end(), [](const auto &column) {
+      return column.second.check != nullptr;
+    });
     if (layout->versioned && !out->hidden_period && out->row_end == TableRewrite::kNone)
       throw std::runtime_error("DT: " + table.database + "." + table.table + " does not have the column " + layout->row_end +
                                " of the source on the target; take a new snapshot");
@@ -1393,10 +1403,17 @@ struct Applier::Impl : Link
   {
     if (rewrites_backlog != backlog) rewrites.clear();
     rewrites_backlog = backlog;
-    if (std::none_of(effect.tables.begin(), effect.tables.end(), [&](const TableKey &table) { return Rewrite(table) != nullptr; }))
-      return;
+    std::vector<std::pair<const TableKey *, const TableRewrite *>> wanted;
+    for (const auto &table : effect.tables)
+      if (const auto *rewrite = Rewrite(table)) wanted.emplace_back(&table, rewrite);
+    if (wanted.empty()) return;
+    const std::function<const TableRewrite *(const TableKey &)> find = [&](const TableKey &table) {
+      for (const auto &known : wanted)
+        if (known.first->table == table.table && known.first->database == table.database) return known.second;
+      return Rewrite(table);
+    };
     for (auto &statement : effect.statements)
-      statement = RewriteRows(statement, effect.format, [this](const TableKey &table) { return Rewrite(table); });
+      if (!RowsUnchanged(statement, effect.format, find)) statement = RewriteRows(statement, effect.format, find);
     effect.tables.erase(std::remove_if(effect.tables.begin(), effect.tables.end(),
                                        [&](const TableKey &table) { return layouts.IsSequence(table); }), effect.tables.end());
   }
@@ -2261,6 +2278,12 @@ struct Applier::Impl : Link
     for (size_t i = 0; out && i < text.size(); i += 2)
       out = static_cast<unsigned char>(text[i]) < 0x20 && text[i] != '\t' && text[i] != '\n' && text[i] != '\r';
     return out;
+  }
+  static bool Plain(std::string_view text)
+  {
+    unsigned char high = 0;
+    for (unsigned char c : text) high |= c;
+    return high < 0x80 && (text.empty() || static_cast<unsigned char>(text[0]) >= 0x20);
   }
   static bool Ascii(const std::string &text)
   {

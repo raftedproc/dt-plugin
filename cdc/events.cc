@@ -1376,27 +1376,112 @@ public:
 };
 }
 
+struct CheckedShape
+{
+  std::string body;
+  RowShape shape;
+};
+
+namespace
+{
+std::shared_ptr<const CheckedShape> SameTypes(std::string_view event, size_t end, const TableRewrite &rewrite)
+{
+  auto out= std::make_shared<CheckedShape>();
+  out->body= event.substr(27, end - 27);
+  out->shape= BuildRowShape(event, end);
+  const auto &shape= out->shape;
+  if (!shape.known || shape.count != rewrite.columns) return nullptr;
+  size_t offset= 27 + 4 + shape.database.size() + shape.table.size();
+  Packed(event, offset, end);
+  const size_t types= offset;
+  offset+= shape.count;
+  const auto length= Packed(event, offset, end);
+  const size_t metadata_end= offset + length;
+  for (size_t c= 0; c < shape.count; ++c)
+  {
+    ColumnSkip ignored;
+    const size_t from= offset;
+    const auto type= static_cast<uint8_t>(event[types + c]);
+    if (!ColumnFromMap(type, event, offset, metadata_end, ignored)) return nullptr;
+    const auto change= rewrite.changed.find(c);
+    if (change != rewrite.changed.end() &&
+        (type != change->second.type || event.substr(from, offset - from) != change->second.metadata)) return nullptr;
+  }
+  return out;
+}
+
+}
+
+bool RowsUnchanged(const std::string &statement, const std::string &format,
+                   const std::function<const TableRewrite *(const TableKey &)> &find)
+{
+  const bool checksum= static_cast<unsigned char>(format[format.size() - 5]) == 1;
+  std::vector<std::pair<uint64_t, const TableRewrite *>> maps;
+  ImageFields fields;
+  bool rewrites= false, rows= false;
+  for (auto event : EventRange(statement))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    const size_t end= event.size() - (checksum ? 4 : 0);
+    size_t offset= 19;
+    const auto id= Number(event, offset, end, 6);
+    offset+= 2;
+    if (type == 19)
+    {
+      const auto name= [&] {
+        const size_t length= Number(event, offset, event.size(), 1);
+        Require(length < event.size() - offset, "invalid table-map name");
+        std::string text(event.substr(offset, length));
+        offset+= length + 1;
+        return text;
+      };
+      TableKey table;
+      table.database= name();
+      table.table= name();
+      const auto *rewrite= find(table);
+      if (rewrite)
+      {
+        rewrites= true;
+        if (!rewrite->only_checks) return false;
+        if (!rewrite->checked || rewrite->checked->body != event.substr(27, end - 27))
+          rewrite->checked= SameTypes(event, end, *rewrite);
+        if (!rewrite->checked) return false;
+      }
+      maps.emplace_back(id, rewrite);
+      continue;
+    }
+    rows= true;
+    const auto found= std::find_if(maps.rbegin(), maps.rend(), [id](const auto &map) { return map.first == id; });
+    if (found == maps.rend()) return false;
+    const auto *rewrite= found->second;
+    if (!rewrite) continue;
+    const auto &shape= rewrite->checked->shape;
+    if (type >= 30) offset+= Number(event, offset, end, 2) - 2;
+    if (Packed(event, offset, end) != shape.count) return false;
+    for (unsigned image= 0; image < (type == 24 || type == 31 ? 2u : 1u); ++image, offset+= (shape.count + 7) / 8)
+      for (size_t c= 0; c < shape.count; ++c)
+        if (offset + c / 8 >= end || !(static_cast<unsigned char>(event[offset + c / 8]) & (1 << (c % 8)))) return false;
+    while (offset < end)
+    {
+      const size_t nulls= offset;
+      offset= SkipImage(event, offset, end, shape, &fields);
+      if (!offset) return false;
+      for (const auto &column : rewrite->changed)
+      {
+        const size_t c= column.first;
+        if (static_cast<unsigned char>(event[nulls + c / 8]) & (1 << (c % 8))) continue;
+        if (fields[c].size() > column.second.longest) return false;
+        column.second.check(fields[c]);
+      }
+    }
+  }
+  return rows || !rewrites;
+}
+
 std::string RewriteRows(const std::string &statement, const std::string &format,
                         const std::function<const TableRewrite *(const TableKey &)> &find)
 {
-  bool any= false;
-  for (auto event : EventRange(statement))
-  {
-    if (static_cast<unsigned char>(event[4]) != 19) continue;
-    size_t offset= 27;
-    const auto name= [&] {
-      const size_t length= Number(event, offset, event.size(), 1);
-      Require(length < event.size() - offset, "invalid table-map name");
-      std::string text(event.substr(offset, length));
-      offset+= length + 1;
-      return text;
-    };
-    TableKey table;
-    table.database= name();
-    table.table= name();
-    any|= find(table) != nullptr;
-  }
-  if (!any) return statement;
+  if (RowsUnchanged(statement, format, find)) return statement;
   const bool checksum= static_cast<unsigned char>(format[format.size() - 5]) == 1;
   return RowRewriter(checksum, find).Run(statement);
 }

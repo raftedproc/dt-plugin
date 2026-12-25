@@ -141,6 +141,19 @@ static void Texts()
   same(Map("t", types + '\x08', old) + Rows(23, 4, {Image(Int(1) + Text("e") + Int(7) + std::string(8, 'h'))}),
        Map("t", types + '\x08', wide) + Rows(23, 4, {Image(Int(1) + Long("e!") + Int(7) + std::string(8, 'h'))}), "a hidden hash");
   Reject("another column count", [&] { RewriteRows(Map("t", types + types, old + old) + Rows(23, 6, {}), format, find); });
+  std::vector<std::string> seen;
+  rewrite.changed[1].check= [&](std::string_view text) { seen.emplace_back(text); if (text == "bad") throw std::runtime_error("bad text"); };
+  rewrite.only_checks= true;
+  const auto unchanged= [&](const std::string &in) { return RowsUnchanged(in, format, find); };
+  const std::string update= Rows(24, 3, {Image(Int(1) + Long("e") + Int(7)), Image(Int(1) + Int(7), 2)});
+  Need(unchanged(Map("t", types, wide) + update) && seen == std::vector<std::string>{"e"}, "texts are checked in place");
+  Need(!unchanged(Map("t", types, old) + Rows(23, 3, {Image(Int(1) + Text("e") + Int(7))})), "another length in the log");
+  Need(!unchanged(Map("t", types + '\x08', wide) + Rows(23, 4, {Image(Int(1) + Long("e") + Int(7) + std::string(8, 'h'))})), "a hidden hash is kept apart");
+  Need(!unchanged(Map("t", types, wide)) && unchanged(Map("u", types, wide)), "a statement without rows");
+  Need(!unchanged(Map("t", types, wide) + Rows(23, 3, {Image(Int(1) + Long(std::string(401, 'x')) + Int(7))})), "a text longer than the column");
+  Reject("a checked text", [&] { unchanged(Map("t", types, wide) + Rows(25, 3, {Image(Int(1) + Long("bad") + Int(7))})); });
+  rewrite.only_checks= false;
+  Need(!unchanged(Map("t", types, wide) + update), "a converted table");
   rewrite.changed[1].longest= 2;
   Reject("a text that is too long", [&] { same(Map("t", types, old) + Rows(23, 3, {Image(Int(1) + Text("ee") + Int(7))}), "", ""); });
   rewrite.skip= true;

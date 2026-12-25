@@ -101,7 +101,9 @@ struct ColumnRewrite
   unsigned length_bytes= 0;
   uint64_t longest= 0;
   std::function<std::string(std::string_view)> convert;
+  std::function<void(std::string_view)> check;
 };
+struct CheckedShape;
 struct TableRewrite
 {
   static constexpr size_t kNone= static_cast<size_t>(-1);
@@ -111,7 +113,11 @@ struct TableRewrite
   std::map<size_t, ColumnRewrite> changed;
   size_t row_end= kNone;
   TemporalPrecisions precisions;
+  bool only_checks= false;
+  mutable std::shared_ptr<const CheckedShape> checked;
 };
+bool RowsUnchanged(const std::string &statement, const std::string &format,
+                   const std::function<const TableRewrite *(const TableKey &)> &find);
 std::string RewriteRows(const std::string &statement, const std::string &format,
                         const std::function<const TableRewrite *(const TableKey &)> &find);
 
