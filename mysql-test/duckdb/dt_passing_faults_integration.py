@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import ExitStack
 
 import cdc_plugin_integration as c
 
@@ -21,19 +22,33 @@ def connections():
     c.setup()
     c.enable()
     c.drain('initial drain')
-    c.disable()
-    c.sql('source', 'SET GLOBAL max_connections=10')
-    held = [subprocess.Popen(c.client('source') + ['-e', 'SELECT SLEEP(20)'], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL) for _ in range(12)]
-    time.sleep(1)
-    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
-    until('the source refuses the connection', lambda: '(error 1040)' in c.status()['duckdb_cdc_error'])
-    c.check('the stream waits', c.status()['duckdb_cdc_state'], 'CONNECTING')
-    for process in held:
-        process.wait()
-    c.sql('source', 'SET GLOBAL max_connections=151; INSERT INTO cdc_test.t VALUES(90,90)')
-    c.drain('after the source has free connections')
-    c.check('the error is gone', c.status()['duckdb_cdc_error'], '')
+    with ExitStack() as clients:
+        held = [clients.enter_context(subprocess.Popen(c.client('source'), stdin=subprocess.PIPE,
+                                                      stdout=subprocess.PIPE, text=True)) for _ in range(11)]
+
+        def query(sql, client=held[0]):
+            client.stdin.write(sql + ';\n')
+            client.stdin.flush()
+            return client.stdout.readline().strip()
+
+        c.check('all source clients are ready', [query('SELECT 1', client) for client in held], ['1'] * 11)
+        original = query('SELECT @@GLOBAL.max_connections')
+        for limit, code in ((11, 1040), (10, 2002)):
+            c.disable()
+            until('eleven open source connections',
+                  lambda: query("SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS "
+                                "WHERE VARIABLE_NAME='THREADS_CONNECTED'") == '11')
+            c.check('set the connection limit', query(f'SET GLOBAL max_connections={limit}; '
+                                                      'SELECT @@GLOBAL.max_connections'), str(limit))
+            c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+            until(f'the source refuses the connection with {code}',
+                  lambda: f'(error {code})' in c.status()['duckdb_cdc_error'])
+            c.check('the stream waits', c.status()['duckdb_cdc_state'], 'CONNECTING')
+            c.check('restore the connection limit',
+                    query(f'INSERT INTO cdc_test.t VALUES({code},{limit}); SET GLOBAL max_connections={original}; '
+                          'SELECT @@GLOBAL.max_connections'), original)
+            c.drain(f'catch up after error {code}')
+            c.check('the error is gone', c.status()['duckdb_cdc_error'], '')
 
 
 class Proxy:
