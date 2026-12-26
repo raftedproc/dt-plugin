@@ -267,6 +267,8 @@ def other_session():
     c.enable()
     lock = subprocess.Popen(c.client('target'), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
     for count, change in enumerate(('UPDATE cdc_test.t SET v=77 WHERE id=1', 'DELETE FROM cdc_test.t WHERE id=1')):
+        checkpoint = 'SELECT file,position FROM _duckdb_cdc.checkpoints'
+        before = c.sql('target', checkpoint)
         lock.stdin.write(f"BEGIN; {change}; SELECT COUNT(*) FROM cdc_test.t; SELECT 'changed';\n")
         lock.stdin.flush()
         while lock.stdout.readline().strip() != 'changed':
@@ -280,6 +282,7 @@ def other_session():
         time.sleep(2)
         c.check('the stream runs', c.status()['duckdb_cdc_state'], 'RUNNING')
         c.check('the reason of the wait is shown', c.status()['duckdb_cdc_error'] != '')
+        c.check('a blocked write cannot advance the checkpoint', c.sql('target', checkpoint), before)
         c.check('nothing of the transaction is seen', c.sql('target', 'SELECT v FROM cdc_test.u WHERE id=1'), [str(100 + count)])
         lock.stdin.write('ROLLBACK;\n')
         lock.stdin.flush()
@@ -287,6 +290,11 @@ def other_session():
         c.check('no wait is shown', c.status()['duckdb_cdc_apply_lock_waiting_since'], '0')
     lock.stdin.close()
     lock.wait()
+    c.disable()
+    c.stop('target')
+    c.start('target')
+    c.check('the position survives restart', c.sql('target', checkpoint), ['\t'.join(c.source_head())])
+    c.check('both tables survive restart', c.snapshot('target'), c.snapshot('source'))
 
 
 def locked():
