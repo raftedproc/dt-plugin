@@ -123,7 +123,7 @@ ONLINE_DDL_KINDS = ('truncate', 'deleteall', 'alter', 'recreate')
 ONLINE_DDL_PHASES = ('copy', 'catchup')
 ONLINE_NAMES = (['onlinelate_delete', 'onlinelocal_delete', 'onlinelocal_truncate', 'onlinecapbytes', 'onlineshape_wide',
                  'onlineshape_textkey', 'onlineshape_empty', 'onlineshape_tiny', 'onlinechunk', 'onlinekill_chunk', 'onlinedata', 'onlinepick_rename', 'onlinepick_default', 'onlinefail_copy', 'onlinefail_swap',
-                 'onlinefail_drop', 'onlineleftover', 'onlinecap', 'onlinefast', 'onlinerace'] +
+                 'onlinefail_drop', 'onlineleftover', 'onlinecap', 'onlinefast', 'onlinerace', 'onlinerowid', 'onlineinterrupted'] +
                 ['onlineddl_' + kind + '_' + phase for kind in ONLINE_DDL_KINDS for phase in ONLINE_DDL_PHASES])
 EXTRA['memory'] = ['--duckdb-cdc-inject-workers=2', '--duckdb-cdc-apply-pipeline=ON',
                    '--duckdb-cdc-apply-accumulate=ON', '--duckdb-cdc-accumulate-bytes=65536',
@@ -1493,6 +1493,38 @@ def online_leftover_user_table():
     c.check('only the user table remains', online_copy_tables(), ['keep__cdc_compact'])
 
 
+def online_rowid():
+    c.setup()
+    c.enable()
+    c.drain('initial drain')
+    c.sql('source', 'USE cdc_test; CREATE TABLE big(id INT PRIMARY KEY,v INT NOT NULL); INSERT INTO big SELECT seq,seq FROM seq_1_to_70000; '
+          'CREATE TABLE hidden(id INT PRIMARY KEY,rowid INT,v INT); INSERT INTO hidden SELECT seq,seq%7,seq FROM seq_1_to_70000')
+    tables = ONLINE_TABLES + ('hidden',)
+    c.drain('tables created', tables)
+
+    def skipped():
+        c.sql('source', 'UPDATE cdc_test.hidden SET v=v+1 WHERE id<=20000')
+        return ('table hidden is not compacted online' in (c.ROOT / 'target.err').read_text() and
+                int(c.status()['duckdb_cdc_compactions']) >= 1)
+
+    online_churn_until(skipped, 'a compaction next to a table with a column named rowid')
+    c.drain('both tables', tables)
+    online_wait(online_idle, 'compaction ended')
+    c.check('no online compaction failed', c.status()['duckdb_cdc_compaction_failures'], '0')
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
+def online_interrupted():
+    online_setup()
+    copy = ('CREATE TABLE cdc_test.big__cdc_compact(id INTEGER, v INTEGER); '
+            "COMMENT ON TABLE cdc_test.big__cdc_compact IS 'DT online compaction copy'")
+    c.check('a copy that nobody works on', online_leftover_copies() == 0 and 'rror' not in ' '.join(duck_rows(copy)))
+    online_churn_until(lambda: int(c.status()['duckdb_cdc_compactions']) >= 1, 'a compaction in spite of the copy')
+    c.drain('after the compaction', ONLINE_TABLES)
+    online_wait(online_idle, 'compaction ended')
+    c.check('no copy left behind', online_copy_tables(), [])
+
+
 def online_cap():
     os.environ['DUCKDB_CDC_TEST_RETAIN_MAX_ROWS'] = '1000'
     paths = online_hooks(['copy'])
@@ -1887,7 +1919,7 @@ def run(name):
          'onlinepick_default': lambda: online_pick('default'), 'onlinefail_copy': lambda: online_fail('copy'),
          'onlinefail_swap': lambda: online_fail('swap'), 'onlinefail_drop': lambda: online_fail('drop'),
          'onlineleftover': online_leftover_user_table, 'onlinecap': online_cap, 'onlinefast': online_fast,
-         'onlinerace': online_race,
+         'onlinerace': online_race, 'onlinerowid': online_rowid, 'onlineinterrupted': online_interrupted,
          **{'onlineddl_' + kind + '_' + phase: (lambda k=kind, p=phase: online_ddl(k, p))
             for kind in ONLINE_DDL_KINDS for phase in ONLINE_DDL_PHASES}}[name]()
         c.SUMMARY['status'] = 'pass'

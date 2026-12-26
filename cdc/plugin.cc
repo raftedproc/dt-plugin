@@ -11,11 +11,14 @@
 #include "reader.h"
 #include "spool.h"
 #include "events.h"
+#include "big_transaction.h"
 #include "applier.h"
 #include "lock_wait.h"
 #include "crc32.h"
 #include "metrics.h"
 #include "table_filter.h"
+#include "names.h"
+#include "thd_memory.h"
 #include "server_build.h"
 #include <openssl/sha.h>
 #include <dlfcn.h>
@@ -28,6 +31,7 @@
 #include <cstring>
 #include <ctime>
 #include <future>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -79,6 +83,7 @@ static unsigned int inject_workers= 1;
 static my_bool apply_pipeline= true;
 static ulonglong reader_max_tps= 0;
 static my_bool apply_accumulate= true;
+static my_bool cascades= true;
 static ulonglong accumulate_bytes= 512ULL * 1024 * 1024;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
@@ -86,6 +91,7 @@ struct Statistics
 {
   std::string state= "STOPPED";
   std::string error;
+  std::string cascades= "UNKNOWN";
   ulonglong received= 0;
   ulonglong applied= 0;
   ulonglong retained= 0;
@@ -147,6 +153,7 @@ struct Statistics
   ulonglong clear_us= 0;
   ulonglong commit_calls= 0;
   ulonglong commit_failures= 0;
+  ulonglong skipped_ddl= 0;
   ulonglong flush_only_us= 0;
   ulonglong merge_us= 0;
   ulonglong last_flush_only_us= 0;
@@ -211,6 +218,8 @@ struct Statistics
   ulonglong apply_lock_retries= 0;
   ulonglong apply_lock_wait_us= 0;
   bool apply_lock_waiting= false;
+  ulonglong apply_lock_waiting_since= 0;
+  bool apply_lock_late= false;
 };
 
 static Statistics statistics;
@@ -239,6 +248,7 @@ static std::thread worker;
 static std::atomic<bool> terminating{false};
 static std::atomic<bool> requested{false};
 static std::atomic<uint64_t> generation{0};
+static std::atomic<uint64_t> stops{0}, stops_at_start{0};
 static plugin_ref engine= nullptr;
 static const duckdb_engine_api_v1 *engine_api= nullptr;
 static std::mutex shutdown_lock;
@@ -259,11 +269,40 @@ void WarnPositionCompaction(const char *error)
   sql_print_warning("DuckDB CDC: compaction of the CDC position table failed: %s", error);
 }
 
+static std::mutex warned_lock;
+static std::set<std::string> warned;
+
+void NoteSkippedDdl(const std::string &statement, bool changes_queries)
+{
+  if (changes_queries)
+    sql_print_warning("DuckDB DT: not run on the target: %s; if queries on the target use this object, change it "
+                      "there too", statement.c_str());
+  else
+    sql_print_information("DuckDB DT: not run on the target: %s; it changes no rows", statement.c_str());
+}
+
+void WarnOnce(const std::string &message)
+{
+  {
+    std::lock_guard<std::mutex> guard(warned_lock);
+    if (!warned.insert(message).second) return;
+  }
+  sql_print_warning("DuckDB DT: %s", message.c_str());
+}
+
+void NoteForeignKeys(const std::string &message, bool warning)
+{
+  if (warning)
+    sql_print_warning("DuckDB DT: %s", message.c_str());
+  else
+    sql_print_information("DuckDB DT: %s", message.c_str());
+}
+
 void WarnDdlMarker(const char *directory)
 {
   sql_print_warning("DuckDB CDC: cannot record the finished DDL statement in %s; if the applier "
                     "stops before the DDL journal row is updated and the statement was a CREATE or "
-                    "an ALTER that changed the table, the next start reports ambiguous DDL recovery",
+                    "an ALTER that changed the table, the next start has to recognise it by its result",
                     directory);
 }
 
@@ -313,7 +352,7 @@ static void State(const std::string &value)
 
 static bool Active()
 {
-  return requested.load() && !terminating.load();
+  return requested.load() && !terminating.load() && stops.load() == stops_at_start.load();
 }
 
 static void Pause(unsigned milliseconds)
@@ -333,11 +372,14 @@ static void PauseWhileActive(std::chrono::milliseconds total, const std::atomic<
 class LockWait
 {
 public:
-  void Conflict(const std::string &error, const char *retry)
+  void Conflict(const LockConflict &conflict, const char *retry)
   {
+    const std::string error= conflict.what();
+    const bool lock_held= IsLockConflict(conflict.code);
     const auto now= std::chrono::steady_clock::now();
     const bool started= !active_;
     bool remind= false;
+    if (started) lock_= lock_held;
     if (started)
     {
       active_= true;
@@ -358,14 +400,23 @@ public:
       ++statistics.apply_lock_retries;
       statistics.apply_lock_wait_us+= Micros(now - mark_);
       statistics.apply_lock_waiting= true;
+      if (started) statistics.apply_lock_waiting_since= static_cast<ulonglong>(time(nullptr));
+      shown_= statistics.error= error;
+      if (WaitsTooLong(now - since_))
+      {
+        if (!late_) sql_print_error("DuckDB DT: the applier has waited for 10 minutes and keeps trying: %s", error.c_str());
+        late_= statistics.apply_lock_late= true;
+      }
       status_epoch.Publish();
     }
     mark_= now;
-    if (started)
+    if (started && !lock_held)
+      sql_print_warning("DuckDB DT: the applier cannot go on for now; %s until it can: %s", retry, error.c_str());
+    else if (started)
       sql_print_warning("DuckDB CDC: a lock held by another session blocks the applier; %s "
                         "until the lock is released: %s", retry, error.c_str());
     else if (remind)
-      sql_print_warning("DuckDB CDC: the applier has been waiting for a lock for %llu s "
+      sql_print_warning("DuckDB CDC: the applier has been waiting for %llu s "
                         "(%llu attempts): %s", static_cast<ulonglong>(Micros(now - since_) / 1000000),
                         static_cast<ulonglong>(attempts_), error.c_str());
   }
@@ -378,11 +429,14 @@ public:
       StatsLock guard;
       statistics.apply_lock_wait_us+= Micros(now - mark_);
       statistics.apply_lock_waiting= false;
+      statistics.apply_lock_waiting_since= 0;
+      if (!shown_.empty() && statistics.error == shown_) statistics.error.clear();
+      late_= statistics.apply_lock_late= false;
       status_epoch.Publish();
     }
     if (resumed)
-      sql_print_information("DuckDB CDC: the lock wait ended after %llu ms and %llu attempts; "
-                            "the applier resumed", static_cast<ulonglong>(Micros(now - since_) / 1000),
+      sql_print_information("DuckDB CDC: the %s ended after %llu ms and %llu attempts; "
+                            "the applier resumed", lock_ ? "lock wait" : "wait", static_cast<ulonglong>(Micros(now - since_) / 1000),
                             static_cast<ulonglong>(attempts_));
   }
   std::chrono::milliseconds Backoff() const { return LockWaitBackoff(attempts_); }
@@ -392,7 +446,8 @@ private:
   {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(span).count());
   }
-  bool active_= false;
+  bool active_= false, lock_= false, late_= false;
+  std::string shown_;
   uint64_t attempts_= 0;
   std::chrono::steady_clock::time_point since_, mark_, reminded_;
 };
@@ -495,6 +550,12 @@ static void ReportCheckpoint(void *, const duckdb_checkpoint_report *result)
                       result->error ? result->error : "");
 }
 
+bool CompactionRuns()
+{
+  StatsLock guard;
+  return statistics.compaction_phase != 0;
+}
+
 static void ReportCompaction(void *, const duckdb_compaction_report *result)
 {
   bool failed= false;
@@ -569,6 +630,10 @@ static void Run()
   }
   if (Value(source_host).empty() || Value(source_user).empty() || Value(source_file).empty())
     throw std::runtime_error("CDC: source_host, source_user and source_file are required");
+  {
+    std::lock_guard<std::mutex> guard(warned_lock);
+    warned.clear();
+  }
   const bool filtered= include_tables != nullptr;
   if (filtered == !Value(database).empty())
     throw std::runtime_error("CDC: configure exactly one of database and include_tables");
@@ -603,13 +668,39 @@ static void Run()
     }
     sql_print_error("DuckDB CDC: the source reader stopped: %s", message.c_str());
   };
+  ReaderConfig config;
+  config.host= Value(source_host);
+  config.port= source_port;
+  config.user= Value(source_user);
+  config.password= Value(source_password);
+  config.server_id= server_id;
+  if (filtered || lower_case_table_names) config.expected_lower_case_table_names= lower_case_table_names;
+  config.same_case= filtered;
+  config.tls_ca= Value(source_tls_ca);
+  config.tls_cert= Value(source_tls_cert);
+  config.tls_key= Value(source_tls_key);
+  std::atomic<bool> connected_before{false};
+  auto source_query= [&config, &connected_before](const std::string &query, unsigned fields) {
+    try
+    {
+      return QuerySource(config, query, fields);
+    }
+    catch (const ReaderError &error)
+    {
+      if (error.code == 1203 || error.code == 1226)
+        throw std::runtime_error(std::string(error.what()) + "; the source account needs a second connection for "
+                                 "questions about table definitions, raise its MAX_USER_CONNECTIONS");
+      if (error.Passes(connected_before.load())) throw LockConflict(0, error.what());
+      throw;
+    }
+  };
   LockWait lock_wait;
   struct LockWaitScope
   {
     LockWait &wait;
     ~LockWaitScope() { wait.End(false); }
   } lock_wait_scope{lock_wait};
-  auto lock_retry= [&lock_wait, &reading](const std::string &error) {
+  auto lock_retry= [&lock_wait, &reading](const LockConflict &error) {
     lock_wait.Conflict(error, "the blocked statement is retried in place without a rollback");
     PauseWhileActive(lock_wait.Backoff(), reading);
     return Active() && reading.load();
@@ -628,13 +719,16 @@ static void Run()
                                                source_position, selection.get(), inject_workers,
                                                apply_pipeline, lock_retry, ddl_directory);
         opened->Accumulate(apply_accumulate, accumulate_bytes);
+        opened->UseForeignKeys(cascades, lower_case_table_names != 0);
+        opened->UseSourceQuery(source_query);
+        opened->WhileActive([] { return Active(); });
         if (recover) opened->Recover();
         applier= std::move(opened);
         return true;
       }
       catch (const LockConflict &error)
       {
-        lock_wait.Conflict(error.what(), "opening the applier is retried");
+        lock_wait.Conflict(error, "opening the applier is retried");
       }
       PauseWhileActive(lock_wait.Backoff(), reading);
     }
@@ -676,6 +770,7 @@ static void Run()
   }
   PendingMetrics pending_metrics;
   uint64_t recovered_commit= 0;
+  std::set<std::string> big_files;
   for (uint64_t sequence= checkpoint.sequence; sequence < last.sequence;)
   {
     auto records= spool.ReadAfter(sequence, batch_limit);
@@ -684,29 +779,31 @@ static void Run()
     for (const auto &record : records)
     {
       auto times= PayloadTimes(record.payload);
+      if (const auto big= FindBigTransaction(record.payload)) big_files.insert(big->file);
       pending_metrics.Add(record.sequence, record.payload.size(), times);
       if (times.commit)
         recovered_commit= times.commit;
       sequence= record.sequence;
     }
   }
-  ReaderConfig config;
-  config.host= Value(source_host);
-  config.port= source_port;
-  config.user= Value(source_user);
-  config.password= Value(source_password);
-  config.server_id= server_id;
-  if (filtered) config.expected_lower_case_table_names= lower_case_table_names;
-  config.tls_ca= Value(source_tls_ca);
-  config.tls_cert= Value(source_tls_cert);
-  config.tls_key= Value(source_tls_key);
+  RemoveBigTransactions(spool.DirectoryFd(), big_files, last.sequence ? last.source_file : checkpoint.file,
+                        last.sequence ? last.source_position : checkpoint.position, !last.sequence && !checkpoint.sequence);
+  std::atomic<uint64_t> big_bytes{BigTransactionBytes(spool.DirectoryFd())};
   std::atomic<bool> source_verified{!filtered};
+  std::atomic<bool> schema_known{!applier->NeedsForeignKeys()};
+  std::atomic<bool> schema_wanted{false};
+  std::vector<TableKey> transferred;
+  Checkpoint schema_start;
+  SourceSchema source_schema;
+  if (!cascades)
+    sql_print_warning("DuckDB DT: duckdb_cdc_cascades is OFF; rows that the source changes through foreign keys "
+                      "with CASCADE or SET NULL stay unchanged on the target");
   auto reader_failure_drained= [&] {
     {
       std::lock_guard<std::mutex> guard(reader_lock);
       if (reader_error.empty()) return;
     }
-    if (source_verified.load())
+    if (source_verified.load() && schema_known.load())
     {
       StatsLock guard;
       if (statistics.received > statistics.applied) return;
@@ -721,7 +818,7 @@ static void Run()
     uint64_t records;
   };
   auto spool_figures= [&] {
-    return SpoolFigures{spool.Bytes(), spool.IndexBytes(), spool.Records()};
+    return SpoolFigures{spool.Bytes() + big_bytes.load(), spool.IndexBytes(), spool.Records()};
   };
   auto publish_spool= [&](const SpoolFigures &figures) {
     statistics.retained= figures.bytes;
@@ -733,9 +830,10 @@ static void Run()
   uint64_t reader_retained= retained;
   const uint64_t reader_reserve= max_transaction + spool_group_bytes + 1024 * 1024;
   auto backpressure= [&] {
-    if (reader_retained + reader_reserve >= spool_bytes)
+    const uint64_t files= big_bytes.load();
+    if (reader_retained + files + reader_reserve >= spool_bytes)
       reader_retained= spool.Bytes();
-    return reader_retained + reader_reserve >= spool_bytes;
+    return reader_retained + files + reader_reserve >= spool_bytes;
   };
   {
     StatsLock guard;
@@ -756,6 +854,7 @@ static void Run()
     statistics.buffered_bytes= 0;
     statistics.error.clear();
     statistics.state= "CONNECTING";
+    statistics.cascades= applier->CascadeState();
   }
   std::vector<SpoolRecord> receive_group;
   uint64_t receive_group_bytes= 0;
@@ -771,7 +870,7 @@ static void Run()
     auto us= std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started).count();
     auto figures= spool_figures();
-    reader_retained= figures.bytes;
+    reader_retained= spool.Bytes();
     {
       StatsLock guard;
       uint64_t sequence= last_sequence - receive_group.size() + 1;
@@ -872,15 +971,52 @@ static void Run()
   };
   const std::string resume_file= last.sequence ? last.source_file : checkpoint.file;
   const uint64_t resume_position= last.sequence ? last.source_position : checkpoint.position;
+  std::pair<std::string, uint32_t> log_file= applier->SourceLog(), received_log;
+  struct SchemaRead
+  {
+    std::atomic<bool> dropped{false};
+    std::future<void> done;
+    bool Running() const { return done.valid() && done.wait_for(std::chrono::seconds(0)) != std::future_status::ready; }
+    ~SchemaRead()
+    {
+      dropped.store(true);
+      if (done.valid()) done.wait();
+    }
+  };
   std::thread reader([&] {
+    SchemaRead schema_read;
+    bool schema_read_alone= false;
+    auto read_schema= [&] {
+      const auto wanted= [&] { return !schema_read.dropped.load() && reading.load() && Active(); };
+      while (!schema_wanted.load() && wanted()) Pause(20);
+      if (!schema_wanted.load() || !wanted()) return;
+      source_schema= ReadSourceSchema(config, schema_start.file, schema_start.position, transferred, [&](const TableKey &table) {
+        if (!selection)
+          return lower_case_table_names ? SameFolded(table.database, Value(database)) :
+                                          table.database == Value(database);
+        return selection->Matches(table);
+      }, wanted);
+      schema_known.store(true);
+      {
+        StatsLock guard;
+        if (statistics.source_connected && statistics.state == "CONNECTING") statistics.state= "RUNNING";
+      }
+      wake.notify_all();
+    };
+    auto finish_schema_read= [&] {
+      if (!schema_read.done.valid() || schema_read.Running()) return;
+      schema_read_alone= true;
+      schema_read.done.get();
+      schema_read_alone= false;
+    };
     try
     {
       std::string file= resume_file;
-      uint64_t position= resume_position;
+      uint64_t position= resume_position, failures= 0;
       while (reading.load() && Active())
       {
         flush_due();
-        if (source_verified.load() && backpressure())
+        if (source_verified.load() && (schema_known.load() || schema_read.Running()) && backpressure())
         {
           flush_group();
           State("BACKPRESSURE");
@@ -889,28 +1025,50 @@ static void Run()
         }
         try
         {
+          finish_schema_read();
+          if (!schema_known.load() && schema_read_alone)
+          {
+            read_schema();
+            if (!schema_known.load()) continue;
+          }
           Reader connection(config);
           connection.Open(file, position);
+          connected_before.store(true);
           source_verified.store(true);
+          wake.notify_all();
+          if (!schema_known.load() && !schema_read.done.valid())
+          {
+            try { schema_read.done= std::async(std::launch::async, read_schema); }
+            catch (const std::system_error &)
+            {
+              schema_read_alone= true;
+              continue;
+            }
+          }
           const bool full= backpressure();
           {
             StatsLock guard;
             statistics.error.clear();
             if (!full)
             {
-              statistics.state= "RUNNING";
+              if (schema_known.load()) statistics.state= "RUNNING";
               statistics.source_connected= 1;
             }
           }
           if (full) continue;
           std::string format;
           std::string transaction;
+          std::unique_ptr<BigTransactionWriter> big;
+          XaTransaction xa;
+          std::string identifier;
           bool standalone= false;
           RawEvent event;
           while (reading.load() && Active())
           {
             flush_due();
+            finish_schema_read();
             if (!connection.Next(event)) break;
+            failures= 0;
             if (event.bytes.size() < 19)
               throw std::runtime_error("CDC: invalid upstream event");
             unsigned type= static_cast<unsigned char>(event.bytes[4]);
@@ -919,11 +1077,22 @@ static void Run()
               if (!transaction.empty())
                 throw std::runtime_error("CDC: format changed inside a transaction");
               format= event.bytes;
+              const uint32_t created= EventLength(format.data());
+              if (created && event.file == log_file.first && log_file.second && created != log_file.second)
+                throw std::runtime_error("DT: the source has started its log " + event.file + " anew (RESET MASTER), so changes "
+                                         "may be missing; take a new snapshot");
+              if (created)
+              {
+                log_file= {event.file, created};
+                std::lock_guard<std::mutex> guard(reader_lock);
+                received_log= log_file;
+              }
               continue;
             }
-            if (filtered && type == 28)
-              throw std::runtime_error("CDC: upstream incident event is unsupported with table selection");
-            if (type == 28 || ((type == 5 || type == 13 || type == 14) && transaction.empty()))
+            if (type == 28) continue;
+            if (type == 26)
+              throw std::runtime_error("DT: the source reports that changes are missing from its binary log; take a new snapshot");
+            if ((type == 5 || type == 13 || type == 14) && transaction.empty())
               continue;
             if (type == 4 || type == 27 || type == 161 || type == 163 || type == 3)
             {
@@ -943,28 +1112,76 @@ static void Run()
               if (!transaction.empty() || format.empty() || event.bytes.size() < 32)
                 throw std::runtime_error("CDC: invalid GTID boundary");
               auto flags= static_cast<unsigned char>(event.bytes[31]);
-              if (flags & 0xc0)
-                throw std::runtime_error("CDC: XA is unsupported");
               standalone= flags & 1;
               transaction= format;
+              xa= ReadXa(event.bytes);
+              identifier= event.bytes;
+              if (xa.phase == XaTransaction::Prepare) big= std::make_unique<BigTransactionWriter>(spool.DirectoryFd(), format);
+              if (xa.phase != XaTransaction::None) continue;
             }
             if (transaction.empty())
               throw std::runtime_error("CDC: upstream transaction has no MariaDB GTID");
-            if (event.bytes.size() > max_transaction - transaction.size())
-              throw std::runtime_error("CDC: source transaction exceeds 64 MiB MVP limit");
-            transaction+= event.bytes;
+            if (xa.phase != XaTransaction::None)
+            {
+              const auto query= QueryText(event.bytes, ChecksumsOn(format));
+              const bool xa_query= query.compare(0, 3, "XA ") == 0;
+              if (xa.phase == XaTransaction::Prepare && type != 38)
+              {
+                if (!xa_query) big->Add(event.bytes);
+                continue;
+              }
+              if (xa.phase == XaTransaction::Prepare)
+              {
+                big->Prepare(xa.file);
+                big.reset();
+                transaction= format;
+              }
+              else
+              {
+                if (!xa_query) continue;
+                const bool commit= query.compare(0, 10, "XA COMMIT ") == 0;
+                transaction= commit ? PreparedTransaction(spool.DirectoryFd(), format, identifier, xa.file, event.file,
+                                                          event.next_position) : format;
+                if (commit) big_bytes.store(BigTransactionBytes(spool.DirectoryFd()));
+                if (!commit) RemoveBigTransaction(spool.DirectoryFd(), xa.file);
+              }
+              xa= {};
+              append(event.file, event.next_position, std::move(transaction));
+              file= event.file;
+              position= event.next_position;
+              transaction.clear();
+              if (backpressure()) break;
+              continue;
+            }
+            if (!big && event.bytes.size() > max_transaction - transaction.size())
+            {
+              big= std::make_unique<BigTransactionWriter>(spool.DirectoryFd(), transaction);
+              transaction= format;
+            }
+            if (big) big->Add(event.bytes);
+            else transaction+= event.bytes;
             bool finished= type == 16 || (standalone && type == 2);
             if (type == 2 && !standalone)
               finished= DecodeEffects(format + event.bytes, Value(database)).transaction_end;
             if (finished)
             {
+              if (big)
+              {
+                sql_print_information("DuckDB DT: a transaction of %llu MiB that ends at %s:%llu is kept in a file of its own "
+                                      "in duckdb_cdc_spool_directory until it is applied",
+                                      static_cast<unsigned long long>(big->Size() >> 20), event.file.c_str(),
+                                      static_cast<unsigned long long>(event.next_position));
+                transaction= big->Finish(event.file, event.next_position);
+                big.reset();
+                big_bytes.store(BigTransactionBytes(spool.DirectoryFd()));
+              }
               append(event.file, event.next_position, std::move(transaction));
               file= event.file;
               position= event.next_position;
               transaction.clear();
               {
                 StatsLock guard;
-                if (statistics.state == "CONNECTING" || statistics.state == "BACKPRESSURE")
+                if (schema_known.load() && (statistics.state == "CONNECTING" || statistics.state == "BACKPRESSURE"))
                   statistics.state= "RUNNING";
               }
               if (backpressure())
@@ -978,16 +1195,21 @@ static void Run()
         }
         catch (const ReaderError &error)
         {
-          if (!error.retryable)
+          if (!error.Passes(connected_before.load()))
             throw;
+          ++failures;
           StatsLock guard;
           statistics.state= "CONNECTING";
           statistics.source_connected= 0;
           statistics.error= error.what();
         }
-        flush_due();
-        if (reading.load() && Active())
-          Pause(100);
+        const auto until= std::chrono::steady_clock::now() + ReconnectPause(failures);
+        do
+        {
+          flush_due();
+          if (reading.load() && Active())
+            Pause(100);
+        } while (reading.load() && Active() && std::chrono::steady_clock::now() < until);
       }
       flush_group();
     }
@@ -995,11 +1217,13 @@ static void Run()
     {
       std::string message= *error.what() ? error.what() : "CDC: unexpected reader failure";
       try { flush_group(); } catch (...) {}
+      if (schema_read.done.valid()) schema_read.done.wait();
       PublishReaderFailure(message);
     }
     catch (...)
     {
       try { flush_group(); } catch (...) {}
+      if (schema_read.done.valid()) schema_read.done.wait();
       PublishReaderFailure("CDC: unexpected reader failure");
     }
     {
@@ -1102,6 +1326,7 @@ static void Run()
     statistics.wait_committer_us+= stages.wait_committer_us;
     statistics.flush_us+= checkpoint;
     statistics.commit_us+= commit;
+    statistics.skipped_ddl= Applier::SkippedDdl();
     statistics.native_batches= Applier::NativeBatches();
     statistics.native_fallbacks= Applier::NativeFallbacks();
     statistics.position_compactions= Applier::PositionCompactions();
@@ -1113,6 +1338,7 @@ static void Run()
     checkpoint= applier->Current();
     publish_applied();
     spool.DiscardThrough(checkpoint.sequence);
+    if (big_bytes.load()) big_bytes.store(BigTransactionBytes(spool.DirectoryFd()));
     std::lock_guard<std::mutex> publication(publication_lock);
     auto figures= spool_figures();
     StatsLock guard;
@@ -1120,7 +1346,7 @@ static void Run()
     locked();
   };
   auto reopen= [&](const LockConflict &error, bool recover) {
-    lock_wait.Conflict(error.what(), "the applier is reopened and resumes from the last committed position");
+    lock_wait.Conflict(error, "the applier is reopened and resumes from the last committed position");
     try { applier->Quiesce(); } catch (const LockConflict &) {}
     try { publish_timings(); } catch (...) {}
     {
@@ -1155,6 +1381,14 @@ static void Run()
       {
         reader_failure_drained();
         if (!source_verified.load()) { Pause(20); continue; }
+        if (recovery_ready && applier->NeedsForeignKeys() && !schema_wanted.load())
+        {
+          transferred= applier->TransferredTables();
+          schema_start= applier->Current();
+          schema_wanted.store(true);
+          wake.notify_all();
+          applier->PrepareSourceState();
+        }
         if (apply_hold_now.load(std::memory_order_relaxed) && recovery_ready)
         {
           lock_wait.End(false);
@@ -1189,6 +1423,16 @@ static void Run()
           });
           recovery_ready= true;
           wake.notify_all();
+        }
+        if (applier->NeedsForeignKeys())
+        {
+          if (!schema_known.load()) { Pause(20); continue; }
+          std::unique_lock<std::mutex> reading_log(reader_lock);
+          const auto first_log= received_log;
+          reading_log.unlock();
+          applier->AdoptForeignKeys(source_schema, first_log);
+          StatsLock guard;
+          statistics.cascades= applier->CascadeState();
         }
         bool batch_full= false;
         auto pending_bytes= spool.PendingBytes(applier->Staged().sequence, batch_limit, &batch_full);
@@ -1372,7 +1616,7 @@ static void Run()
           ++statistics.batches;
           publish_flushes();
         });
-        pending= false;
+        pending= count < records.size();
         wake.notify_all();
       }
       catch (const LockConflict &error)
@@ -1478,7 +1722,11 @@ static void Loop()
       Pause(100);
       continue;
     }
-    attempted= generation.load();
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      attempted= generation.load();
+      stops_at_start.store(stops.load());
+    }
     try
     {
       Run();
@@ -1517,6 +1765,7 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
     std::lock_guard<std::mutex> guard(lock);
     requested.store(value);
     generation.fetch_add(1);
+    if (!value) stops.fetch_add(1);
   }
   wake.notify_all();
 }
@@ -1575,6 +1824,7 @@ static const myduck::cdc::BuildFlavour plugin_build{
 
 int Init(void *)
 {
+  FoldOtherLetters()= FoldServerName;
   std::lock_guard<std::mutex> guard(shutdown_lock);
   if (const char *mismatch= myduck::cdc::BuildMismatch(server_version, MYSQL_SERVER_VERSION, plugin_build,
                                                       ServerSymbol))
@@ -1664,6 +1914,17 @@ static int ShowString(MYSQL_THD, st_mysql_show_var *var, void *buf,
   {
     StatsLock guard;
     value= statistics.*member;
+  }
+  return ShowText(var, buf, value);
+}
+
+static int ShowState(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                     system_status_var *, enum_var_type)
+{
+  std::string value;
+  {
+    StatsLock guard;
+    value= statistics.apply_lock_late ? "ERROR" : statistics.state;
   }
   return ShowText(var, buf, value);
 }
@@ -1859,8 +2120,10 @@ static MYSQL_SYSVAR_BOOL(apply_pipeline, apply_pipeline, PLUGIN_VAR_READONLY | P
     "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, true);
 static MYSQL_SYSVAR_BOOL(apply_accumulate, apply_accumulate, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "CDC pipeline flushes every batch staged so far in one transaction when the previous flush ends", nullptr, nullptr, true);
+static MYSQL_SYSVAR_BOOL(cascades, cascades, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
+    "Repeat on the target the changes that the source makes through foreign keys with CASCADE or SET NULL", nullptr, nullptr, true);
 static MYSQL_SYSVAR_ULONGLONG(accumulate_bytes, accumulate_bytes, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
-    "CDC staged statement bytes at which staging waits for the running flush; staged statements live in memory, so the maximum is 2 GiB", nullptr, nullptr,
+    "Size of the staged rows at which staging waits for the running flush: their statement bytes plus 128 bytes for each row; staged rows live in memory, so the maximum is 2 GiB", nullptr, nullptr,
     512ULL * 1024 * 1024, 1024, 2ULL * 1024 * 1024 * 1024, 0);
 static MYSQL_SYSVAR_ULONGLONG(reader_max_tps, reader_max_tps, PLUGIN_VAR_OPCMDARG,
     "CDC reader releases at most this many source transactions per second (0 = no limit)", nullptr, UpdateReaderMaxTps, 0, 0, ULONGLONG_MAX, 0);
@@ -1903,16 +2166,18 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
     MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(checkpoint_max_interval_ms), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(vacuum_online), MYSQL_SYSVAR(vacuum_copy_rows_per_sec), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
-    MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), nullptr};
+    MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), MYSQL_SYSVAR(cascades), nullptr};
 
 st_mysql_show_var status[]= {
-    {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowState), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_error", reinterpret_cast<char *>(ShowString<&Statistics::error>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_cascades", reinterpret_cast<char *>(ShowString<&Statistics::cascades>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_file", reinterpret_cast<char *>(ShowString<&Statistics::received_file>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_file", reinterpret_cast<char *>(ShowString<&Statistics::applied_file>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_stage", reinterpret_cast<char *>(ShowApplyStage), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_waits", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_waits>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_retries", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_retries>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_lock_waiting_since", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_waiting_since>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_wait_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_position", reinterpret_cast<char *>(ShowCounter<&Statistics::received_position>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_position", reinterpret_cast<char *>(ShowCounter<&Statistics::applied_position>), SHOW_SIMPLE_FUNC},
@@ -1985,6 +2250,7 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_clear_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::clear_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_commit_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_calls>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_skipped_ddl", reinterpret_cast<char *>(ShowCounter<&Statistics::skipped_ddl>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_commit_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_src_transactions", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::transactions>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_row_events", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::row_events>), SHOW_SIMPLE_FUNC},

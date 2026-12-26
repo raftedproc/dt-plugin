@@ -189,6 +189,7 @@ int main()
 
   ApplyTimings timings;
   timings.AddInjection(serial);
+  Need(StagedBytes(100, 0) == 100 && StagedBytes(100, 2) == 356);
   Need(timings.injection_us == timings.injection_wait_us && timings.injection_us == 750);
   Need(timings.injection_cpu_us == 600 && timings.injection_busy_us == 740);
   Need(timings.injection_slowest_worker_us == 740 && timings.injection_slices == 1);

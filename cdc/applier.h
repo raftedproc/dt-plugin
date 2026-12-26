@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cascade.h"
 #include "ddl_recovery.h"
 #include "metrics.h"
 #include "spool.h"
@@ -9,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace myduck::cdc
 {
@@ -28,6 +30,57 @@ inline bool IsLockConflict(unsigned errno_value)
   return errno_value == 1205 || errno_value == 1213;
 }
 
+inline bool OutOfMemory(const std::string &error)
+{
+  bool named = false;
+  for (const char *text : {"Out of Memory Error", "Out of Memory error", "Failed to commit: failed to offload data block",
+                           "Failed to commit: failed to pin block", "Failed to commit: could not allocate block"})
+    named |= error.find(text) != std::string::npos;
+  return named && error.find("FATAL") == std::string::npos && error.find("invalidated") == std::string::npos;
+}
+
+inline bool ChangedMeanwhile(const std::string &error)
+{
+  return error.find("Failed to commit: Attempting to modify table") != std::string::npos;
+}
+
+inline bool ChangedRows(const std::string &error)
+{
+  const std::string text = error.substr(0, error.find('"'));
+  if (text.find("FATAL") != std::string::npos || text.find("invalidated") != std::string::npos) return false;
+  const size_t type = text.find("TransactionContext Error");
+  return text.find("TransactionContext error") != std::string::npos ||
+         (type != std::string::npos && text.find("onflict", type) != std::string::npos);
+}
+
+inline bool Passes(const std::string &error)
+{
+  return OutOfMemory(error) || ChangedMeanwhile(error) || ChangedRows(error);
+}
+
+inline std::string FailureCause(const std::string &error)
+{
+  if (error.find("invalidated") != std::string::npos)
+    return ": DuckDB stopped after an earlier error, restart the server of the target";
+  if (error.find("No space left on device") != std::string::npos) return ": no space left on the disk of the target";
+  if (OutOfMemory(error))
+    return ": DuckDB has no free memory or temporary space (duckdb_memory_limit)";
+  if (error.find("Violates foreign key constraint") != std::string::npos)
+    return ": a table of the target has a FOREIGN KEY of its own; the source has already checked the rows, so create the "
+           "tables of the target without foreign keys and take a new snapshot";
+  if (ChangedMeanwhile(error)) return ": another session changed the definition of this table on the target";
+  if (error.find("IO Error") != std::string::npos || error.find("IO error") != std::string::npos)
+    return ": DuckDB could not read or write its files";
+  if (ChangedRows(error))
+    return ": another session changes the same rows, or DuckDB left them half deleted when it ran out of memory; if it "
+           "stays, restart the server of the target";
+  if (error.find("Constraint error") != std::string::npos || error.find("Constraint Error") != std::string::npos ||
+      error.find("Duplicate entry") != std::string::npos)
+    return ": the target already has the key of a new row; if two keys that differ on the source are equal in the collation of "
+           "the target, set duckdb_ignore_pk=ON and rebuild the table there";
+  return {};
+}
+
 inline std::string SqlFailureMessage(unsigned errno_value, const std::string &sql, const std::string &tables)
 {
   std::string operation;
@@ -41,7 +94,8 @@ inline std::string SqlFailureMessage(unsigned errno_value, const std::string &sq
   return message;
 }
 
-using LockRetry = std::function<bool(const std::string &)>;
+using SourceQuery = std::function<std::vector<std::vector<std::string>>(const std::string &, unsigned)>;
+using LockRetry = std::function<bool(const LockConflict &)>;
 
 template <class Step>
 void RetryLockConflicts(const LockRetry &wait, Step &&step)
@@ -55,7 +109,7 @@ void RetryLockConflicts(const LockRetry &wait, Step &&step)
     }
     catch (const LockConflict &error)
     {
-      if (!wait || !wait(error.what())) throw;
+      if (!wait || !wait(error)) throw;
     }
   }
 }
@@ -121,6 +175,15 @@ public:
           DdlMarkerDirectory ddl_directory = {});
   ~Applier();
   void UseDdlDirectory(DdlMarkerDirectory directory);
+  void UseForeignKeys(bool enabled, bool folded);
+  void UseSourceQuery(SourceQuery query);
+  bool NeedsForeignKeys() const;
+  void WhileActive(std::function<bool()> active);
+  std::pair<std::string, uint32_t> SourceLog() const;
+  const char *CascadeState() const;
+  void PrepareSourceState();
+  std::vector<TableKey> TransferredTables();
+  void AdoptForeignKeys(SourceSchema schema, const std::pair<std::string, uint32_t> &log);
   Checkpoint Current();
   Checkpoint Staged();
   void Settle();
@@ -131,6 +194,7 @@ public:
   ApplyTimings Timings();
   void Recover();
   static void SetNativeDecode(bool enabled);
+  static uint64_t SkippedDdl();
   static uint64_t NativeBatches();
   static uint64_t NativeFallbacks();
   static uint64_t PositionCompactions();

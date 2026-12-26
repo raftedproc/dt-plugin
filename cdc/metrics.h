@@ -28,7 +28,7 @@ inline EventTimes PayloadTimes(const std::string &payload)
     uint64_t timestamp= EventLength(event.data());
     if (timestamp && (!result.oldest || timestamp < result.oldest))
       result.oldest= timestamp;
-    if (type == 16 || type == 2)
+    if (type == 16 || type == 2 || type == 255)
       result.commit= timestamp;
   }
   return result;
@@ -154,6 +154,12 @@ public:
 private:
   uint64_t epoch_= 0;
 };
+
+inline uint64_t StagedBytes(uint64_t statement_bytes, uint64_t rows)
+{
+  constexpr uint64_t row_overhead = 128;
+  return statement_bytes + rows * row_overhead;
+}
 
 struct InjectionWorker
 {

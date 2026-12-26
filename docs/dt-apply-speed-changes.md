@@ -18,7 +18,7 @@ Terms used on this page:
 - **Stream name**: `duckdb_cdc_stream`, the name under which the replica stores its position for one source.
 - **4-row-change mix**: sysbench `oltp_read_write` with selects off: per transaction one index update, one non-index update, one delete and one insert.
 
-Measured on AWS in us-east-1 with the 4-row-change mix on 8 tables of 10M rows. Source m7i.8xlarge (m7i.24xlarge, 96 vCPU, for the highest rates), replica r7a.2xlarge (8 cores, 64 GiB) on gp3 with 16000 IOPS and 1000 MB/s; the slow-disk numbers use m7g.2xlarge machines on gp3 with 3000 IOPS and 125 MB/s. The source ran with `sync_binlog=0` and `innodb_flush_log_at_trx_commit=2`; replica durability was not weakened. Most numbers are single runs.
+Measured on AWS in us-east-1 with the 4-row-change mix on 8 tables of 10M rows. All columns of these tables are integers or text, which the native path takes. A table with a DECIMAL, DATE, DATETIME, TIMESTAMP, TIME, YEAR, ENUM, SET or BIT column goes through the slower path that hands the events to the server, so do not expect these rates for it: with every table on that path the local drain was 94,652 tx/s instead of 211,705 with one such table of eight. Source m7i.8xlarge (m7i.24xlarge, 96 vCPU, for the highest rates), target r7a.2xlarge (8 cores, 64 GiB) on gp3 with 16000 IOPS and 1000 MB/s; the slow-disk numbers use m7g.2xlarge machines on gp3 with 3000 IOPS and 125 MB/s. The source ran with `sync_binlog=0` and `innodb_flush_log_at_trx_commit=2`; target durability was not weakened. Most numbers are single runs.
 
 "Before" is the upstream package plugin (built from upstream commit `683be04`, before the engine and CDC plugin were split) with its documented settings (batch 4 MiB, batch timeout 100 ms, spool group 4 MiB, spool 1 GiB, DuckDB checkpoint threshold 256 MiB) or tuned (32 MiB batch and spool group, 8 GiB spool, 2 GiB threshold).
 
@@ -87,7 +87,7 @@ The order is approximate: some gains were measured live, others on a stored back
 
 2. **`-O2` build.** Without an explicit build type the package compiled the plugin at `-O0`, while the bundled DuckDB was optimised. Live at 14k tx/s offered for 185 s, one run per build: the `-O2` build applied 14,065 tx/s with data age 3 s, the `-O0` build 10,781 tx/s with data age 36 s and falling behind (+30 % applied). The largest live gain.
 
-3. **Native decode.** Row events went through the server as Base64 BINLOG statements, which cost about half of the applier's CPU. The plugin now decodes them straight into DuckDB data (`duckdb_cdc_native_decode`). Drain, two runs each: 45,662 against 37,879 tx/s (+20 %), and 95 against 144 µs of CPU per transaction (a third less). Tables with column types it does not know go through the BINLOG path, and so does any binlog row statement that also touches such a table (one statement can change several tables); the other tables of the batch stay native, so results are the same.
+3. **Native decode.** Row events went through the server as Base64 statements, which cost about half of the applier's CPU. The plugin now decodes them straight into DuckDB data (`duckdb_cdc_native_decode`). Drain, two runs each: 45,662 against 37,879 tx/s (+20 %), and 95 against 144 µs of CPU per transaction (a third less). It knows integers, FLOAT, DOUBLE, CHAR, VARCHAR, TEXT and BLOB. Tables with other column types go through the BINLOG path, and so does any binlog row statement that also touches such a table (one statement can change several tables); the other tables of the batch stay native, so results are the same.
 
 4. **Accumulate.** When the applier is free it commits every batch prepared meanwhile in one transaction (`duckdb_cdc_apply_accumulate`). Fewer commits, larger writes. Drain, means of two runs: 57,592 against 49,934 tx/s for fixed 32 MiB batches (+15 %). With native decode also on, the same comparison gave 105,112 against 47,418 tx/s (x2.2); that run was on a different build state, so it is not simply the two gains multiplied.
 
@@ -258,7 +258,7 @@ This is the one place where measured bottlenecks and ideas for the next speed-up
 - Live rates above ~80k tx/s of the 4-row-change mix (~130k single-update tx/s) could not be tested: the source could not deliver them.
 - The spool, decode and merge changes were measured one by one only on the local desktop. The zlib CRC32 and the spool mutex change showed no effect there.
 - Not measured: a compaction cadence that does not depend on the checkpoint count.
-- DDL that is not about tables (for example `CREATE VIEW`) on a replicated database stops the replica with `unsupported CDC DDL`, and there is no setting to skip it. Recovery is a new snapshot with a new stream name and an empty spool. Run such DDL on the source with `SET sql_log_bin=0`, or keep views in a database that is not replicated.
+- DDL that is not about tables (for example `CREATE VIEW`) is skipped when it changes no rows; other DDL that the plugin does not know stops the stream with `unsupported CDC DDL`. The [setup guide](dt-target-setup.md) lists both kinds. Recovery is a new snapshot with a new stream name and an empty spool.
 
 ## Things not to break
 

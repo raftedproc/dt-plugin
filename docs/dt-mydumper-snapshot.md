@@ -37,7 +37,7 @@ Use a dedicated backup account with SELECT access to the selected objects and th
 
 - Install/load matching engine and CDC modules; both declare STABLE maturity.
 - Leave **`duckdb_cdc_enabled=OFF` and CDC state STOPPED** until restore and initial validation finish.
-- Use a new stream and separate empty spool, without an existing checkpoint or unresolved CDC DDL journal state.
+- Use a new stream and separate empty spool, without an existing checkpoint or unresolved DDL journal state: if the old stream stopped in the middle of a DDL, delete its row from `_duckdb_cdc.ddl_recovery`.
 - Use the same `lower_case_table_names` as the source.
 - Target tables must be absent or empty and must preserve source database/table names, column order, compatible types, and PRIMARY KEYs.
 - Do not allow independent writers, target DDL, or another replication applier to modify these tables.

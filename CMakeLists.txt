@@ -34,7 +34,7 @@ IF(INSTALL_LAYOUT STREQUAL "STANDALONE" AND NOT DEFINED INSTALL_SYSCONF2DIR)
 ENDIF()
 SET(INSTALL_MYSQLTESTDIR "")
 
-MARIADB_ADD_PLUGIN(duckdb_cdc cdc/plugin.cc cdc/descriptor.cc cdc/applier.cc cdc/thd_memory.cc cdc/server_build.cc cdc/native_stage.cc cdc/events.cc cdc/spool.cc cdc/ddl.cc cdc/table_filter.cc
+MARIADB_ADD_PLUGIN(duckdb_cdc cdc/plugin.cc cdc/descriptor.cc cdc/applier.cc cdc/thd_memory.cc cdc/server_build.cc cdc/native_stage.cc cdc/events.cc cdc/big_transaction.cc cdc/cascade.cc cdc/spool.cc cdc/ddl.cc cdc/layout.cc cdc/skip_ddl.cc cdc/table_filter.cc
   MODULE_ONLY RECOMPILE_FOR_EMBEDDED
   COMPONENT duckdb-cdc
   AUTHOR "drrtuy,lfedorov"
@@ -89,7 +89,7 @@ INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/cmake/duckdb_cdc_tests.cmake")
 duckdb_add_cdc_tests(${CMAKE_CURRENT_SOURCE_DIR}/cdc)
 
 ADD_EXECUTABLE(duckdb_cdc_row_counts_test EXCLUDE_FROM_ALL
-  ${CMAKE_CURRENT_SOURCE_DIR}/cdc/events.cc ${CMAKE_CURRENT_SOURCE_DIR}/cdc/table_filter.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/cdc/events.cc ${CMAKE_CURRENT_SOURCE_DIR}/cdc/ddl.cc ${CMAKE_CURRENT_SOURCE_DIR}/cdc/layout.cc ${CMAKE_CURRENT_SOURCE_DIR}/cdc/skip_ddl.cc ${CMAKE_CURRENT_SOURCE_DIR}/cdc/table_filter.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/cdc/row_counts_test.cc)
 TARGET_LINK_LIBRARIES(duckdb_cdc_row_counts_test ZLIB::ZLIB duckdb-engine::sdk)
 SET_PROPERTY(TARGET duckdb_cdc_row_counts_test APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--exclude-libs,ALL")

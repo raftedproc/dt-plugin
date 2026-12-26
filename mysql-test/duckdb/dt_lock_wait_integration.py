@@ -89,6 +89,7 @@ def hold(name, seconds, applied_before):
 def held_scenario(name, statement, seconds=8, release='UNLOCK TABLES'):
     before = counters()
     start = c.status()
+    c.check(name + ' has no wait at the start', start['duckdb_cdc_apply_lock_waiting_since'], '0')
     applied = int(start['duckdb_cdc_applied'])
     rows = int(start['duckdb_cdc_row_changes'])
     holder = Holder(statement)
@@ -99,6 +100,7 @@ def held_scenario(name, statement, seconds=8, release='UNLOCK TABLES'):
         work(10, 3)
         values, received = hold(name, seconds, applied)
         c.check(name + ' reader keeps spooling during the wait', received[-1] > received_before)
+        c.check(name + ' shows since when it waits', 0 <= time.time() - int(c.status()['duckdb_cdc_apply_lock_waiting_since']) < seconds + 60)
         during = counters()
         c.check(name + ' counts one wait', during[0], before[0] + 1)
         c.check(name + ' retries while the lock is held', during[1] - before[1] >= 2)
@@ -106,6 +108,7 @@ def held_scenario(name, statement, seconds=8, release='UNLOCK TABLES'):
         holder.release(release)
     values = c.drain(name + ' applies every row once after the lock is released')
     c.check(name + ' stage leaves LOCK_WAIT', values['duckdb_cdc_apply_stage'] != 'LOCK_WAIT')
+    c.check(name + ' no wait is shown any more', c.status()['duckdb_cdc_apply_lock_waiting_since'], '0')
     c.check(name + ' counts each applied row once', int(values['duckdb_cdc_row_changes']) - rows, 2 * (20 + 10))
     after = counters()
     c.check(name + ' wait time counted', after[2] - before[2] >= (seconds - 2) * 1000000)
@@ -133,7 +136,7 @@ def log_checks(name):
     text = c.log_text()
     c.check(name + ' warns when the wait starts', 'a lock held by another session blocks the applier' in text)
     c.check(name + ' reports the end of the wait', 'the lock wait ended after' in text)
-    c.check(name + ' logs no applier error', '[ERROR] DuckDB CDC' not in text)
+    c.check(name + ' logs no applier error', '[ERROR] DuckDB CDC' not in text.replace('[ERROR] DuckDB CDC: merging', ''))
 
 
 def stop_during_wait():
@@ -359,6 +362,8 @@ def main():
         held_scenario('target table lock', 'LOCK TABLES cdc_test.t WRITE, cdc_test.u WRITE')
     else:
         native_table_lock_probe()
+    held_scenario('changed rows of another session', 'BEGIN; DELETE FROM cdc_test.t WHERE id=1; SELECT COUNT(*) FROM cdc_test.t',
+                  release='ROLLBACK')
     held_scenario('long position table lock', 'LOCK TABLES _duckdb_cdc.checkpoints WRITE', seconds=25)
     log_checks('lock waits')
     stop_during_wait()

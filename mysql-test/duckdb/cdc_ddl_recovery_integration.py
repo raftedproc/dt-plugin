@@ -116,6 +116,31 @@ def spool_guard_scenarios():
         os.chmod(str(c.ROOT / 'spool'), 0o700)
 
 
+def unmarked(statement, tables, change=None, back=None):
+    held = Session()
+    sessions.append(held)
+    held.execute('LOCK TABLES _duckdb_cdc.checkpoints WRITE')
+    c.sql('source', statement)
+    wait_query('SELECT done FROM _duckdb_cdc.ddl_recovery', ['1'])
+    crash()
+    held.close()
+    MARKER.unlink()
+    c.start('target')
+    c.sql('target', "UPDATE _duckdb_cdc.ddl_recovery SET done=0,after_table='',after_new=''")
+    if change:
+        c.sql('target', change)
+        c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+        values = c.wait_state('ERROR', allow_error=True)
+        c.check('a changed table is refused: ' + statement, 'ambiguous DDL recovery' in values['duckdb_cdc_error'])
+        c.disable()
+        c.sql('target', back)
+    c.enable()
+    c.drain('recognised without a marker: ' + statement, tables)
+    c.check('journal removed: ' + statement, journal_rows(), ['0'])
+    c.check('no service table left: ' + statement, c.sql('target', "SELECT COUNT(*) FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA='_duckdb_cdc' AND TABLE_NAME='ddl_probe'"), ['0'])
+
+
 def restart():
     c.start('target')
     c.enable()
@@ -189,6 +214,34 @@ def main():
     c.drain('marked ALTER finished without a second ADD', ('t', 'u', 'x'))
     c.check('marked ALTER journal removed', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.ddl_recovery'), ['0'])
     c.check('marked ALTER marker removed', MARKER.exists(), False)
+    c.sql('source', 'ALTER TABLE cdc_test.t DROP COLUMN marked')
+    unmarked('CREATE TABLE cdc_test.n(id INT PRIMARY KEY, v VARCHAR(9), KEY k(v)) ENGINE=InnoDB', ('t', 'u', 'x', 'n'))
+    unmarked("ALTER TABLE cdc_test.t ADD COLUMN later VARCHAR(5) NOT NULL DEFAULT 'a''b'", ('t', 'u', 'x', 'n'))
+    unmarked('ALTER TABLE cdc_test.t DROP COLUMN later', ('t', 'u', 'x', 'n'))
+    unmarked('CREATE TABLE cdc_test.i(id INT NOT NULL AUTO_INCREMENT, v INT, PRIMARY KEY(id)) ENGINE=InnoDB', ('t', 'i'))
+    c.sql('source', 'INSERT INTO cdc_test.i(v) VALUES(1),(2)')
+    c.drain('rows with AUTO_INCREMENT', ('t', 'i'))
+    unmarked('ALTER TABLE cdc_test.i ADD COLUMN w INT DEFAULT 3', ('t', 'i'))
+    unmarked('CREATE TABLE cdc_test.o(id INT PRIMARY KEY) ENGINE=InnoDB', ('t',),
+             'INSERT INTO cdc_test.o VALUES(7)', 'DELETE FROM cdc_test.o')
+    unmarked('ALTER TABLE cdc_test.t ADD COLUMN q INT', ('t',),
+             'ALTER TABLE cdc_test.t ADD COLUMN foreign_change INT', 'ALTER TABLE cdc_test.t DROP COLUMN foreign_change')
+    unmarked('CREATE TABLE cdc_test.r(id INT PRIMARY KEY, v INT) ENGINE=InnoDB', ('t',),
+             'ALTER TABLE cdc_test.r ADD COLUMN foreign_change INT', 'ALTER TABLE cdc_test.r DROP COLUMN foreign_change')
+    c.sql('source', 'CREATE TABLE cdc_test.m(id INT PRIMARY KEY, v INT) ENGINE=InnoDB; ALTER TABLE cdc_test.m ADD COLUMN a INT; '
+          "ALTER TABLE cdc_test.m ADD COLUMN b VARCHAR(5) DEFAULT 'x'; INSERT INTO cdc_test.m VALUES(1,1,1,'y')")
+    unmarked('ALTER TABLE cdc_test.m ADD COLUMN c CHAR(12)', ('t', 'm'))
+    unmarked('ALTER TABLE cdc_test.m DROP COLUMN v', ('t', 'm'))
+    unmarked('ALTER TABLE cdc_test.m ADD COLUMN d DECIMAL(5,2) NOT NULL DEFAULT 1.5', ('t', 'm'))
+    c.sql('source', 'RENAME TABLE cdc_test.m TO cdc_test.m2; ALTER TABLE cdc_test.m2 ADD COLUMN e DATETIME')
+    unmarked('ALTER TABLE cdc_test.m2 ADD COLUMN f BIGINT UNSIGNED DEFAULT 7', ('t', 'm2'))
+    unmarked('ALTER TABLE cdc_test.m2 DROP COLUMN a', ('t', 'm2'))
+    unmarked('SET NAMES utf8mb4; CREATE TABLE cdc_test.r2(id INT PRIMARY KEY, `\u0438.\u043c#\u044f` INT) ENGINE=InnoDB', ('t', 'r2'))
+    unmarked('SET NAMES utf8mb4; ALTER TABLE cdc_test.r2 ADD COLUMN `\u0446\u0435\u043d\u0430` INT DEFAULT 3', ('t', 'r2'))
+    c.sql('source', 'CREATE TABLE cdc_test.k(a INT, id INT PRIMARY KEY, b INT) ENGINE=InnoDB; '
+          'ALTER TABLE cdc_test.k ADD COLUMN c INT; INSERT INTO cdc_test.k VALUES(1,1,1,1)')
+    unmarked('ALTER TABLE cdc_test.k DROP COLUMN a', ('t', 'k'))
+    unmarked('CREATE TABLE cdc_test.m(id INT PRIMARY KEY, v INT) ENGINE=InnoDB', ('t', 'm', 'm2'))
     before = c.sql('target', 'SELECT sequence,file,position FROM _duckdb_cdc.checkpoints')
     held = Session()
     sessions.append(held)
@@ -207,9 +260,10 @@ def main():
     held.close()
     journal.close()
     c.start('target')
+    c.sql('target', 'ALTER TABLE cdc_test.t ALTER COLUMN unconfirmed SET DEFAULT 12')
     c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
     values = c.wait_state('ERROR', allow_error=True)
-    c.check('unmarked ALTER remains fail closed', 'ambiguous DDL recovery' in values['duckdb_cdc_error'])
+    c.check('unmarked ALTER with another result remains fail closed', 'ambiguous DDL recovery' in values['duckdb_cdc_error'])
     c.check('ambiguous ALTER preserves checkpoint',
             c.sql('target', 'SELECT sequence,file,position FROM _duckdb_cdc.checkpoints'), before)
     c.check('ambiguous ALTER preserves journal', c.sql('target', 'SELECT done FROM _duckdb_cdc.ddl_recovery'), ['0'])
