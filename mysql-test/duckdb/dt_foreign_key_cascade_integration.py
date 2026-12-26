@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -330,8 +331,41 @@ def columngrant():
     c.drain('a foreign key of another database that the account sees in part')
 
 
+def schema_packet():
+    c.setup()
+    before = c.snapshot('target')
+    columns = ', '.join(f'c{j} INT' for j in range(200))
+    tables = [f'wide{i}' for i in range(10)]
+    c.sql('source', 'USE cdc_test; UPDATE t SET v=v+1 WHERE id=1; ' + '; '.join(
+        f'CREATE TABLE {table}(id INT PRIMARY KEY, {columns})' for table in tables))
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    error = c.wait_state('ERROR', allow_error=True)['duckdb_cdc_error']
+    size = re.search(r'schema metadata needs a (\d+) byte statement', error)
+    c.check('schema error identifies the limit and remedy',
+            size is not None and int(size[1]) >= 16384 and 'max_allowed_packet is 16384 bytes' in error and '128M' in error)
+    initial = c.SUMMARY['initial_coordinates']
+    c.check('checkpoint still at the snapshot', c.sql('target', 'SELECT file,position FROM _duckdb_cdc.checkpoints'),
+            [initial['file'] + '\t' + str(initial['position'])])
+    c.check('queued changes have not been applied', c.snapshot('target'), before)
+    c.check('no partial schema saved', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.foreign_keys'), ['0'])
+    c.check('no partial layouts saved', c.sql('target', 'SELECT COUNT(*) FROM _duckdb_cdc.source_columns'), ['0'])
+    c.disable()
+    c.sql('source', 'USE cdc_test; INSERT INTO wide9(id,c199) VALUES(1,42); DELETE FROM u WHERE id=2')
+    c.sql('target', 'SET GLOBAL max_allowed_packet=134217728')
+    c.enable()
+    c.drain('queued changes after raising the limit', ['t', 'u'] + tables)
+    c.disable()
+    c.stop('target')
+    c.COMMANDS['target'] += ['--max-allowed-packet=128M']
+    c.start('target')
+    c.sql('source', 'UPDATE cdc_test.wide9 SET c199=c199+1 WHERE id=1')
+    c.enable()
+    c.drain('saved schema and position after restart', ['t', 'u'] + tables)
+
+
 def growing():
     c.setup()
+    c.sql('target', 'SET GLOBAL max_allowed_packet=134217728')
     c.sql('source', 'SET SESSION sql_log_bin=0; USE cdc_test; ' + '; '.join(
         f'CREATE TABLE wide{i}(id INT PRIMARY KEY, ' + ', '.join(f'c{j} INT' for j in range(200)) + ')'
         for i in range(60)))
@@ -342,7 +376,7 @@ def growing():
     c.enable()
     writer.join()
     c.sql('source', f'INSERT INTO cdc_test.new{count - 1} VALUES(1,1); INSERT INTO cdc_test.t VALUES(90,90)')
-    c.drain('tables created while the foreign keys are read', ('t', 'new0', f'new{count - 1}'), timeout=120)
+    c.drain('tables created while the foreign keys are read', ['t'] + [f'new{i}' for i in range(count)], timeout=120)
 
 
 def turkish():
@@ -683,7 +717,7 @@ def compaction():
     c.drain('a compaction without cascades still ends', ('t', 'p', 'k'), timeout=60)
 
 
-SCENARIOS = {'compaction': compaction, 'growing': growing, 'columngrant': columngrant, 'cascade': cascade, 'swap': swap, 'swapparent': swapparent, 'off': off, 'parent': parent, 'followed_parent': followed_parent, 'moved_parent': moved_parent, 'many': many, 'bytes_key': bytes_key, 'switched_off': switched_off, 'middle': middle, 'crash': crash, 'grants': grants,
+SCENARIOS = {'compaction': compaction, 'growing': growing, 'schema_packet': schema_packet, 'columngrant': columngrant, 'cascade': cascade, 'swap': swap, 'swapparent': swapparent, 'off': off, 'parent': parent, 'followed_parent': followed_parent, 'moved_parent': moved_parent, 'many': many, 'bytes_key': bytes_key, 'switched_off': switched_off, 'middle': middle, 'crash': crash, 'grants': grants,
              'selectonly': selectonly, 'middlegrant': middlegrant, 'turkish': turkish, 'renamedgrant': renamedgrant,
              'hiddenrename': hiddenrename, 'lettercase': lettercase, 'dropped': dropped, 'denied': denied,
              'deniedcolumn': deniedcolumn, 'adopt': adopt, 'backlog': backlog, 'collation': collation, 'triggers': triggers}

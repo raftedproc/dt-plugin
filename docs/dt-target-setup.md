@@ -132,7 +132,9 @@ duckdb-cdc-batch-timeout-ms=1000
 duckdb-cdc-batch-bytes=4194304
 ```
 
-`max_allowed_packet` limits one row event of the source: rows that the plugin does not decode itself go to the server as SQL text, a third larger than in the log. The plugin splits big statements between events, so 128M is enough unless a single row is larger than 90 MB; an UPDATE has the row twice, before and after.
+Set `max_allowed_packet` on the target to `128M` to start. DT splits large statements between row events. Events sent as SQL grow by about a third, and an UPDATE can include both the old and new row.
+
+Each schema metadata statement must also fit in one packet. If DT reports that it is too large, stop DT, raise the target's global `max_allowed_packet` above the reported byte count and save the setting in the server configuration. Start DT again without resetting the saved position.
 
 Keep the query cache of the target off (`query_cache_type=OFF`, the default). With engine 2.0.1-3 a cached `SELECT` over a transferred table keeps its old answer after the data transfer changed the rows, without any error.
 

@@ -1019,11 +1019,21 @@ struct Applier::Impl : Link
       if (rows.size() < page) return tables;
     }
   }
+  void SaveSchema(const char *table, const std::string &insert)
+  {
+    if (insert.size() >= packet)
+      throw std::runtime_error("DT: saving schema metadata needs a " + std::to_string(insert.size()) +
+                               " byte statement; target max_allowed_packet is " + std::to_string(packet) +
+                               " bytes. Increase it above the statement size" +
+                               (insert.size() < 128 * 1024 * 1024 ? " (for example, 128M)" : "") +
+                               " and restart the transfer");
+    Sql(std::string("DELETE FROM ") + table + predicate);
+    Sql(insert);
+  }
   void SaveForeignKeys()
   {
-    Sql(std::string("DELETE FROM ") + KEYS + predicate);
-    Sql(std::string("INSERT INTO ") + KEYS + " VALUES (" + Hex(stream) + "," +
-        std::to_string(cascades_since) + "," + Hex(source_tables.Store()) + "," + Hex(cascades.Store()) + ")");
+    SaveSchema(KEYS, std::string("INSERT INTO ") + KEYS + " VALUES (" + Hex(stream) + "," +
+               std::to_string(cascades_since) + "," + Hex(source_tables.Store()) + "," + Hex(cascades.Store()) + ")");
   }
   static std::vector<std::string> Described(const SourceSchema::Table &source)
   {
@@ -1076,8 +1086,8 @@ struct Applier::Impl : Link
   }
   void SaveLayouts()
   {
-    Sql(std::string("DELETE FROM ") + LAYOUTS + predicate);
-    Sql(std::string("INSERT INTO ") + LAYOUTS + " VALUES (" + Hex(stream) + "," + Hex(layouts.Store()) + ")");
+    SaveSchema(LAYOUTS, std::string("INSERT INTO ") + LAYOUTS + " VALUES (" + Hex(stream) + "," +
+               Hex(layouts.Store()) + ")");
   }
   void SaveLog(const std::string &file, uint32_t created)
   {
