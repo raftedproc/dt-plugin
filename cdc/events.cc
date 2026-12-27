@@ -953,6 +953,141 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
   return result;
 }
 
+namespace
+{
+bool Ascii(const std::string &text)
+{
+  for (unsigned char c : text) if (c > 127) return false;
+  return true;
+}
+
+std::string_view QueryText(std::string_view event, bool checksum)
+{
+  const size_t end= event.size() - (checksum ? 4 : 0);
+  if (static_cast<unsigned char>(event[4]) != 2 || event.size() < 36 || end < 32) return {};
+  size_t offset= 27;
+  const size_t database= Number(event, offset, end, 1);
+  offset= 30;
+  const size_t status= Number(event, offset, end, 2);
+  if (32 + status + database + 1 > end) return {};
+  return event.substr(32 + status + database + 1, end - 32 - status - database - 1);
+}
+
+[[noreturn]] void Refused(const std::string &name, const char *reason)
+{
+  throw std::runtime_error("DT: ROLLBACK TO SAVEPOINT " + name + ": " + reason +
+                           ", so the log does not say which rows to drop; take a new snapshot");
+}
+
+bool EndsInRollback(const std::string &payload)
+{
+  bool checksum= false, rolled_back= false;
+  for (auto event : EventRange(payload))
+  {
+    if (static_cast<unsigned char>(event[4]) == 15 && event.size() >= 24)
+      checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+    else if (static_cast<unsigned char>(event[4]) == 2)
+      rolled_back= QueryText(event, checksum) == "ROLLBACK";
+  }
+  return rolled_back;
+}
+
+bool SavepointQuery(std::string_view event, bool checksum, bool &rollback, std::string &name)
+{
+  auto query= QueryText(event, checksum);
+  constexpr std::string_view set= "SAVEPOINT ", back= "ROLLBACK TO ";
+  rollback= query.substr(0, back.size()) == back;
+  if (rollback) query.remove_prefix(back.size());
+  if (query.substr(0, set.size()) == set) query.remove_prefix(set.size());
+  else if (!rollback) return false;
+  name.clear();
+  if (!query.empty() && (query[0] == '`' || query[0] == '"'))
+  {
+    const char quote= query[0];
+    Require(query.size() >= 2 && query.back() == quote, "malformed savepoint name");
+    query= query.substr(1, query.size() - 2);
+    for (size_t i= 0; i < query.size(); ++i)
+    {
+      if (query[i] == quote) Require(++i < query.size() && query[i] == quote, "malformed savepoint name");
+      name+= query[i];
+    }
+  }
+  else
+    name= std::string(query);
+  Require(!name.empty(), "malformed savepoint name");
+  return true;
+}
+}
+
+bool DropRolledBack(const std::string &payload, std::string &kept)
+{
+  struct Savepoint
+  {
+    std::string name;
+    bool ascii;
+    size_t length;
+  };
+  std::vector<Savepoint> savepoints;
+  std::unordered_map<std::string, std::vector<size_t>> places;
+  std::vector<size_t> other_letters;
+  bool found= false, checksum= false, rollback= false;
+  uint32_t writer= 0;
+  int rolled_back= -1;
+  size_t offset= 0;
+  std::string name;
+  for (auto event : EventRange(payload))
+  {
+    if (static_cast<unsigned char>(event[4]) == 15 && event.size() >= 24)
+    {
+      checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+      writer= EventLength(event.data() + 5);
+    }
+    const bool savepoint= SavepointQuery(event, checksum, rollback, name);
+    if (savepoint && !found)
+    {
+      kept.assign(payload, 0, offset);
+      found= true;
+    }
+    offset+= event.size();
+    if (!found) continue;
+    if (!savepoint)
+    {
+      kept+= event;
+      continue;
+    }
+    if (rolled_back < 0) rolled_back= EndsInRollback(payload);
+    if (rolled_back) continue;
+    const bool ascii= Ascii(name);
+    const std::string written= name;
+    name= Upper(name);
+    auto &same= places[name];
+    if (!rollback)
+    {
+      same.push_back(savepoints.size());
+      if (!ascii) other_letters.push_back(savepoints.size());
+      savepoints.push_back({name, ascii, kept.size()});
+      continue;
+    }
+    if (same.empty()) Refused(written, "no savepoint before it in the transaction has this name written this way");
+    const size_t match= same.back(), length= savepoints[match].length;
+    const auto differs= [&](size_t place) { return savepoints[place].length != length; };
+    if (differs(same.front()) ||
+        (ascii ? !other_letters.empty() && (differs(other_letters.front()) || differs(other_letters.back())) :
+                 differs(0) || differs(savepoints.size() - 1)))
+      Refused(written, "the name was used more than once in the transaction");
+    if (kept.size() != length && EventLength(event.data() + 5) != writer)
+      Refused(written, "the source received the transaction from another server or changed its server_id");
+    kept.resize(length);
+    while (savepoints.size() > match + 1)
+    {
+      places[savepoints.back().name].pop_back();
+      if (!savepoints.back().ascii) other_letters.pop_back();
+      savepoints.pop_back();
+    }
+  }
+  return found;
+}
+
 Effects DecodeEffects(const std::string &payload, const std::string &legacy_database,
                       const TableSelection *selection, RowShapeCache *shapes)
 {

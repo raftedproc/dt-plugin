@@ -43,6 +43,8 @@ struct Effects
   bool transaction_end= false;
 };
 
+bool DropRolledBack(const std::string &payload, std::string &kept);
+
 class RowShapeCache
 {
 public:

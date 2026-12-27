@@ -1170,11 +1170,14 @@ struct Applier::Impl : Link
       Require(record.source_file.size() <= 4096 && record.source_position >= 4,
               "invalid checkpoint coordinates");
       Effects effect;
+      std::string without_rolled_back;
+      const std::string *payload = &record.payload;
       {
         Duration duration{timings.decode_us};
-        effect = DecodeEffects(record.payload, database, selection.get(), &shapes);
+        if (DropRolledBack(record.payload, without_rolled_back)) payload = &without_rolled_back;
+        effect = DecodeEffects(*payload, database, selection.get(), &shapes);
       }
-      Require(!selection || effect.transaction_end || record.payload == effect.format,
+      Require(!selection || effect.transaction_end || *payload == effect.format,
               "incomplete filtered transaction payload");
       Require(!selection || static_cast<unsigned char>(effect.format[effect.format.size() - 5]) == 1,
               "table selection requires CRC32 events");
