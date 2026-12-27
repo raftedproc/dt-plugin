@@ -310,6 +310,13 @@ struct Link
     Sql("SET SESSION lock_wait_timeout=2");
     Sql("SET SESSION sql_quote_show_create=1");
     Sql("SET SESSION sql_if_exists=0");
+    Sql("SET SESSION max_statement_time=0");
+    Sql("SET SESSION sql_safe_updates=0");
+    Sql("SET SESSION completion_type=0");
+    Sql("SET SESSION max_join_size=18446744073709551615");
+    Sql("SET SESSION sql_big_selects=1");
+    Sql("SET SESSION sql_select_limit=18446744073709551615");
+    Sql("SET SESSION query_cache_type=OFF");
     Sql("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
     Require(mysql_set_character_set(mysql, "utf8mb4") == 0, "cannot set SQL character set");
     auto rows = Sql("SELECT @@max_allowed_packet", 1);

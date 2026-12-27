@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <csignal>
+#include <functional>
+#include <sys/resource.h>
 #include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
@@ -280,6 +283,30 @@ void Capacity()
   Check(spool.LastSequence() == 1);
 }
 
+void FirstFailure()
+{
+  Temp temp;
+  Spool spool(temp.path, "source", 1, LIMIT);
+  spool.Append("f", 1, "first");
+  struct rlimit before{};
+  Check(getrlimit(RLIMIT_FSIZE, &before) == 0);
+  auto handler = signal(SIGXFSZ, SIG_IGN);
+  struct rlimit small = before;
+  small.rlim_cur = 4096;
+  Check(setrlimit(RLIMIT_FSIZE, &small) == 0);
+  Fails([&] { spool.Append("f", 2, std::string(10000, 'x')); });
+  Check(setrlimit(RLIMIT_FSIZE, &before) == 0);
+  signal(SIGXFSZ, handler);
+  for (const auto &use : std::vector<std::function<void()>>{[&] { spool.Append("f", 3, "x"); },
+                                                            [&] { spool.PendingBytes(0, LIMIT); }})
+  {
+    std::string error;
+    try { use(); }
+    catch (const std::runtime_error &failure) { error = failure.what(); }
+    Check(error == "CDC spool: write failed; switch the data transfer OFF and ON");
+  }
+}
+
 void Recovery()
 {
   for (int cut : {1, 47, 49, 60})
@@ -420,6 +447,25 @@ void Security()
   Check(unlink((temp.path + "/identity").c_str()) == 0);
   Fails([&] { Spool spool(temp.path, "source", 1, LIMIT); });
   Check(Size(file) == 56);
+}
+
+void UnfinishedStart()
+{
+  for (const std::string &started : {std::string(), std::string("CDCI0001so")})
+  {
+    Temp temp;
+    const std::string path = temp.path + "/spool", identity = path + "/identity";
+    { Spool spool(path, "source", 1, LIMIT); }
+    { std::ofstream file(identity, std::ios::trunc); file << started; }
+    { Spool spool(path, "source", 1, LIMIT); spool.Append("f", 4, "payload"); }
+    { Spool spool(path, "source", 1, LIMIT); Check(spool.Last().sequence == 1); }
+    { std::ofstream file(identity, std::ios::trunc); file << started; }
+    Fails([&] { Spool spool(path, "source", 1, LIMIT); });
+  }
+  Temp temp;
+  { Spool spool(temp.path + "/spool", "source", 1, LIMIT); }
+  { std::ofstream file(temp.path + "/spool/identity", std::ios::trunc); file << "CDCI0001other"; }
+  Fails([&] { Spool spool(temp.path + "/spool", "source", 1, LIMIT); });
 }
 
 uint64_t DiskBytes(const Temp &temp)
@@ -634,7 +680,7 @@ int main()
 {
   try
   {
-    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); ReadAhead(); OversizedPending(); VisibilityHook(); Concurrent();
+    Normal(); ReadBudgets(); IndexBytes(); PendingBytes(); Layouts(); LargeRecord(); ConcurrentDiscard(); Capacity(); FirstFailure(); Recovery(); Sequences(); Collection(); NonfinalTail(); Security(); UnfinishedStart(); ReadAhead(); OversizedPending(); VisibilityHook(); Concurrent();
     std::cout << "spool tests passed\n";
     return 0;
   }

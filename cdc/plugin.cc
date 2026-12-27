@@ -212,6 +212,7 @@ struct Statistics
   ulonglong apply_lock_retries= 0;
   ulonglong apply_lock_wait_us= 0;
   bool apply_lock_waiting= false;
+  bool source_late= false;
 };
 
 static Statistics statistics;
@@ -240,6 +241,7 @@ static std::thread worker;
 static std::atomic<bool> terminating{false};
 static std::atomic<bool> requested{false};
 static std::atomic<uint64_t> generation{0};
+static std::atomic<uint64_t> stops{0}, stops_at_start{0};
 static plugin_ref engine= nullptr;
 static const duckdb_engine_api_v1 *engine_api= nullptr;
 static std::mutex shutdown_lock;
@@ -323,7 +325,7 @@ static void State(const std::string &value)
 
 static bool Active()
 {
-  return requested.load() && !terminating.load();
+  return requested.load() && !terminating.load() && stops.load() == stops_at_start.load();
 }
 
 static void Pause(unsigned milliseconds)
@@ -710,6 +712,7 @@ static void Run()
   config.tls_ca= Value(source_tls_ca);
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
+  std::atomic<bool> connected_before{false};
   std::atomic<bool> source_verified{!filtered};
   auto reader_failure_drained= [&] {
     {
@@ -887,25 +890,45 @@ static void Run()
     {
       std::string file= resume_file;
       uint64_t position= resume_position;
+      ReaderProgress progress(resume_file, resume_position);
+      bool blocked= false;
+      const auto unreachable= [&](const char *reason) {
+        StatsLock guard;
+        statistics.state= "CONNECTING";
+        statistics.source_connected= 0;
+        statistics.error= reason;
+        if (!statistics.source_late && WaitsTooLong(progress.Failing(std::chrono::steady_clock::now())))
+        {
+          statistics.source_late= true;
+          sql_print_error("DuckDB DT: nothing new has arrived from the source for 10 minutes and the reader keeps "
+                          "trying: %s", reason);
+        }
+      };
       while (reading.load() && Active())
       {
         flush_due();
         if (source_verified.load() && backpressure())
         {
+          const auto full_since= std::chrono::steady_clock::now();
           flush_group();
           State("BACKPRESSURE");
           Pause(100);
+          progress.Idle(std::chrono::steady_clock::now() - full_since);
           continue;
         }
         try
         {
           Reader connection(config);
           connection.Open(file, position);
+          progress.Connected();
+          blocked= false;
+          connected_before.store(true);
           source_verified.store(true);
           const bool full= backpressure();
           {
             StatsLock guard;
-            statistics.error.clear();
+            if (!statistics.source_late)
+              statistics.error.clear();
             if (!full)
             {
               statistics.state= "RUNNING";
@@ -917,13 +940,27 @@ static void Run()
           std::string transaction;
           bool standalone= false;
           RawEvent event;
+          bool ended= false;
           while (reading.load() && Active())
           {
             flush_due();
-            if (!connection.Next(event)) break;
+            if (!connection.Next(event))
+            {
+              ended= true;
+              break;
+            }
             if (event.bytes.size() < 19)
               throw std::runtime_error("CDC: invalid upstream event");
             unsigned type= static_cast<unsigned char>(event.bytes[4]);
+            if (progress.Received(event.file, event.next_position, type == 27))
+            {
+              StatsLock guard;
+              if (statistics.source_late)
+                statistics.error.clear();
+              statistics.source_late= false;
+              if (statistics.state == "CONNECTING")
+                statistics.state= "RUNNING";
+            }
             if (type == 15)
             {
               if (!transaction.empty())
@@ -931,9 +968,8 @@ static void Run()
               format= event.bytes;
               continue;
             }
-            if (filtered && type == 28)
-              throw std::runtime_error("CDC: upstream incident event is unsupported with table selection");
-            if (type == 28 || ((type == 5 || type == 13 || type == 14) && transaction.empty()))
+            if (type == 28) continue;
+            if ((type == 5 || type == 13 || type == 14) && transaction.empty())
               continue;
             if (type == 4 || type == 27 || type == 161 || type == 163 || type == 3)
             {
@@ -985,19 +1021,24 @@ static void Run()
             StatsLock guard;
             statistics.source_connected= 0;
           }
+          if (ended && progress.Ended(std::chrono::steady_clock::now()))
+            unreachable("DT reader: the source ended the stream");
         }
         catch (const ReaderError &error)
         {
-          if (!error.retryable)
+          if (!error.Passes(connected_before.load()))
             throw;
-          StatsLock guard;
-          statistics.state= "CONNECTING";
-          statistics.source_connected= 0;
-          statistics.error= error.what();
+          progress.Failed(std::chrono::steady_clock::now());
+          unreachable(error.what());
+          blocked= error.blocked;
         }
-        flush_due();
-        if (reading.load() && Active())
-          Pause(100);
+        const auto until= std::chrono::steady_clock::now() + ReconnectPause(blocked ? UINT64_MAX : progress.Failures());
+        do
+        {
+          flush_due();
+          if (reading.load() && Active())
+            Pause(100);
+        } while (reading.load() && Active() && std::chrono::steady_clock::now() < until);
       }
       flush_group();
     }
@@ -1015,6 +1056,7 @@ static void Run()
     {
       StatsLock guard;
       statistics.source_connected= 0;
+      statistics.source_late= false;
       statistics.buffered_records= 0;
       statistics.buffered_bytes= 0;
       reader_done.store(true);
@@ -1489,7 +1531,11 @@ static void Loop()
       Pause(100);
       continue;
     }
-    attempted= generation.load();
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      attempted= generation.load();
+      stops_at_start.store(stops.load());
+    }
     try
     {
       Run();
@@ -1528,6 +1574,7 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
     std::lock_guard<std::mutex> guard(lock);
     requested.store(value);
     generation.fetch_add(1);
+    if (!value) stops.fetch_add(1);
   }
   wake.notify_all();
 }
@@ -1675,6 +1722,17 @@ static int ShowString(MYSQL_THD, st_mysql_show_var *var, void *buf,
   {
     StatsLock guard;
     value= statistics.*member;
+  }
+  return ShowText(var, buf, value);
+}
+
+static int ShowState(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                     system_status_var *, enum_var_type)
+{
+  std::string value;
+  {
+    StatsLock guard;
+    value= statistics.source_late ? "ERROR" : statistics.state;
   }
   return ShowText(var, buf, value);
 }
@@ -1917,7 +1975,7 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), nullptr};
 
 st_mysql_show_var status[]= {
-    {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowState), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_error", reinterpret_cast<char *>(ShowString<&Statistics::error>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_file", reinterpret_cast<char *>(ShowString<&Statistics::received_file>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_file", reinterpret_cast<char *>(ShowString<&Statistics::applied_file>), SHOW_SIMPLE_FUNC},
