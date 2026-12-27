@@ -1,4 +1,5 @@
 #include "native_stage.h"
+#include "applier.h"
 #include "plugin.h"
 
 #include <stdexcept>
@@ -7,6 +8,13 @@ namespace myduck::cdc
 {
 namespace
 {
+[[noreturn]] void Throw(const std::string &error)
+{
+  const std::string message = error + FailureCause(error);
+  if (Passes(error)) throw LockConflict(0, message);
+  throw std::runtime_error(message);
+}
+
 struct EffectViews
 {
   std::vector<duckdb_cdc_effect> effects;
@@ -78,7 +86,7 @@ bool NativeBatch::Prepare(const std::vector<Effects> &effects, bool checksum, st
   int status = EngineApi()->native_prepare(handle_, views.effects.data(), views.effects.size(),
                                            checksum ? 1 : 0, native.data(), native.size(), buffer,
                                            sizeof(buffer));
-  if (status < 0) throw std::runtime_error(buffer);
+  if (status < 0) Throw(buffer);
   if (!status) reason = buffer;
   return status > 0;
 }
@@ -91,7 +99,7 @@ void NativeBatch::Inject(const std::vector<Effects> &effects, size_t first, size
   char buffer[1024] = {0};
   if (EngineApi()->native_inject(handle_, views.effects.data(), 0, views.effects.size(), native, worker, base,
                                  generation, buffer, sizeof(buffer)))
-    throw std::runtime_error(buffer);
+    Throw(buffer);
 }
 
 }

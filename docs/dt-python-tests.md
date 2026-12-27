@@ -34,6 +34,7 @@ All the listed files use the shared fixture `cdc_plugin_integration.py`.
 | [dt_table_definition_integration.py](../mysql-test/duckdb/dt_table_definition_integration.py) | Column names outside ASCII in CREATE TABLE and ADD and DROP COLUMN. | `dt-table-definition-<scenario>-summary.json` |
 | [dt_skipped_ddl_integration.py](../mysql-test/duckdb/dt_skipped_ddl_integration.py) | DDL that changes no rows is skipped with a note in the log: accounts, views, triggers, routines, indexes, ANALYZE. The rows around it, dropped unique indexes, an ALTER that also drops the primary key, comments in DDL and a sequence that the target does not have. | `dt-skipped-ddl-<scenario>-summary.json` |
 | [cdc_spool_group_integration.py](../mysql-test/duckdb/cdc_spool_group_integration.py) | A RAM group before fsync is not visible to the applier/checkpoint; SIGKILL before flush and repeat from the durable cursor; byte/timer triggers, an oversized whole transaction, flush of a completed group on OFF and replay on ON. | `spool-group-summary.json` |
+| [dt_waits_integration.py](../mysql-test/duckdb/dt_waits_integration.py) | A write conflict with another session of the target and a shortage of DuckDB memory, each with OFF and a restart while the applier waits, a reader error during such a wait, the source cut and back during a wait for a lock, and a statement larger than `max_allowed_packet`. | `dt-waits-<scenario>-summary.json` |
 | [cdc_batch_ready_integration.py](../mysql-test/duckdb/cdc_batch_ready_integration.py) | Regression of the serialized-size batch budget: full batches are applied before a long timer even though payload bytes are below the budget; a partial tail keeps waiting, stays durable and is applied exactly once after a restart. | `batch-ready-summary.json` |
 | [dt_savepoint_integration.py](../mysql-test/duckdb/dt_savepoint_integration.py) | SAVEPOINT, RELEASE and ROLLBACK TO in source transactions, with one database and with a table list: rollbacks that the source logs and those it does not, nested and repeated names, temporary tables, a restart, a name used again inside a function. | `dt-savepoint-<scenario>-summary.json` |
 | [cdc_active_shutdown_integration.py](../mysql-test/duckdb/cdc_active_shutdown_integration.py) | Five SIGTERM/restart cycles with an active SQL applier and a held checkpoint lock (applier in APPLYING or LOCK_WAIT). Checks a clean exit and exact source/target rows after resume. | `active-shutdown-summary.json` |
@@ -171,6 +172,7 @@ for test in \
   cdc_spool_group_integration \
   dt_savepoint_integration \
   cdc_active_shutdown_integration \
+  dt_waits_integration \
   cdc_shutdown_order_gdb \
   cdc_fault_recovery_integration \
   dt_source_events_integration \

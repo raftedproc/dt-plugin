@@ -272,8 +272,9 @@ struct Link
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))
     {
       const unsigned code = mysql_errno(mysql);
-      const std::string message = SqlFailureMessage(code, sql, tables);
-      if (IsLockConflict(code)) throw LockConflict(code, message);
+      const std::string error = mysql_error(mysql);
+      const std::string message = SqlFailureMessage(code, sql, tables) + FailureCause(error);
+      if (IsLockConflict(code) || Passes(error)) throw LockConflict(code, message);
       throw std::runtime_error(message);
     }
     MYSQL_RES *raw = mysql_store_result(mysql);
@@ -592,7 +593,12 @@ struct Applier::Impl : Link
   void CheckBinlog(const std::string &bytes)
   {
     Require(packet > 16 && bytes.size() <= ((packet - 16) / 4) * 3,
-            "BINLOG exceeds target max_allowed_packet");
+            "a statement of the source is too big for max_allowed_packet of the target; increase it there and restart the transfer");
+  }
+  void CheckStatements(const std::vector<std::string> &statements, const unsigned char *native_flags = nullptr)
+  {
+    for (size_t i = 0; i < statements.size(); ++i)
+      if (!native_flags || !native_flags[i]) CheckBinlog(statements[i]);
   }
   void Binlog(const std::string &bytes)
   {
@@ -883,11 +889,16 @@ struct Applier::Impl : Link
     }
     native.Describe(std::move(meta));
   }
+  [[noreturn]] static void ThrowCleanup(const std::string &error)
+  {
+    const std::string message = "CDC applier: stage cleanup failed: " + error;
+    if (Passes(error) || error.find("write-write conflict") != std::string::npos) throw LockConflict(0, message);
+    throw std::runtime_error(message);
+  }
   void ClearStage()
   {
     std::string error;
-    if (EngineStage::ClearAll(error))
-      throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+    if (EngineStage::ClearAll(error)) ThrowCleanup(error);
   }
   void Collect()
   {
@@ -971,8 +982,7 @@ struct Applier::Impl : Link
       const auto clear_started = std::chrono::steady_clock::now();
       bool failed = ClearHook(error) || EngineStage::Clear(first, last, error);
       committer_clear_us_total+= UsSince(clear_started);
-      if (failed)
-        throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+      if (failed) ThrowCleanup(error);
     };
     flushes.Submit(open_batches);
     pending_batches = open_batches;
@@ -1108,6 +1118,8 @@ struct Applier::Impl : Link
                                       inflight_native, reason);
       ++(all ? native_batches : native_fallbacks);
     }
+    for (size_t i = 0; i < effects.size(); ++i)
+      CheckStatements(effects[i].statements, inflight_native.data() + inflight_offsets[i]);
     const SpoolRecord &last = records[end - 1];
     Require(last.source_file.size() <= 4096 && last.source_position >= 4,
             "invalid checkpoint coordinates");
@@ -1202,8 +1214,6 @@ struct Applier::Impl : Link
       if (!effects.empty() && key != format) break;
       if (!effect.rollback) AddRows(rows, effect.rows);
       format = std::move(key);
-      CheckBinlog(effect.format);
-      for (const auto &statement : effect.statements) CheckBinlog(statement);
       const bool native_on = native_decode.load(std::memory_order_relaxed);
       for (const auto &table : effect.tables)
       {
@@ -1228,6 +1238,7 @@ struct Applier::Impl : Link
       ApplyStaged(records, end, std::move(effects), rows);
       return end;
     }
+    for (const auto &effect : effects) CheckStatements(effect.statements);
     CompactPosition(position_writes);
     tables = TableNames(effects, 0, effects.size());
     Binlog(effects.front().format);

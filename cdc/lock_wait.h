@@ -64,4 +64,25 @@ inline std::chrono::milliseconds LockWaitBackoff(uint64_t attempts)
 
 inline bool WaitsTooLong(std::chrono::steady_clock::duration waited) { return waited >= std::chrono::minutes(10); }
 
+class LateWait
+{
+public:
+  bool Turns(std::chrono::steady_clock::duration waited)
+  {
+    if (late_ || !WaitsTooLong(waited)) return false;
+    return late_ = true;
+  }
+  bool Late() const { return late_; }
+  void End() { late_ = false; }
+
+private:
+  bool late_ = false;
+};
+
+inline std::string JoinReasons(const std::string &source, const std::string &target)
+{
+  if (source.empty()) return target;
+  return target.empty() ? source : source + "; the applier also waits: " + target;
+}
+
 }

@@ -123,6 +123,8 @@ duckdb-cdc-batch-timeout-ms=1000
 duckdb-cdc-batch-bytes=4194304
 ```
 
+Rows that DT cannot write directly are sent to the target as SQL, one `BINLOG` statement for all rows of one statement of the source; a large statement of the source is not divided. Such SQL is about a third larger than the events, and an UPDATE includes both the old and the new row. If the data transfer stops with `too big for max_allowed_packet`, increase `max_allowed_packet` on the target (the setting applies to the whole server) and restart the transfer.
+
 `duckdb-ignore-pk=ON` makes the engine create target tables without a primary key index in DuckDB; the tables still declare their PRIMARY KEY in MariaDB, which DT requires. Set it before the target tables are created: it does not change existing tables. With the engine default (OFF) uniqueness is checked again on the target, and by other rules than on the source: for a case- or accent-insensitive key such as `utf8mb4_spanish_ci`, `n` and `ñ` count as one key, so the data transfer stops with ERROR on rows that the source accepts. The index also slows down applying. Both compaction modes skip tables with separate indexes, including the unique expression index on collated primary keys.
 
 In the current branch the engine and DT descriptors are marked `stable`, so loading them does not require relaxing the policy to `gamma` or `experimental`. This does not replace functional and release checks. `plugin-maturity` is a server-wide policy, not an exception for a single plugin.
@@ -290,8 +292,9 @@ Main indicators:
 | `Duckdb_cdc_buffered_records/bytes` | RAM buffer, not yet in the durable spool |
 | `Duckdb_cdc_spool_index_bytes`, `Duckdb_cdc_spool_records` | In-RAM spool index: the cost of one index entry for each queue record, outside the `duckdb_cdc_spool_bytes` budget. It does not shrink until the segment rotates, so it can be high when `Duckdb_cdc_spool_bytes` is small |
 | `Duckdb_cdc_apply_lag_seconds` | Approximate delay based on known events |
-| `Duckdb_cdc_apply_stage` | Current applier stage; `LOCK_WAIT` means applying waits for a lock held by another session (section 6.2) |
-| `Duckdb_cdc_apply_lock_waits`, `Duckdb_cdc_apply_lock_retries`, `Duckdb_cdc_apply_lock_wait_us` | Number of lock waits, number of failed attempts (including the first) and total wait time since server start |
+| `Duckdb_cdc_apply_stage` | Current applier stage; `LOCK_WAIT` means applying waits and tries again: for a lock held by another session, for memory or temporary space, after a write conflict or an index change (section 6.2) |
+| `Duckdb_cdc_apply_lock_waits`, `Duckdb_cdc_apply_lock_retries`, `Duckdb_cdc_apply_lock_wait_us` | Number of waits (for locks and the other cases of section 6.2), number of failed attempts (including the first) and total wait time since server start |
+| `Duckdb_cdc_apply_lock_waiting_since` | Unix time at which the present wait began, 0 when applying does not wait. After 10 minutes of waiting the state is ERROR (section 6.2) |
 
 Lag does not guarantee the exact distance to the current source head; UNKNOWN is expected when there is no connection. Equal received/applied values alone do not prove that the current source head has been reached.
 
@@ -353,9 +356,9 @@ Counters. The plugin of this version works only with an engine of plugin API 10 
 
 Limitations. If the read-ahead ends with an error (for example, a damaged spool record), the plugin goes to ERROR, as with a normal read. Only if the second thread could not be started is the batch read in the main thread. Integration tests use the old path by default (pipeline, accumulate and native decode off). So the new defaults are covered by automatic tests less than the old ones.
 
-### 6.2. Lock waits
+### 6.2. Waits and reconnects
 
-The applier session waits for another session's lock for at most 2 s (`lock_wait_timeout=2`). Previously error 1205 (lock not acquired) or 1213 (deadlock) in this session stopped the data transfer in ERROR until a manual OFF/ON. Now the applier rolls back the transaction, shows `apply_stage=LOCK_WAIT` and retries until the lock is released. Nothing needs to be enabled.
+The applier session waits for another session's lock for at most 2 s (`lock_wait_timeout=2`). Previously error 1205 (lock not acquired) or 1213 (deadlock) in this session stopped the data transfer in ERROR until a manual OFF/ON. Now the applier rolls back the transaction, shows `apply_stage=LOCK_WAIT` and retries until the lock is released. After 10 minutes of waiting, also for an ordinary lock, the state is ERROR while it keeps retrying. Nothing needs to be enabled.
 
 ```
  state RUNNING, apply_stage IDLE / APPLYING
@@ -376,21 +379,30 @@ The applier session waits for another session's lock for at most 2 s (`lock_wait
  On enable: state RECOVERING, apply_stage LOCK_WAIT
  until the applier opens its tables; then the same.
 
- Still ERROR: any other SQL error, including 1296
- (a write conflict inside DuckDB itself).
+ Still ERROR: any other SQL error, except those
+ that pass, listed below.
 ```
+
+The applier waits and tries again in the same way when:
+
+- DuckDB runs out of memory or of temporary space, for example because of heavy reports on the target. Raise `duckdb_memory_limit` or limit the reports if this repeats. If DuckDB stopped after an error (`invalidated`), the stream stops, the error says so, and after a restart of the server it continues without losses;
+- another session on the target changes the same rows (a write conflict in DuckDB). After a shortage of memory DuckDB can report the same conflict for some rows until the server is restarted: if the wait does not end and nobody else writes to the table, restart the server, and the stream continues without losses;
+- another session creates or drops an index on a transferred table at the moment of a commit.
+
+`Duckdb_cdc_error` shows the reason while the applier waits, and after 10 minutes the state becomes ERROR, as for locks.
 
 Where locks on the target come from: a backup holds `FLUSH TABLES WITH READ LOCK` or `BACKUP STAGE`; an administrator ran `LOCK TABLES`; an `ALTER`, `RENAME`, `TRUNCATE` or `DROP` that came from the source waits for an open transaction that read this table.
 
 What you see during the wait:
 
-- `Duckdb_cdc_state` stays RUNNING; `Duckdb_cdc_apply_lock_waits`, `_lock_retries` and `_lock_wait_us` grow. An attempt interrupted by a lock can also increase `Duckdb_cdc_flush_failures`, `Duckdb_cdc_commit_failures` and `Duckdb_cdc_apply_calls`;
+- `Duckdb_cdc_state` stays RUNNING, and `Duckdb_cdc_error` shows the reason; if the reader has a reason of its own at the same time (no connection to the source, or it stopped with an error), that one is shown first and the reason of the wait follows it; each goes away only when its own side works again. After 10 minutes the state becomes ERROR, while `Duckdb_cdc_apply_stage` stays `LOCK_WAIT`: the applier keeps trying and returns to RUNNING by itself when it can go on;
+- `Duckdb_cdc_apply_lock_waits`, `_lock_retries` and `_lock_wait_us` grow. An attempt interrupted by a lock can also increase `Duckdb_cdc_flush_failures`, `Duckdb_cdc_commit_failures` and `Duckdb_cdc_apply_calls`;
 - the reader keeps receiving the binary log: received grows, applied stays. If the spool fills up, the state goes to BACKPRESSURE until space is freed;
 - each attempt prepares the stage of the same batches again, so a long wait wastes CPU;
 - row counters (`Duckdb_cdc_row_changes` and others) are not increased by attempts: they count only applied rows;
-- the server log gets a warning at the start of the wait, then once every 60 s, and the message `the lock wait ended` when the applier moves again.
+- the server log gets a warning at the start of the wait, then once every 60 s, and the message `the lock wait ended` (`the wait ended` for other waits) when the applier moves again.
 
-`SET GLOBAL duckdb_cdc_enabled=OFF` and shutdown do not wait for the lock to be released. The pause is interrupted at once. The current attempt and the wait for an already submitted commit each last at most 2 s.
+`SET GLOBAL duckdb_cdc_enabled=OFF` and shutdown do not wait for the lock to be released. The pause is interrupted at once. They do wait for the attempt that is running and for a commit already handed to DuckDB: a wait for a lock in it ends after 2 s, other work, such as writing a large batch, finishes first.
 
 The DDL journal is the table `_duckdb_cdc.ddl_recovery`: the applier marks started and completed DDL in it. Its recovery runs after the spool directory has been checked (stream identity) and locked, so a start with a wrong identity or a directory held by another instance does not touch the journal or the `ddl-done` file. Journal recovery at startup waits for a lock in the same way. If a lock arrives right after transferred DDL, when the applier marks it as completed, only this mark is repeated. Previously such a case ended with ERROR "ambiguous DDL recovery".
 
@@ -402,7 +414,7 @@ The transfer does not depend on the server-wide values of `max_statement_time`, 
 
 Keep the query cache of the target off (`query_cache_type=OFF`, the default). With engine 2.0.1-3 a cached `SELECT` over a transferred table keeps its old answer after the data transfer changed the rows, without any error.
 
-A full disk of `duckdb_cdc_spool_directory` stops the stream, and `Duckdb_cdc_error` keeps saying that there is no space left.
+A full disk stops the stream. Free the space, then switch the data transfer OFF and ON. If the disk of DuckDB itself was full, a restart of the server can be needed too. For a full disk of `duckdb_cdc_spool_directory`, `Duckdb_cdc_error` keeps saying that there is no space left.
 
 With native decode (the default) rows are written to the DuckDB table bypassing MariaDB table locks, so `LOCK TABLES` on a transferred table usually does not interfere. It is waited for by events that go through `BINLOG` SQL and by the first access to the table after start or DDL. Applying is always stopped by FTWRL, by `BACKUP STAGE` starting from `FLUSH`, and by locks on the `_duckdb_cdc` tables: the DuckDB engine does not declare online backup support, so any write to its tables waits for the backup already at the `FLUSH` stage.
 
@@ -425,7 +437,7 @@ SET GLOBAL duckdb_cdc_enabled=ON;
 
 After a restart, work continues from the durable checkpoint/spool. Do not change the original bootstrap file/position to the current source head, do not delete the spool and do not clear the checkpoint. With OFF in the config, DT must be enabled again after a restart; set up automatic ON at startup only after a successful bootstrap check.
 
-If the state is ERROR, first study the error and the server log. `apply_stage=LOCK_WAIT` with state RUNNING, BACKPRESSURE or RECOVERING is not an error: the applier continues by itself after the lock is released (section 6.2). OFF/ON retries, but does not fix a lost binary log, a schema mismatch or an ambiguous DDL intent. Do not clear the journal to get around an error.
+If the state is ERROR, first study the error and the server log. `apply_stage=LOCK_WAIT` is not a stop, also with state ERROR after 10 minutes of waiting: the applier continues by itself after the lock is released (section 6.2). OFF/ON retries, but does not fix a lost binary log, a schema mismatch or an ambiguous DDL intent. Do not clear the journal to get around an error.
 
 Replacing/removing modules is supported only through maintenance with a MariaDB restart, not hot UNINSTALL. To move from the old bundled DT, stop writes on the source or fix a transaction barrier, wait for a full drain up to it, zero buffered/pending and an empty DDL journal. Save the config and the checkpoint/source coordinates, stop the server, install the matching pair and replace the old named load `DUCKDB_CDC=ha_duckdb.so` with `DUCKDB_CDC=duckdb_cdc.so`. Check old persistent registrations in `mysql.plugin` with the standard maintenance procedure, without editing table files by hand. After the restart check that work continues without resetting the spool/checkpoint and without changing the bootstrap file/position. The packages do not rewrite credentials/config; moving with a backlog/journal is not part of this procedure.
 
