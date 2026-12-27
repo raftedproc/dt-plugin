@@ -21,6 +21,8 @@ struct QueryEvent
 {
   std::string database;
   std::string query;
+  unsigned client_collation= 0;
+  uint64_t sql_mode= 0;
 };
 
 struct RowCounts

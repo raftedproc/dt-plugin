@@ -1,5 +1,6 @@
 #include "events.h"
 #include "crc32.h"
+#include "skip_ddl.h"
 
 #include <cctype>
 #include <memory>
@@ -222,6 +223,46 @@ static bool ParseSelectedFormat(std::string_view event)
   return checksum;
 }
 
+static uint64_t SqlMode(std::string_view status)
+{
+  size_t at= !status.empty() && status[0] == 0 ? 5 : 0;
+  if (at + 9 > status.size() || status[at] != 1) return 0;
+  uint64_t mode= 0;
+  for (size_t i= 0; i < 8; ++i)
+    mode|= uint64_t(static_cast<unsigned char>(status[at + 1 + i])) << (8 * i);
+  return mode;
+}
+
+static unsigned ClientCollation(std::string_view status)
+{
+  size_t at= 0;
+  const auto left= [&](size_t length) { return length <= status.size() - at; };
+  const auto byte= [&](size_t offset) { return size_t(static_cast<unsigned char>(status[offset])); };
+  const auto text= [&] { at+= left(1) ? byte(at) + 1 : status.size(); };
+  while (at < status.size())
+  {
+    switch (byte(at++))
+    {
+    case 0: case 3: case 10: at+= 4; break;
+    case 1: case 9: case 129: at+= 8; break;
+    case 2: text(); ++at; break;
+    case 4:
+      return left(2) ? unsigned(byte(at) | byte(at + 1) << 8) : 0;
+    case 5: case 6: text(); break;
+    case 7: case 8: at+= 2; break;
+    case 11: text(); if (at < status.size()) text(); break;
+    case 128: at+= 3; break;
+    case 130: if (left(1)) at+= byte(at) & 12 ? 9 : 1; break;
+    case 131:
+      if (!left(1)) return 0;
+      at+= 1 + byte(at) * 4;
+      break;
+    default: return 0;
+    }
+  }
+  return 0;
+}
+
 static QueryEvent ReadQuery(std::string_view event, size_t end)
 {
   Require(end >= 32, "truncated query event");
@@ -231,8 +272,11 @@ static QueryEvent ReadQuery(std::string_view event, size_t end)
   size_t offset= 32 + status;
   Require(offset < end && length < end - offset && event.find('\0', offset) == offset + length,
           "invalid query database");
-  return {std::string(event.substr(offset, length)),
-          std::string(event.substr(offset + length + 1, end - offset - length - 1))};
+  QueryEvent query{std::string(event.substr(offset, length)),
+                   std::string(event.substr(offset + length + 1, end - offset - length - 1))};
+  query.client_collation= ClientCollation(event.substr(32, status));
+  query.sql_mode= SqlMode(event.substr(32, status));
+  return query;
 }
 
 struct SelectedMap
@@ -277,6 +321,11 @@ static SelectedMap ReadMap(std::string_view event, size_t &offset, size_t end,
   map.body= std::string(event.substr(19, end - 19));
   map.selected= selection.Matches(map.table);
   return map;
+}
+
+static bool LoggedWithoutDdlFlag(const QueryEvent &query)
+{
+  return SkipDdl(query.query, query.database, true, query.sql_mode).has_value();
 }
 
 static bool SelectedFormat(std::string_view event)
@@ -815,7 +864,7 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
       if (type == 16) Require(end == 27, "invalid XID event");
       if (query != "BEGIN" && query != "COMMIT" && query != "ROLLBACK")
       {
-        Require(gtid && ddl_gtid && standalone && !begun && !activity,
+        Require(gtid && (ddl_gtid || LoggedWithoutDdlFlag(query_event)) && standalone && !begun && !activity,
                 "mixed or non-DDL query with table selection");
         result.ddl= std::move(query_event);
         result.transaction_end= true;
@@ -958,6 +1007,8 @@ Effects DecodeEffects(const std::string &payload, const std::string &legacy_data
         throw std::runtime_error("CDC: invalid query database");
       QueryEvent query{std::string(event.substr(db_offset, db_length)),
                        std::string(event.substr(db_offset + db_length + 1, end - db_offset - db_length - 1))};
+      query.client_collation= ClientCollation(event.substr(32, status_length));
+      query.sql_mode= SqlMode(event.substr(32, status_length));
       auto upper= NormalizeQuery(query);
       if (upper == "BEGIN")
         continue;

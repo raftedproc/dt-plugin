@@ -337,6 +337,11 @@ int main()
   Reject([&] { decode(format + Event(162, ddl_gtid) + Query(create)); });
   ddl_gtid[12]= 1;
   Reject([&] { decode(format + Event(162, ddl_gtid) + Query(create)); });
+  for (const std::string query : {"DROP FUNCTION f", "DROP EVENT `second`.`e`", "FLUSH PRIVILEGES",
+                                  "/* app */ DROP FUNCTION f", "DROP  EVENT e"})
+    Need(decode(format + Event(162, ddl_gtid) + Query(query, "")).ddl.query == query);
+  for (const std::string query : {"DELETE FROM t", "DROP TABLE t", "/* app */ CREATE TABLE t (id INT)"})
+    Reject([&] { decode(format + Event(162, ddl_gtid) + Query(query, "")); });
   auto warm= format + selected + Row(1, true);
   Need(decode(warm).statements.size() == 1);
   Need(decode(warm).statements.size() == 1);

@@ -258,7 +258,7 @@ This is the one place where measured bottlenecks and ideas for the next speed-up
 - Live rates above ~80k tx/s of the 4-row-change mix (~130k single-update tx/s) could not be tested: the source could not deliver them.
 - The spool, decode and merge changes were measured one by one only on the local desktop. The zlib CRC32 and the spool mutex change showed no effect there.
 - Not measured: a compaction cadence that does not depend on the checkpoint count.
-- DDL that is not about tables (for example `CREATE VIEW`) on a replicated database stops the replica with `unsupported CDC DDL`, and there is no setting to skip it. Recovery is a new snapshot with a new stream name and an empty spool. Run such DDL on the source with `SET sql_log_bin=0`, or keep views in a database that is not replicated.
+- DDL that is not about tables (for example `CREATE VIEW`) is skipped when it changes no rows; other DDL that the plugin does not know stops the stream with `unsupported CDC DDL`. The [setup guide](dt-target-setup.md) lists both kinds. Recovery is a new snapshot with a new stream name and an empty spool.
 
 ## Things not to break
 

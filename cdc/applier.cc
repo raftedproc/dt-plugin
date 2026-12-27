@@ -1,5 +1,6 @@
 #include "applier.h"
 #include "ddl.h"
+#include "skip_ddl.h"
 #include "ddl_recovery.h"
 #include "events.h"
 #include "table_filter.h"
@@ -217,6 +218,7 @@ struct TableKeyLess
     return database ? database < 0 : a.table < b.table;
   }
 };
+static std::atomic<uint64_t> skipped_ddl{0};
 static std::atomic<uint64_t> native_batches{0}, native_fallbacks{0};
 static std::atomic<uint64_t> position_compactions{0}, position_compaction_skips{0}, position_compaction_failures{0};
 constexpr uint64_t kPositionCompactWrites = 1024;
@@ -505,7 +507,9 @@ struct Applier::Impl : Link
     Quote(table);
     auto filter = TableFilter(db, table);
     auto rows = Sql("SELECT ENGINE FROM information_schema.TABLES WHERE " + filter, 1);
-    Require(rows.size() == 1 && IsDuckdb(rows[0][0]), "target table must use DuckDB");
+    if (rows.empty()) throw std::runtime_error("DT: the source changes " + db + "." + table + ", which the target does not have");
+    if (rows.size() != 1 || !IsDuckdb(rows[0][0]))
+      throw std::runtime_error("DT: target table " + db + "." + table + " must use DuckDB");
     if (!primary) return;
     rows = Sql("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE " + filter +
                " AND INDEX_NAME='PRIMARY'", 1);
@@ -774,7 +778,8 @@ struct Applier::Impl : Link
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
             record.sequence == checkpoint.sequence + 1 && (row[8] == "0" || row[8] == "1"),
             "DDL journal checkpoint mismatch");
-    auto plan = selection ? PlanFilteredDdl(row[3], "", *selection) : PlanDdl(row[3], database, database);
+    auto plan = selection ? PlanFilteredDdl(row[3], "", *selection, true) :
+                            PlanDdl(row[3], database, database, true);
     Require(plan.selected, "DDL journal outside table selection");
     Require(plan.sql == row[3], "noncanonical DDL journal");
     auto current = Snapshot(plan.database, plan.table);
@@ -792,11 +797,41 @@ struct Applier::Impl : Link
       FinishDdl(record);
     }
   }
+  void NoteSkipped(const std::string &what, const SpoolRecord &record, bool changes_queries)
+  {
+    ++skipped_ddl;
+    NoteSkippedDdl(what + " at " + record.source_file + ":" + std::to_string(record.source_position), changes_queries);
+  }
+  void SkipDdl(const struct SkippedDdl &skipped, const SpoolRecord &record)
+  {
+    Sql("BEGIN");
+    ++position_writes;
+    Save(record);
+    Commit();
+    checkpoint = {record.sequence, record.source_file, record.source_position};
+    staged = checkpoint;
+    validated.clear();
+    checked.clear();
+    NoteSkipped(skipped.what, record, skipped.changes_queries);
+  }
+  bool Utf8Client(const QueryEvent &ddl)
+  {
+    if (std::none_of(ddl.query.begin(), ddl.query.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
+      return false;
+    return Sql("SELECT 1 FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
+               "WHERE CHARACTER_SET_NAME IN ('utf8mb3','utf8mb4') AND ID=" + std::to_string(ddl.client_collation), 1).size() == 1;
+  }
   void Ddl(const SpoolRecord &record, const Effects &effects)
   {
     Duration duration{timings.ddl_us};
-    auto plan = selection ? PlanFilteredDdl(effects.ddl.query, effects.ddl.database, *selection) :
-                            PlanDdl(effects.ddl.query, effects.ddl.database, database);
+    const bool utf8 = Utf8Client(effects.ddl);
+    if (const auto skipped = myduck::cdc::SkipDdl(effects.ddl.query, effects.ddl.database, utf8, effects.ddl.sql_mode))
+    {
+      SkipDdl(*skipped, record);
+      return;
+    }
+    auto plan = selection ? PlanFilteredDdl(effects.ddl.query, effects.ddl.database, *selection, utf8) :
+                            PlanDdl(effects.ddl.query, effects.ddl.database, database, utf8);
     if (!plan.selected)
     {
       Sql("BEGIN");
@@ -1229,6 +1264,7 @@ Applier::~Applier() = default;
 void Applier::UseDdlDirectory(DdlMarkerDirectory directory) { impl_->ddl_directory = std::move(directory); }
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
+uint64_t Applier::SkippedDdl() { return skipped_ddl.load(); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
 uint64_t Applier::NativeFallbacks() { return native_fallbacks.load(); }
 uint64_t Applier::PositionCompactions() { return position_compactions.load(); }

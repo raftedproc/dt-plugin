@@ -1,6 +1,7 @@
 #include "ddl.h"
 #include "table_filter.h"
 
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -12,9 +13,31 @@ namespace
 {
 [[noreturn]] void Reject() { throw std::runtime_error("unsupported CDC DDL"); }
 
+size_t Characters(const std::string &s)
+{
+  size_t count = 0;
+  for (size_t i = 0; i < s.size(); ++count)
+  {
+    const unsigned char c = s[i];
+    const size_t length = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : 0;
+    if (!length || length > s.size() - i) return 0;
+    for (size_t k = 1; k < length; ++k) if ((static_cast<unsigned char>(s[i + k]) & 0xc0) != 0x80) return 0;
+    const unsigned char next = length > 1 ? s[i + 1] : 0;
+    if ((c == 0xe0 && next < 0xa0) || (c == 0xed && next >= 0xa0)) return 0;
+    i += length;
+  }
+  return count;
+}
+[[noreturn]] void RejectName(const std::string &name, const std::string &reason)
+{
+  const bool shown = Characters(name) && std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
+  throw std::runtime_error("unsupported CDC DDL: the name " + (shown ? "`" + name + "` " : std::string()) + reason);
+}
+
 bool Letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 bool Digit(char c) { return c >= '0' && c <= '9'; }
-bool Word(char c) { return Letter(c) || Digit(c) || c == '_' || c == '$'; }
+bool High(char c) { return static_cast<unsigned char>(c) >= 0x80; }
+bool Word(char c) { return Letter(c) || Digit(c) || c == '_' || c == '$' || High(c); }
 std::string Upper(std::string s)
 {
   for (char &c : s) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
@@ -30,7 +53,16 @@ void ValidName(const std::string &s)
 {
   if (s.empty() || s.size() > 64 || s.back() == ' ') Reject();
   for (unsigned char c : s)
-    if (c < 32 || c > 126 || c == '\\' || c == '/' || c == '.' || c == '#') Reject();
+    if (c < 32 || c > 126 || c == '\\' || c == '/' || c == '.' || c == '#')
+      RejectName(s, "of a table, a database or a collation may have only ASCII characters, without \\ / . #");
+}
+void ValidColumn(const std::string &s)
+{
+  const size_t length = Characters(s);
+  if (!length || length > 64 || s.back() == ' ') Reject();
+  for (unsigned char c : s)
+    if (c < 32 || c == 127 || c == '\\') RejectName(s, "has a control character or a backslash");
+  if (Upper(s.substr(0, 5)) == "#MDB_") RejectName(s, "is reserved for the DuckDB engine");
 }
 void ValidDatabase(const std::string &s)
 {
@@ -45,15 +77,20 @@ struct Token
   char kind;
   std::string text;
 };
-std::vector<Token> Lex(const std::string &s)
+std::vector<Token> Lex(const std::string &s, bool utf8_names)
 {
+  const auto check = [&](const std::string &name) {
+    if (utf8_names || std::none_of(name.begin(), name.end(), High)) return;
+    RejectName({}, "has letters outside ASCII, and the client that ran the statement did not use UTF-8; take a new snapshot");
+  };
   if (s.empty() || s.size() > 1024 * 1024) Reject();
   std::vector<Token> tokens;
   for (size_t i = 0; i < s.size();)
   {
     const unsigned char c = s[i];
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { ++i; continue; }
-    if (c < 32 || c > 126) Reject();
+    if (const size_t next = SkipComment(s, i); next != i) { i = next; continue; }
+    if (c < 32 || c == 127) Reject();
     if (c == '`' || c == '\'')
     {
       const char quote = s[i++];
@@ -62,7 +99,9 @@ std::vector<Token> Lex(const std::string &s)
       while (i < s.size())
       {
         const unsigned char value = s[i++];
-        if (value < 32 || value > 126 || value == '\\') Reject();
+        if (quote == '\'' && High(value))
+          throw std::runtime_error("unsupported CDC DDL: a text value has letters outside ASCII");
+        if (quote == '\'' && (value < 32 || value > 126 || value == '\\')) Reject();
         if (value == quote)
         {
           if (i < s.size() && s[i] == quote) { ++i; text += quote; }
@@ -71,13 +110,15 @@ std::vector<Token> Lex(const std::string &s)
         else text += value;
       }
       if (!closed) Reject();
+      check(text);
       tokens.push_back({quote, std::move(text)});
     }
-    else if (Letter(c) || c == '_' || c == '$')
+    else if (Letter(c) || c == '_' || c == '$' || High(c))
     {
       const size_t start = i++;
       while (i < s.size() && Word(s[i])) ++i;
       tokens.push_back({'w', s.substr(start, i - start)});
+      check(tokens.back().text);
     }
     else if (Digit(c))
     {
@@ -133,6 +174,13 @@ class Parser
     if (tokens[pos].kind != 'w' && tokens[pos].kind != '`') Reject();
     std::string s = tokens[pos++].text;
     ValidName(s);
+    return s;
+  }
+  std::string ColumnName()
+  {
+    if (tokens[pos].kind != 'w' && tokens[pos].kind != '`') Reject();
+    std::string s = tokens[pos++].text;
+    ValidColumn(s);
     return s;
   }
   TableKey Table()
@@ -217,7 +265,7 @@ class Parser
   }
   std::string Column(bool add)
   {
-    const std::string name = Identifier();
+    const std::string name = ColumnName();
     if (!columns.insert(Upper(name)).second || columns.size() > 1024) Reject();
     bool integer = false;
     std::string out = Quote(name) + " " + Type(integer);
@@ -271,7 +319,7 @@ class Parser
     }
     else
     {
-      const auto name = Identifier();
+      const auto name = ColumnName();
       if (Upper(name) == "PRIMARY" || !indexes.insert(Upper(name)).second) Reject();
       out = "KEY " + Quote(name);
     }
@@ -280,7 +328,7 @@ class Parser
     std::set<std::string> seen;
     do
     {
-      const auto name = Identifier();
+      const auto name = ColumnName();
       if (!seen.insert(Upper(name)).second || seen.size() > 64) Reject();
       references.push_back(Upper(name));
       if (seen.size() > 1) out += ", ";
@@ -305,7 +353,8 @@ class Parser
     } while (Take(','));
     Need(')');
     if (columns.empty()) Reject();
-    for (const auto &ref : references) if (!columns.count(ref)) Reject();
+    for (const auto &ref : references)
+      if (!columns.count(ref) && std::none_of(ref.begin(), ref.end(), High)) Reject();
     out += ") ENGINE=DuckDB";
     bool engine = false, charset = false, collate = false;
     while (tokens[pos].kind != 'e')
@@ -339,8 +388,8 @@ class Parser
   }
 public:
   Parser(const std::string &query, const std::string &def, const std::string *allowed,
-         const TableSelection *selection)
-      : tokens(Lex(query)), context(def), allowed(allowed), selection(selection) {}
+         const TableSelection *selection, bool utf8_names)
+      : tokens(Lex(query, utf8_names)), context(def), allowed(allowed), selection(selection) {}
   DdlPlan Run()
   {
     if (allowed) ValidDatabase(*allowed);
@@ -392,7 +441,7 @@ public:
         Take("COLUMN");
         if (Is("PRIMARY") || Is("KEY") || Is("INDEX") || Is("FOREIGN") || Is("CONSTRAINT") ||
             Is("CHECK") || Is("PARTITION")) Reject();
-        suffix = " DROP COLUMN " + Quote(Identifier());
+        suffix = " DROP COLUMN " + Quote(ColumnName());
       }
       else Reject();
     }
@@ -422,15 +471,29 @@ public:
 };
 }
 
-DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
-                const std::string &allowed_database)
+size_t SkipComment(const std::string &s, size_t i)
 {
-  return Parser(query, default_database, &allowed_database, nullptr).Run();
+  const auto at = [&](size_t offset) { return i + offset < s.size() ? s[i + offset] : ' '; };
+  if (at(0) == '#' || (at(0) == '-' && at(1) == '-' && static_cast<unsigned char>(at(2)) <= ' '))
+  {
+    const size_t end = s.find('\n', i);
+    return end == std::string::npos ? s.size() : end + 1;
+  }
+  if (at(0) != '/' || at(1) != '*' || at(2) == '!' || (at(2) == 'M' && at(3) == '!')) return i;
+  const size_t end = s.find("*/", i + 2);
+  if (end == std::string::npos) Reject();
+  return end + 2;
+}
+
+DdlPlan PlanDdl(const std::string &query, const std::string &default_database,
+                const std::string &allowed_database, bool utf8_names)
+{
+  return Parser(query, default_database, &allowed_database, nullptr, utf8_names).Run();
 }
 
 DdlPlan PlanFilteredDdl(const std::string &query, const std::string &default_database,
-                        const TableSelection &selection)
+                        const TableSelection &selection, bool utf8_names)
 {
-  return Parser(query, default_database, nullptr, &selection).Run();
+  return Parser(query, default_database, nullptr, &selection, utf8_names).Run();
 }
 }

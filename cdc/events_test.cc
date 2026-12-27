@@ -57,6 +57,16 @@ int main()
   Reject([&] { DecodeEffects(Query("BEGIN"), "db"); });
   Reject([&] { DecodeEffects(format + Event(200, ""), "db"); });
   Reject([&] { DecodeEffects(format + Query("DROP TABLE t") + Query("DROP TABLE u"), "db"); });
+  {
+    auto query= Query("CREATE TABLE t (id INT)");
+    const std::string status= std::string(5, 0) + std::string("\x04\x33\x00\x2d\x00\x08\x00", 7);
+    query[30]= char(status.size());
+    query.insert(32, status);
+    const unsigned length= query.size();
+    for (unsigned i= 0; i < 4; ++i) query[9 + i]= (length >> (8 * i)) & 255;
+    Need(DecodeEffects(format + query, "db").ddl.client_collation == 51);
+    Need(DecodeEffects(format + Query("CREATE TABLE t (id INT)"), "db").ddl.client_collation == 0);
+  }
   std::string map(8, 0);
   map+= char(2);
   map+= "db";
