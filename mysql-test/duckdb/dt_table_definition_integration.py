@@ -1,5 +1,7 @@
 import json
+import subprocess
 import sys
+import time
 import traceback
 
 import cdc_plugin_integration as c
@@ -27,7 +29,112 @@ def names():
     c.check('it is refused with a reason', 'did not use UTF-8' in values['duckdb_cdc_error'])
 
 
-SCENARIOS = {'names': names}
+UTF8 = 'SET NAMES utf8mb4; '
+BOTH = (('source', 'InnoDB'), ('target', 'DuckDB'))
+
+
+def bt(name):
+    return '`' + name.replace('`', '``') + '`'
+
+
+def table(name, source, target=None, database='cdc_test'):
+    for node, engine in BOTH:
+        definition = source if node == 'source' or target is None else target
+        body = definition + ')'
+        tail = ''
+        if definition.endswith(' -- ('):
+            body, tail = definition[:-5].rsplit(')', 1)
+            body += ')'
+        c.sql(node, UTF8 + ('SET SESSION sql_log_bin=0; ' if node == 'source' else '') +
+              'CREATE TABLE ' + bt(database) + '.' + bt(name) + '(' + body + ' ENGINE=' + engine + tail)
+
+
+def rows(node, name, columns='*', database='cdc_test'):
+    return c.sql(node, UTF8 + 'SELECT ' + columns + ' FROM ' + bt(database) + '.' + bt(name) + ' ORDER BY 1')
+
+
+def enable():
+    time.sleep(1.1)
+    c.enable()
+
+
+def follows(label, name, columns='*', database='cdc_test'):
+    deadline = time.monotonic() + 20
+    while True:
+        values = c.status()
+        head = c.source_head()
+        if [values.get('duckdb_cdc_applied_file'), values.get('duckdb_cdc_applied_position')] == head:
+            break
+        if time.monotonic() > deadline:
+            raise TimeoutError(label + ': ' + repr(values))
+        time.sleep(0.1)
+    c.check(label, rows('target', name, columns, database), rows('source', name, columns, database))
+
+
+def write(sql):
+    c.sql('source', UTF8 + sql)
+
+
+def configured(options):
+    start = c.start
+
+    def changed(node, extra=None):
+        if node == 'target' and extra is not None:
+            keys = [option.split('=')[0] for option in options]
+            extra = [item for item in extra if item.split('=')[0] not in keys and
+                     not (item.startswith('--duckdb-cdc-database=') and '--duckdb-cdc-include-tables' in keys)]
+            extra += options
+        start(node, extra)
+
+    c.start = changed
+    c.setup()
+
+
+def changes(name, database='cdc_test', first="'a'", second="'b'"):
+    target = bt(database) + '.' + bt(name)
+    write('INSERT INTO ' + target + ' VALUES(1,' + first + '),(2,' + second + '),(3,' + first + '),(4,NULL); '
+          'UPDATE ' + target + ' SET v=' + second + ' WHERE id=1; DELETE FROM ' + target + ' WHERE id=3')
+
+
+def special_names():
+    c.setup()
+    odd = ('\u0417\u0430\u043a\u0430\u0437\u044b', 'a b-c', 'x.y', 'q`t', '\u0434' * 64, 'n#1', 's\\l')
+    for name in odd:
+        table(name, 'id INT PRIMARY KEY, v VARCHAR(20)')
+    enable()
+    for name in odd:
+        changes(name, first="'\u00e9'")
+        follows('rows of ' + name, name)
+
+
+def database_name():
+    database = '\u043c\u0430\u0433\u0430\u0437\u0438\u043d-1'
+    configured(['--duckdb-cdc-database=' + database])
+    for node, _ in BOTH:
+        c.sql(node, UTF8 + ('SET SESSION sql_log_bin=0; ' if node == 'source' else '') + 'CREATE DATABASE ' + bt(database))
+    table('t', 'id INT PRIMARY KEY, v VARCHAR(20)', database=database)
+    enable()
+    changes('t', database)
+    follows('a database with a name outside ASCII', 't', database=database)
+
+
+def table_list():
+    database, name = 'my-shop', '\u0417\u0430\u043a\u0430\u0437\u044b'
+    configured(['--duckdb-cdc-include-tables=' + database + '.' + name + ',' + database + '.order-items'])
+    for node, _ in BOTH:
+        c.sql(node, ('SET SESSION sql_log_bin=0; ' if node == 'source' else '') + 'CREATE DATABASE ' + bt(database))
+    for each in (name, 'order-items', 'other'):
+        table(each, 'id INT PRIMARY KEY, v VARCHAR(20)', database=database)
+    enable()
+    for each in (name, 'order-items'):
+        changes(each, database)
+        follows('a listed table ' + each, each, database=database)
+    changes('other', database)
+    follows('a table outside the list', 'order-items', database=database)
+    c.check('is left alone', rows('target', 'other', database=database), [])
+
+
+SCENARIOS = {'names': names, 'special_names': special_names, 'database_name': database_name, 'table_list': table_list}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:

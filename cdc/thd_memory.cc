@@ -19,6 +19,13 @@ void EndServerThread()
   my_thread_end();
 }
 
+std::string FoldServerName(const std::string &name)
+{
+  std::string out(name.size() * 3 + 1, '\0');
+  out.resize(system_charset_info->casedn(name.data(), name.size(), &out[0], out.size()));
+  return out;
+}
+
 void ReleaseStatementMemory(void *local_connection)
 {
   if (!local_connection) return;

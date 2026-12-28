@@ -17,6 +17,8 @@
 #include "crc32.h"
 #include "metrics.h"
 #include "table_filter.h"
+#include "names.h"
+#include "thd_memory.h"
 #include "server_build.h"
 #include <openssl/sha.h>
 #include <dlfcn.h>
@@ -1002,8 +1004,6 @@ static void Run()
             connection.Close();
             source_schema= ReadSourceSchema(config, schema_start.file, schema_start.position, transferred, [&](const TableKey &table) {
               if (!selection) return table.database == Value(database);
-              for (const auto &name : {table.database, table.table})
-                for (unsigned char c : name) if (c > 127) return false;
               return selection->Matches(table);
             }, [&] { return reading.load() && Active(); });
             schema_known.store(true);
@@ -1749,6 +1749,7 @@ static const myduck::cdc::BuildFlavour plugin_build{
 
 int Init(void *)
 {
+  FoldOtherLetters()= FoldServerName;
   std::lock_guard<std::mutex> guard(shutdown_lock);
   if (const char *mismatch= myduck::cdc::BuildMismatch(server_version, MYSQL_SERVER_VERSION, plugin_build,
                                                       ServerSymbol))

@@ -4,9 +4,10 @@
 #include "skip_ddl.h"
 #include "ddl_recovery.h"
 #include "events.h"
+#include "names.h"
+#include "thd_memory.h"
 #include "table_filter.h"
 #include "plugin.h"
-#include "thd_memory.h"
 #include "engine_stage.h"
 #include "native_stage.h"
 
@@ -157,7 +158,7 @@ std::string Hex(const std::string &s)
 }
 std::string Quote(const std::string &s)
 {
-  Require(!s.empty() && s.size() <= 64 && s.find('\0') == std::string::npos,
+  Require(!s.empty() && s.size() <= 192 && s.find('\0') == std::string::npos,
           "invalid identifier");
   std::string out = "`";
   for (char c : s) { out += c; if (c == '`') out += c; }
@@ -601,9 +602,8 @@ struct Applier::Impl : Link
     else
     {
       Quote(db);
-      for (unsigned char c : db)
-        Require(c >= 32 && c <= 126 && c != '\\' && c != '/' && c != '.',
-                "source database must use unambiguous ASCII identifiers");
+      Require(NameLength(db) != 0, "the source database name must be UTF-8");
+      for (unsigned char c : db) Require(c >= 32 && c != 127, "the source database name has a control character");
       Require(db.back() != ' ' && db.rfind("#mysql50#", 0) != 0,
               "legacy source database aliases are unsupported");
       std::string lower = db;
