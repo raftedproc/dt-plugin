@@ -3,6 +3,7 @@
 #include "events.h"
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <set>
 #include <string>
@@ -33,6 +34,7 @@ private:
   const int directory_;
   int file_ = -1;
   SavepointFilter filter_;
+  std::exception_ptr refused_;
   uint64_t length_ = 0, written_ = 0;
   std::string buffer_, format_, identifier_, last_;
 };

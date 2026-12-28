@@ -62,7 +62,18 @@ void BigTransactionWriter::Add(std::string_view event)
   if (type == 15) format_ = std::string(event);
   if (type == 162) identifier_ = std::string(event);
   if (type == 2 || type == 16) last_ = std::string(event);
-  if (filter_.Keep(event, length_))
+  bool keep = true;
+  try
+  {
+    if (!refused_) keep = filter_.Keep(event, length_);
+    else length_ += event.size();
+  }
+  catch (const std::runtime_error &)
+  {
+    refused_ = std::current_exception();
+    length_ += event.size();
+  }
+  if (keep)
   {
     buffer_ += event;
     if (buffer_.size() >= kBuffer) Flush();
@@ -115,6 +126,7 @@ std::vector<std::string> Names(int directory, const std::string &prefix)
 
 std::string BigTransactionWriter::Finish(const std::string &source_file, uint64_t position)
 {
+  if (refused_ && QueryText(last_, ChecksumsOn(format_)) != "ROLLBACK") std::rethrow_exception(refused_);
   const std::string name = PlaceName(source_file, position);
   Flush();
   if (fsync(file_) != 0) Fail("write");

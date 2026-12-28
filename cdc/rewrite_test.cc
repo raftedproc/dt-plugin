@@ -153,6 +153,14 @@ static void Files()
   Reject("a file of another length", [&] { all({file->file, file->size + 1}); });
   RemoveBigTransactions(folder, {});
   Reject("a removed file", [&] { all(*file); });
+  const auto ambiguous= [&](const std::string &last) {
+    BigTransactionWriter refused(folder, start);
+    for (const auto &event : {Query("SAVEPOINT `a`"), small, Query("SAVEPOINT `a`"), small, Query("ROLLBACK TO `a`"), small, last})
+      refused.Add(event);
+    return refused.Finish("source-bin.000009", 4);
+  };
+  Reject("an ambiguous savepoint", [&] { ambiguous(end); });
+  RemoveBigTransaction(folder, FindBigTransaction(ambiguous(Query("ROLLBACK")))->file);
   { BigTransactionWriter unfinished(folder, start); }
   close(folder);
   Need(rmdir(path) == 0, "nothing is left");
