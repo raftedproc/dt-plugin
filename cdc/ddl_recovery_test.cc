@@ -136,6 +136,7 @@ int main()
   Need(SchemaDefinition("CREATE TABLE `t` (id int) AUTO_INCREMENT=100 DEFAULT CHARSET=utf8mb4", "t") ==
                        " (id int) DEFAULT CHARSET=utf8mb4");
   Reject([] { SchemaDefinition("CREATE TABLE `wrong` (id int)", "t"); });
-  Reject([] { SchemaDefinition("CREATE TABLE `t` (v varchar(20) DEFAULT 'a\\\\b')", "t"); });
+  Need(SchemaDefinition("CREATE TABLE `t` (v int COMMENT 'a\\\\')", "t") == " (v int COMMENT 'a\\\\')");
+  Reject([] { SchemaDefinition("CREATE TABLE `t` (v int) \\", "t"); });
   Reject([] { SchemaDefinition("CREATE TABLE `t` (v varchar(20) DEFAULT 'unterminated)", "t"); });
 }
