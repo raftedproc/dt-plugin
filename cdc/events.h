@@ -51,6 +51,8 @@ struct Effects
   bool transaction_end= false;
 };
 
+std::vector<uint8_t> ColumnTypes(const std::string &payload, const TableKey &table, uint32_t &written);
+
 class SavepointFilter
 {
 public:

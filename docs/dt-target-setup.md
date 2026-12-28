@@ -504,7 +504,26 @@ If the state is ERROR, first study the error and the server log. `apply_stage=LO
 
 Replacing/removing modules is supported only through maintenance with a MariaDB restart, not hot UNINSTALL. To move from the old bundled DT, stop writes on the source or fix a transaction barrier, wait for a full drain up to it, zero buffered/pending and an empty DDL journal. Save the config and the checkpoint/source coordinates, stop the server, install the matching pair and replace the old named load `DUCKDB_CDC=ha_duckdb.so` with `DUCKDB_CDC=duckdb_cdc.so`. Check old persistent registrations in `mysql.plugin` with the standard maintenance procedure, without editing table files by hand. After the restart check that work continues without resetting the spool/checkpoint and without changing the bootstrap file/position. The packages do not rewrite credentials/config; moving with a backlog/journal is not part of this procedure.
 
-## 8. MVP limitations
+## 8. Tables, columns and character sets
+
+The first change of each table after a start, and after DDL, is checked against the definition on the source. The account needs to see that definition (`REFERENCES` or `SELECT`) over a second connection to the source. While the source is unreachable, changes of a table that was not checked yet wait for it. Without the privilege, or when the second connection is refused, only the number of columns is checked, with a warning. With foreign keys followed, which is the default, a missing `REFERENCES` still stops the stream on tables with foreign keys (section 4.1); only `duckdb_cdc_cascades=OFF` leaves it at the warning.
+
+| On the source | What happens |
+|---|---|
+| Generated columns | Declare them as ordinary columns on the target; the values arrive from the source. |
+| A table without a primary key on the target | Stops: the engine needs a key. |
+| A table without any unique key on the source, with a primary key on the target | Applied. Rows that repeat a value of the target key replace each other. |
+| A table `WITH SYSTEM VERSIONING` | Stops with the name of the table. |
+| `COMPRESSED` columns | Stop, as before, now with the name of the table. |
+
+The stream also stops when a change would put values into wrong columns or lose them: the source has more columns than the target, the same columns are in another order, or the target has a primary key that is not unique on the source. Columns that the target lacks at the end of a table stop it too.
+
+Limits:
+
+- rows written in the same second as a `CREATE` or `ALTER` of their table are checked for column order and key only when both sides have columns of the same names; an `ALTER` of that second which only reorders columns or changes keys may stop the stream although the rows are right, if the plugin has not created this table or checked its columns since it last started or retried after a lock conflict;
+- `CREATE TABLE ... SELECT` on the source delays the first change of a table that was not read yet by up to 30 seconds.
+
+## 9. MVP limitations
 
 Apply speed, measured bottlenecks and speedup ideas: `docs/dt-apply-speed-changes.md`, section Bottlenecks and leads.
 

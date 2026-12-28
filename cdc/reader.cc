@@ -409,7 +409,11 @@ std::vector<std::vector<std::string>> QuerySource(const ReaderConfig &config, co
   state.Connect(30);
   auto &api = *state.connector;
   const auto failed = [&] { Fail("a question to the source failed", api.error_number(state.mysql), api.error_text(state.mysql)); };
+  const auto started = std::chrono::steady_clock::now();
   if (api.query(state.mysql, query.c_str())) {
+    if (api.error_number(state.mysql) == 2013 && std::chrono::steady_clock::now() - started >= std::chrono::seconds(29)) {
+      throw SourceSilent("DT reader: the source did not answer a question within 30 seconds");
+    }
     failed();
   }
   std::unique_ptr<MYSQL_RES, decltype(api.free_result)> result(api.store_result(state.mysql), api.free_result);

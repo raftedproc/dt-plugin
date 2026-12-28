@@ -75,6 +75,11 @@ def write(sql):
     c.sql('source', UTF8 + sql)
 
 
+def refused(label, *reasons):
+    error = c.wait_state('ERROR', allow_error=True)['duckdb_cdc_error']
+    c.check(label + ': ' + error, all(reason in error for reason in reasons))
+
+
 def configured(options):
     start = c.start
 
@@ -134,7 +139,158 @@ def table_list():
     c.check('is left alone', rows('target', 'other', database=database), [])
 
 
-SCENARIOS = {'names': names, 'special_names': special_names, 'database_name': database_name, 'table_list': table_list}
+def unique_source():
+    c.setup()
+    table('r', 'id INT, v INT', 'id INT PRIMARY KEY, v INT')
+    enable()
+    write('INSERT INTO cdc_test.r VALUES(1,1),(2,2); UPDATE cdc_test.r SET v=3 WHERE id=2; DELETE FROM cdc_test.r WHERE id=1')
+    follows('a key that only the target has, over values that do not repeat', 'r')
+
+
+def slow_definition():
+    c.setup()
+    table('r', PLAIN_TEXT)
+    enable()
+    slow = subprocess.Popen(c.client('source') + ['-e', 'SET sql_log_bin=0; CREATE TABLE cdc_test.big AS SELECT SLEEP(45) a'])
+    time.sleep(1)
+    write("INSERT INTO cdc_test.r VALUES(1,'a')")
+    started = time.monotonic()
+    while rows('target', 'r') != ['1\ta'] and time.monotonic() - started < 70:
+        time.sleep(0.5)
+    c.check('a slow answer about other tables is not waited for forever', rows('target', 'r'), ['1\ta'])
+    slow.wait(60)
+
+
+def same_second():
+    c.setup()
+    table('r', 'id INT PRIMARY KEY, a INT, b INT', 'id INT PRIMARY KEY, b INT, a INT')
+    created = c.sql('source', "SELECT UNIX_TIMESTAMP(CREATE_TIME) FROM information_schema.TABLES WHERE TABLE_SCHEMA='cdc_test' "
+                    "AND TABLE_NAME='r'")[0]
+    enable()
+    write('SET TIMESTAMP=' + created + '; INSERT INTO cdc_test.r VALUES(1,1,5)')
+    refused('rows of the second of the CREATE', 'cdc_test.r', 'another order')
+    c.check('nothing of it arrived', rows('target', 'r'), [])
+
+
+def altered_unchecked():
+    c.setup()
+    table('r', 'id INT PRIMARY KEY, a INT, b INT', 'id INT PRIMARY KEY, b INT, a INT')
+    enable()
+    write('ALTER TABLE cdc_test.r ADD COLUMN c INT')
+    changed = c.sql('source', "SELECT UNIX_TIMESTAMP(CREATE_TIME) FROM information_schema.TABLES WHERE TABLE_SCHEMA='cdc_test' "
+                    "AND TABLE_NAME='r'")[0]
+    write('SET TIMESTAMP=' + changed + '; INSERT INTO cdc_test.r VALUES(1,1,5,7)')
+    refused('an ALTER does not hide another order of columns', 'cdc_test.r', 'another order')
+    c.check('nothing of it arrived', rows('target', 'r'), [])
+
+
+def preserved():
+    configured(['--duckdb-cdc-cascades=OFF'])
+    c.sql('source', "REVOKE REFERENCES ON *.* FROM 'cdc'@'127.0.0.1'")
+    table('unseen', 'id INT PRIMARY KEY, v VARCHAR(20)')
+    enable()
+    changes('unseen')
+    follows('an account that sees no definitions', 'unseen')
+    c.disable()
+    c.sql('source', "GRANT REFERENCES ON *.* TO 'cdc'@'127.0.0.1'")
+    table('renamed', 'id INT PRIMARY KEY, a VARCHAR(9)', 'other INT PRIMARY KEY, b VARCHAR(9)')
+    table('more', 'id INT PRIMARY KEY, v VARCHAR(9)', 'id INT PRIMARY KEY, v VARCHAR(9), w INT DEFAULT 7')
+    table('computed', 'id INT PRIMARY KEY, v INT, g INT AS (v*2) STORED, h INT AS (v+1) VIRTUAL',
+          'id INT PRIMARY KEY, v INT, g INT, h INT')
+    table('hashed', 'id INT PRIMARY KEY, v TEXT, UNIQUE(v)', 'id INT PRIMARY KEY, v TEXT')
+    table('wider', 'a INT, b INT, v INT, PRIMARY KEY(a), UNIQUE(b)', 'a INT, b INT, v INT, PRIMARY KEY(b,a)')
+    enable()
+    write("INSERT INTO cdc_test.hashed VALUES(1,'a'),(2,'b'); UPDATE cdc_test.hashed SET v='c' WHERE id=1")
+    write("INSERT INTO cdc_test.renamed VALUES(1,'a'),(2,'b'); UPDATE cdc_test.renamed SET a='c' WHERE id=1; "
+          'DELETE FROM cdc_test.renamed WHERE id=2')
+    write("INSERT INTO cdc_test.more VALUES(1,'a'),(2,'b'); INSERT INTO cdc_test.computed(id,v) VALUES(1,1),(2,2); "
+          'UPDATE cdc_test.computed SET v=9 WHERE id=1; INSERT INTO cdc_test.wider VALUES(1,1,1),(2,2,2); '
+          'DELETE FROM cdc_test.wider WHERE a=1')
+    c.check('renamed target column', c.status()['duckdb_cdc_state'], 'RUNNING')
+    follows('rows go by position', 'renamed')
+    follows('an extra column of the target', 'more', 'id,v')
+    follows('generated columns into ordinary ones', 'computed')
+    follows('a long unique key of the source', 'hashed')
+    follows('a wider key on the target', 'wider')
+
+
+def definition_unreadable():
+    c.setup()
+    enable()
+    time.sleep(2)
+    c.sql('source', "SET SESSION sql_log_bin=0; ALTER USER 'cdc'@'127.0.0.1' IDENTIFIED BY 'another password'")
+    write('INSERT INTO cdc_test.t VALUES(60,60); UPDATE cdc_test.t SET v=61 WHERE id=1')
+    follows('the definition cannot be asked for', 't')
+
+
+def source_down():
+    c.setup()
+    enable()
+    c.sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=ON')
+    time.sleep(1)
+    write('INSERT INTO cdc_test.t VALUES(60,60); UPDATE cdc_test.t SET v=61 WHERE id=1')
+    wanted = rows('source', 't')
+    before = rows('target', 't')
+    time.sleep(5)
+    c.stop('source')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=OFF')
+    time.sleep(20)
+    values = c.status(allow_error=True)
+    c.check('a source that is down is no error', values['duckdb_cdc_state'] != 'ERROR')
+    c.check('the rows wait for the definition', rows('target', 't'), before)
+    c.start('source')
+    deadline = time.monotonic() + 30
+    while rows('target', 't') != wanted and time.monotonic() < deadline:
+        time.sleep(0.2)
+    follows('the source is back', 't')
+    c.check('every waiting row arrived', rows('target', 't'), wanted)
+
+
+def without_privilege():
+    configured(['--duckdb-cdc-cascades=OFF'])
+    c.sql('source', "SET SESSION sql_log_bin=0; REVOKE REFERENCES ON *.* FROM 'cdc'@'127.0.0.1'")
+    enable()
+    write('INSERT INTO cdc_test.t VALUES(60,60); UPDATE cdc_test.t SET v=61 WHERE id=1')
+    follows('an account that sees no definition', 't')
+    logged = ''.join(path.read_text(errors='replace') for path in c.ROOT.glob('*.err'))
+    c.check('the missing checks are reported', 'the definition of cdc_test.t could not be read on the source' in logged)
+
+
+def refusal(source, target, statements, *reasons, options=()):
+    def scenario():
+        configured(list(options))
+        table('r', source, target)
+        enable()
+        write(statements)
+        refused('refused', 'cdc_test.r', *reasons)
+        c.check('nothing of it arrived', rows('target', 'r'), [])
+
+    return scenario
+
+
+TWO = 'INSERT INTO cdc_test.r VALUES(1,1,5),(2,2,6)'
+PLAIN = 'id INT PRIMARY KEY, a INT, b INT'
+REFUSALS = {
+    'fewer_columns': refusal(PLAIN, 'id INT PRIMARY KEY, a INT', TWO, 'values would be lost'),
+    'middle_column': refusal(PLAIN, 'id INT PRIMARY KEY, b INT', TWO, 'values would be lost'),
+    'column_order': refusal(PLAIN, 'id INT PRIMARY KEY, b INT, a INT', TWO, 'another order'),
+    'narrower_key': refusal('a INT, b INT, v INT, PRIMARY KEY(a,b)', 'a INT, b INT, v INT, PRIMARY KEY(a)',
+                            'INSERT INTO cdc_test.r VALUES(1,1,1),(1,2,2)', 'not unique on the source'),
+    'versioned': refusal('id INT PRIMARY KEY, v INT) WITH SYSTEM VERSIONING -- (', 'id INT PRIMARY KEY, v INT',
+                         'INSERT INTO cdc_test.r VALUES(1,1)', 'SYSTEM VERSIONING'),
+    'versioned_columns': refusal('id INT PRIMARY KEY, v INT, s TIMESTAMP(6) AS ROW START, e TIMESTAMP(6) AS ROW END, '
+                                 'PERIOD FOR SYSTEM_TIME(s,e)) WITH SYSTEM VERSIONING -- (',
+                                 'id INT PRIMARY KEY, v INT, s TIMESTAMP(6) NULL, e TIMESTAMP(6) NULL',
+                                 'INSERT INTO cdc_test.r(id,v) VALUES(1,1)', 'SYSTEM VERSIONING'),
+    'compressed': refusal('id INT PRIMARY KEY, v TEXT COMPRESSED', 'id INT PRIMARY KEY, v TEXT',
+                          "INSERT INTO cdc_test.r VALUES(1,REPEAT('a',500))", 'COMPRESSED'),
+    'without_key': refusal('id INT, v INT', 'id INT, v INT', 'INSERT INTO cdc_test.r VALUES(1,1)',
+                           'requires a primary key', options=['--duckdb-require-primary-key=OFF']),
+}
+
+
+SCENARIOS = {'names': names, 'special_names': special_names, 'database_name': database_name, 'table_list': table_list,
+              'unique_source': unique_source, 'slow_definition': slow_definition, 'same_second': same_second, 'altered_unchecked': altered_unchecked, 'preserved': preserved, 'definition_unreadable': definition_unreadable, 'source_down': source_down, 'without_privilege': without_privilege, **REFUSALS}
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:

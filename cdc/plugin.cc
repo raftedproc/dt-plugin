@@ -289,6 +289,12 @@ void NoteForeignKeys(const std::string &message, bool warning)
     sql_print_information("DuckDB DT: %s", message.c_str());
 }
 
+void WarnSourceDefinition(const std::string &table, const char *error)
+{
+  sql_print_warning("DuckDB DT: the definition of %s could not be read on the source, so only its number of columns is "
+                    "checked and its text is not converted: %s", table.c_str(), error);
+}
+
 void WarnDdlMarker(const char *directory)
 {
   sql_print_warning("DuckDB CDC: cannot record the finished DDL statement in %s; if the applier "

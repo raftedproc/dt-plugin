@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace myduck::cdc
 {
@@ -13,6 +14,7 @@ struct SkippedDdl
 {
   std::string what;
   bool changes_queries = false;
+  std::vector<TableKey> tables;
 };
 
 std::optional<SkippedDdl> SkipDdl(const std::string &query, const std::string &default_database,

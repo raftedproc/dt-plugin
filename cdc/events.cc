@@ -1270,6 +1270,27 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
   return result;
 }
 
+std::vector<uint8_t> ColumnTypes(const std::string &payload, const TableKey &table, uint32_t &written)
+{
+  bool checksum= false;
+  for (auto event : EventRange(payload))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    if (type == 15 && event.size() >= 24)
+      checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+    if (type != 19) continue;
+    const size_t end= event.size() - (checksum ? 4 : 0);
+    const auto shape= BuildRowShape(event, end);
+    if (shape.table != table.table || shape.database != table.database) continue;
+    size_t offset= 19 + 6 + 2 + 1 + shape.database.size() + 1 + 1 + shape.table.size() + 1;
+    const auto count= Packed(event, offset, end);
+    Require(count <= end - offset, "invalid table-map column count");
+    written= EventLength(event.data());
+    return {event.begin() + offset, event.begin() + offset + count};
+  }
+  return {};
+}
+
 std::string_view QueryText(std::string_view event, bool checksum)
 {
   const size_t end= event.size() - (checksum ? 4 : 0);

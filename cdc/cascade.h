@@ -6,11 +6,17 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace myduck::cdc
 {
+class SourceSilent : public std::runtime_error
+{
+public:
+  using std::runtime_error::runtime_error;
+};
 
 struct DdlPlan;
 

@@ -324,7 +324,7 @@ def rejection(scenario):
         'rename-in': ('RENAME TABLE otherdb.ignored TO cdc_test.incoming', 'selection boundary'),
         'cross-schema': ('RENAME TABLE crm.w TO cdc_test.incoming', 'cross-schema'),
         'modify': ('ALTER TABLE cdc_test.t ADD SYSTEM VERSIONING', 'system versioning'),
-        'prefix': ('ALTER TABLE cdc_test.t ADD SYSTEM VERSIONING', 'system versioning'),
+        'prefix': ('ALTER TABLE cdc_test.t ADD COLUMN g INT AS (v) VIRTUAL', 'generated columns'),
     }
     statement, diagnostic = statements[scenario]
     source(statement)
