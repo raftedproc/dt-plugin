@@ -2,8 +2,10 @@
 
 #include "table_filter.h"
 
+#include <bitset>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -52,6 +54,31 @@ struct Effects
 };
 
 std::vector<uint8_t> ColumnTypes(const std::string &payload, const TableKey &table, uint32_t &written);
+
+struct TextCoding
+{
+  std::function<std::string(std::string_view)> convert;
+  std::bitset<128> plain;
+};
+struct ColumnRewrite
+{
+  uint8_t type= 0;
+  std::string source_metadata;
+  std::string metadata;
+  unsigned length_bytes= 0;
+  uint64_t longest= 0;
+  TextCoding defined;
+  std::function<const TextCoding &(unsigned)> logged;
+};
+struct TableRewrite
+{
+  bool skip= false;
+  size_t columns= 0;
+  uint64_t altered= 0;
+  std::map<size_t, ColumnRewrite> changed;
+};
+std::string RewriteRows(const std::string &statement, const std::string &format,
+                        const std::function<const TableRewrite *(const TableKey &)> &find);
 
 class SavepointFilter
 {

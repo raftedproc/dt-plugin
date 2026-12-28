@@ -198,6 +198,16 @@ struct Definition
   bool known = true;
   bool looked = false;
 };
+bool SameBytes(const std::string &charset)
+{
+  return charset.empty() || charset == "utf8mb4" || charset == "utf8mb3" || charset == "utf8" || charset == "ascii" ||
+         charset == "binary";
+}
+std::string StringMetadata(bool fixed, uint64_t octets)
+{
+  const auto byte = [](uint64_t value) { return std::string(1, static_cast<char>(value & 255)); };
+  return fixed ? byte(254 ^ ((octets & 0x300) >> 4)) + byte(octets) : byte(octets) + byte(octets >> 8);
+}
 constexpr const char *CP = "`_duckdb_cdc`.`checkpoints`";
 constexpr const char *INTENT = "`_duckdb_cdc`.`ddl_intents`";
 constexpr const char *JOURNAL = "`_duckdb_cdc`.`ddl_recovery`";
@@ -528,6 +538,7 @@ struct Applier::Impl : Link
   NativeBatch native;
   SourceQuery source_query;
   std::map<TableKey, Definition, TableKeyLess> definitions;
+  std::map<TableKey, std::unique_ptr<TableRewrite>, TableKeyLess> rewrites;
   struct Check
   {
     bool done = false;
@@ -537,6 +548,8 @@ struct Applier::Impl : Link
   std::map<TableKey, Check, TableKeyLess> checks;
   std::set<TableKey, TableKeyLess> verified;
   std::set<std::string> loaded_databases;
+  std::map<std::string, TextCoding> codings;
+  std::map<unsigned, const TextCoding *> collation_codings;
   std::chrono::steady_clock::time_point ask_source_after{};
   const Definition unreadable = [] { Definition out; out.known = false; return out; }();
   RowShapeCache shapes;
@@ -923,6 +936,108 @@ struct Applier::Impl : Link
       std::sort(each.second.columns.begin(), each.second.columns.end(),
                 [](const DefinedColumn &a, const DefinedColumn &b) { return a.ordinal < b.ordinal; });
   }
+  const TextCoding &Coding(const std::string &charset)
+  {
+    const auto known = codings.find(charset);
+    if (known != codings.end()) return known->second;
+    TextCoding coding;
+    if (!SameBytes(charset)) coding.convert = Utf8Converter(charset, coding.plain);
+    return codings.emplace(charset, std::move(coding)).first->second;
+  }
+  const TableRewrite *Rewrite(const TableKey &table)
+  {
+    const auto known = rewrites.find(table);
+    if (known != rewrites.end()) return known->second.get();
+    const auto &source = SourceDefinition(table);
+    if (!source.known) return nullptr;
+    auto out = std::make_unique<TableRewrite>();
+    const auto target = "information_schema.COLUMNS WHERE " + TargetFilter(table);
+    if (source.type == "SEQUENCE")
+      out->skip = Sql("SELECT 1 FROM " + target + " LIMIT 1", 1).empty();
+    else if (std::any_of(source.columns.begin(), source.columns.end(),
+                         [](const DefinedColumn &column) { return !SameBytes(column.charset); }))
+    {
+      out->columns = source.columns.size();
+      out->altered = source.changed;
+      size_t place = 0;
+      for (const auto &row : Sql("SELECT DATA_TYPE,IFNULL(CHARACTER_SET_NAME,''),IFNULL(CHARACTER_OCTET_LENGTH,0) FROM " +
+                                 target + " ORDER BY ORDINAL_POSITION", 3))
+      {
+        const size_t at = place++;
+        if (at >= source.columns.size() || row[1] != "utf8mb4" || row[0] == "enum" || row[0] == "set") continue;
+        const auto &from = source.columns[at];
+        if (SameBytes(from.charset) || from.type == "enum" || from.type == "set") continue;
+        ColumnRewrite column;
+        column.longest = Number(row[2]);
+        column.defined = Coding(from.charset);
+        column.logged = [this](unsigned collation) -> const TextCoding & {
+          auto &known = collation_codings[collation];
+          if (!known) known = &Coding(CharsetName(collation));
+          return *known;
+        };
+        const std::string lengths = from.type == "tinytext" ? "\x01" : from.type == "text" ? "\x02" :
+                                    from.type == "mediumtext" ? "\x03" : from.type == "longtext" ? "\x04" : "";
+        column.source_metadata = lengths.empty() ? StringMetadata(from.type == "char", from.octets) : lengths;
+        if (row[0] == "varchar" || row[0] == "char")
+        {
+          const bool fixed = row[0] == "char";
+          column.type = fixed ? 254 : 15;
+          column.metadata = StringMetadata(fixed, column.longest);
+          column.length_bytes = column.longest > 255 ? 2 : 1;
+        }
+        else
+        {
+          column.type = 252;
+          column.length_bytes = row[0] == "tinytext" ? 1 : row[0] == "text" ? 2 : row[0] == "mediumtext" ? 3 : 4;
+          column.metadata = std::string(1, static_cast<char>(column.length_bytes));
+        }
+        out->changed.emplace(at, std::move(column));
+      }
+    }
+    if (!out->skip && out->changed.empty()) out.reset();
+    return rewrites.emplace(table, std::move(out)).first->second.get();
+  }
+  void RewriteText(Effects &effect, std::vector<ParentChange> *parents = nullptr)
+  {
+    if (std::none_of(effect.tables.begin(), effect.tables.end(), [&](const TableKey &table) { return Rewrite(table) != nullptr; }))
+      return;
+    for (auto &statement : effect.statements)
+      statement = RewriteRows(statement, effect.format, [this](const TableKey &table) { return Rewrite(table); });
+    for (size_t at = effect.statements.size(); at--;)
+    {
+      if (!effect.statements[at].empty()) continue;
+      effect.statements.erase(effect.statements.begin() + static_cast<std::ptrdiff_t>(at));
+      if (parents)
+        for (auto &change : *parents)
+          if (change.statements > at) --change.statements;
+    }
+    effect.tables.erase(std::remove_if(effect.tables.begin(), effect.tables.end(),
+                                       [&](const TableKey &table) { const auto *found = Rewrite(table); return found && found->skip; }),
+                        effect.tables.end());
+  }
+  void CheckCascadeKeys(const std::vector<ParentChange> &changes)
+  {
+    for (const auto &change : changes)
+    {
+      const auto *rewrite = Rewrite(change.table);
+      if (!rewrite || rewrite->skip) continue;
+      for (size_t i = 0; i < change.columns.size(); ++i)
+      {
+        const auto column = rewrite->changed.find(change.columns[i]);
+        if (column == rewrite->changed.end()) continue;
+        for (const auto *rows : {&change.before, &change.after})
+          for (const auto &row : *rows)
+            if (row[i].kind == ParentValue::Text &&
+                std::any_of(row[i].bytes.begin(), row[i].bytes.end(), [&](char byte) {
+                  const auto code = static_cast<unsigned char>(byte);
+                  return code < 0x80 && !column->second.defined.plain[code];
+                }))
+              throw std::runtime_error("DT foreign keys: a cascade cannot be repeated over the text key of " +
+                                       change.table.database + "." + change.table.table + ", whose character set on the "
+                                       "source does not contain ASCII; use utf8mb4 there and take a new snapshot");
+      }
+    }
+  }
   void CheckDefinition(const TableKey &table, const std::string &payload, Check &check)
   {
     if (check.done || std::chrono::steady_clock::now() < check.retry) return;
@@ -1002,17 +1117,26 @@ struct Applier::Impl : Link
   void ForgetDefinitions()
   {
     definitions.clear();
+    rewrites.clear();
     checks.clear();
     loaded_databases.clear();
   }
-  void ForgetDefinitions(const std::vector<TableKey> &tables)
+  void ForgetDefinitions(const std::vector<TableKey> &tables, bool columns_changed)
   {
+    if (tables.empty()) return;
     if (folded || std::any_of(tables.begin(), tables.end(), [](const TableKey &table) { return table.table.empty(); }))
-      return ForgetDefinitions();
+    {
+      definitions.clear();
+      checks.clear();
+      loaded_databases.clear();
+      if (columns_changed) rewrites.clear();
+      return;
+    }
     for (const auto &table : tables)
     {
       definitions.erase(table);
       checks.erase(table);
+      if (columns_changed) rewrites.erase(table);
     }
   }
   void CheckForeignKeysAt(const DdlPlan &plan, const std::string &payload)
@@ -1256,7 +1380,7 @@ struct Applier::Impl : Link
     if (!plan.new_table.empty()) altered.push_back({plan.new_database, plan.new_table});
     for (const auto &rename : plan.renames) altered.insert(altered.end(), {rename.first, rename.second});
     FollowVerified(plan);
-    ForgetDefinitions(altered);
+    ForgetDefinitions(altered, true);
     native.Forget();
     ClearMarker();
   }
@@ -1580,7 +1704,7 @@ struct Applier::Impl : Link
     fitted_columns.clear();
     checked.clear();
     if (skipped.what == "GRANT" || skipped.what == "REVOKE") ForgetDefinitions();
-    else ForgetDefinitions(skipped.tables);
+    else ForgetDefinitions(skipped.tables, false);
     NoteSkipped(skipped.what, record, skipped.changes_queries);
   }
   bool Utf8Client(const QueryEvent &ddl)
@@ -2191,7 +2315,8 @@ struct Applier::Impl : Link
       const std::string payload = format + part;
       std::vector<Effects> one;
       one.push_back(DecodeEffects(payload, database, selection.get()));
-      const auto &effect = one.front();
+      auto &effect = one.front();
+      RewriteText(effect);
       if (!cascades.Empty())
         for (auto &change : ParentChanges(payload, cascades, selection.get(), uncertain_parent, &written))
           if (cascades.Relevant(change)) held.push_back(std::move(change));
@@ -2201,6 +2326,7 @@ struct Applier::Impl : Link
         const auto shared = std::make_shared<const std::vector<TableKey>>(std::move(written));
         written.clear();
         changes.swap(held);
+        CheckCascadeKeys(changes);
         for (auto &change : changes)
         {
           change.statements = effect.statements.size();
@@ -2331,7 +2457,9 @@ struct Applier::Impl : Link
         for (auto &change : ParentChanges(*payload, cascades, selection.get(), source_tables.MayHaveLaterDdl(domain, sequence),
                                           &touched))
           if (cascades.Relevant(change)) parents.push_back(std::move(change));
+        CheckCascadeKeys(parents);
       }
+      if (!effect.rollback) RewriteText(effect, &parents);
       const bool repeats = !parents.empty();
       if (staging && !effects.empty() && cascading != repeats)
       {
