@@ -11,6 +11,7 @@
 #include "reader.h"
 #include "spool.h"
 #include "events.h"
+#include "big_transaction.h"
 #include "applier.h"
 #include "lock_wait.h"
 #include "crc32.h"
@@ -29,6 +30,7 @@
 #include <ctime>
 #include <future>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -679,6 +681,7 @@ static void Run()
                                                apply_pipeline, lock_retry, ddl_directory);
         opened->Accumulate(apply_accumulate, accumulate_bytes);
         opened->UseForeignKeys(cascades, lower_case_table_names != 0);
+        opened->WhileActive([] { return Active(); });
         if (recover) opened->Recover();
         applier= std::move(opened);
         return true;
@@ -727,6 +730,7 @@ static void Run()
   }
   PendingMetrics pending_metrics;
   uint64_t recovered_commit= 0;
+  std::set<std::string> big_files;
   for (uint64_t sequence= checkpoint.sequence; sequence < last.sequence;)
   {
     auto records= spool.ReadAfter(sequence, batch_limit);
@@ -735,12 +739,15 @@ static void Run()
     for (const auto &record : records)
     {
       auto times= PayloadTimes(record.payload);
+      if (const auto big= FindBigTransaction(record.payload)) big_files.insert(big->file);
       pending_metrics.Add(record.sequence, record.payload.size(), times);
       if (times.commit)
         recovered_commit= times.commit;
       sequence= record.sequence;
     }
   }
+  RemoveBigTransactions(spool.DirectoryFd(), big_files);
+  std::atomic<uint64_t> big_bytes{BigTransactionBytes(spool.DirectoryFd())};
   ReaderConfig config;
   config.host= Value(source_host);
   config.port= source_port;
@@ -781,7 +788,7 @@ static void Run()
     uint64_t records;
   };
   auto spool_figures= [&] {
-    return SpoolFigures{spool.Bytes(), spool.IndexBytes(), spool.Records()};
+    return SpoolFigures{spool.Bytes() + big_bytes.load(), spool.IndexBytes(), spool.Records()};
   };
   auto publish_spool= [&](const SpoolFigures &figures) {
     statistics.retained= figures.bytes;
@@ -793,9 +800,10 @@ static void Run()
   uint64_t reader_retained= retained;
   const uint64_t reader_reserve= max_transaction + spool_group_bytes + 1024 * 1024;
   auto backpressure= [&] {
-    if (reader_retained + reader_reserve >= spool_bytes)
+    const uint64_t files= big_bytes.load();
+    if (reader_retained + files + reader_reserve >= spool_bytes)
       reader_retained= spool.Bytes();
-    return reader_retained + reader_reserve >= spool_bytes;
+    return reader_retained + files + reader_reserve >= spool_bytes;
   };
   {
     StatsLock guard;
@@ -832,7 +840,7 @@ static void Run()
     auto us= std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started).count();
     auto figures= spool_figures();
-    reader_retained= figures.bytes;
+    reader_retained= spool.Bytes();
     {
       StatsLock guard;
       uint64_t sequence= last_sequence - receive_group.size() + 1;
@@ -1001,6 +1009,7 @@ static void Run()
           if (full) continue;
           std::string format;
           std::string transaction;
+          std::unique_ptr<BigTransactionWriter> big;
           bool standalone= false;
           RawEvent event;
           bool ended= false;
@@ -1059,14 +1068,28 @@ static void Run()
             }
             if (transaction.empty())
               throw std::runtime_error("CDC: upstream transaction has no MariaDB GTID");
-            if (event.bytes.size() > max_transaction - transaction.size())
-              throw std::runtime_error("CDC: source transaction exceeds 64 MiB MVP limit");
-            transaction+= event.bytes;
+            if (!big && event.bytes.size() > max_transaction - transaction.size())
+            {
+              big= std::make_unique<BigTransactionWriter>(spool.DirectoryFd(), transaction);
+              transaction= format;
+            }
+            if (big) big->Add(event.bytes);
+            else transaction+= event.bytes;
             bool finished= type == 16 || (standalone && type == 2);
             if (type == 2 && !standalone)
               finished= DecodeEffects(format + event.bytes, Value(database)).transaction_end;
             if (finished)
             {
+              if (big)
+              {
+                sql_print_information("DuckDB data transfer: a transaction of %llu MiB that ends at %s:%llu is kept in a file of its "
+                                      "own in duckdb_cdc_spool_directory until it is applied",
+                                      static_cast<unsigned long long>(big->Size() >> 20), event.file.c_str(),
+                                      static_cast<unsigned long long>(event.next_position));
+                transaction= big->Finish(event.file, event.next_position);
+                big.reset();
+                big_bytes.store(BigTransactionBytes(spool.DirectoryFd()));
+              }
               append(event.file, event.next_position, std::move(transaction));
               file= event.file;
               position= event.next_position;
@@ -1229,6 +1252,7 @@ static void Run()
     checkpoint= applier->Current();
     publish_applied();
     spool.DiscardThrough(checkpoint.sequence);
+    if (big_bytes.load()) big_bytes.store(BigTransactionBytes(spool.DirectoryFd()));
     std::lock_guard<std::mutex> publication(publication_lock);
     auto figures= spool_figures();
     StatsLock guard;

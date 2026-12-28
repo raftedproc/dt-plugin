@@ -131,7 +131,7 @@ duckdb-cdc-batch-timeout-ms=1000
 duckdb-cdc-batch-bytes=4194304
 ```
 
-Rows that DT cannot write directly are sent to the target as SQL, one `BINLOG` statement for all rows of one statement of the source; a large statement of the source is not divided. Such SQL is about a third larger than the events, and an UPDATE includes both the old and the new row. If the data transfer stops with `too big for max_allowed_packet`, increase `max_allowed_packet` on the target (the setting applies to the whole server) and restart the transfer.
+Rows that DT cannot write directly are sent to the target as SQL, one `BINLOG` statement for all rows of one statement of the source; the plugin divides a statement that is too large between its row events. Such SQL is about a third larger than the events, and an UPDATE includes both the old and the new row. If one row event alone is too large, the data transfer stops with `too big for max_allowed_packet`; increase `max_allowed_packet` on the target (the setting applies to the whole server) and restart the transfer.
 
 `duckdb-ignore-pk=ON` makes the engine create target tables without a primary key index in DuckDB; the tables still declare their PRIMARY KEY in MariaDB, which DT requires. Set it before the target tables are created: it does not change existing tables. With the engine default (OFF) uniqueness is checked again on the target, and by other rules than on the source: for a case- or accent-insensitive key such as `utf8mb4_spanish_ci`, `n` and `ñ` count as one key, so the data transfer stops with ERROR on rows that the source accepts. The index also slows down applying. Both compaction modes skip tables with separate indexes, including the unique expression index on collated primary keys.
 
@@ -487,7 +487,7 @@ Apply speed, measured bottlenecks and speedup ideas: `docs/dt-apply-speed-change
 
 - One source and one ordered applier. The legacy mode is limited to one database and blocks events outside it; the allowlist supports DML and whitelisted DDL of selected tables in several databases. Unrecognized DDL is not skipped based only on the name of an excluded table.
 - ROW/FULL/CRC32; MINIMAL, NOBLOB and FULL_NODUP are not supported modes of this MVP.
-- A source transaction is limited to 64 MiB; an oversized transaction cannot be worked around by increasing the apply batch size.
+- A source transaction above 64 MiB is kept in a file of its own in `duckdb_cdc_spool_directory` until it is applied. Such files count towards `duckdb_cdc_spool_bytes`, but one transaction may be larger than this limit, so there must be room for it on the disk. It is applied in one transaction of the target, slower than ordinary changes. One row event of the source may take up to 1 GiB. XA transactions are not supported.
 - Compressed/encrypted event formats are not supported. Do not relax source security requirements for compatibility without separate agreement.
 - A limited DDL whitelist; unsupported or ambiguous DDL stops the stream and keeps the backlog.
 - No automatic bootstrap/resnapshot, failover or XA.

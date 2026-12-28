@@ -240,7 +240,7 @@ void Reader::Impl::Connect(unsigned io_timeout) {
   state.Option(MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
   state.Option(MYSQL_OPT_PROTOCOL, &protocol);
   state.Option(MYSQL_OPT_RECONNECT, &no);
-  const size_t packet_limit = 64ULL * 1024 * 1024;
+  const size_t packet_limit = 1024ULL * 1024 * 1024;
   state.Option(MYSQL_OPT_MAX_ALLOWED_PACKET, &packet_limit);
   const unsigned local_infile = 0;
   state.Option(MYSQL_OPT_LOCAL_INFILE, &local_infile);

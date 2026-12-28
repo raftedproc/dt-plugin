@@ -173,6 +173,7 @@ public:
   void UseDdlDirectory(DdlMarkerDirectory directory);
   void UseForeignKeys(bool enabled, bool folded);
   bool NeedsForeignKeys() const;
+  void WhileActive(std::function<bool()> active);
   const char *CascadeState() const;
   std::vector<TableKey> TransferredTables();
   void AdoptForeignKeys(SourceSchema schema);
