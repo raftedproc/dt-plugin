@@ -613,7 +613,277 @@ def compaction():
     c.drain('a compaction without cascades still ends', ('t', 'p', 'k'), timeout=60)
 
 
-SCENARIOS = {'compaction': compaction, 'growing': growing, 'columngrant': columngrant, 'cascade': cascade, 'off': off, 'parent': parent, 'moved_parent': moved_parent, 'many': many, 'bytes_key': bytes_key, 'switched_off': switched_off, 'middle': middle, 'crash': crash, 'grants': grants,
+def pair(source, target, check=()):
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; SET foreign_key_checks=0; USE cdc_test; ' + source)
+    c.sql('target', 'USE cdc_test; ' + target)
+
+
+def mirrored(tables, extra=()):
+    pair('; '.join(f'CREATE TABLE {name}({columns}{", " + keys if keys else ""}) ENGINE=InnoDB' for name, columns, keys in tables),
+         '; '.join(f'CREATE TABLE {name}({columns}) ENGINE=DuckDB' for name, columns, _ in tables))
+
+
+def match(label, *tables):
+    c.sql('source', 'UPDATE cdc_test.t SET v=v+1')
+    c.drain(label, ('t',), timeout=120)
+    for table in tables:
+        c.check(f'{label}: {table}', sorted(c.sql('target', 'SELECT * FROM cdc_test.' + table)),
+                sorted(c.sql('source', 'SELECT * FROM cdc_test.' + table)))
+
+
+BOTH = 'FOREIGN KEY(p) REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE'
+
+
+def charsets():
+    pair('CREATE TABLE p(id INT PRIMARY KEY, a VARCHAR(80) CHARACTER SET utf8mb3, b VARCHAR(200) CHARACTER SET latin1, '
+         'x CHAR(50) CHARACTER SET utf8mb3, y CHAR(100) CHARACTER SET latin1, z TEXT CHARACTER SET utf8mb3); '
+         'CREATE TABLE k(n INT PRIMARY KEY, p INT, a VARCHAR(80) CHARACTER SET utf8mb3, ' + BOTH + ')',
+         'CREATE TABLE p(id INT PRIMARY KEY, a VARCHAR(80), b VARCHAR(200), x CHAR(50), y CHAR(100), z TEXT) ENGINE=DuckDB; '
+         'CREATE TABLE k(n INT PRIMARY KEY, p INT, a VARCHAR(80)) ENGINE=DuckDB')
+    c.enable()
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; INSERT INTO p VALUES(1,REPEAT('é',80),REPEAT('b',200),REPEAT('é',50),"
+          "REPEAT('y',100),'é€'),(2,'','b','x','',NULL),(3,NULL,NULL,NULL,NULL,NULL); "
+          "INSERT INTO k VALUES(1,1,REPEAT('é',80)),(2,2,'q'),(3,3,NULL)")
+    match('rows of other character sets', 'p', 'k')
+    c.sql('source', 'DELETE FROM cdc_test.p WHERE id=2')
+    match('a delete of a parent with such columns', 'p', 'k')
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; BEGIN; UPDATE p SET id=10, a=REPEAT('z',80) WHERE id=1; "
+          "INSERT INTO p VALUES(4,'é',REPEAT('a',200),'é','y','é'); DELETE FROM p WHERE id=3; COMMIT")
+    match('mixed changes', 'p', 'k')
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; BEGIN; UPDATE p SET b='é' WHERE id=4; DELETE FROM p WHERE id=4; COMMIT")
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('latin1 text beyond ASCII stops', 'not valid UTF-8' in values['duckdb_cdc_error'])
+
+
+def key_types():
+    kinds = (('DATE', "'2020-01-0{}'", "'1999-03-1{}'"), ('DECIMAL(30,10)', '-{}.0000000005', '1234567890123456789{}.5'),
+             ('DECIMAL(4,4)', '-0.000{}', '0.900{}'))
+    tables = []
+    for i, (kind, _, _) in enumerate(kinds):
+        tables += [(f'p{i}', f'id {kind} PRIMARY KEY', ''),
+                   (f'k{i}', f'n INT PRIMARY KEY, p {kind}', BOTH.replace('p(id)', f'p{i}(id)')),
+                   (f'g{i}', 'n INT PRIMARY KEY, p INT', f'FOREIGN KEY(p) REFERENCES k{i}(n) ON DELETE CASCADE')]
+    tables += [('e', "id ENUM('a','b') PRIMARY KEY", ''),
+               ('ek', "n INT PRIMARY KEY, p ENUM('a','b')", BOTH.replace('p(id)', 'e(id)'))]
+    mirrored(tables)
+    c.enable()
+    for i, (kind, value, _) in enumerate(kinds):
+        v = [value.format(n) for n in (1, 2, 3)]
+        c.sql('source', f'USE cdc_test; INSERT INTO p{i} VALUES({v[0]}),({v[1]}),({v[2]}); '
+              f'INSERT INTO k{i} VALUES(1,{v[0]}),(2,{v[1]}),(3,{v[2]}),(4,NULL); INSERT INTO g{i} VALUES(1,1),(2,2),(3,3)')
+    c.sql('source', "USE cdc_test; INSERT INTO e VALUES('a'),('b')")
+    for i, (kind, value, new) in enumerate(kinds):
+        c.sql('source', f'USE cdc_test; UPDATE p{i} SET id={new.format(1)} WHERE id={value.format(1)}; '
+              f'DELETE FROM p{i} WHERE id={value.format(2)}')
+        match(kind + ' keys', f'p{i}', f'k{i}', f'g{i}')
+    c.sql('source', "DELETE FROM cdc_test.e WHERE id='a'")
+    match('a key type that is not repeated, without children', 'e', 'ek')
+    c.sql('source', "USE cdc_test; INSERT INTO ek VALUES(1,'b'); DELETE FROM e WHERE id='b'")
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('the same with a child stops', 'is not supported' in values['duckdb_cdc_error'])
+
+
+def moved_keys():
+    mirrored([('p', 'id INT PRIMARY KEY, u INT, UNIQUE(u)', ''),
+              ('k', 'n INT PRIMARY KEY, u INT', 'FOREIGN KEY(u) REFERENCES p(u) ON DELETE CASCADE ON UPDATE CASCADE'),
+              ('q', 'id INT PRIMARY KEY', ''),
+              ('j', 'p INT, n INT, PRIMARY KEY(p, n)', BOTH.replace('p(id)', 'q(id)'))])
+    c.enable()
+    c.sql('source', 'USE cdc_test; INSERT INTO p SELECT seq,seq FROM seq_1_to_500; INSERT INTO k SELECT seq,seq FROM seq_1_to_500; '
+          'INSERT INTO q SELECT seq FROM seq_1_to_500; INSERT INTO j SELECT seq,seq%3 FROM seq_1_to_500')
+    match('rows', 'p', 'k', 'q', 'j')
+    for name, statement in (('keys moved up', 'UPDATE p SET u=u+1 ORDER BY u DESC'),
+                            ('keys moved down', 'UPDATE p SET u=u-1 ORDER BY u'),
+                            ('keys moved onto moved keys', 'UPDATE p SET u=CASE WHEN u<=250 THEN u+1000 ELSE u-250 END ORDER BY u'),
+                            ('child primary keys moved up', 'UPDATE q SET id=id+1 ORDER BY id DESC'),
+                            ('child primary keys moved down', 'UPDATE q SET id=id-1 ORDER BY id'),
+                            ('child primary keys moved apart', 'UPDATE q SET id=id+10000')):
+        c.sql('source', 'USE cdc_test; ' + statement)
+        match(name, 'p', 'k', 'q', 'j')
+
+
+def text_collations():
+    kinds = ('utf8mb4_general_ci', 'utf8mb4_unicode_ci', 'utf8mb4_bin', 'utf8mb3_general_ci', 'ascii_bin')
+    source, target = [], []
+    for i, collation_name in enumerate(kinds):
+        column = f'VARCHAR(20) CHARACTER SET {collation_name.split("_")[0]} COLLATE {collation_name}'
+        keys = f'FOREIGN KEY(p) REFERENCES p{i}(id) ON DELETE CASCADE'
+        target_column = 'VARCHAR(20)' + (' COLLATE utf8mb4_bin' if collation_name.endswith('_bin') else '')
+        source += [f'CREATE TABLE p{i}(id {column} PRIMARY KEY)', f'CREATE TABLE k{i}(n INT PRIMARY KEY, p {column}, {keys})']
+        target += [f'CREATE TABLE p{i}(id {target_column} PRIMARY KEY) ENGINE=DuckDB',
+                   f'CREATE TABLE k{i}(n INT PRIMARY KEY, p {target_column}) ENGINE=DuckDB']
+    pair('; '.join(source), '; '.join(target))
+    c.enable()
+    for i in range(len(kinds)):
+        c.sql('source', f"USE cdc_test; INSERT INTO p{i} VALUES('Ab'),('cd'); INSERT INTO k{i} VALUES(1,'Ab'),(2,'cd')")
+        c.sql('source', f"DELETE FROM cdc_test.p{i} WHERE id='Ab'")
+        match(kinds[i], f'p{i}', f'k{i}')
+
+
+def moved_types():
+    kinds = (('BINARY(16)', ["UNHEX(REPEAT('0{}',16))".format(i) for i in range(1, 5)], "CONCAT(SUBSTR(id,2),'z')"),
+             ('BIGINT UNSIGNED', ['1', '2', '9223372036854775810', '18446744073709551000'], 'id+7'),
+             ('BIGINT', ['-9223372036854775000', '-5', '-1', '3'], 'id-11'),
+             ('DECIMAL(30,10)', ['-12345678901234567.5', '-0.0000000001', '0.5', '99999999999999999.9999999999'], '-id'),
+             ('DATE', ["'1000-01-01'", "'1999-12-31'", "'2020-02-29'", "'9999-12-30'"], 'id + INTERVAL 1 DAY'))
+    tables = []
+    for i, (kind, _, _) in enumerate(kinds):
+        tables += [(f'p{i}', f'id {kind} PRIMARY KEY', ''),
+                   (f'k{i}', f'n INT PRIMARY KEY, p {kind}', BOTH.replace('p(id)', f'p{i}(id)'))]
+    mirrored(tables)
+    c.enable()
+    for i, (kind, values, new) in enumerate(kinds):
+        c.sql('source', f'USE cdc_test; INSERT INTO p{i} VALUES ' + ','.join(f'({x})' for x in values) +
+              f'; INSERT INTO k{i} VALUES ' + ','.join(f'({n},{x})' for n, x in enumerate(values)))
+        c.sql('source', f'UPDATE cdc_test.p{i} SET id={new}')
+        match(kind + ' keys changed by one statement', f'p{i}', f'k{i}')
+
+
+def interleaved():
+    mirrored([('p', 'id INT PRIMARY KEY', ''), ('k', 'n INT PRIMARY KEY, p INT, x INT', BOTH),
+              ('o', 'id INT PRIMARY KEY, v INT', '')])
+    c.enable()
+    c.sql('source', 'USE cdc_test; INSERT INTO p SELECT seq FROM seq_1_to_100; INSERT INTO k SELECT seq,seq,0 FROM seq_1_to_100')
+    match('rows', 'p', 'k')
+    c.disable()
+    c.sql('source', 'USE cdc_test; SET foreign_key_checks=0; ' + '; '.join(
+        f'DELETE FROM p WHERE id={i}; INSERT INTO o VALUES({i},{i})' for i in range(1, 41)) +
+        '; DELETE FROM p WHERE id=50; INSERT INTO k VALUES(500,50,1); DELETE FROM p WHERE id=51; UPDATE k SET x=x+1 WHERE p=52; '
+        'DELETE FROM p WHERE id=52')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    match('cascades between other transactions', 'p', 'k', 'o')
+
+
+def widened():
+    pair('CREATE TABLE p(id INT PRIMARY KEY, a TINYINT, b SMALLINT, d MEDIUMINT, e INT UNSIGNED, f TINYINT UNSIGNED); '
+         'CREATE TABLE k(n INT PRIMARY KEY, p INT, ' + BOTH + ')',
+         'CREATE TABLE p(id INT PRIMARY KEY, a INT, b BIGINT, d BIGINT, e BIGINT UNSIGNED, f SMALLINT UNSIGNED) ENGINE=DuckDB; '
+         'CREATE TABLE k(n INT PRIMARY KEY, p INT) ENGINE=DuckDB')
+    c.enable()
+    c.sql('source', 'USE cdc_test; INSERT INTO p VALUES(1,-128,-32768,-8388608,4294967295,255),(2,127,32767,8388607,0,128),'
+          '(3,-1,NULL,-1,1,0); INSERT INTO k VALUES(1,1),(2,2)')
+    match('wider integer columns on the target', 'p', 'k')
+    c.sql('source', 'USE cdc_test; BEGIN; UPDATE p SET id=id+10; DELETE FROM p WHERE id=12; COMMIT')
+    match('the same with cascades', 'p', 'k')
+
+
+def waiting_text():
+    pair('CREATE TABLE s(id INT PRIMARY KEY, a TEXT, b CHAR(5))',
+         'CREATE TABLE s(id INT PRIMARY KEY, a MEDIUMTEXT, b VARCHAR(10)) ENGINE=DuckDB')
+    c.sql('source', "INSERT INTO cdc_test.s VALUES(1,'x','y')")
+    c.enable()
+    match('longer target types without foreign keys, waiting at the first start', 's')
+
+
+def longer_types():
+    pair('CREATE TABLE p(id INT PRIMARY KEY, a VARCHAR(100), b TEXT, c CHAR(5), d CHAR(5), e VARCHAR(10), f TINYTEXT, '
+         'g CHAR(100)); CREATE TABLE k(n INT PRIMARY KEY, p INT, ' + BOTH + ')',
+         'CREATE TABLE p(id INT PRIMARY KEY, a TEXT, b LONGTEXT, c VARCHAR(5), d TEXT, e VARCHAR(300), f MEDIUMTEXT, '
+         'g VARCHAR(400)) ENGINE=DuckDB; CREATE TABLE k(n INT PRIMARY KEY, p INT) ENGINE=DuckDB')
+    c.enable()
+    c.sql('source', "SET NAMES utf8mb4; USE cdc_test; BEGIN; INSERT INTO p VALUES(1,REPEAT('a',100),REPEAT('b',300),'c','d',"
+          "'e',REPEAT('f',200),REPEAT('g',100)),(2,'',NULL,'',NULL,'é','f',''); INSERT INTO k VALUES(1,1),(2,2); "
+          "UPDATE p SET id=id+10; DELETE FROM p WHERE id=12; COMMIT")
+    match('longer target types in a transaction with cascades', 'p', 'k')
+
+
+def joined_types():
+    length = 20 if os.environ.get('DT_IT_APPLY_PATH') == 'legacy' else 10
+    pair('CREATE TABLE p(id INT PRIMARY KEY); CREATE TABLE k(n INT PRIMARY KEY, p INT, ' + BOTH + '); '
+         'CREATE TABLE o(id INT PRIMARY KEY, a VARCHAR(20))',
+         'CREATE TABLE p(id INT PRIMARY KEY) ENGINE=DuckDB; CREATE TABLE k(n INT PRIMARY KEY, p INT) ENGINE=DuckDB; '
+         f'CREATE TABLE o(id INT PRIMARY KEY, a VARCHAR({length})) ENGINE=DuckDB')
+    c.enable()
+    c.sql('source', 'USE cdc_test; INSERT INTO p VALUES(1),(2),(3); INSERT INTO k VALUES(1,1),(2,2),(3,3)')
+    match('rows', 'p', 'k')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=ON')
+    for i in (1, 2, 3):
+        c.sql('source', f'USE cdc_test; DELETE FROM p WHERE id={i}; INSERT INTO o VALUES({i},\'v{i}\')')
+    time.sleep(2)
+    c.sql('target', 'SET GLOBAL duckdb_cdc_apply_hold=OFF')
+    match('other column types between cascades', 'p', 'k', 'o')
+
+
+def reused_ids():
+    pair('CREATE TABLE a(id INT PRIMARY KEY, s VARCHAR(80) CHARACTER SET latin1); '
+         'CREATE TABLE b(id INT PRIMARY KEY, s CHAR(6) CHARACTER SET utf8mb3)',
+         'CREATE TABLE a(id INT PRIMARY KEY, s VARCHAR(80)) ENGINE=DuckDB; '
+         'CREATE TABLE b(id INT PRIMARY KEY, s CHAR(6)) ENGINE=DuckDB')
+    c.enable()
+    for number, table in enumerate(('a', 'b', 'a')):
+        c.stop('source')
+        c.start('source')
+        c.sql('source', f"INSERT INTO cdc_test.{table} VALUES({number},'x')")
+        match(f'table numbers start over, restart {number}', 'a', 'b')
+
+
+def self_keys():
+    mirrored([('x', 'id INT PRIMARY KEY, f INT', 'FOREIGN KEY(f) REFERENCES x(id) ON DELETE SET NULL, '
+               'FOREIGN KEY(f) REFERENCES x(id) ON DELETE CASCADE'),
+              ('g', 'n INT PRIMARY KEY, f INT', 'FOREIGN KEY(f) REFERENCES x(id) ON DELETE CASCADE')])
+    c.enable()
+    c.sql('source', 'USE cdc_test; INSERT INTO x VALUES(1,NULL),(2,1),(3,NULL); INSERT INTO g VALUES(1,1),(2,2),(3,3)')
+    c.sql('source', 'DELETE FROM cdc_test.x WHERE id=1')
+    match('two keys of a table to itself', 'x', 'g')
+
+
+def timed_moves():
+    stamp = 'z TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)'
+    mirrored([('p', 'a INT PRIMARY KEY', ''),
+              ('k', 'n INT PRIMARY KEY, a INT, ' + stamp, 'FOREIGN KEY(a) REFERENCES p(a) ON UPDATE CASCADE'),
+              ('q', 'a INT, b INT, PRIMARY KEY(a,b)', ''),
+              ('m', 'n INT PRIMARY KEY, a INT, b INT, ' + stamp, 'FOREIGN KEY(a,b) REFERENCES q(a,b) ON UPDATE CASCADE')])
+    c.enable()
+    c.sql('source', 'USE cdc_test; INSERT INTO p VALUES(1),(2),(3); INSERT INTO k(n,a) VALUES(1,1),(2,2),(3,3); '
+          'INSERT INTO q VALUES(1,1),(2,2),(3,3); INSERT INTO m(n,a,b) VALUES(1,1,1),(2,2,2),(3,3,3)')
+    c.sql('source', 'UPDATE cdc_test.p SET a=a+1 ORDER BY a DESC')
+    c.sql('source', 'UPDATE cdc_test.q SET b=b+1 ORDER BY b DESC')
+    match('keys moved in a table with automatic times', 'p', 'k', 'q', 'm')
+
+
+def self_replace():
+    mirrored([('x', 'id INT PRIMARY KEY, f INT', 'FOREIGN KEY(f) REFERENCES x(id) ON DELETE CASCADE')])
+    c.enable()
+    c.sql('source', 'USE cdc_test; INSERT INTO x VALUES(1,NULL),(2,1)')
+    match('rows', 'x')
+    c.sql('source', 'REPLACE INTO cdc_test.x VALUES(1,NULL)')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('a replaced parent of the same table stops the transfer', 'cascade' in values['duckdb_cdc_error'])
+
+
+def databases():
+    c.setup()
+    c.sql('source', 'SET SESSION sql_log_bin=0; CREATE DATABASE other; CREATE TABLE cdc_test.p(id INT PRIMARY KEY); '
+          'CREATE TABLE other.k(n INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES cdc_test.p(id) ON DELETE CASCADE); '
+          'CREATE TABLE other.left_out(n INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES cdc_test.p(id) ON DELETE CASCADE)')
+    c.sql('target', 'CREATE DATABASE other; CREATE TABLE cdc_test.p(id INT PRIMARY KEY) ENGINE=DuckDB; '
+          'CREATE TABLE other.k(n INT PRIMARY KEY, p INT) ENGINE=DuckDB')
+    c.stop('target')
+    c.COMMANDS['target'] = [flag for flag in c.COMMANDS['target'] if not flag.startswith('--duckdb-cdc-database=')]
+    c.COMMANDS['target'] += ['--duckdb-cdc-include-tables=cdc_test.p,cdc_test.t,other.k']
+    c.start('target')
+    c.enable()
+    c.sql('source', 'INSERT INTO cdc_test.p VALUES(1),(2); INSERT INTO other.k VALUES(1,1),(2,2); '
+          'INSERT INTO other.left_out VALUES(1,1),(2,2); DELETE FROM cdc_test.p WHERE id=1')
+    c.sql('source', 'UPDATE cdc_test.t SET v=v+1')
+    c.drain('a child in another database and one that is not transferred', ('t', 'p'))
+    c.check('the child', c.sql('target', 'SELECT n,p FROM other.k'), ['2\t2'])
+
+
+def missing_parent():
+    pair('CREATE TABLE k(n INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES gone(id) ON DELETE CASCADE)',
+         'CREATE TABLE k(n INT PRIMARY KEY, p INT) ENGINE=DuckDB')
+    c.enable()
+    c.sql('source', 'SET foreign_key_checks=0; INSERT INTO cdc_test.k VALUES(1,1)')
+    match('a key to a missing table', 'k')
+    c.sql('source', 'CREATE TABLE cdc_test.gone(id INT PRIMARY KEY)')
+    values = c.wait_state('ERROR', allow_error=True)
+    c.check('the missing table appears', 'was created on the source' in values['duckdb_cdc_error'])
+
+
+SCENARIOS = {'charsets': charsets, 'key_types': key_types, 'moved_keys': moved_keys, 'text_collations': text_collations,
+             'databases': databases, 'moved_types': moved_types, 'interleaved': interleaved, 'widened': widened, 'waiting_text': waiting_text, 'longer_types': longer_types, 'self_keys': self_keys, 'reused_ids': reused_ids, 'joined_types': joined_types, 'timed_moves': timed_moves, 'self_replace': self_replace, 'missing_parent': missing_parent, 'compaction': compaction, 'growing': growing, 'columngrant': columngrant, 'cascade': cascade, 'off': off, 'parent': parent, 'moved_parent': moved_parent, 'many': many, 'bytes_key': bytes_key, 'switched_off': switched_off, 'middle': middle, 'crash': crash, 'grants': grants,
              'selectonly': selectonly, 'middlegrant': middlegrant, 'turkish': turkish, 'renamedgrant': renamedgrant,
              'hiddenrename': hiddenrename, 'lettercase': lettercase, 'dropped': dropped, 'denied': denied,
              'deniedcolumn': deniedcolumn, 'backlog': backlog, 'collation': collation, 'triggers': triggers,

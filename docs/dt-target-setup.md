@@ -255,7 +255,8 @@ Keep the DT runtime OFF until the bootstrap and the settings are checked.
 InnoDB removes and changes child rows by itself for `ON DELETE` and `ON UPDATE` with `CASCADE` or `SET NULL`, and does not log these changes. The plugin repeats them on the target, in the same transaction as the parent row:
 
 - at the first start of a stream it reads the foreign keys from the source, as they are at that moment, and stores them in `_duckdb_cdc.foreign_keys`; `RENAME`, `DROP` and `ALTER` from the source keep the stored copy current;
-- a transaction that deletes parent rows or changes their key is applied on its own, outside the staged apply, so it is slower than an ordinary one. All other transactions are not affected;
+- a transaction that deletes parent rows or changes their key is applied outside the staged apply, so it is much slower than an ordinary one. Delete statements on parent rows are joined into few statements only while no other statement between them writes to a referencing table, and never for parents of an `ON DELETE SET NULL` key; a parent delete that is applied on its own takes tens of milliseconds. Where the source has foreign keys, other transactions take a few percent more CPU, small ones next to parent changes about 15% more. A change of keys is one statement on each referencing table for every statement of the source, and one for every key when the referencing column is in the primary key and the keys move onto each other;
+- a key that refers to a table which does not exist on the source, made with `foreign_key_checks=0`, has no cascades and is ignored;
 - create the target tables without foreign keys: the target does not need them for this.
 
 The data transfer stops with ERROR and names the table instead of leaving different rows when it cannot repeat a cascade exactly:
@@ -264,10 +265,13 @@ The data transfer stops with ERROR and names the table instead of leaving differ
 - a table with such foreign keys was renamed, dropped or created on the source after the snapshot and before the foreign keys were read. Child rows may already be missing or left over: take a new snapshot. To avoid this, enable the data transfer soon after the snapshot, and before an upgrade let the target catch up. One case is not noticed: a table that was renamed in that period to a name that a `DENY` hides from the account;
 - a parent table outside the allowlist was replaced by another table;
 - at the first start, a cascade through a parent outside the allowlist is still waiting among older changes: its columns cannot be checked. Include the parent in a new snapshot, or take a fresh snapshot and start the transfer before writes resume;
-- the key is not an integer, not `BINARY`/`VARBINARY` and not `CHAR`/`VARCHAR` with printable ASCII values; `ON UPDATE` does not work for text keys. A text key also needs the character set `utf8mb3`, `utf8mb4` or `ascii` and a `general`, `unicode` or `uca1400` collation without a language, or a `_bin` one, with the same letter-case rule on both sides. NO PAD collations are not supported;
+- rows refer to the changed table through a key that is not an integer, `DATE`, `DECIMAL`, `BINARY`/`VARBINARY` or `CHAR`/`VARCHAR` with printable ASCII values; `ON UPDATE` does not work for text keys. A text key also needs the character set `utf8mb3`, `utf8mb4` or `ascii` and a `general`, `unicode` or `uca1400` collation without a language, or a `_bin` one, with the same letter-case rule on both sides. NO PAD collations are not supported;
+- such a transaction, or a large one, holds text beyond ASCII in a `latin1` column or another character set that is not `utf8mb3`, `utf8mb4` or `ascii`;
+- such a transaction, or a large one, changes a table where a target column has another type than the source column, other than a wider integer or a longer string;
+- a table that a key refers to, and that did not exist when the keys were read, is created;
 - the cascade goes through a table that is not transferred and on to transferred ones, or the columns of a parent table outside the allowlist have changed;
 - a key changed by a cascade is itself referenced with `ON UPDATE CASCADE` or `SET NULL`;
-- one statement deletes a parent row and also writes matching rows into the child table, for example from a trigger.
+- one statement deletes a parent row and also writes matching rows into the child table, for example from a trigger, or a `REPLACE` of rows that have children in a table that refers to itself.
 
 `SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_cascades'` tells whether tables with cascading foreign keys can be trusted:
 
@@ -276,7 +280,7 @@ The data transfer stops with ERROR and names the table instead of leaving differ
 | `COMPLETE` | Cascades have been repeated since the first change of this stream, or the source has no such keys. After a first start with a backlog this is certain once the target has caught up. |
 | `PARTIAL` | A part of the stream was applied without repeating them, by an older version or with `duckdb_cdc_cascades=OFF`. Rows that the source deleted may remain. The plugin does not repair them: take a new snapshot and start a new stream. |
 | `OFF` | Cascades are not repeated. |
-| `UNKNOWN` | The foreign keys have not been read yet. |
+| `UNKNOWN` | The foreign keys have not been read yet, or changes made before they were read are still being applied. |
 
 `COMPLETE` does not cover a temporary return to an older plugin version: after that take a new snapshot too.
 

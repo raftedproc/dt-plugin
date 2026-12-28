@@ -61,6 +61,11 @@ def big():
     c.sql('source', 'DELETE FROM cdc_test.b')
     same('one statement that deletes all parents', 'b')
     c.check('no child is left', c.sql('target', 'SELECT COUNT(*) FROM cdc_test.k'), ['0'])
+    c.sql('source', "USE cdc_test; INSERT INTO n SELECT seq+20000000,seq%1000,REPEAT('d',180) FROM seq_1_to_400000; "
+          "ALTER TABLE n ADD COLUMN z INT; UPDATE n SET z=1 WHERE id%1000=0")
+    same('a change of the table right after a big transaction', 'n')
+    c.check('the new column', c.sql('target', 'SELECT COUNT(z),SUM(z) FROM cdc_test.n'),
+            c.sql('source', 'SELECT COUNT(z),SUM(z) FROM cdc_test.n'))
 
 
 def split():
