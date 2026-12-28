@@ -116,6 +116,28 @@ def stop_during_hold():
     check_applied_once('hold', before_t3)
 
 
+def until(name, condition):
+    deadline = time.monotonic() + 30
+    while not condition():
+        if time.monotonic() > deadline:
+            raise TimeoutError(name)
+        time.sleep(0.01)
+
+
+def off_and_on():
+    for round_number in range(4):
+        lock = Lock('LOCK TABLES _duckdb_cdc.checkpoints WRITE')
+        c.sql('source', f'INSERT INTO cdc_test.u VALUES({700 + round_number},1)')
+        until('the applier is applying', lambda: c.status()['duckdb_cdc_apply_stage'] == 'APPLYING')
+        c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=OFF')
+        until('the reader has stopped', lambda: c.status()['duckdb_cdc_source_connected'] == '0')
+        c.check('the applier is still in its statement', c.status()['duckdb_cdc_apply_stage'], 'APPLYING')
+        c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+        lock.release()
+        c.sql('source', f'INSERT INTO cdc_test.u VALUES({800 + round_number},1)')
+        c.drain(f'changes after a quick OFF and ON {round_number + 1}')
+
+
 def stop_keeps_preceding(label):
     before_t3 = rows('target', 't')[2]
     groups = int(c.status()['duckdb_cdc_spool_groups'])
@@ -158,6 +180,8 @@ def main():
         stop_keeps_preceding('reader stop')
     elif scenario == 'lock':
         stop_during_lock()
+    elif scenario == 'restart':
+        off_and_on()
     elif scenario == 'hold':
         stop_during_hold()
     else:
@@ -165,7 +189,7 @@ def main():
     c.SUMMARY['status'] = 'pass'
 
 
-SCENARIOS = ('stop', 'lock', 'hold')
+SCENARIOS = ('stop', 'lock', 'hold', 'restart')
 if len(sys.argv) == 1:
     failed = [name for name in SCENARIOS
               if subprocess.run([sys.executable, '-B', __file__, name]).returncode]

@@ -61,7 +61,14 @@ uint64_t GetAt(const char *in, size_t offset, unsigned bytes = 8)
   return value;
 }
 
-void Sync(int fd) { Require(fsync(fd) == 0, "fsync failed"); }
+void Stored(bool ok, const char *message)
+{
+  if (!ok)
+    throw std::runtime_error(std::string("CDC spool: ") + message +
+                             (errno == ENOSPC || errno == EDQUOT ? ": no space left on the disk of duckdb_cdc_spool_directory" : ""));
+}
+
+void Sync(int fd) { Stored(fsync(fd) == 0, "fsync failed"); }
 
 void Write(int fd, const std::string &data)
 {
@@ -70,7 +77,7 @@ void Write(int fd, const std::string &data)
   {
     ssize_t n = write(fd, data.data() + done, data.size() - done);
     if (n < 0 && errno == EINTR) continue;
-    Require(n > 0, "write failed");
+    Stored(n > 0, "write failed");
     done += static_cast<size_t>(n);
   }
 }
@@ -145,6 +152,24 @@ struct Spool::Impl
   uint64_t bytes = 0, last = 0, limit = 0;
   uint64_t index_bytes = 0;
   bool failed = false;
+  std::string failure;
+
+  void Usable() const
+  {
+    if (failed) throw std::runtime_error((failure.empty() ? "CDC spool: stopped after an earlier read or write failure, see the server log" : failure) +
+                                         "; switch the data transfer OFF and ON");
+  }
+
+  void Fail()
+  {
+    std::string reason;
+    try { throw; }
+    catch (const std::exception &error) { reason = error.what(); }
+    catch (...) {}
+    std::lock_guard<std::mutex> guard(mutex);
+    if (!failed) failure = reason;
+    failed = true;
+  }
 
   static uint64_t EntryBytes(const Entry &entry)
   {
@@ -231,12 +256,19 @@ struct Spool::Impl
     {
       Require(names.empty(), "identity missing for existing segments");
       lock.value = openat(directory.value, "identity", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+      Stored(lock.value >= 0, "cannot create identity");
       created = true;
     }
     uint64_t identity_size = FileSize(lock.value);
     Require(flock(lock.value, LOCK_EX | LOCK_NB) == 0, "directory already in use");
     std::string expected = "CDCI0001" + identity;
     Put(expected, Crc32(expected), 4);
+    if (!created && names.empty() && identity_size < expected.size() &&
+        Read(lock.value, 0, identity_size) == expected.substr(0, identity_size))
+    {
+      Require(ftruncate(lock.value, 0) == 0 && lseek(lock.value, 0, SEEK_SET) == 0, "cannot rewrite identity");
+      created = true;
+    }
     if (created) { Write(lock.value, expected); Sync(lock.value); Sync(directory.value); }
     else Require(identity_size == expected.size() && Read(lock.value, 0, identity_size) == expected, "identity mismatch or corruption");
     names = Names(directory.value);
@@ -300,7 +332,7 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records, const std::
   std::vector<Impl::SegmentInfo> segments;
   {
     std::lock_guard<std::mutex> guard(s.mutex);
-    Require(!s.failed, "previous I/O failure requires restart");
+    s.Usable();
     if (records.empty()) return s.last;
     Require(records.size() <= UINT64_MAX - s.last, "sequence exhausted");
     Require(records.size() <= s.entries.max_size() - s.entries.size(), "too many records");
@@ -338,6 +370,7 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records, const std::
         if (s.active.value >= 0) { flush(); Sync(s.active.value); }
         std::string name = SegmentName(sequence);
         Fd fd(openat(s.directory.value, name.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+        Stored(fd.value >= 0, "cannot create segment");
         FileSize(fd.value);
         Sync(s.directory.value);
         segments.push_back({name, 0, 0});
@@ -378,8 +411,7 @@ uint64_t Spool::AppendBatch(const std::vector<SpoolRecord> &records, const std::
   }
   catch (...)
   {
-    std::lock_guard<std::mutex> guard(s.mutex);
-    s.failed = true;
+    s.Fail();
     throw;
   }
 }
@@ -393,7 +425,7 @@ std::vector<SpoolRecord> Spool::ReadAfter(uint64_t sequence, uint64_t max_bytes,
   std::vector<Impl::Entry> selected;
   {
     std::lock_guard<std::mutex> guard(s.mutex);
-    Require(!s.failed, "previous I/O failure requires restart");
+    s.Usable();
     auto entry = std::partition_point(s.entries.begin(), s.entries.end(),
         [&](const Impl::Entry &candidate) { return candidate.sequence <= sequence; });
     for (; entry != s.entries.end(); ++entry)
@@ -459,7 +491,7 @@ uint64_t Spool::PendingBytes(uint64_t sequence, uint64_t max_bytes, bool *full) 
 {
   auto &s = *impl_;
   std::lock_guard<std::mutex> guard(s.mutex);
-  Require(!s.failed, "previous I/O failure requires restart");
+  s.Usable();
   if (full) *full = false;
   uint64_t used = 0;
   bool any = false;
@@ -485,7 +517,7 @@ void Spool::DiscardThrough(uint64_t sequence)
   std::vector<Impl::SegmentInfo> dropped;
   {
     std::lock_guard<std::mutex> guard(s.mutex);
-    Require(!s.failed, "previous I/O failure requires restart");
+    s.Usable();
     while (s.segments.size() > 1 && s.segments.front().last <= sequence)
     {
       const auto segment = s.segments.front();
@@ -510,8 +542,7 @@ void Spool::DiscardThrough(uint64_t sequence)
   }
   catch (...)
   {
-    std::lock_guard<std::mutex> guard(s.mutex);
-    s.failed = true;
+    s.Fail();
     throw;
   }
 }
@@ -533,7 +564,7 @@ SpoolRecord Spool::Last() const
   Impl::Entry entry;
   {
     std::lock_guard<std::mutex> guard(impl_->mutex);
-    Require(!impl_->failed, "previous I/O failure requires restart");
+    impl_->Usable();
     if (impl_->entries.empty()) return {};
     entry = impl_->entries.back();
   }

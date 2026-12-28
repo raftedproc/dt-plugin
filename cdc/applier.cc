@@ -1,5 +1,6 @@
 #include "applier.h"
 #include "ddl.h"
+#include "skip_ddl.h"
 #include "ddl_recovery.h"
 #include "events.h"
 #include "table_filter.h"
@@ -217,6 +218,7 @@ struct TableKeyLess
     return database ? database < 0 : a.table < b.table;
   }
 };
+static std::atomic<uint64_t> skipped_ddl{0};
 static std::atomic<uint64_t> native_batches{0}, native_fallbacks{0};
 static std::atomic<uint64_t> position_compactions{0}, position_compaction_skips{0}, position_compaction_failures{0};
 constexpr uint64_t kPositionCompactWrites = 1024;
@@ -270,8 +272,9 @@ struct Link
     if (mysql_real_query(mysql, sql.data(), static_cast<unsigned long>(sql.size())))
     {
       const unsigned code = mysql_errno(mysql);
-      const std::string message = SqlFailureMessage(code, sql, tables);
-      if (IsLockConflict(code)) throw LockConflict(code, message);
+      const std::string error = mysql_error(mysql);
+      const std::string message = SqlFailureMessage(code, sql, tables) + FailureCause(error);
+      if (IsLockConflict(code) || Passes(error)) throw LockConflict(code, message);
       throw std::runtime_error(message);
     }
     MYSQL_RES *raw = mysql_store_result(mysql);
@@ -308,6 +311,13 @@ struct Link
     Sql("SET SESSION lock_wait_timeout=2");
     Sql("SET SESSION sql_quote_show_create=1");
     Sql("SET SESSION sql_if_exists=0");
+    Sql("SET SESSION max_statement_time=0");
+    Sql("SET SESSION sql_safe_updates=0");
+    Sql("SET SESSION completion_type=0");
+    Sql("SET SESSION max_join_size=18446744073709551615");
+    Sql("SET SESSION sql_big_selects=1");
+    Sql("SET SESSION sql_select_limit=18446744073709551615");
+    Sql("SET SESSION query_cache_type=OFF");
     Sql("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
     Require(mysql_set_character_set(mysql, "utf8mb4") == 0, "cannot set SQL character set");
     auto rows = Sql("SELECT @@max_allowed_packet", 1);
@@ -505,7 +515,9 @@ struct Applier::Impl : Link
     Quote(table);
     auto filter = TableFilter(db, table);
     auto rows = Sql("SELECT ENGINE FROM information_schema.TABLES WHERE " + filter, 1);
-    Require(rows.size() == 1 && IsDuckdb(rows[0][0]), "target table must use DuckDB");
+    if (rows.empty()) throw std::runtime_error("DT: the source changes " + db + "." + table + ", which the target does not have");
+    if (rows.size() != 1 || !IsDuckdb(rows[0][0]))
+      throw std::runtime_error("DT: target table " + db + "." + table + " must use DuckDB");
     if (!primary) return;
     rows = Sql("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE " + filter +
                " AND INDEX_NAME='PRIMARY'", 1);
@@ -581,7 +593,12 @@ struct Applier::Impl : Link
   void CheckBinlog(const std::string &bytes)
   {
     Require(packet > 16 && bytes.size() <= ((packet - 16) / 4) * 3,
-            "BINLOG exceeds target max_allowed_packet");
+            "a statement of the source is too big for max_allowed_packet of the target; increase it there and restart the transfer");
+  }
+  void CheckStatements(const std::vector<std::string> &statements, const unsigned char *native_flags = nullptr)
+  {
+    for (size_t i = 0; i < statements.size(); ++i)
+      if (!native_flags || !native_flags[i]) CheckBinlog(statements[i]);
   }
   void Binlog(const std::string &bytes)
   {
@@ -774,7 +791,8 @@ struct Applier::Impl : Link
     Require(checkpoint.sequence != std::numeric_limits<uint64_t>::max() &&
             record.sequence == checkpoint.sequence + 1 && (row[8] == "0" || row[8] == "1"),
             "DDL journal checkpoint mismatch");
-    auto plan = selection ? PlanFilteredDdl(row[3], "", *selection) : PlanDdl(row[3], database, database);
+    auto plan = selection ? PlanFilteredDdl(row[3], "", *selection, true) :
+                            PlanDdl(row[3], database, database, true);
     Require(plan.selected, "DDL journal outside table selection");
     Require(plan.sql == row[3], "noncanonical DDL journal");
     auto current = Snapshot(plan.database, plan.table);
@@ -792,11 +810,41 @@ struct Applier::Impl : Link
       FinishDdl(record);
     }
   }
+  void NoteSkipped(const std::string &what, const SpoolRecord &record, bool changes_queries)
+  {
+    ++skipped_ddl;
+    NoteSkippedDdl(what + " at " + record.source_file + ":" + std::to_string(record.source_position), changes_queries);
+  }
+  void SkipDdl(const struct SkippedDdl &skipped, const SpoolRecord &record)
+  {
+    Sql("BEGIN");
+    ++position_writes;
+    Save(record);
+    Commit();
+    checkpoint = {record.sequence, record.source_file, record.source_position};
+    staged = checkpoint;
+    validated.clear();
+    checked.clear();
+    NoteSkipped(skipped.what, record, skipped.changes_queries);
+  }
+  bool Utf8Client(const QueryEvent &ddl)
+  {
+    if (std::none_of(ddl.query.begin(), ddl.query.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
+      return false;
+    return Sql("SELECT 1 FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
+               "WHERE CHARACTER_SET_NAME IN ('utf8mb3','utf8mb4') AND ID=" + std::to_string(ddl.client_collation), 1).size() == 1;
+  }
   void Ddl(const SpoolRecord &record, const Effects &effects)
   {
     Duration duration{timings.ddl_us};
-    auto plan = selection ? PlanFilteredDdl(effects.ddl.query, effects.ddl.database, *selection) :
-                            PlanDdl(effects.ddl.query, effects.ddl.database, database);
+    const bool utf8 = Utf8Client(effects.ddl);
+    if (const auto skipped = myduck::cdc::SkipDdl(effects.ddl.query, effects.ddl.database, utf8, effects.ddl.sql_mode))
+    {
+      SkipDdl(*skipped, record);
+      return;
+    }
+    auto plan = selection ? PlanFilteredDdl(effects.ddl.query, effects.ddl.database, *selection, utf8) :
+                            PlanDdl(effects.ddl.query, effects.ddl.database, database, utf8);
     if (!plan.selected)
     {
       Sql("BEGIN");
@@ -841,11 +889,16 @@ struct Applier::Impl : Link
     }
     native.Describe(std::move(meta));
   }
+  [[noreturn]] static void ThrowCleanup(const std::string &error)
+  {
+    const std::string message = "CDC applier: stage cleanup failed: " + error;
+    if (Passes(error) || error.find("write-write conflict") != std::string::npos) throw LockConflict(0, message);
+    throw std::runtime_error(message);
+  }
   void ClearStage()
   {
     std::string error;
-    if (EngineStage::ClearAll(error))
-      throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+    if (EngineStage::ClearAll(error)) ThrowCleanup(error);
   }
   void Collect()
   {
@@ -929,8 +982,7 @@ struct Applier::Impl : Link
       const auto clear_started = std::chrono::steady_clock::now();
       bool failed = ClearHook(error) || EngineStage::Clear(first, last, error);
       committer_clear_us_total+= UsSince(clear_started);
-      if (failed)
-        throw std::runtime_error("CDC applier: stage cleanup failed: " + error);
+      if (failed) ThrowCleanup(error);
     };
     flushes.Submit(open_batches);
     pending_batches = open_batches;
@@ -1066,6 +1118,8 @@ struct Applier::Impl : Link
                                       inflight_native, reason);
       ++(all ? native_batches : native_fallbacks);
     }
+    for (size_t i = 0; i < effects.size(); ++i)
+      CheckStatements(effects[i].statements, inflight_native.data() + inflight_offsets[i]);
     const SpoolRecord &last = records[end - 1];
     Require(last.source_file.size() <= 4096 && last.source_position >= 4,
             "invalid checkpoint coordinates");
@@ -1135,11 +1189,14 @@ struct Applier::Impl : Link
       Require(record.source_file.size() <= 4096 && record.source_position >= 4,
               "invalid checkpoint coordinates");
       Effects effect;
+      std::string without_rolled_back;
+      const std::string *payload = &record.payload;
       {
         Duration duration{timings.decode_us};
-        effect = DecodeEffects(record.payload, database, selection.get(), &shapes);
+        if (DropRolledBack(record.payload, without_rolled_back)) payload = &without_rolled_back;
+        effect = DecodeEffects(*payload, database, selection.get(), &shapes);
       }
-      Require(!selection || effect.transaction_end || record.payload == effect.format,
+      Require(!selection || effect.transaction_end || *payload == effect.format,
               "incomplete filtered transaction payload");
       Require(!selection || static_cast<unsigned char>(effect.format[effect.format.size() - 5]) == 1,
               "table selection requires CRC32 events");
@@ -1157,8 +1214,6 @@ struct Applier::Impl : Link
       if (!effects.empty() && key != format) break;
       if (!effect.rollback) AddRows(rows, effect.rows);
       format = std::move(key);
-      CheckBinlog(effect.format);
-      for (const auto &statement : effect.statements) CheckBinlog(statement);
       const bool native_on = native_decode.load(std::memory_order_relaxed);
       for (const auto &table : effect.tables)
       {
@@ -1183,6 +1238,7 @@ struct Applier::Impl : Link
       ApplyStaged(records, end, std::move(effects), rows);
       return end;
     }
+    for (const auto &effect : effects) CheckStatements(effect.statements);
     CompactPosition(position_writes);
     tables = TableNames(effects, 0, effects.size());
     Binlog(effects.front().format);
@@ -1229,6 +1285,7 @@ Applier::~Applier() = default;
 void Applier::UseDdlDirectory(DdlMarkerDirectory directory) { impl_->ddl_directory = std::move(directory); }
 Checkpoint Applier::Current() { return impl_->checkpoint; }
 void Applier::SetNativeDecode(bool enabled) { native_decode.store(enabled); }
+uint64_t Applier::SkippedDdl() { return skipped_ddl.load(); }
 uint64_t Applier::NativeBatches() { return native_batches.load(); }
 uint64_t Applier::NativeFallbacks() { return native_fallbacks.load(); }
 uint64_t Applier::PositionCompactions() { return position_compactions.load(); }

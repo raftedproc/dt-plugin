@@ -1,4 +1,5 @@
 #include "reader.h"
+#include "crc32.h"
 
 #include <mysql.h>
 #include <mariadb_rpl.h>
@@ -19,6 +20,7 @@ struct Connector {
   decltype(&mysql_options) options = &mysql_options;
   decltype(&mysql_real_connect) connect = &mysql_real_connect;
   decltype(&mysql_errno) error_number = &mysql_errno;
+  decltype(&mysql_error) error_text = &mysql_error;
   decltype(&mysql_get_ssl_cipher) ssl_cipher = &mysql_get_ssl_cipher;
   decltype(&mysql_query) query = &mysql_query;
   decltype(&mysql_store_result) store_result = &mysql_store_result;
@@ -31,6 +33,7 @@ struct Connector {
   decltype(&mariadb_rpl_close) rpl_close = &mariadb_rpl_close;
   decltype(&mariadb_rpl_fetch) rpl_fetch = &mariadb_rpl_fetch;
   decltype(&mariadb_rpl_errno) rpl_errno = &mariadb_rpl_errno;
+  decltype(&mariadb_rpl_error) rpl_error = &mariadb_rpl_error;
   decltype(&mariadb_free_rpl_event) free_event = &mariadb_free_rpl_event;
 
   Connector() {
@@ -50,12 +53,25 @@ Connector &GetConnector() {
   return connector;
 }
 
-void Fail(const char *operation, unsigned error) {
+bool BrokenConnection(const std::string &text) {
+  for (const char *reason : {"temporarily unavailable", "eset by peer", "unexpected eof", "unexpected EOF", "roken pipe", "timed out"}) {
+    if (text.find(reason) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void Fail(const std::string &operation, unsigned error, const std::string &text = {}) {
+  const bool cut = error == CR_SSL_CONNECTION_ERROR && BrokenConnection(text);
+  const bool blocked = error == 1129 || text.find("1129 - ") != std::string::npos;
   const bool retryable = error == 2002 || error == 2003 || error == 2006 ||
-                         error == 2013 || error == 2055;
+                         error == 2013 || error == 2055 || error == 1040 ||
+                         error == 1203 || error == 1226 || blocked || cut;
   throw ReaderError(std::string("CDC reader: ") + operation +
-                        " (error " + std::to_string(error) + ")",
-                    error, retryable);
+                        " (error " + std::to_string(error) + (error == CR_SSL_CONNECTION_ERROR ? ", " + text : "") + ")" +
+                        (blocked ? ": the source has blocked this host after failed connections, run FLUSH HOSTS there" : ""),
+                    error, retryable, blocked);
 }
 
 uint64_t LittleEndian(const unsigned char *data, unsigned length) {
@@ -69,6 +85,30 @@ uint64_t LittleEndian(const unsigned char *data, unsigned length) {
 bool ValidFile(const std::string &file) {
   return !file.empty() && file.size() <= 512 &&
          file.find('\0') == std::string::npos;
+}
+
+bool RawRefused(const MYSQL &mysql, bool checksum, MARIADB_RPL_EVENT &event) {
+  constexpr size_t header = 19, status = 1, trailer = 4;
+  const unsigned char *packet = mysql.net.read_pos, *end = mysql.net.buff_end;
+  if (!packet || packet < mysql.net.buff || end < packet || size_t(end - packet) < status + header) {
+    return false;
+  }
+  const unsigned char *data = packet + status;
+  const size_t length = LittleEndian(data + 9, 4);
+  const unsigned type = data[4];
+  if (packet[0] || (type != ROTATE_EVENT && (type < WRITE_ROWS_EVENT_V1 || type > DELETE_ROWS_EVENT_V1)) || !checksum || length < header + trailer ||
+      length > size_t(end - data) || Crc32({reinterpret_cast<const char *>(data), length - trailer}) != LittleEndian(data + length - trailer, trailer)) {
+    return false;
+  }
+  event = {};
+  event.raw_data = const_cast<unsigned char *>(packet);
+  event.raw_data_ofs = status;
+  event.raw_data_size = status + length;
+  event.event_type = static_cast<mariadb_rpl_event>(type);
+  event.event_length = static_cast<unsigned>(length);
+  event.next_event_pos = static_cast<unsigned>(LittleEndian(data + 13, 4));
+  event.flags = static_cast<unsigned short>(LittleEndian(data + 17, 2));
+  return true;
 }
 
 RawEvent DecodeEvent(const MARIADB_RPL_EVENT &event,
@@ -85,11 +125,14 @@ RawEvent DecodeEvent(const MARIADB_RPL_EVENT &event,
       LittleEndian(data + 17, 2) != event.flags) {
     throw std::runtime_error("CDC reader: inconsistent raw event header");
   }
-  if (event.event_type == UNKNOWN_EVENT ||
-      event.event_type == START_ENCRYPTION_EVENT ||
-      event.event_type == QUERY_COMPRESSED_EVENT ||
+  if (event.event_type == QUERY_COMPRESSED_EVENT ||
       (event.event_type >= WRITE_ROWS_COMPRESSED_EVENT_V1 &&
        event.event_type <= DELETE_ROWS_COMPRESSED_EVENT)) {
+    throw std::runtime_error("DT reader: the source compressed a part of its log, which cannot be read; set log_bin_compress=OFF "
+                             "there and take a new snapshot");
+  }
+  if (event.event_type == UNKNOWN_EVENT ||
+      event.event_type == START_ENCRYPTION_EVENT) {
     throw std::runtime_error("CDC reader: unsupported binlog event format");
   }
 
@@ -164,6 +207,11 @@ struct Reader::Impl {
   }
 };
 
+bool ReaderError::Passes(bool connected_before) const {
+  return retryable || (connected_before && (code == CR_UNKNOWN_HOST || code == CR_SERVER_HANDSHAKE_ERR ||
+                                            code == CR_SSL_CONNECTION_ERROR));
+}
+
 Reader::Reader(const ReaderConfig &config) : impl_(new Impl(config)) {
   if (config.host.empty() || config.user.empty() || !config.port ||
       config.port > 65535 || !config.server_id ||
@@ -227,7 +275,7 @@ void Reader::Open(const std::string &file, uint64_t pos) {
     }
     if (!api.connect(state.mysql, config.host.c_str(), config.user.c_str(),
                      config.password.c_str(), nullptr, config.port, nullptr, 0)) {
-      Fail("upstream connection failed", api.error_number(state.mysql));
+      Fail("upstream connection failed", api.error_number(state.mysql), api.error_text(state.mysql));
     }
     if (!api.ssl_cipher(state.mysql)) {
       throw std::runtime_error("CDC reader: upstream connection requires TLS");
@@ -288,9 +336,18 @@ bool Reader::Next(RawEvent &event) {
   errno = 0;
   auto *raw = api.rpl_fetch(state.rpl, nullptr);
   const int fetch_errno = errno;
+  MARIADB_RPL_EVENT refused;
+  if (!raw && api.rpl_errno(state.rpl) == CR_BINLOG_ERROR && RawRefused(*state.mysql, state.rpl->use_checksum, refused)) {
+    state.rpl->error_no = 0;
+    event = DecodeEvent(refused, state.file, state.position, state.rpl->use_checksum || state.rpl->artificial_checksum);
+    state.file = event.file;
+    state.position = event.next_position;
+    return true;
+  }
   if (!raw) {
     const unsigned rpl_error = api.rpl_errno(state.rpl);
     const unsigned connection_error = api.error_number(state.mysql);
+    const std::string message = connection_error ? api.error_text(state.mysql) : api.rpl_error(state.rpl);
     Close();
     if (!rpl_error && !connection_error) {
       return false;
@@ -298,7 +355,15 @@ bool Reader::Next(RawEvent &event) {
     if (!rpl_error && connection_error == CR_SERVER_LOST && fetch_errno == ETIMEDOUT) {
       Fail("replication read timed out", connection_error);
     }
-    Fail("replication read failed", rpl_error ? rpl_error : connection_error);
+    const unsigned error = rpl_error ? rpl_error : connection_error;
+    if (error == CR_UNKNOWN_BINLOG_EVENT) {
+      Fail("the source log has an event that the plugin cannot read, for example a report of lost changes; "
+           "take a new snapshot", error);
+    }
+    if (error == 1236) {
+      Fail("the source cannot send its log from this place; if the log was deleted or started anew (RESET MASTER), take a new snapshot: " + message, error);
+    }
+    Fail("replication read failed", error);
   }
   std::unique_ptr<MARIADB_RPL_EVENT, decltype(api.free_event)> owned(raw, api.free_event);
   try {

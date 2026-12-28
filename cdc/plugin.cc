@@ -86,6 +86,8 @@ struct Statistics
 {
   std::string state= "STOPPED";
   std::string error;
+  std::string source_error;
+  std::string target_error;
   ulonglong received= 0;
   ulonglong applied= 0;
   ulonglong retained= 0;
@@ -147,6 +149,7 @@ struct Statistics
   ulonglong clear_us= 0;
   ulonglong commit_calls= 0;
   ulonglong commit_failures= 0;
+  ulonglong skipped_ddl= 0;
   ulonglong flush_only_us= 0;
   ulonglong merge_us= 0;
   ulonglong last_flush_only_us= 0;
@@ -209,8 +212,11 @@ struct Statistics
   ulonglong max_background_checkpoint_us= 0;
   ulonglong apply_lock_waits= 0;
   ulonglong apply_lock_retries= 0;
+  ulonglong apply_lock_waiting_since= 0;
   ulonglong apply_lock_wait_us= 0;
   bool apply_lock_waiting= false;
+  bool apply_lock_late= false;
+  bool source_late= false;
 };
 
 static Statistics statistics;
@@ -239,6 +245,7 @@ static std::thread worker;
 static std::atomic<bool> terminating{false};
 static std::atomic<bool> requested{false};
 static std::atomic<uint64_t> generation{0};
+static std::atomic<uint64_t> stops{0}, stops_at_start{0};
 static plugin_ref engine= nullptr;
 static const duckdb_engine_api_v1 *engine_api= nullptr;
 static std::mutex shutdown_lock;
@@ -257,6 +264,15 @@ void WarnPositionCompaction(const char *error)
   if (before != 0 && now - before < 60) return;
   if (!last.compare_exchange_strong(before, now)) return;
   sql_print_warning("DuckDB CDC: compaction of the CDC position table failed: %s", error);
+}
+
+void NoteSkippedDdl(const std::string &statement, bool changes_queries)
+{
+  if (changes_queries)
+    sql_print_warning("DuckDB DT: not run on the target: %s; if queries on the target use this object, change it "
+                      "there too", statement.c_str());
+  else
+    sql_print_information("DuckDB DT: not run on the target: %s; it changes no rows", statement.c_str());
 }
 
 void WarnDdlMarker(const char *directory)
@@ -313,7 +329,7 @@ static void State(const std::string &value)
 
 static bool Active()
 {
-  return requested.load() && !terminating.load();
+  return requested.load() && !terminating.load() && stops.load() == stops_at_start.load();
 }
 
 static void Pause(unsigned milliseconds)
@@ -333,11 +349,14 @@ static void PauseWhileActive(std::chrono::milliseconds total, const std::atomic<
 class LockWait
 {
 public:
-  void Conflict(const std::string &error, const char *retry)
+  void Conflict(const LockConflict &conflict, const char *retry)
   {
+    const std::string error= conflict.what();
+    const bool lock_held= IsLockConflict(conflict.code);
     const auto now= std::chrono::steady_clock::now();
     const bool started= !active_;
     bool remind= false;
+    if (started) lock_= lock_held;
     if (started)
     {
       active_= true;
@@ -358,14 +377,21 @@ public:
       ++statistics.apply_lock_retries;
       statistics.apply_lock_wait_us+= Micros(now - mark_);
       statistics.apply_lock_waiting= true;
+      if (started) statistics.apply_lock_waiting_since= static_cast<ulonglong>(time(nullptr));
+      statistics.target_error= error;
+      if (late_.Turns(now - since_))
+        sql_print_error("DuckDB CDC: the applier has waited for 10 minutes and keeps trying: %s", error.c_str());
+      statistics.apply_lock_late= late_.Late();
       status_epoch.Publish();
     }
     mark_= now;
-    if (started)
+    if (started && !lock_held)
+      sql_print_warning("DuckDB CDC: the applier cannot go on for now; %s until it can: %s", retry, error.c_str());
+    else if (started)
       sql_print_warning("DuckDB CDC: a lock held by another session blocks the applier; %s "
                         "until the lock is released: %s", retry, error.c_str());
     else if (remind)
-      sql_print_warning("DuckDB CDC: the applier has been waiting for a lock for %llu s "
+      sql_print_warning("DuckDB CDC: the applier has been waiting for %llu s "
                         "(%llu attempts): %s", static_cast<ulonglong>(Micros(now - since_) / 1000000),
                         static_cast<ulonglong>(attempts_), error.c_str());
   }
@@ -378,11 +404,15 @@ public:
       StatsLock guard;
       statistics.apply_lock_wait_us+= Micros(now - mark_);
       statistics.apply_lock_waiting= false;
+      statistics.apply_lock_waiting_since= 0;
+      statistics.target_error.clear();
+      late_.End();
+      statistics.apply_lock_late= false;
       status_epoch.Publish();
     }
     if (resumed)
-      sql_print_information("DuckDB CDC: the lock wait ended after %llu ms and %llu attempts; "
-                            "the applier resumed", static_cast<ulonglong>(Micros(now - since_) / 1000),
+      sql_print_information("DuckDB CDC: the %s ended after %llu ms and %llu attempts; "
+                            "the applier resumed", lock_ ? "lock wait" : "wait", static_cast<ulonglong>(Micros(now - since_) / 1000),
                             static_cast<ulonglong>(attempts_));
   }
   std::chrono::milliseconds Backoff() const { return LockWaitBackoff(attempts_); }
@@ -392,7 +422,8 @@ private:
   {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(span).count());
   }
-  bool active_= false;
+  bool active_= false, lock_= false;
+  LateWait late_;
   uint64_t attempts_= 0;
   std::chrono::steady_clock::time_point since_, mark_, reminded_;
 };
@@ -564,6 +595,9 @@ static void Run()
     StatsLock guard;
     statistics.metrics_ready= 0;
     statistics.source_connected= 0;
+    statistics.error.clear();
+    statistics.source_error.clear();
+    statistics.target_error.clear();
     statistics.state= "RECOVERING";
     statistics.apply_stage= "RECOVERING";
   }
@@ -599,7 +633,7 @@ static void Run()
     }
     {
       StatsLock guard;
-      statistics.error= message;
+      statistics.source_error= message;
     }
     sql_print_error("DuckDB CDC: the source reader stopped: %s", message.c_str());
   };
@@ -609,7 +643,7 @@ static void Run()
     LockWait &wait;
     ~LockWaitScope() { wait.End(false); }
   } lock_wait_scope{lock_wait};
-  auto lock_retry= [&lock_wait, &reading](const std::string &error) {
+  auto lock_retry= [&lock_wait, &reading](const LockConflict &error) {
     lock_wait.Conflict(error, "the blocked statement is retried in place without a rollback");
     PauseWhileActive(lock_wait.Backoff(), reading);
     return Active() && reading.load();
@@ -634,7 +668,7 @@ static void Run()
       }
       catch (const LockConflict &error)
       {
-        lock_wait.Conflict(error.what(), "opening the applier is retried");
+        lock_wait.Conflict(error, "opening the applier is retried");
       }
       PauseWhileActive(lock_wait.Backoff(), reading);
     }
@@ -700,6 +734,7 @@ static void Run()
   config.tls_ca= Value(source_tls_ca);
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
+  std::atomic<bool> connected_before{false};
   std::atomic<bool> source_verified{!filtered};
   auto reader_failure_drained= [&] {
     {
@@ -877,25 +912,45 @@ static void Run()
     {
       std::string file= resume_file;
       uint64_t position= resume_position;
+      ReaderProgress progress(resume_file, resume_position);
+      bool blocked= false;
+      const auto unreachable= [&](const char *reason) {
+        StatsLock guard;
+        statistics.state= "CONNECTING";
+        statistics.source_connected= 0;
+        statistics.source_error= reason;
+        if (!statistics.source_late && WaitsTooLong(progress.Failing(std::chrono::steady_clock::now())))
+        {
+          statistics.source_late= true;
+          sql_print_error("DuckDB DT: nothing new has arrived from the source for 10 minutes and the reader keeps "
+                          "trying: %s", reason);
+        }
+      };
       while (reading.load() && Active())
       {
         flush_due();
         if (source_verified.load() && backpressure())
         {
+          const auto full_since= std::chrono::steady_clock::now();
           flush_group();
           State("BACKPRESSURE");
           Pause(100);
+          progress.Idle(std::chrono::steady_clock::now() - full_since);
           continue;
         }
         try
         {
           Reader connection(config);
           connection.Open(file, position);
+          progress.Connected();
+          blocked= false;
+          connected_before.store(true);
           source_verified.store(true);
           const bool full= backpressure();
           {
             StatsLock guard;
-            statistics.error.clear();
+            if (!statistics.source_late)
+              statistics.source_error.clear();
             if (!full)
             {
               statistics.state= "RUNNING";
@@ -907,13 +962,27 @@ static void Run()
           std::string transaction;
           bool standalone= false;
           RawEvent event;
+          bool ended= false;
           while (reading.load() && Active())
           {
             flush_due();
-            if (!connection.Next(event)) break;
+            if (!connection.Next(event))
+            {
+              ended= true;
+              break;
+            }
             if (event.bytes.size() < 19)
               throw std::runtime_error("CDC: invalid upstream event");
             unsigned type= static_cast<unsigned char>(event.bytes[4]);
+            if (progress.Received(event.file, event.next_position, type == 27))
+            {
+              StatsLock guard;
+              if (statistics.source_late)
+                statistics.source_error.clear();
+              statistics.source_late= false;
+              if (statistics.state == "CONNECTING")
+                statistics.state= "RUNNING";
+            }
             if (type == 15)
             {
               if (!transaction.empty())
@@ -921,9 +990,8 @@ static void Run()
               format= event.bytes;
               continue;
             }
-            if (filtered && type == 28)
-              throw std::runtime_error("CDC: upstream incident event is unsupported with table selection");
-            if (type == 28 || ((type == 5 || type == 13 || type == 14) && transaction.empty()))
+            if (type == 28) continue;
+            if ((type == 5 || type == 13 || type == 14) && transaction.empty())
               continue;
             if (type == 4 || type == 27 || type == 161 || type == 163 || type == 3)
             {
@@ -975,19 +1043,24 @@ static void Run()
             StatsLock guard;
             statistics.source_connected= 0;
           }
+          if (ended && progress.Ended(std::chrono::steady_clock::now()))
+            unreachable("DT reader: the source ended the stream");
         }
         catch (const ReaderError &error)
         {
-          if (!error.retryable)
+          if (!error.Passes(connected_before.load()))
             throw;
-          StatsLock guard;
-          statistics.state= "CONNECTING";
-          statistics.source_connected= 0;
-          statistics.error= error.what();
+          progress.Failed(std::chrono::steady_clock::now());
+          unreachable(error.what());
+          blocked= error.blocked;
         }
-        flush_due();
-        if (reading.load() && Active())
-          Pause(100);
+        const auto until= std::chrono::steady_clock::now() + ReconnectPause(blocked ? UINT64_MAX : progress.Failures());
+        do
+        {
+          flush_due();
+          if (reading.load() && Active())
+            Pause(100);
+        } while (reading.load() && Active() && std::chrono::steady_clock::now() < until);
       }
       flush_group();
     }
@@ -1005,6 +1078,7 @@ static void Run()
     {
       StatsLock guard;
       statistics.source_connected= 0;
+      statistics.source_late= false;
       statistics.buffered_records= 0;
       statistics.buffered_bytes= 0;
       reader_done.store(true);
@@ -1102,6 +1176,7 @@ static void Run()
     statistics.wait_committer_us+= stages.wait_committer_us;
     statistics.flush_us+= checkpoint;
     statistics.commit_us+= commit;
+    statistics.skipped_ddl= Applier::SkippedDdl();
     statistics.native_batches= Applier::NativeBatches();
     statistics.native_fallbacks= Applier::NativeFallbacks();
     statistics.position_compactions= Applier::PositionCompactions();
@@ -1120,7 +1195,7 @@ static void Run()
     locked();
   };
   auto reopen= [&](const LockConflict &error, bool recover) {
-    lock_wait.Conflict(error.what(), "the applier is reopened and resumes from the last committed position");
+    lock_wait.Conflict(error, "the applier is reopened and resumes from the last committed position");
     try { applier->Quiesce(); } catch (const LockConflict &) {}
     try { publish_timings(); } catch (...) {}
     {
@@ -1413,7 +1488,7 @@ static void Run()
         statistics.error= quiesce_error;
     }
     if (quiesce_lock)
-      sql_print_warning("DuckDB CDC: the last flush waited for a lock at shutdown and was rolled "
+      sql_print_warning("DuckDB CDC: the last flush could not finish at shutdown and was rolled "
                         "back; the next start replays it: %s", quiesce_error.c_str());
     else if (!quiesced)
       sql_print_error("DuckDB CDC: the last flush did not commit before shutdown: %s",
@@ -1478,7 +1553,11 @@ static void Loop()
       Pause(100);
       continue;
     }
-    attempted= generation.load();
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      attempted= generation.load();
+      stops_at_start.store(stops.load());
+    }
     try
     {
       Run();
@@ -1517,6 +1596,7 @@ static void UpdateEnabled(MYSQL_THD, st_mysql_sys_var *, void *ptr, const void *
     std::lock_guard<std::mutex> guard(lock);
     requested.store(value);
     generation.fetch_add(1);
+    if (!value) stops.fetch_add(1);
   }
   wake.notify_all();
 }
@@ -1664,6 +1744,28 @@ static int ShowString(MYSQL_THD, st_mysql_show_var *var, void *buf,
   {
     StatsLock guard;
     value= statistics.*member;
+  }
+  return ShowText(var, buf, value);
+}
+
+static int ShowError(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                     system_status_var *, enum_var_type)
+{
+  std::string value;
+  {
+    StatsLock guard;
+    value= statistics.error.empty() ? JoinReasons(statistics.source_error, statistics.target_error) : statistics.error;
+  }
+  return ShowText(var, buf, value);
+}
+
+static int ShowState(MYSQL_THD, st_mysql_show_var *var, void *buf,
+                     system_status_var *, enum_var_type)
+{
+  std::string value;
+  {
+    StatsLock guard;
+    value= statistics.apply_lock_late || statistics.source_late ? "ERROR" : statistics.state;
   }
   return ShowText(var, buf, value);
 }
@@ -1906,13 +2008,14 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), nullptr};
 
 st_mysql_show_var status[]= {
-    {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowString<&Statistics::state>), SHOW_SIMPLE_FUNC},
-    {"Duckdb_cdc_error", reinterpret_cast<char *>(ShowString<&Statistics::error>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowState), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_error", reinterpret_cast<char *>(ShowError), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_file", reinterpret_cast<char *>(ShowString<&Statistics::received_file>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_file", reinterpret_cast<char *>(ShowString<&Statistics::applied_file>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_stage", reinterpret_cast<char *>(ShowApplyStage), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_waits", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_waits>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_retries", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_retries>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_apply_lock_waiting_since", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_waiting_since>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_lock_wait_us", reinterpret_cast<char *>(ShowCounter<&Statistics::apply_lock_wait_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_position", reinterpret_cast<char *>(ShowCounter<&Statistics::received_position>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_position", reinterpret_cast<char *>(ShowCounter<&Statistics::applied_position>), SHOW_SIMPLE_FUNC},
@@ -1985,6 +2088,7 @@ st_mysql_show_var status[]= {
     {"Duckdb_cdc_last_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::last_clear_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_clear_us", reinterpret_cast<char *>(ShowCounter<&Statistics::clear_us>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_commit_calls", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_calls>), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_skipped_ddl", reinterpret_cast<char *>(ShowCounter<&Statistics::skipped_ddl>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_commit_failures", reinterpret_cast<char *>(ShowCounter<&Statistics::commit_failures>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_src_transactions", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::transactions>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_row_events", reinterpret_cast<char *>(ShowVolume<&VolumeCounters::row_events>), SHOW_SIMPLE_FUNC},

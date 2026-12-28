@@ -1,4 +1,5 @@
 #include "ddl.h"
+#include "skip_ddl.h"
 #include "table_filter.h"
 
 #include <iostream>
@@ -56,6 +57,10 @@ void Supported()
        "ALTER TABLE `app`.`t` ADD COLUMN `x` VARCHAR(12) NOT NULL DEFAULT 'it''s'", "ALTER");
   Good("ALTER TABLE t DROP x", "ALTER TABLE `app`.`t` DROP COLUMN `x`", "ALTER");
   Good("ALTER TABLE t DROP COLUMN `PRIMARY`", "ALTER TABLE `app`.`t` DROP COLUMN `PRIMARY`", "ALTER");
+  for (const auto &query : {"DROP TABLE t -- x", "DROP TABLE t --", "DROP TABLE t # x", "DROP /*x*/ TABLE t",
+                            "/* \xc3\xa9 */ DROP TABLE/**/t", "-- x\nDROP TABLE t", "# x ' ` \nDROP TABLE t",
+                            "DROP TABLE t /* , u */", "DROP -- /*\nTABLE t", "DROP TABLE t /*+ x *//* y */"})
+    Good(query, "DROP TABLE `app`.`t`", "DROP");
   Good("CREATE TABLE `t``x` (`c``d` TEXT DEFAULT 'x''); DROP TABLE app.t; --')",
        "CREATE TABLE `app`.`t``x` (`c``d` TEXT DEFAULT 'x''); DROP TABLE app.t; --') ENGINE=DuckDB",
        "CREATE", "t`x");
@@ -74,11 +79,55 @@ void Supported()
   for (const auto &type : types)
     Check(!PlanDdl("CREATE TABLE t (x " + type + ")", "app", "app").sql.empty(), type);
 }
+void Names()
+{
+  bool utf8 = true;
+  const std::string name = "\xd0\x98\xd0\xbc\xd1\x8f";
+  const auto good = [&](const std::string &query, const std::string &expected) {
+    const auto plan = PlanDdl(query, "app", "app", utf8);
+    Check(plan.sql == expected, query + " -> " + plan.sql);
+    Check(PlanDdl(plan.sql, "app", "app", utf8).sql == plan.sql, "canonical: " + query);
+  };
+  good("ALTER TABLE t ADD `a#b.c/d` INT", "ALTER TABLE `app`.`t` ADD COLUMN `a#b.c/d` INT");
+  good("ALTER TABLE t ADD COLUMN `" + name + "` INT", "ALTER TABLE `app`.`t` ADD COLUMN `" + name + "` INT");
+  good("ALTER TABLE t ADD " + name + " INT", "ALTER TABLE `app`.`t` ADD COLUMN `" + name + "` INT");
+  good("ALTER TABLE t DROP COLUMN `#`", "ALTER TABLE `app`.`t` DROP COLUMN `#`");
+  good("CREATE TABLE t (`№` INT, `x.y` INT, PRIMARY KEY(`№`), KEY `k." + name + "` (`x.y`))",
+       "CREATE TABLE `app`.`t` (`№` INT, `x.y` INT, PRIMARY KEY (`№`), KEY `k." + name + "` (`x.y`)) ENGINE=DuckDB");
+  good("CREATE TABLE t (`" + name + "` INT, PRIMARY KEY(`\xd0\xb8\xd0\xbc\xd1\x8f`))",
+       "CREATE TABLE `app`.`t` (`" + name + "` INT, PRIMARY KEY (`\xd0\xb8\xd0\xbc\xd1\x8f`)) ENGINE=DuckDB");
+  std::string longest;
+  for (unsigned i = 0; i < 64; ++i) longest += "\xd1\x8f";
+  good("ALTER TABLE t DROP `" + longest + "`", "ALTER TABLE `app`.`t` DROP COLUMN `" + longest + "`");
+  const auto bad = [&](const std::string &query, const std::string &reason, bool client = true) {
+    utf8 = client;
+    try { PlanDdl(query, "app", "app", utf8); }
+    catch (const std::runtime_error &error)
+    {
+      utf8 = true;
+      Check(std::string(error.what()).find(reason) != std::string::npos, query + " -> " + error.what());
+      return;
+    }
+    throw std::runtime_error("accepted: " + query);
+  };
+  bad("ALTER TABLE t ADD `" + name + "` INT", "did not use UTF-8", false);
+  bad("ALTER TABLE t ADD " + name + " INT", "did not use UTF-8", false);
+  bad("ALTER TABLE t ADD `a\\b` INT", "`a\\b` has a control character or a backslash");
+  bad("ALTER TABLE t ADD `a\nb` INT", "the name has a control character");
+  bad("ALTER TABLE t ADD `#mdb_row_no` INT", "reserved");
+  bad("DROP TABLE `" + name + "`", "`" + name + "` of a table");
+  bad("DROP TABLE `a#b`", "`a#b` of a table");
+  for (const auto &broken : {"\xd0", "\xff", "\xc0\xaf", "\xed\xa0\x80", "\xe0\x80\x80", "\xf0\x9f\x98\x80"})
+    bad("ALTER TABLE t ADD `x" + std::string(broken) + "` INT", "unsupported CDC DDL");
+  bad("ALTER TABLE t DROP `" + longest + "a`", "unsupported CDC DDL");
+  bad("ALTER TABLE t ADD x TEXT DEFAULT '" + name + "'", "a text value has letters outside ASCII");
+}
 void Rejected()
 {
   const std::vector<std::string> cases = {
-      "", " ", ";", "DROP TABLE t;", "DROP TABLE t; DROP DATABASE app", "DROP TABLE t -- x",
-      "DROP TABLE t--x", "DROP TABLE t # x", "DROP /*x*/ TABLE t", "DROP /*!50000 TABLE */ t",
+      "", " ", ";", "DROP TABLE t;", "DROP TABLE t; DROP DATABASE app", "DROP TABLE t -- x\n, u",
+      "DROP TABLE t--x", "DROP TABLE t # x\n, u", "DROP /*x TABLE t", "DROP /*!50000 TABLE */ t", "/*! DROP TABLE t */",
+      "/* x */", "DROP TABLE t /*/", "DROP TABLE t /* x */ */", "DROP TABLE t / * x */", "-- DROP TABLE t",
       "DROP /*M! TABLE */ t", "DROP TABLE t\nSELECT 1", "DROP TABLE t, u", "DROP TEMPORARY TABLE t",
       "DROP DATABASE app", "TRUNCATE TABLE t CASCADE", "RENAME TABLE t TO u, x TO y",
       "RENAME TABLE t TO other.u", "RENAME TABLE other.t TO u", "DROP TABLE other.t",
@@ -226,7 +275,7 @@ void Filtered()
       "DROP TABLE excluded.t, app.t", "RENAME TABLE excluded.t TO elsewhere.t, app.t TO app.next",
       "DROP TABLE sys.t", "DROP TABLE mysql.user", "DROP TABLE excluded.t.x"};
   for (const auto &query : unsupported) FilteredBad(query, selection);
-  for (const auto &suffix : {";", "; DROP TABLE app.t", " -- comment", " # comment", " /* comment */",
+  for (const auto &suffix : {";", "; DROP TABLE app.t", " --comment", " /*! comment */", " /*M! comment */",
                               " CASCADE", " SELECT 1", ", app.t"})
     FilteredBad(std::string("DROP TABLE excluded.t") + suffix, selection);
 }
@@ -254,6 +303,98 @@ void Boundaries()
     }
   }
 }
+void Skipped()
+{
+  const auto skip = [](const std::string &query, const std::string &what, bool queries = false,
+                       uint64_t sql_mode = 0) {
+    const auto found = myduck::cdc::SkipDdl(query, "app", false, sql_mode);
+    Check(found.has_value(), "not skipped: " + query);
+    Check(found->what == what && found->changes_queries == queries,
+          query + " -> " + found->what);
+  };
+  const std::string options = " (only indexes or options)";
+  skip("GRANT SELECT ON *.* TO 'u'@'%' IDENTIFIED BY 'secret'", "GRANT");
+  skip("/* \xc3\xa9 */ REVOKE ALL PRIVILEGES, GRANT OPTION FROM u", "REVOKE");
+  skip("CREATE USER 'u'@'%' IDENTIFIED BY 'secret'", "CREATE USER");
+  skip("CREATE OR REPLACE ROLE r", "CREATE ROLE");
+  skip("ALTER USER u ACCOUNT LOCK", "ALTER USER");
+  skip("DROP USER IF EXISTS u", "DROP USER");
+  skip("RENAME USER a TO b", "RENAME USER");
+  skip("SET PASSWORD FOR u = 'secret'", "SET PASSWORD or SET DEFAULT ROLE");
+  skip("set default role r for u", "SET PASSWORD or SET DEFAULT ROLE");
+  skip("FLUSH TABLES", "FLUSH");
+  skip("ANALYZE TABLE t PERSISTENT FOR ALL", "ANALYZE TABLE");
+  skip("optimize table a, b", "OPTIMIZE TABLE");
+  skip("CREATE VIEW v AS SELECT * FROM t WHERE x > 1", "CREATE VIEW app.v", true);
+  skip("CREATE OR REPLACE ALGORITHM=MERGE DEFINER=`a``b`@`%` SQL SECURITY INVOKER VIEW app.v (`\xc3\xa9`) AS SELECT 1",
+       "CREATE VIEW app.v", true);
+  skip("/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50013 DEFINER=root@localhost SQL SECURITY DEFINER */ "
+       "/*!50001 VIEW `v` AS select 1 */", "CREATE VIEW app.v", true);
+  skip("ALTER VIEW v AS SELECT 1", "ALTER VIEW app.v", true);
+  skip("DROP VIEW IF EXISTS v, other.w", "DROP VIEW app.v, other.w", true);
+  skip("CREATE DEFINER=root@my-host.example TRIGGER tr AFTER INSERT ON t FOR EACH ROW DELETE FROM u", "CREATE TRIGGER app.tr");
+  skip("CREATE DEFINER=CURRENT_USER() PROCEDURE p() DROP TABLE t", "CREATE PROCEDURE app.p", true);
+  skip("CREATE OR REPLACE AGGREGATE FUNCTION f(x INT) RETURNS INT RETURN 1", "CREATE FUNCTION app.f", true);
+  skip("CREATE PACKAGE BODY app.pb AS END", "CREATE PACKAGE BODY app.pb", true);
+  skip("ALTER EVENT e DISABLE", "ALTER EVENT app.e");
+  skip("DROP TRIGGER app.tr", "DROP TRIGGER app.tr");
+  skip("CREATE INDEX i USING BTREE ON t (a(5), b DESC) COMMENT 'x'", "CREATE INDEX i ON app.t");
+  skip("CREATE UNIQUE INDEX IF NOT EXISTS i ON app.t (a)", "CREATE INDEX i ON app.t");
+  skip("CREATE OR REPLACE UNIQUE INDEX i ON t (a)", "CREATE INDEX i ON app.t");
+  skip("DROP INDEX `i x` ON t", "DROP INDEX i x ON app.t");
+  skip("ALTER TABLE t ADD INDEX (a, b(3)) COMMENT 'a, b', ADD UNIQUE KEY u (c), ADD FULLTEXT f (d), "
+       "ADD CONSTRAINT c UNIQUE (e), ADD CONSTRAINT UNIQUE (g) USING HASH KEY_BLOCK_SIZE=4 NOT IGNORED, "
+       "ADD INDEX IF NOT EXISTS z USING BTREE (a DESC), ADD FULLTEXT KEY y (d) WITH PARSER n, ADD VECTOR INDEX (e) M=8 DISTANCE=cosine, DROP INDEX i, DROP KEY IF EXISTS `k`",
+       "ALTER TABLE app.t" + options);
+  skip("ALTER ONLINE TABLE IF EXISTS app.t WAIT 5 RENAME INDEX a TO b, ALTER INDEX b NOT IGNORED, ALGORITHM=INPLACE, "
+       "LOCK=NONE", "ALTER TABLE app.t" + options);
+  skip("ALTER TABLE t COMMENT='x' AUTO_INCREMENT=5, ENGINE = InnoDB, FORCE, DISABLE KEYS", "ALTER TABLE app.t" + options);
+  skip("CREATE USER 'DOM\\\\bob'@'%'", "CREATE USER");
+  skip("CREATE USER 'a\xff\nb'@'%'", "CREATE USER");
+  skip("ALTER TABLE t COMMENT='a\\'b \\\\'", "ALTER TABLE app.t" + options);
+  skip("ALTER TABLE t COMMENT='a\\'", "ALTER TABLE app.t" + options, false, 1ULL << 20);
+  skip("ALTER TABLE t ADD INDEX (a) COMMENT \"a\\\"", "ALTER TABLE app.t" + options, false, 4);
+  Check(!myduck::cdc::SkipDdl("ALTER TABLE t COMMENT='a\\'", "app"), "an unfinished string is skipped");
+  Check(!myduck::cdc::SkipDdl("ALTER TABLE t COMMENT='\xbf\\'', ADD x INT", "app"), "a multibyte client is skipped");
+  for (const std::string query : {"DROP INDEX `a\\b` ON t", "CREATE VIEW `a\\b` AS SELECT 1"})
+    Check(!myduck::cdc::SkipDdl(query, "app"), "skipped: " + query);
+  const std::string name = "\xd0\xb8\xd0\xbc\xd1\x8f";
+  for (const std::string query : {"ALTER TABLE t ADD INDEX `" + name + "` (`" + name + "`) COMMENT '" + name + "'",
+                                  "ALTER TABLE t ADD UNIQUE " + name + " (" + name + "), DROP KEY `" + name + "`",
+                                  "CREATE INDEX " + name + " ON t (a)", "DROP VIEW `" + name + "`"})
+  {
+    Check(!myduck::cdc::SkipDdl(query, "app"), "skipped without UTF-8: " + query);
+    Check(myduck::cdc::SkipDdl(query, "app", true).has_value(), "not skipped: " + query);
+  }
+  for (const std::string query : {"ALTER TABLE t ADD " + name + " INT", "ALTER TABLE t ADD INDEX (" + name + "), DROP " + name,
+                                  "ALTER TABLE t ADD INDEX (" + name + ") " + name, "CREATE TABLE " + name + " (a INT)"})
+    Check(!myduck::cdc::SkipDdl(query, "app", true), "skipped: " + query);
+  for (const auto &query : {
+           "", "CREATE", "CREATE TABLE view (x INT)", "CREATE TABLE t AS SELECT 1", "CREATE OR REPLACE TABLE t (x INT)",
+           "DROP TABLE t", "DROP TABLE view", "TRUNCATE TABLE t", "RENAME TABLE user TO u", "CREATE DATABASE d",
+           "DROP DATABASE d", "ALTER DATABASE d CHARACTER SET latin1", "CREATE SEQUENCE s", "SET x = 1",
+           "REPAIR TABLE t", "ANALYZE DELETE FROM t", "INSERT INTO t VALUES (1)", "DELETE FROM t", "CALL p()",
+           "CREATE UNIQUE VIEW v AS SELECT 1", "CREATE UNIQUE TABLE t (x INT)", "ALTER INDEX i ON t",
+           "DROP INDEX `PRIMARY` ON t", "DROP INDEX i", "/*! CREATE */ VIEW v AS SELECT 1",
+           "/*!100000 CREATE */ VIEW v AS SELECT 1", "/*!50700 CREATE */ VIEW v AS SELECT 1", "/* CREATE VIEW v AS SELECT 1",
+           "/*!!50001 CREATE */ VIEW v AS SELECT 1", "/*M!100001 CREATE */ VIEW v AS SELECT 1",
+           "ALTER TABLE t", "ALTER TABLE t ADD COLUMN x INT", "ALTER TABLE t ADD x INT", "ALTER TABLE t ADD `key` INT",
+           "ALTER TABLE t ADD INDEX i (a), ADD x INT", "ALTER TABLE t ADD INDEX i (a), DROP x",
+           "ALTER TABLE t ADD PRIMARY KEY (a)", "ALTER TABLE t DROP PRIMARY KEY", "ALTER TABLE t DROP KEY `primary`",
+           "ALTER TABLE t ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES u (a)", "ALTER TABLE t DROP CONSTRAINT c",
+           "ALTER TABLE t ADD CONSTRAINT c PRIMARY KEY (a)", "ALTER TABLE t DROP FOREIGN KEY c",
+           "ALTER TABLE t ADD vector INT", "ALTER TABLE t ADD vector INT(11)", "ALTER TABLE t ADD vector VARCHAR(10) DEFAULT 'a'",
+           "ALTER TABLE t ADD INDEX i (a), ADD vector INT AFTER id", "ALTER TABLE t ADD INDEX i (a) AFTER b",
+           "ALTER TABLE t ADD INDEX i (a /*M!999999 ( */ ), DROP COLUMN b /*M!999999 ) */", "CREATE VIEW `a\nb` AS SELECT 1",
+           "ALTER TABLE t ADD INDEX i (a) PARTITION BY HASH (a)",
+           "ALTER TABLE t ADD INDEX i (`a\nb`)", "ALTER TABLE t ADD INDEX i (`a\\b`)", "CREATE USER `\xbf`@'%'", "ALTER TABLE t REMOVE PARTITIONING",
+           "ALTER TABLE t ADD INDEX i (a", "ALTER TABLE t ADD INDEX i (a))", "ALTER TABLE t ADD INDEX i (a);DROP TABLE t",
+           "ALTER TABLE t ENGINE=MyISAM", "ALTER TABLE t COMMENT='x' DEFAULT CHARSET=latin1",            "ALTER TABLE t CONVERT TO CHARACTER SET latin1", "ALTER TABLE t RENAME TO u", "ALTER TABLE t RENAME u",
+           "ALTER TABLE t RENAME COLUMN a TO b", "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1", "ALTER TABLE t ALTER a DROP DEFAULT",
+           "ALTER IGNORE TABLE t ADD UNIQUE (a)", "ALTER TABLE t MODIFY a INT", "ALTER TABLE t ORDER BY a",
+           "ALTER TABLE t DROP PARTITION p", "ALTER TABLE t DISCARD TABLESPACE", "ALTER TABLE t FORCE, DROP COLUMN a"})
+    Check(!myduck::cdc::SkipDdl(query, "app"), std::string("skipped: ") + query);
+}
 }
 
 int main()
@@ -262,8 +403,10 @@ int main()
   {
     Supported();
     Rejected();
+    Names();
     Filtered();
     Boundaries();
+    Skipped();
     std::cout << "CDC DDL tests passed\n";
     return 0;
   }

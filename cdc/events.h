@@ -21,6 +21,8 @@ struct QueryEvent
 {
   std::string database;
   std::string query;
+  unsigned client_collation= 0;
+  uint64_t sql_mode= 0;
 };
 
 struct RowCounts
@@ -40,6 +42,8 @@ struct Effects
   bool rollback= false;
   bool transaction_end= false;
 };
+
+bool DropRolledBack(const std::string &payload, std::string &kept);
 
 class RowShapeCache
 {
