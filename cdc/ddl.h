@@ -1,12 +1,14 @@
 #pragma once
 
+#include "table_filter.h"
+
 #include <cstddef>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace myduck::cdc
 {
-
-class TableSelection;
 
 struct DdlPlan
 {
@@ -17,6 +19,7 @@ struct DdlPlan
   std::string database;
   std::string new_database;
   bool selected = true;
+  std::vector<std::pair<TableKey, TableKey>> renames;
 };
 
 size_t SkipComment(const std::string &query, size_t offset);

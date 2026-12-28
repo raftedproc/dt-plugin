@@ -45,6 +45,36 @@ struct Effects
 
 bool DropRolledBack(const std::string &payload, std::string &kept);
 
+struct ParentValue
+{
+  enum Kind { Null, Integer, Text, Date, Decimal, Unsupported };
+  Kind kind= Null;
+  std::string bytes;
+};
+
+struct ParentChange
+{
+  TableKey table;
+  bool update= false;
+  size_t statements= 0;
+  std::vector<size_t> columns;
+  std::vector<std::vector<ParentValue>> before;
+  std::vector<std::vector<ParentValue>> after;
+  std::shared_ptr<const std::vector<TableKey>> written;
+};
+
+struct ParentTables
+{
+  virtual ~ParentTables()= default;
+  virtual const std::vector<size_t> *Columns(const TableKey &table, uint64_t count) const= 0;
+};
+
+std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
+                                        const TableSelection *selection= nullptr,
+                                        bool uncertain_parent= false);
+
+bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence);
+
 class RowShapeCache
 {
 public:

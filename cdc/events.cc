@@ -2,7 +2,9 @@
 #include "crc32.h"
 #include "skip_ddl.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -383,6 +385,7 @@ struct ColumnSkip
   uint8_t width= 0;
   uint8_t precision= 0;
   uint8_t scale= 0;
+  uint8_t type= 0;
 };
 
 struct RowShape
@@ -511,6 +514,7 @@ RowShape BuildRowShape(std::string_view event, size_t end)
       ColumnSkip column;
       if (!ColumnFromMap(type, event, offset, metadata_end, column))
         return shape;
+      column.type= type;
       shape.columns.push_back(column);
     }
     Require(offset == metadata_end, "table-map metadata length mismatch");
@@ -523,8 +527,12 @@ RowShape BuildRowShape(std::string_view event, size_t end)
   return shape;
 }
 
-size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowShape &shape)
+using ImageFields= std::vector<std::string_view>;
+
+size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowShape &shape,
+                 ImageFields *fields= nullptr)
 {
+  if (fields) fields->assign(shape.count, std::string_view());
   const size_t bitmap= (shape.count + 7) / 8;
   if (bitmap > end - offset)
     return 0;
@@ -554,6 +562,7 @@ size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowSha
     }
     if (width > end - offset)
       return 0;
+    if (fields) (*fields)[c]= event.substr(offset, width);
     offset+= width;
   }
   return offset;
@@ -798,6 +807,216 @@ struct RowShapeCache::Impl
     CountRowEvent(event, type, offset, end, entry->shape, counts);
   }
 };
+
+namespace
+{
+std::string DateText(std::string_view bytes)
+{
+  unsigned value= 0;
+  for (size_t i= 0; i < bytes.size(); ++i) value|= unsigned(static_cast<unsigned char>(bytes[i])) << (8 * i);
+  char text[32];
+  std::snprintf(text, sizeof(text), "%04u-%02u-%02u", value >> 9, (value >> 5) & 15, value & 31);
+  return text;
+}
+
+std::string DecimalText(std::string_view bytes, unsigned precision, unsigned scale)
+{
+  static const unsigned width[]= {0, 1, 1, 2, 2, 3, 3, 4, 4, 4};
+  std::string copy(bytes);
+  if (copy.empty() || scale > precision) return {};
+  const bool negative= !(static_cast<unsigned char>(copy[0]) & 0x80);
+  copy[0]^= char(0x80);
+  if (negative)
+    for (char &c : copy) c= char(~c);
+  size_t offset= 0;
+  std::string out= negative ? "-" : "";
+  const auto group= [&](unsigned digits) {
+    if (!digits) return;
+    uint32_t value= 0;
+    for (unsigned i= 0; i < width[digits] && offset < copy.size(); ++i)
+      value= value << 8 | static_cast<unsigned char>(copy[offset++]);
+    const auto text= std::to_string(value);
+    out+= std::string(digits > text.size() ? digits - text.size() : 0, '0') + text;
+  };
+  const unsigned whole= precision - scale;
+  group(whole % 9);
+  for (unsigned i= 0; i < whole / 9; ++i) group(9);
+  if (!whole) out+= '0';
+  if (scale) out+= '.';
+  for (unsigned i= 0; i < scale / 9; ++i) group(9);
+  group(scale % 9);
+  return out;
+}
+
+std::vector<ParentValue> ReferencedValues(const RowShape &shape, const std::vector<size_t> &columns,
+                                          const ImageFields &fields)
+{
+  std::vector<ParentValue> values;
+  values.reserve(columns.size());
+  for (size_t c : columns)
+  {
+    ParentValue value;
+    if (fields[c].data())
+    {
+      const uint8_t type= shape.columns[c].type;
+      if (type == 1 || type == 2 || type == 3 || type == 8 || type == 9)
+        value.kind= ParentValue::Integer;
+      else if (type == 15 || type == 253 || (type == 254 && shape.columns[c].kind == Skip::Length))
+        value.kind= ParentValue::Text;
+      else if (type == 10 || type == 14)
+        value.kind= ParentValue::Date;
+      else if (type == 246)
+        value.kind= ParentValue::Decimal;
+      else
+        value.kind= ParentValue::Unsupported;
+      if (value.kind == ParentValue::Date)
+        value.bytes= DateText(fields[c]);
+      else if (value.kind == ParentValue::Decimal)
+        value.bytes= DecimalText(fields[c], shape.columns[c].precision, shape.columns[c].scale);
+      else
+        value.bytes= std::string(fields[c]);
+    }
+    values.push_back(std::move(value));
+  }
+  return values;
+}
+
+bool SameValues(const std::vector<ParentValue> &a, const std::vector<ParentValue> &b)
+{
+  for (size_t i= 0; i < a.size(); ++i)
+    if (a[i].kind != b[i].kind || a[i].bytes != b[i].bytes) return false;
+  return true;
+}
+}
+
+std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
+                                        const TableSelection *selection, bool uncertain_parent)
+{
+  struct Mapped
+  {
+    TableKey table;
+    RowShape shape;
+    const std::vector<size_t> *columns;
+    bool selected;
+  };
+  std::vector<ParentChange> result;
+  std::vector<std::pair<uint64_t, Mapped>> maps;
+  std::vector<TableKey> written;
+  size_t statements= 0, first= 0;
+  bool checksum= false, selected_rows= false;
+  for (auto event : EventRange(payload))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    if (type == 15)
+    {
+      Require(event.size() >= 24, "invalid format context");
+      checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+      continue;
+    }
+    const bool row= (type >= 23 && type <= 25) || (type >= 30 && type <= 32);
+    if (type != 19 && !row) continue;
+    Require(event.size() >= 27 + (checksum ? 4u : 0u), "truncated row event");
+    const size_t end= event.size() - (checksum ? 4 : 0);
+    size_t offset= 19;
+    const uint64_t id= Number(event, offset, end, 6);
+    const uint64_t flags= Number(event, offset, end, 2);
+    if (type == 19)
+    {
+      Mapped mapped{{}, BuildRowShape(event, end), nullptr, true};
+      Require(mapped.shape.named, "invalid table map");
+      mapped.table= {mapped.shape.database, mapped.shape.table};
+      if (selection) mapped.selected= selection->Matches(mapped.table);
+      mapped.columns= parents.Columns(mapped.table, mapped.shape.count);
+      auto found= maps.begin();
+      while (found != maps.end() && found->first != id) ++found;
+      if (found == maps.end()) maps.emplace_back(id, std::move(mapped));
+      else found->second= std::move(mapped);
+      continue;
+    }
+    auto found= maps.begin();
+    while (found != maps.end() && found->first != id) ++found;
+    Require(found != maps.end(), "row event without corresponding table map");
+    const Mapped &mapped= found->second;
+    if (mapped.selected) selected_rows= true;
+    const bool update= type == 24 || type == 31;
+    const bool erase= type == 25 || type == 32;
+    if (!erase && std::none_of(written.begin(), written.end(), [&](const TableKey &table) {
+          return table.database == mapped.table.database && table.table == mapped.table.table;
+        }))
+      written.push_back(mapped.table);
+    if (mapped.columns && (update || erase) && !(flags & 2))
+    {
+      if (uncertain_parent && !mapped.selected)
+        throw std::runtime_error("DT foreign keys: the columns of " + mapped.table.database + "." + mapped.table.table +
+                                 " cannot be verified before its foreign keys were read; include the parent or take a new snapshot");
+      Require(mapped.shape.known, "cannot read the key of a table with cascading foreign keys");
+      if (type >= 30)
+      {
+        const auto extra= Number(event, offset, end, 2);
+        Require(extra >= 2 && extra - 2 <= end - offset, "invalid row extra data");
+        offset+= extra - 2;
+      }
+      const RowShape &shape= mapped.shape;
+      Require(Packed(event, offset, end) == shape.count, "row column count differs from table map");
+      const size_t bitmap= (shape.count + 7) / 8;
+      for (unsigned image= 0; image < (update ? 2u : 1u); ++image, offset+= bitmap)
+      {
+        Require(bitmap <= end - offset, "truncated row column bitmap");
+        for (uint64_t c= 0; c < shape.count; ++c)
+          Require(static_cast<unsigned char>(event[offset + c / 8]) & (1 << (c % 8)),
+                  "tables with cascading foreign keys require FULL row images");
+      }
+      ParentChange change;
+      change.table= mapped.table;
+      change.update= update;
+      change.columns= *mapped.columns;
+      ImageFields fields;
+      while (offset < end)
+      {
+        offset= SkipImage(event, offset, end, shape, &fields);
+        Require(offset != 0, "malformed row image");
+        auto before= ReferencedValues(shape, change.columns, fields);
+        if (update)
+        {
+          offset= SkipImage(event, offset, end, shape, &fields);
+          Require(offset != 0, "malformed row image");
+          auto after= ReferencedValues(shape, change.columns, fields);
+          if (SameValues(before, after)) continue;
+          change.after.push_back(std::move(after));
+        }
+        change.before.push_back(std::move(before));
+      }
+      if (!change.before.empty()) result.push_back(std::move(change));
+    }
+    if (flags & 1)
+    {
+      if (!selection || selected_rows) ++statements;
+      const auto shared= std::make_shared<const std::vector<TableKey>>(written);
+      for (; first < result.size(); ++first)
+      {
+        result[first].statements= statements;
+        result[first].written= shared;
+      }
+      written.clear();
+      maps.clear();
+      selected_rows= false;
+    }
+  }
+  return result;
+}
+
+bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence)
+{
+  for (auto event : EventRange(payload))
+  {
+    if (static_cast<unsigned char>(event[4]) != 162) continue;
+    size_t offset= 19;
+    sequence= Number(event, offset, event.size(), 8);
+    domain= static_cast<uint32_t>(Number(event, offset, event.size(), 4));
+    return true;
+  }
+  return false;
+}
 
 RowShapeCache::RowShapeCache() : impl_(std::make_unique<Impl>()) {}
 RowShapeCache::~RowShapeCache()= default;

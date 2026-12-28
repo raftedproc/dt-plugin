@@ -555,7 +555,7 @@ def prepare():
     start(base, 'source', source_extra(base))
     sql(base, 'source', "CREATE DATABASE sbtest; CREATE USER 'bench'@'127.0.0.1' IDENTIFIED BY '" + PASSWORD +
         "'; GRANT ALL ON sbtest.* TO 'bench'@'127.0.0.1'; GRANT BINLOG ADMIN ON *.* TO 'bench'@'127.0.0.1'; CREATE USER 'cdc'@'127.0.0.1' IDENTIFIED BY '" + PASSWORD +
-        "' REQUIRE SSL; GRANT REPLICATION SLAVE ON *.* TO 'cdc'@'127.0.0.1'")
+        "' REQUIRE SSL; GRANT REPLICATION SLAVE, REFERENCES ON *.* TO 'cdc'@'127.0.0.1'")
     log('sysbench prepare', a.tables, 'x', a.rows)
     sysbench(base, ['--threads=' + str(a.tables), 'prepare'], 'prepare', timeout=7200)
     if a.decimal_table:
