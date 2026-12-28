@@ -488,6 +488,30 @@ def altered_unchecked():
     c.check('nothing of it arrived', rows('target', 'r'), [])
 
 
+def restarted_log():
+    c.setup()
+    c.sql('source', 'RESET MASTER')
+    c.stop('target')
+    c.SUMMARY.pop('initial_coordinates', None)
+    head = c.source_head()
+    c.COMMANDS['target'] = [flag for flag in c.COMMANDS['target']
+                            if not flag.startswith(('--duckdb-cdc-source-file=', '--duckdb-cdc-source-position='))]
+    c.COMMANDS['target'] += ['--duckdb-cdc-source-file=' + head[0], '--duckdb-cdc-source-position=' + head[1]]
+    c.SUMMARY['initial_coordinates'] = {'file': head[0], 'position': int(head[1])}
+    c.start('target')
+    enable()
+    write('INSERT INTO cdc_test.t VALUES(4,4)')
+    follows('a row before the restart of the log', 't')
+    c.stop('target')
+    c.stop('source')
+    c.start('source')
+    time.sleep(1.1)
+    write('RESET MASTER; INSERT INTO cdc_test.t VALUES(5,5); INSERT INTO cdc_test.t VALUES(6,6)')
+    c.start('target')
+    c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
+    refused('the new log fits the old position', 'anew')
+
+
 TWO = 'INSERT INTO cdc_test.r VALUES(1,1,5),(2,2,6)'
 PLAIN = 'id INT PRIMARY KEY, a INT, b INT'
 REFUSALS = {
@@ -510,7 +534,7 @@ REFUSALS = {
 
 
 SCENARIOS = {'names': names, 'special_names': special_names, 'database_name': database_name, 'table_list': table_list,
-             'charsets': charsets, 'preserved': preserved, 'ascii_changed':
+             'charsets': charsets, 'restarted_log': restarted_log, 'preserved': preserved, 'ascii_changed':
              ascii_changed, 'logged_charset': logged_charset, 'unconvertible': unconvertible, 'cascade_key':
              cascade_key, 'text_types': text_types, 'unique_source': unique_source, 'analyzed': analyzed,
              'slow_definition': slow_definition, 'same_second': same_second, 'altered_unchecked': altered_unchecked, 'mixed_key': mixed_key, 'ascii_sets': ascii_sets, 'indexed_while_waiting': indexed_while_waiting, 'large_text': large_text, 'sequence': sequence, 'altered_later':

@@ -964,6 +964,7 @@ static void Run()
   };
   const std::string resume_file= last.sequence ? last.source_file : checkpoint.file;
   const uint64_t resume_position= last.sequence ? last.source_position : checkpoint.position;
+  std::pair<std::string, uint32_t> log_file= applier->SourceLog();
   std::thread reader([&] {
     try
     {
@@ -1059,6 +1060,11 @@ static void Run()
               if (!transaction.empty())
                 throw std::runtime_error("CDC: format changed inside a transaction");
               format= event.bytes;
+              const uint32_t created= EventLength(format.data());
+              if (created && event.file == log_file.first && log_file.second && created != log_file.second)
+                throw std::runtime_error("DT: the source has started its log " + event.file + " anew, so changes may be "
+                                         "missing; take a new snapshot");
+              if (created) log_file= {event.file, created};
               continue;
             }
             if (type == 28) continue;

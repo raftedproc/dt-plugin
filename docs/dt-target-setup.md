@@ -531,6 +531,8 @@ Limits:
 - `CREATE TABLE ... SELECT` on the source delays the first change of a table that was not read yet by up to 30 seconds;
 - after deleting the checkpoints by hand, delete `_duckdb_cdc`.`source_log` as well, or the stream may stop and say that the source has started its log anew.
 
+The stream also stops if the source has started a log file anew under the same name, because changes may be missing.
+
 ## 9. MVP limitations
 
 Apply speed, measured bottlenecks and speedup ideas: `docs/dt-apply-speed-changes.md`, section Bottlenecks and leads.

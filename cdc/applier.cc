@@ -208,6 +208,7 @@ std::string StringMetadata(bool fixed, uint64_t octets)
   const auto byte = [](uint64_t value) { return std::string(1, static_cast<char>(value & 255)); };
   return fixed ? byte(254 ^ ((octets & 0x300) >> 4)) + byte(octets) : byte(octets) + byte(octets >> 8);
 }
+constexpr const char *LOG = "`_duckdb_cdc`.`source_log`";
 constexpr const char *CP = "`_duckdb_cdc`.`checkpoints`";
 constexpr const char *INTENT = "`_duckdb_cdc`.`ddl_intents`";
 constexpr const char *JOURNAL = "`_duckdb_cdc`.`ddl_recovery`";
@@ -537,6 +538,8 @@ struct Applier::Impl : Link
   std::map<TableKey, bool, TableKeyLess> checked;
   NativeBatch native;
   SourceQuery source_query;
+  std::string log_file;
+  uint32_t log_created = 0;
   std::map<TableKey, Definition, TableKeyLess> definitions;
   std::map<TableKey, std::unique_ptr<TableRewrite>, TableKeyLess> rewrites;
   struct Check
@@ -685,6 +688,9 @@ struct Applier::Impl : Link
     Validate("_duckdb_cdc", "checkpoints");
     Validate("_duckdb_cdc", "ddl_intents");
     Validate("_duckdb_cdc", "ddl_recovery");
+    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + LOG +
+        " (`stream` VARBINARY(255) PRIMARY KEY, `file` LONGBLOB NOT NULL, `created` BIGINT UNSIGNED NOT NULL) ENGINE=DuckDB");
+    Validate("_duckdb_cdc", "source_log");
     Validate("_duckdb_cdc", "foreign_keys");
     Require(Sql(std::string("SELECT `stream` FROM ") + INTENT + " LIMIT 1", 1).empty(),
             "unresolved DDL intent from legacy format; manual catalog reconciliation required");
@@ -705,6 +711,11 @@ struct Applier::Impl : Link
     }
     Require(checkpoint.file.size() <= 4096 && checkpoint.position >= 4,
             "invalid stored checkpoint coordinates");
+    for (const auto &row : Sql(std::string("SELECT `file`,`created` FROM ") + LOG + predicate, 2))
+    {
+      log_file = row[0];
+      log_created = static_cast<uint32_t>(Number(row[1]));
+    }
     inject_count = inject_requested;
     pipeline = pipeline_requested;
     staged = checkpoint;
@@ -2375,6 +2386,20 @@ struct Applier::Impl : Link
   }
   std::set<std::pair<std::string, std::string>> apart;
   std::function<bool()> active = [] { return true; };
+  void RememberLog(const SpoolRecord &record)
+  {
+    if (record.source_file == log_file || record.payload.size() < 19 || record.payload[4] != 15 ||
+        record.payload.size() == EventLength(record.payload.data() + 9)) return;
+    const uint32_t created = EventLength(record.payload.data());
+    if (!created) return;
+    Sql("BEGIN");
+    Sql(std::string("DELETE FROM ") + LOG + predicate);
+    Sql(std::string("INSERT INTO ") + LOG + " VALUES (" + Hex(stream) + "," + Hex(record.source_file) + "," +
+        std::to_string(created) + ")");
+    Commit();
+    log_file = record.source_file;
+    log_created = created;
+  }
   size_t Apply(const std::vector<SpoolRecord> &records)
   {
     Require(!failed, "applier failed; reopen and reconcile any DDL intent");
@@ -2384,6 +2409,7 @@ struct Applier::Impl : Link
     size_t begin = 0;
     while (begin < records.size() && records[begin].sequence <= done) ++begin;
     if (begin == records.size()) return begin;
+    RememberLog(records[begin]);
     uint64_t next = done;
     std::vector<Effects> effects;
     std::vector<std::vector<ParentChange>> changes;
@@ -2561,6 +2587,7 @@ Applier::Applier(const std::string &database, const std::string &stream,
 }
 Applier::~Applier() = default;
 void Applier::UseDdlDirectory(DdlMarkerDirectory directory) { impl_->ddl_directory = std::move(directory); }
+std::pair<std::string, uint32_t> Applier::SourceLog() const { return {impl_->log_file, impl_->log_created}; }
 void Applier::UseForeignKeys(bool enabled, bool folded) { impl_->UseForeignKeys(enabled, folded); }
 void Applier::UseSourceQuery(SourceQuery query) { impl_->source_query = std::move(query); }
 const char *Applier::CascadeState() const
