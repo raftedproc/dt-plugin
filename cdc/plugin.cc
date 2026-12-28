@@ -666,6 +666,22 @@ static void Run()
     PauseWhileActive(lock_wait.Backoff(), reading);
     return Active() && reading.load();
   };
+  ReaderConfig config;
+  std::atomic<bool> connected_before{false};
+  auto source_query= [&config, &connected_before](const std::string &query, unsigned fields) {
+    try
+    {
+      return QuerySource(config, query, fields);
+    }
+    catch (const ReaderError &error)
+    {
+      if (error.code == 1203 || error.code == 1226)
+        throw std::runtime_error(std::string(error.what()) + "; the source account needs a second connection for "
+                                 "questions about table definitions, raise its MAX_USER_CONNECTIONS");
+      if (error.Passes(connected_before.load())) throw LockConflict(0, error.what());
+      throw;
+    }
+  };
   std::string directory= Value(spool_directory);
   if (directory.empty())
     directory= std::string(mysql_real_data_home) + "/duckdb_cdc";
@@ -682,6 +698,7 @@ static void Run()
         opened->Accumulate(apply_accumulate, accumulate_bytes);
         opened->UseForeignKeys(cascades, lower_case_table_names != 0);
         opened->WhileActive([] { return Active(); });
+        opened->UseSourceQuery(source_query);
         if (recover) opened->Recover();
         applier= std::move(opened);
         return true;
@@ -748,7 +765,6 @@ static void Run()
   }
   RemoveBigTransactions(spool.DirectoryFd(), big_files);
   std::atomic<uint64_t> big_bytes{BigTransactionBytes(spool.DirectoryFd())};
-  ReaderConfig config;
   config.host= Value(source_host);
   config.port= source_port;
   config.user= Value(source_user);
@@ -758,7 +774,6 @@ static void Run()
   config.tls_ca= Value(source_tls_ca);
   config.tls_cert= Value(source_tls_cert);
   config.tls_key= Value(source_tls_key);
-  std::atomic<bool> connected_before{false};
   std::atomic<bool> source_verified{!filtered};
   std::atomic<bool> schema_known{!applier->NeedsForeignKeys()};
   std::atomic<bool> schema_wanted{false};

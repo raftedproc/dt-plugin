@@ -328,6 +328,20 @@ void SourceTables::ReachAnnounced()
   ending_.clear();
 }
 
+static std::vector<TableKey> Dropped(const DdlPlan &plan)
+{
+  auto tables = plan.dropped;
+  tables.insert(tables.end(), plan.excluded_dropped.begin(), plan.excluded_dropped.end());
+  return tables;
+}
+
+static std::vector<std::pair<TableKey, TableKey>> Renames(const DdlPlan &plan)
+{
+  auto renames = plan.renames;
+  renames.insert(renames.end(), plan.excluded_renames.begin(), plan.excluded_renames.end());
+  return renames;
+}
+
 bool SourceTables::Follow(const DdlPlan &plan)
 {
   if (waiting_.empty()) return false;
@@ -337,8 +351,8 @@ bool SourceTables::Follow(const DdlPlan &plan)
     missing_.erase(Key({plan.database, plan.table}));
     created_.insert(Key({plan.database, plan.table}));
   }
-  if (plan.operation == "DROP") created_.erase(Key({plan.database, plan.table}));
-  for (const auto &rename : plan.renames)
+  for (const auto &table : Dropped(plan)) created_.erase(Key(table));
+  for (const auto &rename : Renames(plan))
   {
     const bool created = created_.erase(Key(rename.first)) != 0;
     if (created) created_.insert(Key(rename.second));
@@ -490,9 +504,22 @@ bool Cascades::Unsettled(const DdlPlan &plan) const
       if (Same(key.child, table) || Same(key.parent, table)) return true;
     return false;
   };
-  for (const auto &rename : plan.renames)
+  for (const auto &rename : Renames(plan))
     if (used(rename.first) || used(rename.second)) return true;
-  return (plan.operation == "DROP" || plan.operation == "CREATE") && used({plan.database, plan.table});
+  const auto dropped = Dropped(plan);
+  if (std::any_of(dropped.begin(), dropped.end(), used)) return true;
+  return plan.operation == "CREATE" && used({plan.database, plan.table});
+}
+
+bool Cascades::ActsOn(const TableKey &child) const
+{
+  return std::any_of(keys_.begin(), keys_.end(), [&](const ForeignKey &key) { return Same(key.child, child); });
+}
+
+bool Cascades::Involves(const TableKey &table) const
+{
+  return std::any_of(keys_.begin(), keys_.end(),
+                     [&](const ForeignKey &key) { return Same(key.child, table) || Same(key.parent, table); });
 }
 
 bool Cascades::IsParent(const TableKey &table) const { return watched_.count(Key(table)) != 0; }
@@ -841,25 +868,31 @@ bool Cascades::Follow(const DdlPlan &plan)
   bool changed = false;
   times_.clear();
   primary_.clear();
+  const auto renames = Renames(plan);
   for (const auto &key : keys_)
   {
     if (!key.absent) continue;
     const bool made = plan.operation == "CREATE" && Same(key.parent, table);
-    if (made || std::any_of(plan.renames.begin(), plan.renames.end(),
+    if (made || std::any_of(renames.begin(), renames.end(),
                             [&](const std::pair<TableKey, TableKey> &rename) { return Same(key.parent, rename.second); }))
       throw std::runtime_error("DT foreign keys: " + Name(key.parent) + " was created on the source and " + Name(key.child) +
                                " has a cascading foreign key to it; take a new snapshot");
   }
+  if (plan.operation == "ALTER" && !plan.selected && IsParent(table))
+    throw std::runtime_error("DT foreign keys: " + Name(table) + " is not transferred, but transferred tables "
+                             "cascade from it, and its columns changed; take a new snapshot");
   if (plan.operation == "DROP")
   {
-    const auto end = std::remove_if(keys_.begin(), keys_.end(),
-                                    [&](const ForeignKey &key) { return Same(key.child, table); });
+    const auto tables = Dropped(plan);
+    const auto end = std::remove_if(keys_.begin(), keys_.end(), [&](const ForeignKey &key) {
+      return std::any_of(tables.begin(), tables.end(), [&](const TableKey &dropped) { return Same(key.child, dropped); });
+    });
     changed = end != keys_.end();
     keys_.erase(end, keys_.end());
   }
-  else if (plan.operation == "RENAME")
+  else if (!renames.empty())
   {
-    for (const auto &rename : plan.renames)
+    for (const auto &rename : renames)
     {
       if (IsParent(rename.second) && !selected_(rename.second))
         throw std::runtime_error("DT foreign keys: " + Name(rename.second) + " is not transferred, but transferred "
@@ -874,7 +907,7 @@ bool Cascades::Follow(const DdlPlan &plan)
       Index();
     }
   }
-  else if ((plan.operation == "ALTER" || plan.operation == "CREATE") && !plan.selected && IsParent(table))
+  else if (plan.operation == "CREATE" && !plan.selected && IsParent(table))
     throw std::runtime_error("DT foreign keys: " + Name(table) + " is not transferred, but transferred tables "
                              "cascade from it, and its columns changed; take a new snapshot");
   if (changed) Index();

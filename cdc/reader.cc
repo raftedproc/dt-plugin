@@ -400,6 +400,36 @@ bool Reader::Next(RawEvent &event) {
 
 void Reader::Close() { impl_->Close(); }
 
+std::vector<std::vector<std::string>> QuerySource(const ReaderConfig &config, const std::string &query, unsigned fields) {
+  Reader::Impl state(config);
+  struct Closing {
+    Reader::Impl &state;
+    ~Closing() { state.Close(); }
+  } closing{state};
+  state.Connect(30);
+  auto &api = *state.connector;
+  const auto failed = [&] { Fail("a question to the source failed", api.error_number(state.mysql), api.error_text(state.mysql)); };
+  if (api.query(state.mysql, query.c_str())) {
+    failed();
+  }
+  std::unique_ptr<MYSQL_RES, decltype(api.free_result)> result(api.store_result(state.mysql), api.free_result);
+  if (!result) {
+    failed();
+  }
+  if (api.num_fields(result.get()) != fields) {
+    throw std::runtime_error("DT reader: unexpected answer of the source");
+  }
+  std::vector<std::vector<std::string>> out;
+  while (auto row = api.fetch_row(result.get())) {
+    std::vector<std::string> cells;
+    for (unsigned i = 0; i < fields; ++i) {
+      cells.push_back(row[i] ? row[i] : "");
+    }
+    out.push_back(std::move(cells));
+  }
+  return out;
+}
+
 SourceSchema ReadSourceSchema(const ReaderConfig &config, const std::string &file, uint64_t position,
                               const std::vector<TableKey> &transferred,
                               const std::function<bool(const TableKey &)> &selected,

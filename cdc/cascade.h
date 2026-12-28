@@ -106,6 +106,8 @@ public:
   std::vector<TableKey> SelectedParents() const;
   bool Unsettled(const DdlPlan &plan) const;
   bool IsParent(const TableKey &table) const;
+  bool ActsOn(const TableKey &child) const;
+  bool Involves(const TableKey &table) const;
   const std::vector<size_t> *Columns(const TableKey &table, uint64_t count) const override;
 
   bool Relevant(const ParentChange &change) const;

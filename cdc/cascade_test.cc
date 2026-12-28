@@ -327,7 +327,7 @@ int main()
   known = SourceTables("0-1-5", "0-1-5", {}, false);
   Need(!plain(known, "RENAME TABLE a TO z"), "no backlog");
   known = SourceTables("", "0-1-5", {{"db", "Gone"}}, true);
-  Need(known.Follow(PlanDdl("CREATE TABLE GONE (id INT)", "db", "db", true)), "folded missing name");
+  Need(known.Follow(PlanDdl("CREATE TABLE GONE (id INT)", "db", "db", {false, true})), "folded missing name");
   known.Reach(0);
   known.Check();
   Reject("a broken position", [&] { SourceTables("", "0-1", {}, false); });

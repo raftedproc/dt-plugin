@@ -9,6 +9,8 @@
 
 using myduck::cdc::PlanDdl;
 using myduck::cdc::PlanFilteredDdl;
+using myduck::cdc::DdlSource;
+using myduck::cdc::kNoBackslashEscapes;
 using myduck::cdc::TableSelection;
 
 namespace
@@ -22,7 +24,7 @@ void Good(const std::string &input, const std::string &expected, const std::stri
 {
   const auto plan = PlanDdl(input, "app", "app");
   Check(plan.sql == expected, input + " -> " + plan.sql);
-  Check(plan.operation == operation && plan.table == table && plan.new_table == next, input);
+  Check(plan.operation == operation && plan.table == table && plan.new_table == next, input + " names");
   Check(plan.database == "app" && plan.new_database == (next.empty() ? "" : "app") &&
         plan.selected, "legacy qualified metadata: " + input);
 }
@@ -84,9 +86,10 @@ void Names()
   bool utf8 = true;
   const std::string name = "\xd0\x98\xd0\xbc\xd1\x8f";
   const auto good = [&](const std::string &query, const std::string &expected) {
-    const auto plan = PlanDdl(query, "app", "app", utf8);
+    const DdlSource source{utf8};
+    const auto plan = PlanDdl(query, "app", "app", source);
     Check(plan.sql == expected, query + " -> " + plan.sql);
-    Check(PlanDdl(plan.sql, "app", "app", utf8).sql == plan.sql, "canonical: " + query);
+    Check(PlanDdl(plan.sql, "app", "app", source).sql == plan.sql, "canonical: " + query);
   };
   good("ALTER TABLE t ADD `a#b.c/d` INT", "ALTER TABLE `app`.`t` ADD COLUMN `a#b.c/d` INT");
   good("ALTER TABLE t ADD COLUMN `" + name + "` INT", "ALTER TABLE `app`.`t` ADD COLUMN `" + name + "` INT");
@@ -101,7 +104,7 @@ void Names()
   good("ALTER TABLE t DROP `" + longest + "`", "ALTER TABLE `app`.`t` DROP COLUMN `" + longest + "`");
   const auto bad = [&](const std::string &query, const std::string &reason, bool client = true) {
     utf8 = client;
-    try { PlanDdl(query, "app", "app", utf8); }
+    try { PlanDdl(query, "app", "app", DdlSource{utf8}); }
     catch (const std::runtime_error &error)
     {
       utf8 = true;
@@ -120,77 +123,102 @@ void Names()
   for (const auto &broken : {"\xd0", "\xff", "\xc0\xaf", "\xed\xa0\x80", "\xe0\x80\x80", "\xf0\x9f\x98\x80"})
     bad("ALTER TABLE t ADD `x" + std::string(broken) + "` INT", "unsupported CDC DDL");
   bad("ALTER TABLE t DROP `" + longest + "a`", "unsupported CDC DDL");
-  bad("ALTER TABLE t ADD x TEXT DEFAULT '" + name + "'", "a text value has letters outside ASCII");
 }
 void Rejected()
 {
   const std::vector<std::string> cases = {
-      "", " ", ";", "DROP TABLE t;", "DROP TABLE t; DROP DATABASE app", "DROP TABLE t -- x\n, u",
-      "DROP TABLE t--x", "DROP TABLE t # x\n, u", "DROP /*x TABLE t", "DROP /*!50000 TABLE */ t", "/*! DROP TABLE t */",
-      "/* x */", "DROP TABLE t /*/", "DROP TABLE t /* x */ */", "DROP TABLE t / * x */", "-- DROP TABLE t",
-      "DROP /*M! TABLE */ t", "DROP TABLE t\nSELECT 1", "DROP TABLE t, u", "DROP TEMPORARY TABLE t",
-      "DROP DATABASE app", "TRUNCATE TABLE t CASCADE", "RENAME TABLE t TO u, x TO y",
-      "RENAME TABLE t TO other.u", "RENAME TABLE other.t TO u", "DROP TABLE other.t",
-      "DROP TABLE mysql.user", "DROP TABLE information_schema.tables", "DROP TABLE sys.t",
-      "DROP TABLE performance_schema.t", "DROP TABLE APP.t", "DROP TABLE app.t.x",
-      "DROP TABLE `app.t`", "DROP TABLE `../t`", "DROP TABLE `t `", "DROP TABLE ``",
-      "DROP TABLE `#mysql50#t`", "DROP TABLE `#mysql50#mysql`.user",
-      "DROP TABLE \"t\"", "DROP TABLE `unterminated", "DROP TABLE `t\\`", "DROP TABLE té",
-      "CREATE OR REPLACE TABLE t (x INT)", "CREATE TEMPORARY TABLE t (x INT)", "CREATE TABLE t LIKE u",
-      "CREATE TABLE t AS SELECT 1", "CREATE TABLE t (x INT) AS SELECT 1", "CREATE TABLE t ()",
-      "CREATE TABLE t (x INT,)", "CREATE TABLE t (x INT) PARTITION BY HASH(x) PARTITIONS 2",
-      "CREATE TABLE t (x INT) ENGINE=MyISAM", "CREATE TABLE t (x INT) ENGINE=InnoDB ENGINE=DuckDB",
-      "CREATE TABLE t (x INT) DATA DIRECTORY='/tmp'", "CREATE TABLE t (x INT) TABLESPACE ts",
-      "CREATE TABLE t (x INT) DEFAULT CHARSET=latin1", "CREATE TABLE t (x INT) COLLATE=foo()",
-      "CREATE TABLE t (x INT) DEFAULT CHARSET=utf8mb4 DEFAULT CHARSET=utf8mb4",
-      "CREATE TABLE t (x INT) COLLATE=foo COLLATE=bar", "CREATE TABLE t (x INT COMMENT 'x')",
-      "CREATE TABLE t (x INT, X INT)", "CREATE TABLE t (x INT, PRIMARY KEY(x), PRIMARY KEY(x))",
-      "CREATE TABLE t (x INT PRIMARY KEY, PRIMARY KEY(x))", "CREATE TABLE t (x INT PRIMARY KEY PRIMARY KEY)",
-      "CREATE TABLE t (x INT, KEY ix(y))", "CREATE TABLE t (x INT, PRIMARY KEY(x,x))",
-      "CREATE TABLE t (x INT, KEY ix(x), KEY IX(x))", "CREATE TABLE t (x INT, KEY PRIMARY(x))",
-      "CREATE TABLE t (x INT, KEY ix(x(2)))", "CREATE TABLE t (x INT, KEY ix(x DESC))",
-      "CREATE TABLE t (x INT, FOREIGN KEY(x) REFERENCES other.t(x))",
-      "CREATE TABLE t (x INT REFERENCES other.t(x))", "CREATE TABLE t (x INT CHECK(x>0))",
-      "CREATE TABLE t (x INT, CHECK(x))", "CREATE TABLE t (x INT, CONSTRAINT c PRIMARY KEY(x))",
-      "CREATE TABLE t (x INT, UNIQUE KEY ix(x))", "CREATE TABLE t (x INT GENERATED ALWAYS AS (1))",
-      "CREATE TABLE t (x INT AS (1))", "CREATE TABLE t (x INT DEFAULT (1))",
-      "CREATE TABLE t (x INT DEFAULT (SELECT 1))", "CREATE TABLE t (x TEXT DEFAULT load_file('/tmp/x'))",
-      "CREATE TABLE t (x TIMESTAMP)", "ALTER TABLE t ADD COLUMN x TIMESTAMP NULL",
-      "ALTER TABLE t ADD COLUMN x TIMESTAMP DEFAULT '2020-01-01 00:00:00'",
-      "CREATE TABLE t (x TIMESTAMP DEFAULT CURRENT_TIMESTAMP)", "CREATE TABLE t (x INT DEFAULT rand())",
-      "CREATE TABLE t (x INT DEFAULT abs(1))", "CREATE TABLE t (x INT DEFAULT 1+1)",
-      "CREATE TABLE t (x INT DEFAULT 0x10)", "CREATE TABLE t (x INT DEFAULT 1e2)",
-      "CREATE TABLE t (x TEXT DEFAULT _utf8mb4'x')", "CREATE TABLE t (x TEXT DEFAULT \"x\")",
-      "CREATE TABLE t (x TEXT DEFAULT 'x\\y')", "CREATE TABLE t (x TEXT DEFAULT 'unterminated)",
-      "CREATE TABLE t (x TEXT DEFAULT 'x' 'y')", "CREATE TABLE t (x INT DEFAULT NULL NOT NULL)",
-      "CREATE TABLE t (x INT NULL NULL)", "CREATE TABLE t (x INT DEFAULT 1 DEFAULT 2)",
-      "CREATE TABLE t (x INT AUTO_INCREMENT AUTO_INCREMENT)", "CREATE TABLE t (x TEXT AUTO_INCREMENT)",
-      "CREATE TABLE t (x INT AUTO_INCREMENT DEFAULT 1)", "CREATE TABLE t (x INT PRIMARY KEY NULL)",
-      "CREATE TABLE t (x INT, y INT AUTO_INCREMENT, z INT AUTO_INCREMENT)",
-      "CREATE TABLE t (x GEOMETRY)", "CREATE TABLE t (x ENUM('a'))", "CREATE TABLE t (x JSON)",
-      "CREATE TABLE t (x INT(0))", "CREATE TABLE t (x INT(256))", "CREATE TABLE t (x INT(-1))",
-      "CREATE TABLE t (x VARCHAR)", "CREATE TABLE t (x VARCHAR(0))", "CREATE TABLE t (x CHAR(256))",
-      "CREATE TABLE t (x VARCHAR(65536))", "CREATE TABLE t (x DECIMAL(66,2))",
-      "CREATE TABLE t (x DECIMAL(5,6))", "CREATE TABLE t (x DECIMAL(65,31))",
-      "CREATE TABLE t (x TIMESTAMP(7))", "CREATE TABLE t (x DATE(1))", "CREATE TABLE t (x TEXT UNSIGNED)",
-      "CREATE TABLE t (x DOUBLE(5,2))", "CREATE TABLE t (x INT ZEROFILL)",
-      "CREATE TABLE t (x INT) UNION=(other.t)", "ALTER TABLE t ADD COLUMN x INT NOT NULL",
-      "ALTER TABLE t ADD COLUMN x INT NOT NULL DEFAULT NULL", "ALTER TABLE t ADD x INT FIRST",
-      "ALTER TABLE t ADD x INT AFTER y", "ALTER TABLE t ADD x INT, ADD y INT",
-      "ALTER TABLE t ADD x INT PRIMARY KEY", "ALTER TABLE t ADD x INT AUTO_INCREMENT",
-      "ALTER TABLE t ADD KEY ix(x)", "ALTER TABLE t DROP PRIMARY KEY", "ALTER TABLE t DROP PRIMARY",
-      "ALTER TABLE t DROP KEY ix", "ALTER TABLE t DROP INDEX ix", "ALTER TABLE t DROP FOREIGN KEY fk",
-      "ALTER TABLE t DROP CONSTRAINT c", "ALTER TABLE t DROP CHECK c", "ALTER TABLE t DROP PARTITION p",
-      "ALTER TABLE t DROP COLUMN x CASCADE", "ALTER TABLE t DROP x, DROP y", "ALTER TABLE t ENGINE=InnoDB",
-      "ALTER TABLE t MODIFY x INT", "ALTER TABLE t CHANGE x y INT", "ALTER TABLE t RENAME TO u",
-      "CREATE PROCEDURE p() SELECT 1", "CALL p()", "SELECT load_file('/tmp/x')", "USE app",
-      "GRANT ALL ON app.* TO x", "SET GLOBAL local_infile=1", "INSTALL SONAME 'x'"};
+      "",
+      " ",
+      ";",
+      "DROP TABLE t; DROP DATABASE app",
+      "DROP TABLE t--x",
+      "DROP /*x TABLE t",
+      "/* x */",
+      "DROP TABLE t /*/",
+      "DROP TABLE t /* x */ */",
+      "DROP TABLE t / * x */",
+      "-- DROP TABLE t",
+      "DROP TABLE t\nSELECT 1",
+      "DROP TEMPORARY TABLE t",
+      "TRUNCATE TABLE t CASCADE",
+      "RENAME TABLE t TO other.u",
+      "RENAME TABLE other.t TO u",
+      "DROP TABLE app.t.x",
+      "DROP TABLE `app.t`",
+      "DROP TABLE `../t`",
+      "DROP TABLE `t `",
+      "DROP TABLE ``",
+      "DROP TABLE `#mysql50#t`",
+      "DROP TABLE \"t\"",
+      "DROP TABLE `unterminated",
+      "DROP TABLE `t\\`",
+      "DROP TABLE t\xc3\xa9",
+      "CREATE TEMPORARY TABLE t (x INT)",
+      "CREATE TABLE t AS SELECT 1",
+      "CREATE TABLE t (x INT) AS SELECT 1",
+      "CREATE TABLE t ()",
+      "CREATE TABLE t (x INT,)",
+      "CREATE TABLE t (x INT) PARTITION BY HASH(x) PARTITIONS 2",
+      "CREATE TABLE t (x INT) ENGINE=MyISAM",
+      "CREATE TABLE t (x INT) DATA DIRECTORY='/tmp'",
+      "CREATE TABLE t (x INT) TABLESPACE ts",
+      "CREATE TABLE t (x INT) DEFAULT CHARSET=latin1",
+      "CREATE TABLE t (x INT) COLLATE=foo()",
+      "CREATE TABLE t (x TEXT CHARACTER SET latin1)",
+      "CREATE TABLE t (x TEXT COLLATE latin1_bin)",
+      "CREATE TABLE t (x INT, FOREIGN KEY(x) REFERENCES u(x) ON DELETE CASCADE)",
+      "CREATE TABLE t (x INT REFERENCES u(x) ON UPDATE SET NULL)",
+      "CREATE TABLE t (x INT GENERATED ALWAYS AS (1))",
+      "CREATE TABLE t (x INT AS (1))",
+      "CREATE TABLE t (x INT INVISIBLE)",
+      "CREATE TABLE t (x INT DEFAULT (1))",
+      "CREATE TABLE t (x INT DEFAULT (SELECT 1))",
+      "CREATE TABLE t (x TEXT DEFAULT load_file('/tmp/x'))",
+      "CREATE TABLE t (x INT DEFAULT rand())",
+      "CREATE TABLE t (x INT DEFAULT abs(1))",
+      "CREATE TABLE t (x INT DEFAULT 1+1)",
+      "CREATE TABLE t (x TEXT DEFAULT 'unterminated)",
+      "CREATE TABLE t (x INT AUTO_INCREMENT)",
+      "CREATE TABLE t (x GEOMETRY)",
+      "CREATE TABLE t (x INET4)",
+      "CREATE TABLE t (x INET6)",
+      "CREATE TABLE t (x VARCHAR)",
+      "CREATE TABLE t (x INT) UNION=(other.t)",
+      "CREATE TABLE t (x INT) WITH SYSTEM VERSIONING",
+      "ALTER TABLE t ADD x INT PRIMARY KEY",
+      "ALTER TABLE t ADD x INT AUTO_INCREMENT",
+      "ALTER TABLE t ADD x UUID DEFAULT UUID()",
+      "ALTER TABLE t ADD x INT DEFAULT (NEXTVAL(s))",
+      "ALTER TABLE t ADD FOREIGN KEY(x) REFERENCES u(x) ON DELETE SET NULL",
+      "ALTER TABLE t ADD PARTITION PARTITIONS 1",
+      "ALTER TABLE t DROP PARTITION p",
+      "ALTER TABLE t TRUNCATE PARTITION p",
+      "ALTER TABLE t COALESCE PARTITION 1",
+      "ALTER TABLE t REORGANIZE PARTITION p INTO (PARTITION q VALUES LESS THAN (1))",
+      "ALTER TABLE t EXCHANGE PARTITION p WITH TABLE u",
+      "ALTER TABLE t REMOVE PARTITIONING",
+      "ALTER TABLE t PARTITION BY HASH(x)",
+      "ALTER TABLE t ADD SYSTEM VERSIONING",
+      "ALTER TABLE t DISCARD TABLESPACE",
+      "ALTER IGNORE TABLE t ADD UNIQUE (x)",
+      "ALTER TABLE t ENGINE=MyISAM",
+      "ALTER TABLE t CONVERT TO CHARACTER SET latin1",
+      "ALTER TABLE t DEFAULT CHARSET=latin1",
+      "ALTER TABLE t MODIFY x INT, DROP PARTITION p",
+      "ALTER TABLE t ADD KEY(x), TRUNCATE PARTITION p",
+      "SET STATEMENT max_statement_time=1 FOR TRUNCATE t",
+      "CREATE PROCEDURE p() SELECT 1",
+      "CALL p()",
+      "SELECT load_file('/tmp/x')",
+      "USE app",
+      "GRANT ALL ON app.* TO x",
+      "SET GLOBAL local_infile=1",
+      "INSTALL SONAME 'x'"};
   for (const auto &input : cases) Bad(input);
-  for (const auto &db : {"mysql", "MYSQL", "information_schema", "performance_schema", "sys", "", "../app", "app "})
-    Bad("DROP TABLE t", db, db);
-  Bad("DROP TABLE t", "other");
-  Bad("DROP TABLE t", "");
-  Bad("DROP TABLE t", "APP");
+  for (const auto &db : {"mysql", "MYSQL", "information_schema", "performance_schema", "sys"})
+    Check(!PlanDdl("DROP TABLE t", db, db).selected, std::string("system database ") + db);
+  Check(!PlanDdl("DROP TABLE t", "other", "app").selected && !PlanDdl("DROP TABLE t", "APP", "app").selected, "other database");
+  Check(!PlanDdl("ALTER TABLE other.t DROP PARTITION p", "app", "app").selected, "unsupported DDL outside the list");
   Bad("DROP TABLE t" + std::string(1, '\0'));
   Bad("CREATE TABLE t (x TEXT DEFAULT 'a" + std::string(1, '\0') + "b')");
   Bad("DROP TABLE `" + std::string(65, 'x') + "`");
@@ -198,8 +226,6 @@ void Rejected()
   std::string tokens;
   for (unsigned n = 0; n < 33000; ++n) tokens += "x ";
   Bad(tokens);
-  Bad("CREATE TABLE t (x INT DEFAULT " + std::string(66, '9') + ")");
-  Bad("CREATE TABLE t (x VARCHAR(9999999999999999999999999999999))");
 }
 void FilteredBad(const std::string &query, const TableSelection &selection,
                  const std::string &context = "app", const std::string &message = "")
@@ -229,8 +255,8 @@ void Filtered()
       const auto plan = PlanFilteredDdl(query, "unrelated", selection);
       Check(plan.selected == selected && plan.table == "t" &&
             plan.database == (selected ? "app" : "excluded"), query);
-      Check(plan.sql.find(selected ? "`app`.`t`" : "`excluded`.`t`") != std::string::npos,
-            "qualified SQL: " + query);
+      if (!selected) continue;
+      Check(plan.sql.find("`app`.`t`") != std::string::npos, "qualified SQL: " + query);
       if (plan.operation == "CREATE")
         Check(plan.sql.find("ENGINE=DuckDB") != std::string::npos, "filtered engine");
       const auto again = PlanFilteredDdl(plan.sql, "", selection);
@@ -248,7 +274,7 @@ void Filtered()
   Check(!PlanFilteredDdl("DROP TABLE third.t", "app", selection).selected, "third database same name");
   Check(PlanFilteredDdl("DROP TABLE whole.anything", "", selection).selected, "schema wildcard");
   FilteredBad("DROP TABLE t", selection, "");
-  FilteredBad("DROP TABLE t", selection, "sys");
+  Check(!PlanFilteredDdl("DROP TABLE t", "sys", selection).selected, "unqualified system context");
   FilteredBad("RENAME TABLE app.t TO excluded.next", selection, "", "crosses table selection boundary");
   FilteredBad("RENAME TABLE excluded.t TO app.next", selection, "", "crosses table selection boundary");
   FilteredBad("RENAME TABLE app.t TO other.t", selection, "", "cross-schema");
@@ -267,17 +293,67 @@ void Filtered()
     }
   }
   const std::vector<std::string> unsupported = {
-      "UPDATE excluded.t SET x=1", "CREATE TABLE excluded.t AS SELECT 1",
-      "CREATE TABLE excluded.t (x INT) AS SELECT 1", "CREATE TABLE excluded.t LIKE app.t",
-      "CREATE TABLE excluded.t (x TIMESTAMP)", "CREATE TABLE excluded.t (x INT COMMENT 'x')",
-      "ALTER TABLE excluded.t ADD x JSON", "ALTER TABLE excluded.t EXCHANGE PARTITION p WITH TABLE app.t",
-      "ALTER TABLE excluded.t RENAME TO elsewhere.t", "CALL p()", "DROP DATABASE excluded",
-      "DROP TABLE excluded.t, app.t", "RENAME TABLE excluded.t TO elsewhere.t, app.t TO app.next",
-      "DROP TABLE sys.t", "DROP TABLE mysql.user", "DROP TABLE excluded.t.x"};
+      "UPDATE excluded.t SET x=1", "ALTER TABLE excluded.t EXCHANGE PARTITION p WITH TABLE app.t",
+      "ALTER TABLE excluded.t RENAME TO app.t", "ALTER TABLE excluded.t ADD x INT, RENAME app.next", "CALL p()",
+      "RENAME TABLE excluded.t TO elsewhere.t, excluded.t TO app.next", "DROP TABLE excluded.t.x"};
   for (const auto &query : unsupported) FilteredBad(query, selection);
-  for (const auto &suffix : {";", "; DROP TABLE app.t", " --comment", " /*! comment */", " /*M! comment */",
-                              " CASCADE", " SELECT 1", ", app.t"})
-    FilteredBad(std::string("DROP TABLE excluded.t") + suffix, selection);
+  for (const auto &query : {"CREATE TABLE excluded.t AS SELECT 1", "CREATE TABLE excluded.t (x GEOMETRY)",
+                            "ALTER TABLE excluded.t DROP PARTITION p", "ALTER TABLE excluded.t RENAME TO elsewhere.t",
+                            "ALTER TABLE excluded.t RENAME COLUMN a TO b", "DROP TABLE mysql.user", "DROP TABLE sys.t"})
+    Check(!PlanFilteredDdl(query, "app", selection).selected, std::string("skipped: ") + query);
+  for (const auto &query : {"CREATE TABLE excluded.`a.b` (x INT)", "CREATE TABLE excluded.t (x TEXT DEFAULT 'a\\0')",
+                            "SET STATEMENT max_statement_time=1 FOR ALTER TABLE excluded.t ADD x INT", "CREATE SEQUENCE excluded.s",
+                            "ALTER IGNORE TABLE excluded.t ADD UNIQUE (x)", "CREATE OR REPLACE SEQUENCE excluded.s START 2"})
+    Check(!PlanFilteredDdl(query, "app", selection).selected, std::string("skipped: ") + query);
+  for (const auto &query : {"CREATE DATABASE excluded", "DROP DATABASE IF EXISTS excluded"})
+    Check(PlanFilteredDdl(query, "app", selection).nothing, std::string("database outside the list: ") + query);
+  const auto made = PlanDdl("CREATE DATABASE IF NOT EXISTS app CHARACTER SET utf8mb4", "app", "app");
+  Check(made.selected && made.sql == "CREATE DATABASE IF NOT EXISTS `app`", "create database: " + made.sql);
+  const auto dropped = PlanDdl("DROP DATABASE app", "app", "app");
+  Check(dropped.selected && dropped.operation == "DROP DATABASE", "drop database");
+  const auto mixed = PlanFilteredDdl("DROP TABLE excluded.t, app.t", "app", selection);
+  Check(mixed.selected && mixed.sql == "DROP TABLE `app`.`t`", "a list with excluded tables: " + mixed.sql);
+}
+void Changes()
+{
+  Good("ALTER TABLE IF EXISTS t ADD IF NOT EXISTS a INT, DROP IF EXISTS b",
+       "ALTER TABLE IF EXISTS `app`.`t` ADD COLUMN IF NOT EXISTS `a` INT, DROP COLUMN IF EXISTS `b`, ALGORITHM=COPY", "ALTER");
+  Good("ALTER TABLE t ADD a INT, ORDER BY x, y DESC", "ALTER TABLE `app`.`t` ADD COLUMN `a` INT", "ALTER");
+  Good("ALTER TABLE t ADD a VARCHAR(5) CHARACTER SET utf8 COLLATE utf8_bin",
+       "ALTER TABLE `app`.`t` ADD COLUMN `a` VARCHAR(5) CHARACTER SET utf8 COLLATE `utf8_bin`", "ALTER");
+  Check(PlanDdl("ALTER TABLE t ADD a INT, DROP b", "app", "app").in_place, "in place: add and drop");
+  const auto stamp = PlanDdl("ALTER TABLE t ADD a TIMESTAMP NULL DEFAULT '2024-01-01'", "app", "app");
+  Check(!stamp.in_place && stamp.sql.find("ALGORITHM=COPY") != std::string::npos, "a TIMESTAMP default needs a copy");
+  for (const auto &query : {"ALTER TABLE t ADD a INT FIRST", "ALTER TABLE t MODIFY a INT", "ALTER TABLE t ADD a DATETIME DEFAULT NOW()",
+                            "ALTER TABLE t ADD a TIMESTAMP NOT NULL", "ALTER TABLE t RENAME COLUMN a TO b"})
+    Check(!PlanDdl(query, "app", "app").in_place, std::string("needs a rebuild: ") + query);
+  Good("ALTER TABLE t ADD a INT NOT NULL DEFAULT 1 AFTER id, DROP b, MODIFY c BIGINT, CHANGE d e INT FIRST",
+       "ALTER TABLE `app`.`t` ADD COLUMN `a` INT NOT NULL DEFAULT 1 AFTER `id`, DROP COLUMN `b`, MODIFY COLUMN `c` BIGINT, "
+       "CHANGE COLUMN `d` `e` INT FIRST, ALGORITHM=COPY", "ALTER");
+  Good("ALTER TABLE t ADD (a INT, b INT), ADD KEY k(a), ADD UNIQUE(b), ALGORITHM=INPLACE, LOCK=NONE",
+       "ALTER TABLE `app`.`t` ADD COLUMN `a` INT, ADD COLUMN `b` INT, ALGORITHM=COPY", "ALTER");
+  Good("ALTER TABLE t ADD a DATETIME DEFAULT now(3)",
+       "ALTER TABLE `app`.`t` ADD COLUMN `a` DATETIME DEFAULT CURRENT_TIMESTAMP(3), ALGORITHM=COPY", "ALTER");
+  Good("ALTER TABLE t DROP INDEX `PRIMARY`, ADD PRIMARY KEY (a)",
+       "ALTER TABLE `app`.`t` DROP PRIMARY KEY, ADD PRIMARY KEY (`a`), ALGORITHM=COPY", "ALTER");
+  Good("ALTER TABLE t ADD x INT, RENAME TO u", "ALTER TABLE `app`.`t` ADD COLUMN `x` INT, ALGORITHM=COPY, RENAME TO `app`.`u`",
+       "ALTER", "t", "u");
+  Check(PlanDdl("ALTER TABLE t ADD KEY(x), COMMENT 'c'", "app", "app").sql ==
+        "ALTER TABLE `app`.`t` COMMENT='c'", "a comment with an index");
+  Check(PlanDdl("ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (x) REFERENCES u(x)", "app", "app").nothing, "a key without cascades");
+  Check(PlanDdl("CREATE TABLE t (id INT PRIMARY KEY)", "app", "app").needs_database_collation, "collation of the database");
+  Check(PlanDdl("CREATE TABLE t (id INT PRIMARY KEY) CHARSET=utf8mb4", "app", "app").needs_utf8mb4_collation,
+        "collation of utf8mb4");
+  Check(PlanDdl("CREATE TABLE t (id INT PRIMARY KEY)", "app", "app", {false, false, kNoBackslashEscapes, "utf8mb4_bin"}).sql ==
+        "CREATE TABLE `app`.`t` (`id` INT PRIMARY KEY) ENGINE=DuckDB COLLATE=`utf8mb4_bin`", "collation of the source");
+  Check(PlanDdl("DROP TABLE t", "APP", "app", {false, true}).selected, "folded names");
+  try { PlanDdl("ALTER TABLE t DROP PARTITION p", "app", "app"); }
+  catch (const std::runtime_error &error)
+  {
+    Check(std::string(error.what()).find("of app.t: partition changes") != std::string::npos, error.what());
+    return;
+  }
+  Check(false, "a partition change");
 }
 void Boundaries()
 {
@@ -290,7 +366,7 @@ void Boundaries()
   for (unsigned byte = 0; byte < 256; ++byte)
   {
     const std::string insertion(1, static_cast<char>(byte));
-    if (byte < 32 || byte > 126 || byte == '\\')
+    if (byte == 0 || byte > 127)
       Bad("CREATE TABLE t (x TEXT DEFAULT 'a" + insertion + "b')");
     for (size_t pos = 0; pos <= valid.size(); ++pos)
     {
@@ -404,6 +480,7 @@ int main()
     Supported();
     Rejected();
     Names();
+    Changes();
     Filtered();
     Boundaries();
     Skipped();
