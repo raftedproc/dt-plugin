@@ -506,7 +506,7 @@ Replacing/removing modules is supported only through maintenance with a MariaDB 
 
 ## 8. Tables, columns and character sets
 
-The first change of each table after a start, and after DDL, is checked against the definition on the source. The account needs to see that definition (`REFERENCES` or `SELECT`) over a second connection to the source. While the source is unreachable, changes of a table that was not checked yet wait for it. Without the privilege, or when the second connection is refused, only the number of columns is checked and text is not converted, with a warning. With foreign keys followed, which is the default, a missing `REFERENCES` still stops the stream on tables with foreign keys (section 4.1); only `duckdb_cdc_cascades=OFF` leaves it at the warning.
+The first change of each table after a start, and after DDL, is checked against the definition on the source. The account needs to see that definition (`REFERENCES` or `SELECT`) over a second connection to the source. While the source is unreachable, changes of a table that was not checked yet wait for it. Without the privilege, or when the second connection is refused, only the number of columns is checked and text is not converted, with a warning. With foreign keys followed, which is the default, the stream still does not start without `REFERENCES`, also when no table has a foreign key (section 4.1); only `duckdb_cdc_cascades=OFF` leaves it at the warning.
 
 | On the source | What happens |
 |---|---|
