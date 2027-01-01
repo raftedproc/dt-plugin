@@ -20,6 +20,7 @@ void NoteForeignKeys(const std::string &message, bool warning);
 bool CompactionRuns();
 void WarnDdlMarker(const char *directory);
 void WarnDdlMarkerClear(const char *error);
+void WarnSourceDefinition(const std::string &table, const char *error);
 const duckdb_engine_api_v1 *EngineApi();
 extern duckdb_cdc_api_v1 daemon;
 extern st_mysql_sys_var *variables[];

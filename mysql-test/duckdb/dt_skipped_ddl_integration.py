@@ -148,7 +148,9 @@ def sequence():
     c.enable()
     c.sql('source', 'SET SESSION sql_log_bin=0; CREATE SEQUENCE cdc_test.s; SET SESSION sql_log_bin=1; '
           'INSERT INTO cdc_test.t VALUES(NEXTVAL(cdc_test.s)+100,1)')
-    stopped('a sequence', 'cdc_test.s, which the target does not have')
+    c.drain('rows whose numbers come from a sequence')
+    c.check('the row arrived', c.sql('target', 'SELECT id,v FROM cdc_test.t WHERE id>100'),
+            c.sql('source', 'SELECT id,v FROM cdc_test.t WHERE id>100'))
 
 
 def one_shot():

@@ -215,9 +215,9 @@ Names are kept: `app.orders` on the source is applied to `app.orders` on the tar
 Do not set `duckdb-cdc-database` and `duckdb-cdc-include-tables` together. If include_tables is absent, the old single-database mode is kept; an explicit empty or whitespace-only value is an error, not a way to turn off the filter.
 
 - `app.orders` selects one table, `crm.*` selects all tables of a database. New tables under `crm.*` are selected too, but their creation must go through the supported DDL path. There is no regex, exclude, column/row filtering or separate source → target name mapping. `*.*`, `app.order_*` and `app.%` are not supported.
-- Rule components are unquoted ASCII `[A-Za-z0-9_$]`, 1..64 bytes. Spaces are allowed around CSV items, not inside names; `%` and partial `*` are forbidden, `_` is an ordinary character.
+- Rule components are unquoted names of letters (of any alphabet), digits, `_`, `$` and `-`, 1..64 characters. Spaces are allowed around CSV items, not inside names; `%` and partial `*` are forbidden, `_` is an ordinary character.
 - Before enabling, load a consistent snapshot of all selected tables with the original names, column order/types and PK. The selected tables of snapshot P0 must be created on the target in advance as DuckDB tables; new ones after P0 can be created with supported CREATE TABLE. Target databases must be prepared in advance; `CREATE DATABASE` of a database in the list is repeated on the target. Excluded tables may be missing.
-- The source and the target must have the same actual `lower_case_table_names`. The reader checks it before the first filtered apply and before replaying the pending DDL journal, so the source must be reachable at start/restart even when a local backlog exists. Until journal recovery finishes, metrics_ready=0 and apply_stage=RECOVERING. Unicode case folding is not implemented; an ambiguous comparison ends with an error.
+- The source and the target must have the same actual `lower_case_table_names`. The reader checks it before the first filtered apply and before replaying the pending DDL journal, so the source must be reachable at start/restart even when a local backlog exists. Until journal recovery finishes, metrics_ready=0 and apply_stage=RECOVERING.
 - In a mixed transaction the selected changes are committed together with the checkpoint; a fully excluded transaction advances the checkpoint with no user writes. The applied/lag counters describe the processed source cursor, including skipped changes, not the number of written rows.
 - These changes of tables are followed; for objects proven excluded, only the checkpoint is written, without changing the target catalog. An explicit `db.table` takes precedence over the default database of the Query event.
   - `CREATE TABLE`, also `LIKE`, `OR REPLACE` and `IF NOT EXISTS`;
@@ -253,13 +253,13 @@ Do not set `duckdb-cdc-database` and `duckdb-cdc-include-tables` together. If in
   Convert a table of the engines CONNECT, FEDERATED or MERGE to InnoDB only before the snapshot: its rows are not in the source log.
 
   An ALTER that also changes something else is handled by the rules above. REPAIR stops the stream, it can remove rows.
-- Names of columns and keys may have any characters except a backslash and control characters, for example Cyrillic letters, `.` or `#`. For letters outside ASCII, also in a text `DEFAULT` or a comment, the client on the source must use UTF-8 (`SET NAMES utf8mb4`). Names of tables and databases may have only ASCII characters without `/`, `.` and `#`. Otherwise the stream stops, and the error names the reason.
+- Names of columns and keys may have any characters except a backslash and control characters, for example Cyrillic letters, `.` or `#`. For letters outside ASCII, also in a text `DEFAULT` or a comment, the client on the source must use UTF-8 (`SET NAMES utf8mb4`). In DDL, names of tables and databases may have only ASCII characters without `/`, `.` and `#`. Otherwise the stream stops, and the error names the reason. While a database of the target holds a table with letters outside ASCII in its name, rows are transferred, but DDL that changes a table of that database stops with "DuckDB catalog snapshot failed" with this version of the engine.
 - Comments in DDL are allowed. The content of `/*! ... */` and `/*M! ... */` is read when the source runs it, by the version written in it; in statements that are skipped, only versions below 50700, as in dumps, are allowed.
 - RENAME across the filter boundary is forbidden in both directions: an incoming rename does not replace a snapshot of the existing rows. Two selected names are allowed only within one database; the engine does not support cross-schema rename. Two excluded names may be in different databases.
 - These source events stop the stream with ERROR:
   - an event that says that the source lost changes, for example when a statement on a non-transactional table is larger than the statement cache of the log. Take a new snapshot;
   - a crash of the source in the middle of writing a transaction to its log. The file then ends with half an event, and the source answers with error 1236. Take a new snapshot.
-- A source whose log was started anew, for example with `RESET MASTER`, needs a new snapshot. If the new log has a file with the saved name that is longer than the saved position, the reader cannot tell and may read from the wrong place without an error.
+- A source whose log was started anew, for example with `RESET MASTER`, needs a new snapshot. The stream stops when the file with the saved name was created at another time than the one it was reading. It does not notice the new log if the file it was waiting in had been rotated to; the reader may then read from the wrong place without an error.
 - **Leave `binlog_row_image=FULL` in every session of the source** and `log_bin_compress=OFF`. With compression ON the stream runs until the first compressed event and stops there, without applying anything of that transaction.
 - The pending DDL journal holds the statement and the settings of the source session, and is checked again against the same filter during recovery. A DDL that ran without a durable completion marker is recognized when the changed table has exactly the definition that the statement gives; a rename of columns that leaves the same definition, or a table that something else changed, stays in ERROR and needs manual reconciliation of the catalogs. `CREATE IF NOT EXISTS` does not fix schemas that already diverged; a PK and a consistent bootstrap remain required.
 - SAVEPOINT and ROLLBACK TO SAVEPOINT inside a transaction are supported: rows that the source rolled back are not applied. If one transaction uses the same savepoint name at two places and the source logs a ROLLBACK TO it, the log does not say which one is meant (one of them can come from a stored function, or be released before the name is used again, which the log does not record), and the stream stops with ERROR. It also stops when a stored function rolls back to its own savepoint and then changes rows again, and when the source received the transaction from another server: a table can be non-transactional there, and its rows stay. A `server_id` changed on the running source looks the same until its log rotates and the sessions connect again. In all these cases the error names the savepoint; OFF and ON meet the same transaction again, so take a new snapshot. A transaction that ends in a full ROLLBACK does not stop the stream. The source logs such a rollback only when the transaction also changed a non-transactional or temporary table. One case is not noticed: a source that was a copy of another server and later got its own old transactions back, with rows of a non-transactional table in them.
@@ -285,7 +285,7 @@ The data transfer stops with ERROR and names the table instead of leaving differ
 - a parent table outside the allowlist was replaced by another table;
 - at the first start, a cascade through a parent outside the allowlist is still waiting among older changes: its columns cannot be checked. Include the parent in a new snapshot, or take a fresh snapshot and start the transfer before writes resume;
 - rows refer to the changed table through a key that is not an integer, `DATE`, `DECIMAL`, `BINARY`/`VARBINARY` or `CHAR`/`VARCHAR` with printable ASCII values; `ON UPDATE` does not work for text keys. A text key also needs the character set `utf8mb3`, `utf8mb4` or `ascii` and a `general`, `unicode` or `uca1400` collation without a language, or a `_bin` one, with the same letter-case rule on both sides. NO PAD collations are not supported;
-- such a transaction, or a large one, holds text beyond ASCII in a `latin1` column or another character set that is not `utf8mb3`, `utf8mb4` or `ascii`;
+- such a transaction, or a large one, holds text beyond ASCII from a `latin1` column or another character set than `utf8mb3`, `utf8mb4` or `ascii` that is not converted, because the target column is not `utf8mb4` or the definition on the source could not be read (section 8); ASCII text and converted text pass;
 - such a transaction, or a large one, changes a table where a target column has another type than the source column, other than a wider integer or a longer string;
 - a table that a key refers to, and that did not exist when the keys were read, is created;
 - the cascade goes through a table that is not transferred and on to transferred ones, or the columns of a parent table outside the allowlist have changed;
@@ -504,7 +504,36 @@ If the state is ERROR, first study the error and the server log. `apply_stage=LO
 
 Replacing/removing modules is supported only through maintenance with a MariaDB restart, not hot UNINSTALL. To move from the old bundled DT, stop writes on the source or fix a transaction barrier, wait for a full drain up to it, zero buffered/pending and an empty DDL journal. Save the config and the checkpoint/source coordinates, stop the server, install the matching pair and replace the old named load `DUCKDB_CDC=ha_duckdb.so` with `DUCKDB_CDC=duckdb_cdc.so`. Check old persistent registrations in `mysql.plugin` with the standard maintenance procedure, without editing table files by hand. After the restart check that work continues without resetting the spool/checkpoint and without changing the bootstrap file/position. The packages do not rewrite credentials/config; moving with a backlog/journal is not part of this procedure.
 
-## 8. MVP limitations
+## 8. Tables, columns and character sets
+
+The first change of each table after a start, and after DDL, is checked against the definition on the source. The account needs to see that definition (`REFERENCES` or `SELECT`) over a second connection to the source. While the source is unreachable, changes of a table that was not checked yet wait for it. Without the privilege, or when the second connection is refused, only the number of columns is checked and text is not converted, with a warning. With foreign keys followed, which is the default, the stream still does not start without `REFERENCES`, also when no table has a foreign key (section 4.1); only `duckdb_cdc_cascades=OFF` leaves it at the warning.
+
+| On the source | What happens |
+|---|---|
+| Text in a character set other than UTF-8, for example `latin1`, `cp1251` or `utf16` | Converted into the `utf8mb4` column of the target. |
+| Generated columns | Declare them as ordinary columns on the target; the values arrive from the source. |
+| Sequences | Their rows are left out, if the target has no table of that name. |
+| A table without a primary key on the target | Stops: the engine needs a key. |
+| A table without any unique key on the source, with a primary key on the target | Applied. Rows that repeat a value of the target key replace each other. |
+| A table `WITH SYSTEM VERSIONING` | Stops with the name of the table. |
+| `COMPRESSED` columns | Stop, as before, now with the name of the table. |
+
+The stream also stops when a change would put values into wrong columns or lose them: the source has more columns than the target, the same columns are in another order, or the target has a primary key that is not unique on the source. Columns that the target lacks at the end of a table stop it too. A text key that is converted cannot take part in a foreign key cascade.
+
+Text made of ASCII characters needs no character set and always passes, except in `utf16`, `ucs2` and `utf32`, and for the punctuation that is a letter in `swe7`. For other text the character set must be the one of the time the row was written. With `binlog_row_metadata=MINIMAL` or `FULL` on the source every row carries it. Without it the definition of today is used, and the stream stops if the definition is read after the table was altered, optimized or indexed later than the waiting rows, for example after a restart, or if the table's columns were altered while those rows waited behind the statement: apply all changes first, or set `binlog_row_metadata=MINIMAL` before you need it. A byte that is no character in its character set stops the stream too.
+
+Limits:
+
+- rows written in the same second as a change of the character set are converted with the new one;
+- rows written in the same second as a `CREATE` or `ALTER` of their table are checked for column order and key only when both sides have columns of the same names; an `ALTER` of that second which only reorders columns or changes keys may stop the stream although the rows are right, if the plugin has not created this table or checked its columns since it last started or retried after a lock conflict;
+- rows of a `utf16`, `ucs2` or `utf32` table that wait while it is renamed are not converted: without an error they may arrive as other text;
+- `utf16`, `ucs2` or `utf32` rows that wait before an `ALTER` of their table to `utf8mb4`, for example `CONVERT TO CHARACTER SET`, may arrive as other text without an error, with any `binlog_row_metadata`. Let the target catch up before such an `ALTER`, or take a new snapshot after it;
+- `CREATE TABLE ... SELECT` on the source delays the first change of a table that was not read yet by up to 30 seconds;
+- after deleting the checkpoints by hand, delete `_duckdb_cdc`.`source_log` as well, or the stream may stop and say that the source has started its log anew.
+
+The stream also stops if the source has started a log file anew under the same name, because changes may be missing.
+
+## 9. MVP limitations
 
 Apply speed, measured bottlenecks and speedup ideas: `docs/dt-apply-speed-changes.md`, section Bottlenecks and leads.
 

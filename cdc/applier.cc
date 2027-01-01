@@ -4,6 +4,7 @@
 #include "skip_ddl.h"
 #include "ddl_recovery.h"
 #include "events.h"
+#include "names.h"
 #include "table_filter.h"
 #include "plugin.h"
 #include "thd_memory.h"
@@ -157,7 +158,7 @@ std::string Hex(const std::string &s)
 }
 std::string Quote(const std::string &s)
 {
-  Require(!s.empty() && s.size() <= 64 && s.find('\0') == std::string::npos,
+  Require(!s.empty() && s.size() <= 192 && s.find('\0') == std::string::npos,
           "invalid identifier");
   std::string out = "`";
   for (char c : s) { out += c; if (c == '`') out += c; }
@@ -182,6 +183,32 @@ bool IsDuckdb(std::string engine)
   return engine == "DUCKDB";
 }
 using Rows = std::vector<std::vector<std::string>>;
+struct DefinedColumn
+{
+  std::string name, type, charset;
+  uint64_t octets = 0, ordinal = 0;
+};
+struct Definition
+{
+  std::string type;
+  std::vector<DefinedColumn> columns;
+  std::vector<std::vector<std::string>> uniques;
+  size_t hashes = 0;
+  uint64_t changed = 0;
+  bool known = true;
+  bool looked = false;
+};
+bool SameBytes(const std::string &charset)
+{
+  return charset.empty() || charset == "utf8mb4" || charset == "utf8mb3" || charset == "utf8" || charset == "ascii" ||
+         charset == "binary";
+}
+std::string StringMetadata(bool fixed, uint64_t octets)
+{
+  const auto byte = [](uint64_t value) { return std::string(1, static_cast<char>(value & 255)); };
+  return fixed ? byte(254 ^ ((octets & 0x300) >> 4)) + byte(octets) : byte(octets) + byte(octets >> 8);
+}
+constexpr const char *LOG = "`_duckdb_cdc`.`source_log`";
 constexpr const char *CP = "`_duckdb_cdc`.`checkpoints`";
 constexpr const char *INTENT = "`_duckdb_cdc`.`ddl_intents`";
 constexpr const char *JOURNAL = "`_duckdb_cdc`.`ddl_recovery`";
@@ -510,6 +537,24 @@ struct Applier::Impl : Link
   std::map<std::pair<std::string, std::string>, std::vector<uint32_t>> fitted_columns;
   std::map<TableKey, bool, TableKeyLess> checked;
   NativeBatch native;
+  SourceQuery source_query;
+  std::string log_file;
+  uint32_t log_created = 0;
+  std::map<TableKey, Definition, TableKeyLess> definitions;
+  std::map<TableKey, std::unique_ptr<TableRewrite>, TableKeyLess> rewrites;
+  struct Check
+  {
+    bool done = false;
+    uint32_t after = 0;
+    std::chrono::steady_clock::time_point retry{};
+  };
+  std::map<TableKey, Check, TableKeyLess> checks;
+  std::set<TableKey, TableKeyLess> verified;
+  std::set<std::string> loaded_databases;
+  std::map<std::string, TextCoding> codings;
+  std::map<unsigned, const TextCoding *> collation_codings;
+  std::chrono::steady_clock::time_point ask_source_after{};
+  const Definition unreadable = [] { Definition out; out.known = false; return out; }();
   RowShapeCache shapes;
   std::unique_ptr<TableSelection> selection;
   Cascades cascades;
@@ -518,7 +563,6 @@ struct Applier::Impl : Link
   uint64_t cascades_since = 0;
   SourceTables source_tables;
   bool folded = false, rows_sent = false;
-  SourceQuery source_query;
   LockRetry lock_retry;
   bool recovered = false;
   bool failed = false;
@@ -570,7 +614,14 @@ struct Applier::Impl : Link
   Rows Source(const std::string &query, unsigned fields)
   {
     Require(static_cast<bool>(source_query), "the source cannot be queried");
-    return source_query(query, fields);
+    try
+    {
+      return source_query(query, fields);
+    }
+    catch (const SourceSilent &error)
+    {
+      throw LockConflict(0, error.what());
+    }
   }
   std::string TableFilter(const std::string &db, const std::string &table)
   {
@@ -587,7 +638,9 @@ struct Applier::Impl : Link
     if (!primary) return;
     rows = Sql("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE " + filter +
                " AND INDEX_NAME='PRIMARY'", 1);
-    Require(rows.size() == 1 && Number(rows[0][0]) > 0, "target table requires a primary key");
+    if (rows.size() != 1 || !Number(rows[0][0]))
+      throw std::runtime_error("DT: target table " + db + "." + table + " requires a primary key; a table without one cannot be "
+                               "transferred with this version of the engine");
   }
   void Init(const std::string &db, const std::string &name, const std::string &binding,
             const std::string &file, uint64_t position, const TableSelection *filter,
@@ -601,9 +654,8 @@ struct Applier::Impl : Link
     else
     {
       Quote(db);
-      for (unsigned char c : db)
-        Require(c >= 32 && c <= 126 && c != '\\' && c != '/' && c != '.',
-                "source database must use unambiguous ASCII identifiers");
+      Require(NameLength(db) != 0, "the source database name must be UTF-8");
+      for (unsigned char c : db) Require(c >= 32 && c != 127, "the source database name has a control character");
       Require(db.back() != ' ' && db.rfind("#mysql50#", 0) != 0,
               "legacy source database aliases are unsupported");
       std::string lower = db;
@@ -636,6 +688,9 @@ struct Applier::Impl : Link
     Validate("_duckdb_cdc", "checkpoints");
     Validate("_duckdb_cdc", "ddl_intents");
     Validate("_duckdb_cdc", "ddl_recovery");
+    Sql(std::string("CREATE TABLE IF NOT EXISTS ") + LOG +
+        " (`stream` VARBINARY(255) PRIMARY KEY, `file` LONGBLOB NOT NULL, `created` BIGINT UNSIGNED NOT NULL) ENGINE=DuckDB");
+    Validate("_duckdb_cdc", "source_log");
     Validate("_duckdb_cdc", "foreign_keys");
     Require(Sql(std::string("SELECT `stream` FROM ") + INTENT + " LIMIT 1", 1).empty(),
             "unresolved DDL intent from legacy format; manual catalog reconciliation required");
@@ -656,6 +711,11 @@ struct Applier::Impl : Link
     }
     Require(checkpoint.file.size() <= 4096 && checkpoint.position >= 4,
             "invalid stored checkpoint coordinates");
+    for (const auto &row : Sql(std::string("SELECT `file`,`created` FROM ") + LOG + predicate, 2))
+    {
+      log_file = row[0];
+      log_created = static_cast<uint32_t>(Number(row[1]));
+    }
     inject_count = inject_requested;
     pipeline = pipeline_requested;
     staged = checkpoint;
@@ -787,6 +847,11 @@ struct Applier::Impl : Link
       if (rows.size() < 2000) return columns;
     }
   }
+  std::string TargetFilter(const TableKey &table)
+  {
+    return folded ? "LOWER(TABLE_SCHEMA)=LOWER(" + Hex(table.database) + ") AND LOWER(TABLE_NAME)=LOWER(" +
+                    Hex(table.table) + ")" : TableFilter(table.database, table.table);
+  }
   std::map<std::pair<std::string, std::string>, std::vector<ReferencedColumn>>
   TargetColumns(const std::vector<TableKey> &tables)
   {
@@ -799,9 +864,291 @@ struct Applier::Impl : Link
   }
   std::vector<ReferencedColumn> TargetColumns(const TableKey &table)
   {
-    const auto filter = folded ? "LOWER(TABLE_SCHEMA)=LOWER(" + Hex(table.database) + ") AND LOWER(TABLE_NAME)=LOWER(" +
-                                 Hex(table.table) + ")" : TableFilter(table.database, table.table);
-    return ReadColumns(filter)[Name(table.database, table.table)];
+    return ReadColumns(TargetFilter(table))[Name(table.database, table.table)];
+  }
+  const Definition &SourceDefinition(const TableKey &table)
+  {
+    auto known = definitions.find(table);
+    if (known == definitions.end())
+    {
+      if (std::chrono::steady_clock::now() < ask_source_after) return unreadable;
+      std::map<TableKey, Definition, TableKeyLess> loaded;
+      while (source_query)
+      {
+        const bool whole = loaded_databases.insert(table.database).second;
+        try
+        {
+          loaded.clear();
+          LoadDefinitions(table.database, whole ? std::string() : table.table, loaded);
+          break;
+        }
+        catch (const LockConflict &)
+        {
+          if (whole) loaded_databases.erase(table.database);
+          throw;
+        }
+        catch (const std::exception &error)
+        {
+          if (whole) continue;
+          WarnSourceDefinition(table.database + "." + table.table, error.what());
+          ask_source_after = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+          return unreadable;
+        }
+      }
+      loaded[table];
+      definitions.merge(loaded);
+      known = definitions.find(table);
+    }
+    auto &out = known->second;
+    if (!out.looked)
+    {
+      if (source_query && (out.columns.empty() || out.columns.back().ordinal != out.columns.size()))
+      {
+        WarnSourceDefinition(table.database + "." + table.table,
+                             "the source does not show all of it to this account, which needs SELECT or REFERENCES on the table");
+        out = Definition();
+      }
+      out.looked = true;
+    }
+    return out;
+  }
+  void LoadDefinitions(const std::string &database, const std::string &only,
+                       std::map<TableKey, Definition, TableKeyLess> &loaded)
+  {
+    const auto filter = "TABLE_SCHEMA=" + Hex(database) + (only.empty() ? std::string() : " AND TABLE_NAME=" + Hex(only));
+    std::string table, index;
+    for (const auto &row : source_query("SELECT TABLE_NAME,1,0,TABLE_TYPE,'',IFNULL(UNIX_TIMESTAMP(CREATE_TIME),0),'' FROM "
+                                  "information_schema.TABLES WHERE " + filter +
+                                  " UNION ALL SELECT TABLE_NAME,2,ORDINAL_POSITION,COLUMN_NAME,DATA_TYPE,IFNULL(CHARACTER_SET_NAME,''),"
+                                  "IFNULL(CHARACTER_OCTET_LENGTH,0) FROM information_schema.COLUMNS WHERE " + filter +
+                                  " UNION ALL SELECT TABLE_NAME,3,SEQ_IN_INDEX,INDEX_NAME,COLUMN_NAME,INDEX_TYPE,'' FROM "
+                                  "information_schema.STATISTICS WHERE NON_UNIQUE=0 AND " + filter + " ORDER BY 1,2,4,3", 7))
+    {
+      auto &out = loaded[{database, row[0]}];
+      if (row[1] == "1")
+      {
+        out.type = row[3];
+        out.changed = Number(row[5]);
+      }
+      else if (row[1] == "2") out.columns.push_back({row[3], row[4], row[5], Number(row[6]), Number(row[2])});
+      else
+      {
+        if (out.uniques.empty() || table != row[0] || index != row[3])
+        {
+          out.uniques.emplace_back();
+          out.hashes += row[5] == "HASH";
+          table = row[0];
+          index = row[3];
+        }
+        out.uniques.back().push_back(row[4]);
+      }
+    }
+    for (auto &each : loaded)
+      std::sort(each.second.columns.begin(), each.second.columns.end(),
+                [](const DefinedColumn &a, const DefinedColumn &b) { return a.ordinal < b.ordinal; });
+  }
+  const TextCoding &Coding(const std::string &charset)
+  {
+    const auto known = codings.find(charset);
+    if (known != codings.end()) return known->second;
+    TextCoding coding;
+    if (!SameBytes(charset)) coding.convert = Utf8Converter(charset, coding.plain);
+    return codings.emplace(charset, std::move(coding)).first->second;
+  }
+  const TableRewrite *Rewrite(const TableKey &table)
+  {
+    const auto known = rewrites.find(table);
+    if (known != rewrites.end()) return known->second.get();
+    const auto &source = SourceDefinition(table);
+    if (!source.known) return nullptr;
+    auto out = std::make_unique<TableRewrite>();
+    const auto target = "information_schema.COLUMNS WHERE " + TargetFilter(table);
+    if (source.type == "SEQUENCE")
+      out->skip = Sql("SELECT 1 FROM " + target + " LIMIT 1", 1).empty();
+    else if (std::any_of(source.columns.begin(), source.columns.end(),
+                         [](const DefinedColumn &column) { return !SameBytes(column.charset); }))
+    {
+      out->columns = source.columns.size();
+      out->altered = source.changed;
+      size_t place = 0;
+      for (const auto &row : Sql("SELECT DATA_TYPE,IFNULL(CHARACTER_SET_NAME,''),IFNULL(CHARACTER_OCTET_LENGTH,0) FROM " +
+                                 target + " ORDER BY ORDINAL_POSITION", 3))
+      {
+        const size_t at = place++;
+        if (at >= source.columns.size() || row[1] != "utf8mb4" || row[0] == "enum" || row[0] == "set") continue;
+        const auto &from = source.columns[at];
+        if (SameBytes(from.charset) || from.type == "enum" || from.type == "set") continue;
+        ColumnRewrite column;
+        column.longest = Number(row[2]);
+        column.defined = Coding(from.charset);
+        column.logged = [this](unsigned collation) -> const TextCoding & {
+          auto &known = collation_codings[collation];
+          if (!known) known = &Coding(CharsetName(collation));
+          return *known;
+        };
+        const std::string lengths = from.type == "tinytext" ? "\x01" : from.type == "text" ? "\x02" :
+                                    from.type == "mediumtext" ? "\x03" : from.type == "longtext" ? "\x04" : "";
+        column.source_metadata = lengths.empty() ? StringMetadata(from.type == "char", from.octets) : lengths;
+        if (row[0] == "varchar" || row[0] == "char")
+        {
+          const bool fixed = row[0] == "char";
+          column.type = fixed ? 254 : 15;
+          column.metadata = StringMetadata(fixed, column.longest);
+          column.length_bytes = column.longest > 255 ? 2 : 1;
+        }
+        else
+        {
+          column.type = 252;
+          column.length_bytes = row[0] == "tinytext" ? 1 : row[0] == "text" ? 2 : row[0] == "mediumtext" ? 3 : 4;
+          column.metadata = std::string(1, static_cast<char>(column.length_bytes));
+        }
+        out->changed.emplace(at, std::move(column));
+      }
+    }
+    if (!out->skip && out->changed.empty()) out.reset();
+    return rewrites.emplace(table, std::move(out)).first->second.get();
+  }
+  void RewriteText(Effects &effect, std::vector<ParentChange> *parents = nullptr)
+  {
+    if (std::none_of(effect.tables.begin(), effect.tables.end(), [&](const TableKey &table) { return Rewrite(table) != nullptr; }))
+      return;
+    for (auto &statement : effect.statements)
+      statement = RewriteRows(statement, effect.format, [this](const TableKey &table) { return Rewrite(table); });
+    for (size_t at = effect.statements.size(); at--;)
+    {
+      if (!effect.statements[at].empty()) continue;
+      effect.statements.erase(effect.statements.begin() + static_cast<std::ptrdiff_t>(at));
+      if (parents)
+        for (auto &change : *parents)
+          if (change.statements > at) --change.statements;
+    }
+    effect.tables.erase(std::remove_if(effect.tables.begin(), effect.tables.end(),
+                                       [&](const TableKey &table) { const auto *found = Rewrite(table); return found && found->skip; }),
+                        effect.tables.end());
+  }
+  void CheckCascadeKeys(const std::vector<ParentChange> &changes)
+  {
+    for (const auto &change : changes)
+    {
+      const auto *rewrite = Rewrite(change.table);
+      if (!rewrite || rewrite->skip) continue;
+      for (size_t i = 0; i < change.columns.size(); ++i)
+      {
+        const auto column = rewrite->changed.find(change.columns[i]);
+        if (column == rewrite->changed.end()) continue;
+        for (const auto *rows : {&change.before, &change.after})
+          for (const auto &row : *rows)
+            if (row[i].kind == ParentValue::Text &&
+                std::any_of(row[i].bytes.begin(), row[i].bytes.end(), [&](char byte) {
+                  const auto code = static_cast<unsigned char>(byte);
+                  return code < 0x80 && !column->second.defined.plain[code];
+                }))
+              throw std::runtime_error("DT foreign keys: a cascade cannot be repeated over the text key of " +
+                                       change.table.database + "." + change.table.table + ", whose character set on the "
+                                       "source does not contain ASCII; use utf8mb4 there and take a new snapshot");
+      }
+    }
+  }
+  void CheckDefinition(const TableKey &table, const std::string &payload, Check &check)
+  {
+    if (check.done || std::chrono::steady_clock::now() < check.retry) return;
+    uint32_t written = 0;
+    const auto types = ColumnTypes(payload, table, written);
+    if (types.empty() || (check.after && written <= check.after)) return;
+    const std::string name = "DT: " + table.database + "." + table.table;
+    const auto &source = SourceDefinition(table);
+    if (source.type == "SYSTEM VERSIONED")
+      throw std::runtime_error(name + " is a table WITH SYSTEM VERSIONING on the source, which is not supported");
+    if (std::any_of(types.begin(), types.end(), [](uint8_t type) { return type == 140 || type == 141; }))
+      throw std::runtime_error(name + " has a COMPRESSED column on the source, which is not supported");
+    const auto target = TargetColumns(table);
+    const auto hidden_from = [&](size_t first) {
+      return std::all_of(types.begin() + static_cast<std::ptrdiff_t>(first), types.end(), [](uint8_t type) { return type == 8; });
+    };
+    if (types.size() > target.size() &&
+        !(hidden_from(target.size()) && (source.columns.empty() || source.columns.size() == target.size() ||
+                                         source.hashes >= types.size() - target.size())))
+      throw std::runtime_error(name + " has " + std::to_string(types.size()) + " columns on the source and " +
+                               std::to_string(target.size()) + " on the target, so values would be lost; give the target all "
+                               "columns of the source and take a new snapshot (a source table WITH SYSTEM VERSIONING has two "
+                               "more columns and is not supported)");
+    if (source.columns.empty())
+    {
+      check.done = source.known;
+      check.retry = ask_source_after;
+      return;
+    }
+    if (written < source.changed)
+    {
+      check.after = static_cast<uint32_t>(source.changed - 1);
+      return;
+    }
+    if (types.size() < source.columns.size() || !hidden_from(source.columns.size())) return;
+    const auto place = [&](const std::string &column) {
+      const auto wanted = FoldName(column);
+      size_t at = 0;
+      while (at < source.columns.size() && FoldName(source.columns[at].name) != wanted) ++at;
+      return at;
+    };
+    if (written == source.changed && verified.count(Spelled(table)))
+    {
+      check.after = written;
+      return;
+    }
+    if (written == source.changed &&
+        (types.size() != source.columns.size() || target.size() != source.columns.size() ||
+         std::any_of(target.begin(), target.end(), [&](const ReferencedColumn &column) {
+           return place(column.name) == source.columns.size();
+         })))
+      return;
+    for (size_t i = 0; i < target.size(); ++i)
+    {
+      const size_t at = place(target[i].name);
+      if (at != i && at < source.columns.size() && i < source.columns.size())
+        throw std::runtime_error(name + " has its columns in another order on the target than on the source, so values would go "
+                                 "to wrong columns; create the table with the order of the source and take a new snapshot");
+    }
+    std::set<size_t> key;
+    for (const auto &row : Sql("SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE INDEX_NAME='PRIMARY' AND " +
+                               TargetFilter(table), 1))
+      for (size_t i = 0; i < target.size(); ++i)
+        if (FoldName(target[i].name) == FoldName(row[0])) key.insert(i);
+    check.done = true;
+    if (key.empty() || source.uniques.empty() ||
+        std::any_of(source.uniques.begin(), source.uniques.end(), [&](const auto &index) {
+          return std::all_of(index.begin(), index.end(), [&](const std::string &column) { return key.count(place(column)) != 0; });
+        }))
+    {
+      verified.insert(Spelled(table));
+      return;
+    }
+    throw std::runtime_error(name + " has a PRIMARY KEY on the target that is not unique on the source, so rows would replace "
+                             "each other; create the table with the key of the source and take a new snapshot");
+  }
+  void ForgetDefinitions()
+  {
+    definitions.clear();
+    rewrites.clear();
+    checks.clear();
+    loaded_databases.clear();
+  }
+  void ForgetDefinitions(const std::vector<TableKey> &tables, bool columns_changed)
+  {
+    if (tables.empty()) return;
+    if (folded || std::any_of(tables.begin(), tables.end(), [](const TableKey &table) { return table.table.empty(); }))
+    {
+      definitions.clear();
+      checks.clear();
+      loaded_databases.clear();
+      if (columns_changed) rewrites.clear();
+      return;
+    }
+    for (const auto &table : tables)
+    {
+      definitions.erase(table);
+      checks.erase(table);
+      if (columns_changed) rewrites.erase(table);
+    }
   }
   void CheckForeignKeysAt(const DdlPlan &plan, const std::string &payload)
   {
@@ -1005,6 +1352,28 @@ struct Applier::Impl : Link
     }
     commit_calls_total.fetch_add(1, std::memory_order_relaxed);
   }
+  TableKey Spelled(const TableKey &table) const
+  {
+    return folded ? TableKey{FoldName(table.database), FoldName(table.table)} : table;
+  }
+  void FollowVerified(const DdlPlan &plan)
+  {
+    if (plan.table.empty())
+    {
+      verified.clear();
+      return;
+    }
+    const auto rename = [&](const TableKey &from, const TableKey &to) {
+      const bool known = verified.erase(Spelled(from)) != 0;
+      verified.erase(Spelled(to));
+      if (known) verified.insert(Spelled(to));
+    };
+    if (plan.operation == "DROP") verified.erase(Spelled({plan.database, plan.table}));
+    for (const auto &table : plan.dropped) verified.erase(Spelled(table));
+    for (const auto &pair : plan.renames) rename(pair.first, pair.second);
+    if (plan.renames.empty() && !plan.new_table.empty())
+      rename({plan.database, plan.table}, {plan.new_database, plan.new_table});
+  }
   void FinishDdl(const DdlPlan &plan, const SpoolRecord &record)
   {
     Sql("BEGIN");
@@ -1018,6 +1387,11 @@ struct Applier::Impl : Link
     validated.clear();
     fitted_columns.clear();
     checked.clear();
+    std::vector<TableKey> altered{{plan.database, plan.table}};
+    if (!plan.new_table.empty()) altered.push_back({plan.new_database, plan.new_table});
+    for (const auto &rename : plan.renames) altered.insert(altered.end(), {rename.first, rename.second});
+    FollowVerified(plan);
+    ForgetDefinitions(altered, true);
     native.Forget();
     ClearMarker();
   }
@@ -1204,7 +1578,7 @@ struct Applier::Impl : Link
                                  "),'%H:%i')", 1).at(0).at(0);
     if (statement.time_zone.front() != '-') statement.time_zone.insert(0, "+");
   }
-  std::string Definition(const std::string &db, const std::string &table)
+  std::string TargetDefinition(const std::string &db, const std::string &table)
   {
     auto found = Sql("SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.TABLES WHERE " + AnyCaseFilter(db, table), 2);
     if (found.size() != 1) return {};
@@ -1226,10 +1600,10 @@ struct Applier::Impl : Link
         if (!plan.body.empty()) Alter(plan, "ALTER TABLE " + probe + plan.body);
       }
     });
-    const auto expected = Definition("_duckdb_cdc", "ddl_probe");
+    const auto expected = TargetDefinition("_duckdb_cdc", "ddl_probe");
     Sql(drop);
-    const auto current = plan.new_table.empty() ? Definition(plan.database, plan.table) :
-                                                  Definition(plan.new_database, plan.new_table);
+    const auto current = plan.new_table.empty() ? TargetDefinition(plan.database, plan.table) :
+                                                  TargetDefinition(plan.new_database, plan.new_table);
     if (expected != current) return false;
     return !create || Sql("SELECT 1 FROM " + Quote(plan.database) + "." + Quote(plan.table) + " LIMIT 1", 1).empty();
   }
@@ -1340,6 +1714,8 @@ struct Applier::Impl : Link
     validated.clear();
     fitted_columns.clear();
     checked.clear();
+    if (skipped.what == "GRANT" || skipped.what == "REVOKE") ForgetDefinitions();
+    else ForgetDefinitions(skipped.tables, false);
     NoteSkipped(skipped.what, record, skipped.changes_queries);
   }
   bool Utf8Client(const QueryEvent &ddl)
@@ -1447,6 +1823,12 @@ struct Applier::Impl : Link
     const auto journal = Journal(statement);
     InsertJournal(journal, record, before, before_new);
     ExecuteDdl(statement, plan, record, MarkerText(record, journal, before, before_new));
+    if (plan.operation == "CREATE" && (before.empty() || plan.replace))
+    {
+      const auto created = Spelled({plan.database, plan.table});
+      if (plan.like.table.empty() || verified.count(Spelled(plan.like))) verified.insert(created);
+      else verified.erase(created);
+    }
   }
   void DescribeNative(const std::string &db, const std::string &table)
   {
@@ -1754,7 +2136,7 @@ struct Applier::Impl : Link
     }
     staged = inflight_target;
   }
-  void CheckTables(const Effects &effect)
+  void CheckTables(const Effects &effect, const std::string &payload)
   {
     const bool native_on = native_decode.load(std::memory_order_relaxed);
     for (const auto &table : effect.tables)
@@ -1763,9 +2145,14 @@ struct Applier::Impl : Link
       if (found == checked.end())
       {
         auto key = std::make_pair(table.database, table.table);
-        if (!validated.count(key)) { Validate(table.database, table.table); validated.insert(std::move(key)); }
+        if (!validated.count(key))
+        {
+          Validate(table.database, table.table);
+          validated.insert(std::move(key));
+        }
         found = checked.emplace(table, false).first;
       }
+      CheckDefinition(table, payload, checks[table]);
       if (native_on && !found->second)
       {
         if (!native.Known(table.database, table.table)) DescribeNative(table.database, table.table);
@@ -1939,7 +2326,8 @@ struct Applier::Impl : Link
       const std::string payload = format + part;
       std::vector<Effects> one;
       one.push_back(DecodeEffects(payload, database, selection.get()));
-      const auto &effect = one.front();
+      auto &effect = one.front();
+      RewriteText(effect);
       if (!cascades.Empty())
         for (auto &change : ParentChanges(payload, cascades, selection.get(), uncertain_parent, &written))
           if (cascades.Relevant(change)) held.push_back(std::move(change));
@@ -1949,6 +2337,7 @@ struct Applier::Impl : Link
         const auto shared = std::make_shared<const std::vector<TableKey>>(std::move(written));
         written.clear();
         changes.swap(held);
+        CheckCascadeKeys(changes);
         for (auto &change : changes)
         {
           change.statements = effect.statements.size();
@@ -1958,7 +2347,7 @@ struct Applier::Impl : Link
       if (effect.statements.empty() && changes.empty()) return;
       begin();
       AddRows(rows, effect.rows);
-      CheckTables(effect);
+      CheckTables(effect, payload);
       tables = TableNames(one, 0, 1);
       std::optional<ParentChange> pending;
       RunEffect(effect, changes, written, chunk, pending);
@@ -1997,6 +2386,20 @@ struct Applier::Impl : Link
   }
   std::set<std::pair<std::string, std::string>> apart;
   std::function<bool()> active = [] { return true; };
+  void RememberLog(const SpoolRecord &record)
+  {
+    if (record.source_file == log_file || record.payload.size() < 19 || record.payload[4] != 15 ||
+        record.payload.size() == EventLength(record.payload.data() + 9)) return;
+    const uint32_t created = EventLength(record.payload.data());
+    if (!created) return;
+    Sql("BEGIN");
+    Sql(std::string("DELETE FROM ") + LOG + predicate);
+    Sql(std::string("INSERT INTO ") + LOG + " VALUES (" + Hex(stream) + "," + Hex(record.source_file) + "," +
+        std::to_string(created) + ")");
+    Commit();
+    log_file = record.source_file;
+    log_created = created;
+  }
   size_t Apply(const std::vector<SpoolRecord> &records)
   {
     Require(!failed, "applier failed; reopen and reconcile any DDL intent");
@@ -2006,6 +2409,7 @@ struct Applier::Impl : Link
     size_t begin = 0;
     while (begin < records.size() && records[begin].sequence <= done) ++begin;
     if (begin == records.size()) return begin;
+    RememberLog(records[begin]);
     uint64_t next = done;
     std::vector<Effects> effects;
     std::vector<std::vector<ParentChange>> changes;
@@ -2079,7 +2483,9 @@ struct Applier::Impl : Link
         for (auto &change : ParentChanges(*payload, cascades, selection.get(), source_tables.MayHaveLaterDdl(domain, sequence),
                                           &touched))
           if (cascades.Relevant(change)) parents.push_back(std::move(change));
+        CheckCascadeKeys(parents);
       }
+      if (!effect.rollback) RewriteText(effect, &parents);
       const bool repeats = !parents.empty();
       if (staging && !effects.empty() && cascading != repeats)
       {
@@ -2098,7 +2504,7 @@ struct Applier::Impl : Link
       cascading |= repeats;
       changes.push_back(std::move(parents));
       written.push_back(std::move(touched));
-      CheckTables(effect);
+      CheckTables(effect, *payload);
       effects.push_back(std::move(effect));
       next = record.sequence;
       if (ends)
@@ -2181,6 +2587,7 @@ Applier::Applier(const std::string &database, const std::string &stream,
 }
 Applier::~Applier() = default;
 void Applier::UseDdlDirectory(DdlMarkerDirectory directory) { impl_->ddl_directory = std::move(directory); }
+std::pair<std::string, uint32_t> Applier::SourceLog() const { return {impl_->log_file, impl_->log_created}; }
 void Applier::UseForeignKeys(bool enabled, bool folded) { impl_->UseForeignKeys(enabled, folded); }
 void Applier::UseSourceQuery(SourceQuery query) { impl_->source_query = std::move(query); }
 const char *Applier::CascadeState() const

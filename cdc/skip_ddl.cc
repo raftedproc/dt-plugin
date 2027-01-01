@@ -238,7 +238,8 @@ void TableOptions(Scan &scan)
 void AlterTable(Scan &scan, SkippedDdl &out, const std::string &database)
 {
   IfExists(scan);
-  out.what = "ALTER TABLE " + Shown(scan.Table(database)) + " (only indexes or options)";
+  out.tables.push_back(scan.Table(database));
+  out.what = "ALTER TABLE " + Shown(out.tables.back()) + " (only indexes or options)";
   if (scan.Take("WAIT")) scan.Next();
   else scan.Take("NOWAIT");
   do
@@ -338,7 +339,8 @@ SkippedDdl Classify(const std::string &query, const std::string &database, bool 
     auto name = scan.Name();
     if (!scan.TakeOne({"USING", "TYPE"}).empty()) scan.Name();
     scan.Need("ON");
-    out.what += "INDEX " + name + " ON " + Shown(scan.Table(database));
+    out.tables.push_back(scan.Table(database));
+    out.what += "INDEX " + name + " ON " + Shown(out.tables.back());
     if (drop || replace) RefusePrimary(name);
     return out;
   }

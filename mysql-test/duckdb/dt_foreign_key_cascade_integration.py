@@ -652,8 +652,7 @@ def charsets():
           "INSERT INTO p VALUES(4,'é',REPEAT('a',200),'é','y','é'); DELETE FROM p WHERE id=3; COMMIT")
     match('mixed changes', 'p', 'k')
     c.sql('source', "SET NAMES utf8mb4; USE cdc_test; BEGIN; UPDATE p SET b='é' WHERE id=4; DELETE FROM p WHERE id=4; COMMIT")
-    values = c.wait_state('ERROR', allow_error=True)
-    c.check('latin1 text beyond ASCII stops', 'not valid UTF-8' in values['duckdb_cdc_error'])
+    match('latin1 text beyond ASCII is converted', 'p', 'k')
 
 
 def key_types():

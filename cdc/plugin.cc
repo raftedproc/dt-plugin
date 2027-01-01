@@ -17,6 +17,8 @@
 #include "crc32.h"
 #include "metrics.h"
 #include "table_filter.h"
+#include "names.h"
+#include "thd_memory.h"
 #include "server_build.h"
 #include <openssl/sha.h>
 #include <dlfcn.h>
@@ -285,6 +287,12 @@ void NoteForeignKeys(const std::string &message, bool warning)
     sql_print_warning("DuckDB DT: %s", message.c_str());
   else
     sql_print_information("DuckDB DT: %s", message.c_str());
+}
+
+void WarnSourceDefinition(const std::string &table, const char *error)
+{
+  sql_print_warning("DuckDB DT: the definition of %s could not be read on the source, so only its number of columns is "
+                    "checked and its text is not converted: %s", table.c_str(), error);
 }
 
 void WarnDdlMarker(const char *directory)
@@ -956,6 +964,7 @@ static void Run()
   };
   const std::string resume_file= last.sequence ? last.source_file : checkpoint.file;
   const uint64_t resume_position= last.sequence ? last.source_position : checkpoint.position;
+  std::pair<std::string, uint32_t> log_file= applier->SourceLog();
   std::thread reader([&] {
     try
     {
@@ -1002,8 +1011,6 @@ static void Run()
             connection.Close();
             source_schema= ReadSourceSchema(config, schema_start.file, schema_start.position, transferred, [&](const TableKey &table) {
               if (!selection) return table.database == Value(database);
-              for (const auto &name : {table.database, table.table})
-                for (unsigned char c : name) if (c > 127) return false;
               return selection->Matches(table);
             }, [&] { return reading.load() && Active(); });
             schema_known.store(true);
@@ -1053,6 +1060,11 @@ static void Run()
               if (!transaction.empty())
                 throw std::runtime_error("CDC: format changed inside a transaction");
               format= event.bytes;
+              const uint32_t created= EventLength(format.data());
+              if (created && event.file == log_file.first && log_file.second && created != log_file.second)
+                throw std::runtime_error("DT: the source has started its log " + event.file + " anew, so changes may be "
+                                         "missing; take a new snapshot");
+              if (created) log_file= {event.file, created};
               continue;
             }
             if (type == 28) continue;
@@ -1749,6 +1761,7 @@ static const myduck::cdc::BuildFlavour plugin_build{
 
 int Init(void *)
 {
+  FoldOtherLetters()= FoldServerName;
   std::lock_guard<std::mutex> guard(shutdown_lock);
   if (const char *mismatch= myduck::cdc::BuildMismatch(server_version, MYSQL_SERVER_VERSION, plugin_build,
                                                       ServerSymbol))

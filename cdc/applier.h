@@ -175,6 +175,7 @@ public:
   void UseDdlDirectory(DdlMarkerDirectory directory);
   void UseForeignKeys(bool enabled, bool folded);
   void UseSourceQuery(SourceQuery query);
+  std::pair<std::string, uint32_t> SourceLog() const;
   bool NeedsForeignKeys() const;
   void WhileActive(std::function<bool()> active);
   const char *CascadeState() const;
