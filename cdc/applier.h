@@ -161,6 +161,8 @@ struct CommitterState
 };
 CommitterState CommitterNow();
 
+using SourceQuery = std::function<std::vector<std::vector<std::string>>(const std::string &, unsigned)>;
+
 class Applier
 {
 public:
@@ -172,6 +174,7 @@ public:
   ~Applier();
   void UseDdlDirectory(DdlMarkerDirectory directory);
   void UseForeignKeys(bool enabled, bool folded);
+  void UseSourceQuery(SourceQuery query);
   bool NeedsForeignKeys() const;
   void WhileActive(std::function<bool()> active);
   const char *CascadeState() const;

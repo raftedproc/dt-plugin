@@ -149,7 +149,7 @@ def crash_replay():
 
 def blocked_ddl(table):
     before_rows, before_checkpoint = rows('target'), checkpoint()
-    c.sql('source', 'ALTER TABLE ' + table + ' MODIFY COLUMN v BIGINT NOT NULL')
+    c.sql('source', 'ALTER TABLE ' + table + ' ADD SYSTEM VERSIONING')
     values = c.wait_state('ERROR', allow_error=True)
     c.check('DDL block has diagnostic', bool(values['duckdb_cdc_error']))
     c.check('DDL block preserves selected rows', rows('target'), before_rows)
@@ -405,7 +405,10 @@ def main():
     drain('restored canonical selection drains durable backlog without silently skipping')
     c.check('backlog changes selected rows after restore', rows('target') != before_rows)
     crash_replay()
-    blocked_ddl('cdc_test.ignored')
+    c.sql('source', 'ALTER TABLE cdc_test.ignored ORDER BY v')
+    drain('an ALTER of an excluded table is skipped')
+    excluded_unchanged('an ALTER of an excluded table')
+    blocked_ddl('cdc_test.t')
 
 
 if __name__ == '__main__':

@@ -278,6 +278,7 @@ def recovery(ambiguous=False):
     c.start('target')
     c.check('unmarked recovery journal persists', c.sql('target', 'SELECT done FROM _duckdb_cdc.ddl_recovery'), ['0'])
     if ambiguous:
+        c.sql('target', 'ALTER TABLE crm.w ALTER COLUMN unconfirmed SET DEFAULT 12')
         preserved = c.sql('target', JOURNAL)
         before_rows, before_catalog = f.rows('target'), catalog()
         c.sql('target', 'SET GLOBAL duckdb_cdc_enabled=ON')
@@ -322,8 +323,8 @@ def rejection(scenario):
         'rename-out': ('RENAME TABLE cdc_test.t TO cdc_test.outside', 'selection boundary'),
         'rename-in': ('RENAME TABLE otherdb.ignored TO cdc_test.incoming', 'selection boundary'),
         'cross-schema': ('RENAME TABLE crm.w TO cdc_test.incoming', 'cross-schema'),
-        'modify': ('ALTER TABLE otherdb.ignored MODIFY COLUMN v BIGINT NOT NULL', 'unsupported'),
-        'prefix': ('ALTER TABLE otherdb.ignored MODIFY COLUMN v BIGINT NOT NULL', 'unsupported'),
+        'modify': ('ALTER TABLE cdc_test.t ADD SYSTEM VERSIONING', 'system versioning'),
+        'prefix': ('ALTER TABLE cdc_test.t ADD SYSTEM VERSIONING', 'system versioning'),
     }
     statement, diagnostic = statements[scenario]
     source(statement)

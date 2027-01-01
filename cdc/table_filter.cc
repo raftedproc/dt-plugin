@@ -85,4 +85,9 @@ bool TableSelection::Matches(const TableKey &table) const
          (found->second.count("*") || found->second.count(Normalize(table.table)));
 }
 
+bool TableSelection::Holds(const std::string &database) const
+{
+  return rules.count(Normalize(database)) != 0;
+}
+
 }

@@ -276,7 +276,7 @@ mariadb --defaults-file=/srv/cdc/target-client.cnf --database=crm \
 
 Check every command's exit status and relevant warnings. Compare source/dump definitions with the actual target column metadata and PRIMARY KEY composition/order, and confirm `ENGINE=DuckDB`. Do not proceed on an unsupported or silently altered schema.
 
-Create the selected databases explicitly: CDC does not bootstrap them through CREATE DATABASE events. Do not rename the destination database or use myloader's database-remapping option for this procedure.
+Create the selected databases explicitly: a CREATE DATABASE made before the snapshot is not replayed. Do not rename the destination database or use myloader's database-remapping option for this procedure.
 
 ## 8. Restore data only with myloader
 

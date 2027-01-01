@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +26,11 @@ struct QueryEvent
   std::string query;
   unsigned client_collation= 0;
   uint64_t sql_mode= 0;
+  uint32_t options= 1U << 24;
+  uint32_t timestamp= 0;
+  uint32_t microseconds= 0;
+  std::string time_zone;
+  std::optional<std::vector<std::pair<unsigned, unsigned>>> charset_collations= std::nullopt;
 };
 
 struct RowCounts

@@ -144,7 +144,7 @@ inline std::string SchemaDefinition(const std::string &sql, const std::string &t
   for (size_t i= prefix.size(); i < sql.size(); ++i)
   {
     char c= sql[i];
-    if (c == '\\')
+    if (c == '\\' && !quote)
       throw std::runtime_error("CDC applier: ambiguous schema quoting");
     if (quote)
     {
