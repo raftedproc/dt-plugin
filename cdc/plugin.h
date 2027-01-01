@@ -16,6 +16,8 @@ int Deinit(void *);
 void Shutdown();
 void WarnPositionCompaction(const char *error);
 void NoteSkippedDdl(const std::string &statement, bool changes_queries);
+void NoteForeignKeys(const std::string &message, bool warning);
+bool CompactionRuns();
 void WarnDdlMarker(const char *directory);
 void WarnDdlMarkerClear(const char *error);
 const duckdb_engine_api_v1 *EngineApi();

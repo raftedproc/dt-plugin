@@ -2,7 +2,9 @@
 #include "crc32.h"
 #include "skip_ddl.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -383,6 +385,7 @@ struct ColumnSkip
   uint8_t width= 0;
   uint8_t precision= 0;
   uint8_t scale= 0;
+  uint8_t type= 0;
 };
 
 struct RowShape
@@ -511,6 +514,7 @@ RowShape BuildRowShape(std::string_view event, size_t end)
       ColumnSkip column;
       if (!ColumnFromMap(type, event, offset, metadata_end, column))
         return shape;
+      column.type= type;
       shape.columns.push_back(column);
     }
     Require(offset == metadata_end, "table-map metadata length mismatch");
@@ -523,8 +527,12 @@ RowShape BuildRowShape(std::string_view event, size_t end)
   return shape;
 }
 
-size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowShape &shape)
+using ImageFields= std::vector<std::string_view>;
+
+size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowShape &shape,
+                 ImageFields *fields= nullptr)
 {
+  if (fields) fields->assign(shape.count, std::string_view());
   const size_t bitmap= (shape.count + 7) / 8;
   if (bitmap > end - offset)
     return 0;
@@ -554,9 +562,59 @@ size_t SkipImage(std::string_view event, size_t offset, size_t end, const RowSha
     }
     if (width > end - offset)
       return 0;
+    if (fields) (*fields)[c]= event.substr(offset, width);
     offset+= width;
   }
   return offset;
+}
+
+bool ValidUtf8(std::string_view text)
+{
+  for (size_t i= 0; i < text.size();)
+  {
+    const auto first= static_cast<unsigned char>(text[i]);
+    if (first < 128)
+    {
+      ++i;
+      continue;
+    }
+    const size_t length= first >= 0xc2 && first < 0xe0 ? 2 : first >= 0xe0 && first < 0xf0 ? 3 :
+                         first >= 0xf0 && first < 0xf5 ? 4 : 0;
+    if (!length || length > text.size() - i) return false;
+    const auto second= static_cast<unsigned char>(text[i + 1]);
+    if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second > 0x9f) || (first == 0xf0 && second < 0x90) ||
+        (first == 0xf4 && second > 0x8f))
+      return false;
+    for (size_t k= 1; k < length; ++k)
+      if ((static_cast<unsigned char>(text[i + k]) & 0xc0) != 0x80) return false;
+    i+= length;
+  }
+  return true;
+}
+
+struct FittedMap
+{
+  RowShape shape;
+  struct Column
+  {
+    bool text= false, negative= false;
+    uint8_t wider= 0, prefix= 0, fitted= 0;
+  };
+  std::vector<Column> fit;
+};
+
+unsigned IntegerWidth(uint8_t type)
+{
+  return type == 1 ? 1 : type == 2 ? 2 : type == 9 ? 3 : type == 3 ? 4 : type == 8 ? 8 : 0;
+}
+
+void SealEvent(std::string &out, size_t start, bool checksum)
+{
+  const size_t length= out.size() - start + (checksum ? 4 : 0);
+  for (unsigned i= 0; i < 4; ++i) out[start + 9 + i]= char(length >> (8 * i) & 255);
+  if (!checksum) return;
+  const uint32_t crc= Crc32(std::string_view(out).substr(start));
+  for (unsigned i= 0; i < 4; ++i) out+= char(crc >> (8 * i) & 255);
 }
 
 void CountRowEvent(std::string_view event, unsigned type, size_t offset, size_t end, const RowShape &shape,
@@ -799,6 +857,224 @@ struct RowShapeCache::Impl
   }
 };
 
+namespace
+{
+std::string DateText(std::string_view bytes)
+{
+  unsigned value= 0;
+  for (size_t i= 0; i < bytes.size(); ++i) value|= unsigned(static_cast<unsigned char>(bytes[i])) << (8 * i);
+  char text[32];
+  std::snprintf(text, sizeof(text), "%04u-%02u-%02u", value >> 9, (value >> 5) & 15, value & 31);
+  return text;
+}
+
+std::string DecimalText(std::string_view bytes, unsigned precision, unsigned scale)
+{
+  static const unsigned width[]= {0, 1, 1, 2, 2, 3, 3, 4, 4, 4};
+  std::string copy(bytes);
+  if (copy.empty() || scale > precision) return {};
+  const bool negative= !(static_cast<unsigned char>(copy[0]) & 0x80);
+  copy[0]^= char(0x80);
+  if (negative)
+    for (char &c : copy) c= char(~c);
+  size_t offset= 0;
+  std::string out= negative ? "-" : "";
+  const auto group= [&](unsigned digits) {
+    if (!digits) return;
+    uint32_t value= 0;
+    for (unsigned i= 0; i < width[digits] && offset < copy.size(); ++i)
+      value= value << 8 | static_cast<unsigned char>(copy[offset++]);
+    const auto text= std::to_string(value);
+    out+= std::string(digits > text.size() ? digits - text.size() : 0, '0') + text;
+  };
+  const unsigned whole= precision - scale;
+  group(whole % 9);
+  for (unsigned i= 0; i < whole / 9; ++i) group(9);
+  if (!whole) out+= '0';
+  if (scale) out+= '.';
+  for (unsigned i= 0; i < scale / 9; ++i) group(9);
+  group(scale % 9);
+  return out;
+}
+
+std::vector<ParentValue> ReferencedValues(const RowShape &shape, const std::vector<size_t> &columns,
+                                          const ImageFields &fields)
+{
+  std::vector<ParentValue> values;
+  values.reserve(columns.size());
+  for (size_t c : columns)
+  {
+    ParentValue value;
+    if (fields[c].data())
+    {
+      const uint8_t type= shape.columns[c].type;
+      if (type == 1 || type == 2 || type == 3 || type == 8 || type == 9)
+        value.kind= ParentValue::Integer;
+      else if (type == 15 || type == 253 || (type == 254 && shape.columns[c].kind == Skip::Length))
+        value.kind= ParentValue::Text;
+      else if (type == 10 || type == 14)
+        value.kind= ParentValue::Date;
+      else if (type == 246)
+        value.kind= ParentValue::Decimal;
+      else
+        value.kind= ParentValue::Unsupported;
+      if (value.kind == ParentValue::Date)
+        value.bytes= DateText(fields[c]);
+      else if (value.kind == ParentValue::Decimal)
+        value.bytes= DecimalText(fields[c], shape.columns[c].precision, shape.columns[c].scale);
+      else
+        value.bytes= std::string(fields[c]);
+    }
+    values.push_back(std::move(value));
+  }
+  return values;
+}
+
+bool SameValues(const std::vector<ParentValue> &a, const std::vector<ParentValue> &b)
+{
+  for (size_t i= 0; i < a.size(); ++i)
+    if (a[i].kind != b[i].kind || a[i].bytes != b[i].bytes) return false;
+  return true;
+}
+}
+
+std::vector<ParentChange> ParentChanges(const std::string &payload, const ParentTables &parents,
+                                        const TableSelection *selection, bool uncertain_parent,
+                                        std::vector<TableKey> *transaction_written)
+{
+  struct Mapped
+  {
+    TableKey table;
+    RowShape shape;
+    const std::vector<size_t> *columns;
+    bool selected;
+  };
+  std::vector<ParentChange> result;
+  std::vector<std::pair<uint64_t, Mapped>> maps;
+  std::vector<TableKey> written;
+  size_t statements= 0, first= 0;
+  bool checksum= false, selected_rows= false;
+  for (auto event : EventRange(payload))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    if (type == 15)
+    {
+      Require(event.size() >= 24, "invalid format context");
+      checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+      continue;
+    }
+    const bool row= (type >= 23 && type <= 25) || (type >= 30 && type <= 32);
+    if (type != 19 && !row) continue;
+    Require(event.size() >= 27 + (checksum ? 4u : 0u), "truncated row event");
+    const size_t end= event.size() - (checksum ? 4 : 0);
+    size_t offset= 19;
+    const uint64_t id= Number(event, offset, end, 6);
+    const uint64_t flags= Number(event, offset, end, 2);
+    if (type == 19)
+    {
+      Mapped mapped{{}, BuildRowShape(event, end), nullptr, true};
+      Require(mapped.shape.named, "invalid table map");
+      mapped.table= {mapped.shape.database, mapped.shape.table};
+      if (selection) mapped.selected= selection->Matches(mapped.table);
+      mapped.columns= parents.Columns(mapped.table, mapped.shape.count);
+      auto found= maps.begin();
+      while (found != maps.end() && found->first != id) ++found;
+      if (found == maps.end()) maps.emplace_back(id, std::move(mapped));
+      else found->second= std::move(mapped);
+      continue;
+    }
+    auto found= maps.begin();
+    while (found != maps.end() && found->first != id) ++found;
+    Require(found != maps.end(), "row event without corresponding table map");
+    const Mapped &mapped= found->second;
+    if (mapped.selected) selected_rows= true;
+    const bool update= type == 24 || type == 31;
+    const bool erase= type == 25 || type == 32;
+    if (!erase)
+    {
+      const auto note= [&](std::vector<TableKey> &tables) {
+        if (std::none_of(tables.begin(), tables.end(), [&](const TableKey &table) {
+              return table.database == mapped.table.database && table.table == mapped.table.table;
+            }))
+          tables.push_back(mapped.table);
+      };
+      note(written);
+      if (transaction_written) note(*transaction_written);
+    }
+    if (mapped.columns && (update || erase) && !(flags & 2))
+    {
+      if (uncertain_parent && !mapped.selected)
+        throw std::runtime_error("DT foreign keys: the columns of " + mapped.table.database + "." + mapped.table.table +
+                                 " cannot be verified before its foreign keys were read; include the parent or take a new snapshot");
+      Require(mapped.shape.known, "cannot read the key of a table with cascading foreign keys");
+      if (type >= 30)
+      {
+        const auto extra= Number(event, offset, end, 2);
+        Require(extra >= 2 && extra - 2 <= end - offset, "invalid row extra data");
+        offset+= extra - 2;
+      }
+      const RowShape &shape= mapped.shape;
+      Require(Packed(event, offset, end) == shape.count, "row column count differs from table map");
+      const size_t bitmap= (shape.count + 7) / 8;
+      for (unsigned image= 0; image < (update ? 2u : 1u); ++image, offset+= bitmap)
+      {
+        Require(bitmap <= end - offset, "truncated row column bitmap");
+        for (uint64_t c= 0; c < shape.count; ++c)
+          Require(static_cast<unsigned char>(event[offset + c / 8]) & (1 << (c % 8)),
+                  "tables with cascading foreign keys require FULL row images");
+      }
+      ParentChange change;
+      change.table= mapped.table;
+      change.update= update;
+      change.columns= *mapped.columns;
+      ImageFields fields;
+      while (offset < end)
+      {
+        offset= SkipImage(event, offset, end, shape, &fields);
+        Require(offset != 0, "malformed row image");
+        auto before= ReferencedValues(shape, change.columns, fields);
+        if (update)
+        {
+          offset= SkipImage(event, offset, end, shape, &fields);
+          Require(offset != 0, "malformed row image");
+          auto after= ReferencedValues(shape, change.columns, fields);
+          if (SameValues(before, after)) continue;
+          change.after.push_back(std::move(after));
+        }
+        change.before.push_back(std::move(before));
+      }
+      if (!change.before.empty()) result.push_back(std::move(change));
+    }
+    if (flags & 1)
+    {
+      if (!selection || selected_rows) ++statements;
+      const auto shared= std::make_shared<const std::vector<TableKey>>(written);
+      for (; first < result.size(); ++first)
+      {
+        result[first].statements= statements;
+        result[first].written= shared;
+      }
+      written.clear();
+      maps.clear();
+      selected_rows= false;
+    }
+  }
+  return result;
+}
+
+bool TransactionId(const std::string &payload, uint32_t &domain, uint64_t &sequence)
+{
+  for (auto event : EventRange(payload))
+  {
+    if (static_cast<unsigned char>(event[4]) != 162) continue;
+    size_t offset= 19;
+    sequence= Number(event, offset, event.size(), 8);
+    domain= static_cast<uint32_t>(Number(event, offset, event.size(), 4));
+    return true;
+  }
+  return false;
+}
+
 RowShapeCache::RowShapeCache() : impl_(std::make_unique<Impl>()) {}
 RowShapeCache::~RowShapeCache()= default;
 
@@ -953,14 +1229,6 @@ static Effects DecodeSelected(const std::string &payload, const TableSelection &
   return result;
 }
 
-namespace
-{
-bool Ascii(const std::string &text)
-{
-  for (unsigned char c : text) if (c > 127) return false;
-  return true;
-}
-
 std::string_view QueryText(std::string_view event, bool checksum)
 {
   const size_t end= event.size() - (checksum ? 4 : 0);
@@ -971,6 +1239,14 @@ std::string_view QueryText(std::string_view event, bool checksum)
   const size_t status= Number(event, offset, end, 2);
   if (32 + status + database + 1 > end) return {};
   return event.substr(32 + status + database + 1, end - 32 - status - database - 1);
+}
+
+namespace
+{
+bool Ascii(const std::string &text)
+{
+  for (unsigned char c : text) if (c > 127) return false;
+  return true;
 }
 
 [[noreturn]] void Refused(const std::string &name, const char *reason)
@@ -1019,73 +1295,329 @@ bool SavepointQuery(std::string_view event, bool checksum, bool &rollback, std::
 }
 }
 
-bool DropRolledBack(const std::string &payload, std::string &kept)
+struct SavepointFilter::Impl
 {
   struct Savepoint
   {
     std::string name;
     bool ascii;
-    size_t length;
+    uint64_t length;
   };
+  std::function<bool()> ends_in_rollback;
   std::vector<Savepoint> savepoints;
   std::unordered_map<std::string, std::vector<size_t>> places;
   std::vector<size_t> other_letters;
-  bool found= false, checksum= false, rollback= false;
+  bool checksum= false, rollback= false;
   uint32_t writer= 0;
   int rolled_back= -1;
-  size_t offset= 0;
   std::string name;
+};
+
+SavepointFilter::SavepointFilter(std::function<bool()> rolled_back) : impl_(std::make_unique<Impl>())
+{
+  impl_->ends_in_rollback= std::move(rolled_back);
+}
+SavepointFilter::~SavepointFilter()= default;
+
+bool SavepointFilter::Keep(std::string_view event, uint64_t &length)
+{
+  auto &savepoints= impl_->savepoints;
+  auto &places= impl_->places;
+  auto &other_letters= impl_->other_letters;
+  auto &name= impl_->name;
+  auto &rollback= impl_->rollback;
+  if (static_cast<unsigned char>(event[4]) == 15 && event.size() >= 24)
+  {
+    impl_->checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
+    impl_->writer= EventLength(event.data() + 5);
+  }
+  if (!SavepointQuery(event, impl_->checksum, rollback, name))
+  {
+    length+= event.size();
+    return true;
+  }
+  if (impl_->rolled_back < 0) impl_->rolled_back= impl_->ends_in_rollback && impl_->ends_in_rollback();
+  if (impl_->rolled_back) return false;
+  const bool ascii= Ascii(name);
+  const std::string written= name;
+  name= Upper(name);
+  auto &same= places[name];
+  if (!rollback)
+  {
+    same.push_back(savepoints.size());
+    if (!ascii) other_letters.push_back(savepoints.size());
+    savepoints.push_back({name, ascii, length});
+    return false;
+  }
+  if (same.empty()) Refused(written, "no savepoint before it in the transaction has this name written this way");
+  const size_t match= same.back();
+  const uint64_t back= savepoints[match].length;
+  const auto differs= [&](size_t place) { return savepoints[place].length != back; };
+  if (differs(same.front()) ||
+      (ascii ? !other_letters.empty() && (differs(other_letters.front()) || differs(other_letters.back())) :
+               differs(0) || differs(savepoints.size() - 1)))
+    Refused(written, "the name was used more than once in the transaction");
+  if (length != back && EventLength(event.data() + 5) != impl_->writer)
+    Refused(written, "the source received the transaction from another server or changed its server_id");
+  length= back;
+  while (savepoints.size() > match + 1)
+  {
+    places[savepoints.back().name].pop_back();
+    if (!savepoints.back().ascii) other_letters.pop_back();
+    savepoints.pop_back();
+  }
+  return false;
+}
+
+static void AppendPacked(std::string &out, size_t value)
+{
+  const unsigned bytes= value < 251 ? 0 : value < 0x10000 ? 2 : 3;
+  out+= char(bytes ? bytes == 2 ? 252 : 253 : value);
+  for (unsigned i= 0; i < bytes; ++i) out+= char(value >> 8 * i);
+}
+
+uint32_t FittedColumn(std::string_view type, uint64_t octets, bool is_unsigned)
+{
+  const uint32_t width= type == "tinyint" ? 1 : type == "smallint" ? 2 : type == "mediumint" ? 3 :
+                        type == "int" ? 4 : type == "bigint" ? 8 : 0;
+  if (width) return kIntegerColumn | width | (is_unsigned ? kUnsignedColumn : 0);
+  if (!octets) return 0;
+  if (type == "char") return kCharColumn | static_cast<uint32_t>(octets);
+  if (type == "varchar") return kVarcharColumn | static_cast<uint32_t>(octets);
+  const uint32_t pack= type == "tinytext" ? 1 : type == "text" ? 2 : type == "mediumtext" ? 3 :
+                       type == "longtext" ? 4 : 0;
+  return pack ? kTextColumn | pack : 0;
+}
+
+std::string FitRows(const std::string &statement, const std::string &format,
+                    const std::function<const std::vector<uint32_t> *(const TableKey &)> &columns)
+{
+  const bool checksum= static_cast<unsigned char>(format[format.size() - 5]) == 1;
+  std::unordered_map<uint64_t, FittedMap> maps;
+  std::string out;
+  bool changed= false;
+  ImageFields fields;
+  for (auto event : EventRange(statement))
+  {
+    const unsigned type= static_cast<unsigned char>(event[4]);
+    const size_t end= event.size() - (checksum ? 4 : 0), start= out.size();
+    size_t offset= 19;
+    const auto id= Number(event, offset, end, 6);
+    offset+= 2;
+    if (type == 19)
+    {
+      FittedMap map{BuildRowShape(event, end), {}};
+      const auto *wanted= map.shape.known ? columns({map.shape.database, map.shape.table}) : nullptr;
+      if (!wanted || wanted->size() != map.shape.count)
+      {
+        maps.erase(id);
+        out+= event;
+        continue;
+      }
+      map.fit.resize(map.shape.count);
+      offset+= 2 + map.shape.database.size() + 2 + map.shape.table.size();
+      Packed(event, offset, end);
+      const size_t types= offset;
+      offset+= map.shape.count;
+      const auto metadata_size= Packed(event, offset, end);
+      const size_t metadata_end= offset + metadata_size;
+      std::string kinds(event.substr(types, map.shape.count)), metadata;
+      bool rewritten= false;
+      for (size_t c= 0; c < map.shape.count; ++c)
+      {
+        const size_t from= offset;
+        ColumnSkip column;
+        Require(ColumnFromMap(static_cast<uint8_t>(event[types + c]), event, offset, metadata_end, column),
+                "unsupported column type");
+        const auto source_type= static_cast<uint8_t>(event[types + c]);
+        const uint32_t target= (*wanted)[c];
+        auto &fit= map.fit[c];
+        const auto byte= [&](unsigned at) { return static_cast<uint32_t>(static_cast<unsigned char>(event[from + at])); };
+        std::string replaced;
+        uint8_t kind= source_type;
+        if (target & kIntegerColumn)
+        {
+          const unsigned width= target & 15, source= IntegerWidth(source_type);
+          if (source && source < width)
+          {
+            kind= width == 2 ? 2 : width == 3 ? 9 : width == 4 ? 3 : 8;
+            fit.wider= uint8_t(width - source);
+            fit.negative= !(target & kUnsignedColumn);
+          }
+        }
+        else if (target && (source_type == 15 || source_type == 252 ||
+                            (source_type == 254 && column.kind == Skip::Length)))
+        {
+          fit.text= true;
+          const bool blob= source_type == 252;
+          const uint32_t source= blob ? 0 : source_type == 15 ? byte(0) | byte(1) << 8 :
+              (byte(0) & 0x30) == 0x30 ? byte(1) : ((((byte(0) & 0x30) ^ 0x30) << 4) | byte(1));
+          const uint32_t octets= target & 0xfffffff;
+          if ((target & kTextColumn) &&
+              (blob ? byte(0) < octets : source <= (uint64_t(1) << 8 * octets) - 1))
+          {
+            kind= 252;
+            replaced.push_back(char(octets));
+            fit.fitted= uint8_t(octets);
+          }
+          else if ((target & kVarcharColumn) && !blob && source <= octets &&
+                   (source_type == 254 || source < octets))
+          {
+            kind= 15;
+            replaced.push_back(char(octets & 255));
+            replaced.push_back(char(octets >> 8));
+            fit.fitted= octets > 255 ? 2 : 1;
+          }
+          else if ((target & kCharColumn) && source_type == 254 && source < octets)
+          {
+            replaced.push_back(char(254 ^ ((octets & 0x300) >> 4)));
+            replaced.push_back(char(octets & 255));
+            fit.fitted= octets > 255 ? 2 : 1;
+          }
+          if (fit.fitted) fit.prefix= uint8_t(blob ? byte(0) : column.width);
+        }
+        if (fit.wider || fit.fitted)
+        {
+          kinds[c]= char(kind);
+          metadata+= replaced;
+          rewritten= true;
+        }
+        else
+          metadata.append(event.substr(from, offset - from));
+      }
+      if (rewritten)
+      {
+        out+= event.substr(0, types);
+        out+= kinds;
+        AppendPacked(out, metadata.size());
+        out+= metadata;
+        out+= event.substr(metadata_end, end - metadata_end);
+        SealEvent(out, start, checksum);
+        changed= true;
+      }
+      else
+        out+= event;
+      maps[id]= std::move(map);
+      continue;
+    }
+    const auto found= maps.find(id);
+    if (found == maps.end())
+    {
+      out+= event;
+      continue;
+    }
+    const auto &map= found->second;
+    if (type >= 30) offset+= Number(event, offset, end, 2) - 2;
+    Require(Packed(event, offset, end) == map.shape.count, "row column count differs from table map");
+    offset+= (map.shape.count + 7) / 8 * (type == 24 || type == 31 ? 2 : 1);
+    Require(offset <= end, "truncated row event");
+    struct Padding
+    {
+      size_t place, count;
+      char fill;
+    };
+    std::vector<Padding> grown;
+    while (offset < end)
+    {
+      const size_t nulls= offset;
+      offset= SkipImage(event, offset, end, map.shape, &fields);
+      Require(offset != 0, "invalid row image");
+      for (size_t c= 0; c < map.shape.count; ++c)
+      {
+        if (static_cast<unsigned char>(event[nulls + c / 8]) & (1 << (c % 8))) continue;
+        const auto &fit= map.fit[c];
+        if (fit.wider)
+        {
+          const bool minus= fit.negative && (static_cast<unsigned char>(fields[c].back()) & 0x80);
+          grown.push_back({size_t(fields[c].data() - event.data()) + fields[c].size(), fit.wider, char(minus ? 0xff : 0)});
+        }
+        if (!fit.text) continue;
+        if (!ValidUtf8(fields[c]))
+          throw std::runtime_error("DT: a text of " + map.shape.database + "." + map.shape.table + " is not valid UTF-8; "
+                                   "text of this character set is supported only with ASCII characters");
+        if (fit.fitted > fit.prefix)
+          grown.push_back({size_t(fields[c].data() - event.data()), size_t(fit.fitted - fit.prefix), 0});
+      }
+    }
+    if (grown.empty())
+    {
+      out+= event;
+      continue;
+    }
+    size_t copied= 0;
+    for (const auto &padding : grown)
+    {
+      out+= event.substr(copied, padding.place - copied);
+      out.append(padding.count, padding.fill);
+      copied= padding.place;
+    }
+    out+= event.substr(copied, end - copied);
+    SealEvent(out, start, checksum);
+    changed= true;
+  }
+  return changed ? out : std::string();
+}
+
+bool DropRolledBack(const std::string &payload, std::string &kept)
+{
+  SavepointFilter filter([&payload] { return EndsInRollback(payload); });
+  uint64_t length= 0;
+  size_t offset= 0;
+  bool found= false;
   for (auto event : EventRange(payload))
   {
-    if (static_cast<unsigned char>(event[4]) == 15 && event.size() >= 24)
-    {
-      checksum= static_cast<unsigned char>(event[event.size() - 5]) == 1;
-      writer= EventLength(event.data() + 5);
-    }
-    const bool savepoint= SavepointQuery(event, checksum, rollback, name);
-    if (savepoint && !found)
+    const bool keep= filter.Keep(event, length);
+    if (!found && !keep)
     {
       kept.assign(payload, 0, offset);
       found= true;
     }
     offset+= event.size();
     if (!found) continue;
-    if (!savepoint)
-    {
-      kept+= event;
-      continue;
-    }
-    if (rolled_back < 0) rolled_back= EndsInRollback(payload);
-    if (rolled_back) continue;
-    const bool ascii= Ascii(name);
-    const std::string written= name;
-    name= Upper(name);
-    auto &same= places[name];
-    if (!rollback)
-    {
-      same.push_back(savepoints.size());
-      if (!ascii) other_letters.push_back(savepoints.size());
-      savepoints.push_back({name, ascii, kept.size()});
-      continue;
-    }
-    if (same.empty()) Refused(written, "no savepoint before it in the transaction has this name written this way");
-    const size_t match= same.back(), length= savepoints[match].length;
-    const auto differs= [&](size_t place) { return savepoints[place].length != length; };
-    if (differs(same.front()) ||
-        (ascii ? !other_letters.empty() && (differs(other_letters.front()) || differs(other_letters.back())) :
-                 differs(0) || differs(savepoints.size() - 1)))
-      Refused(written, "the name was used more than once in the transaction");
-    if (kept.size() != length && EventLength(event.data() + 5) != writer)
-      Refused(written, "the source received the transaction from another server or changed its server_id");
-    kept.resize(length);
-    while (savepoints.size() > match + 1)
-    {
-      places[savepoints.back().name].pop_back();
-      if (!savepoints.back().ascii) other_letters.pop_back();
-      savepoints.pop_back();
-    }
+    if (keep) kept+= event;
+    else kept.resize(length);
   }
   return found;
+}
+
+bool ChecksumsOn(const std::string &format)
+{
+  return format.size() >= 24 && static_cast<unsigned char>(format[format.size() - 5]) == 1;
+}
+
+void StatementSplitter::Flush(bool complete)
+{
+  if (rows_.empty()) return;
+  if (!(rows_[last_row_ + 25] & 1))
+  {
+    rows_[last_row_ + 25]|= 1;
+    if (checksum_)
+    {
+      const uint32_t crc= Crc32(std::string_view(rows_).substr(last_row_, rows_.size() - last_row_ - 4));
+      for (unsigned i= 0; i < 4; ++i) rows_[rows_.size() - 4 + i]= char(crc >> (8 * i) & 255);
+    }
+  }
+  emit_(maps_ + rows_, complete);
+  rows_.clear();
+}
+
+void StatementSplitter::Add(std::string_view event)
+{
+  if (static_cast<unsigned char>(event[4]) == 19)
+  {
+    if (complete_) maps_.clear();
+    complete_= false;
+    maps_+= event;
+    return;
+  }
+  if (!rows_.empty() && maps_.size() + rows_.size() + event.size() > limit_) Flush(false);
+  last_row_= rows_.size();
+  rows_+= event;
+  if (static_cast<unsigned char>(event[25]) & 1)
+  {
+    Flush(true);
+    complete_= true;
+  }
 }
 
 Effects DecodeEffects(const std::string &payload, const std::string &legacy_database,

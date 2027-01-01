@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cascade.h"
 #include "ddl_recovery.h"
 #include "metrics.h"
 #include "spool.h"
@@ -9,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace myduck::cdc
 {
@@ -169,6 +171,12 @@ public:
           DdlMarkerDirectory ddl_directory = {});
   ~Applier();
   void UseDdlDirectory(DdlMarkerDirectory directory);
+  void UseForeignKeys(bool enabled, bool folded);
+  bool NeedsForeignKeys() const;
+  void WhileActive(std::function<bool()> active);
+  const char *CascadeState() const;
+  std::vector<TableKey> TransferredTables();
+  void AdoptForeignKeys(SourceSchema schema);
   Checkpoint Current();
   Checkpoint Staged();
   void Settle();

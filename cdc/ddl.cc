@@ -465,7 +465,11 @@ public:
       }
     }
     plan.sql = prefix + Target(table) + suffix;
-    if (plan.operation == "RENAME") plan.sql += " TO " + Target(next);
+    if (plan.operation == "RENAME")
+    {
+      plan.sql += " TO " + Target(next);
+      plan.renames.emplace_back(table, next);
+    }
     return plan;
   }
 };

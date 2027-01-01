@@ -62,6 +62,14 @@ GRANT REPLICATION SLAVE ON *.*
   TO 'duckdb_cdc'@'192.0.2.20';
 ```
 
+The account also needs to see the foreign keys of the transferred tables (see [Foreign keys](#foreign-keys)). `REFERENCES` shows table definitions and gives no access to the rows. Run it for every transferred database and every database that their foreign keys point to:
+
+```sql
+GRANT REFERENCES ON `app`.* TO 'duckdb_cdc'@'192.0.2.20';
+```
+
+If the version that transfers the changes now stops at `GRANT`, run `SET SESSION sql_log_bin=0` in that session first.
+
 The current reader allows exactly `mysql_native_password`. These are privileges for reading the binary log, not for a separate snapshot export. Do not store the real password in shared scripts, shell history or the repository.
 
 Binary log retention must cover the bootstrap time and any possible DT downtime or lag. The async reader does not tell the source that the binary log can already be deleted. Do not purge needed files or run RESET MASTER while a stream is active.
@@ -123,7 +131,7 @@ duckdb-cdc-batch-timeout-ms=1000
 duckdb-cdc-batch-bytes=4194304
 ```
 
-Rows that DT cannot write directly are sent to the target as SQL, one `BINLOG` statement for all rows of one statement of the source; a large statement of the source is not divided. Such SQL is about a third larger than the events, and an UPDATE includes both the old and the new row. If the data transfer stops with `too big for max_allowed_packet`, increase `max_allowed_packet` on the target (the setting applies to the whole server) and restart the transfer.
+Rows that DT cannot write directly are sent to the target as SQL, one `BINLOG` statement for all rows of one statement of the source; the plugin divides a statement that is too large between its row events. Such SQL is about a third larger than the events, and an UPDATE includes both the old and the new row. If one row event alone is too large, the data transfer stops with `too big for max_allowed_packet`; increase `max_allowed_packet` on the target (the setting applies to the whole server) and restart the transfer.
 
 `duckdb-ignore-pk=ON` makes the engine create target tables without a primary key index in DuckDB; the tables still declare their PRIMARY KEY in MariaDB, which DT requires. Set it before the target tables are created: it does not change existing tables. With the engine default (OFF) uniqueness is checked again on the target, and by other rules than on the source: for a case- or accent-insensitive key such as `utf8mb4_spanish_ci`, `n` and `ñ` count as one key, so the data transfer stops with ERROR on rows that the source accepts. The index also slows down applying. Both compaction modes skip tables with separate indexes, including the unique expression index on collated primary keys.
 
@@ -241,6 +249,42 @@ Do not set `duckdb-cdc-database` and `duckdb-cdc-include-tables` together. If in
 - Filtering happens after durable capture: the raw spool also contains excluded data. It does not reduce upstream traffic and is not a security boundary.
 
 Keep the DT runtime OFF until the bootstrap and the settings are checked.
+
+### Foreign keys
+
+InnoDB removes and changes child rows by itself for `ON DELETE` and `ON UPDATE` with `CASCADE` or `SET NULL`, and does not log these changes. The plugin repeats them on the target, in the same transaction as the parent row:
+
+- at the first start of a stream it reads the foreign keys from the source, as they are at that moment, and stores them in `_duckdb_cdc.foreign_keys`; `RENAME`, `DROP` and `ALTER` from the source keep the stored copy current;
+- a transaction that deletes parent rows or changes their key is applied outside the staged apply, so it is much slower than an ordinary one. Delete statements on parent rows are joined into few statements only while no other statement between them writes to a referencing table, and never for parents of an `ON DELETE SET NULL` key; a parent delete that is applied on its own takes tens of milliseconds. Where the source has foreign keys, other transactions take a few percent more CPU, small ones next to parent changes about 15% more. A change of keys is one statement on each referencing table for every statement of the source, and one for every key when the referencing column is in the primary key and the keys move onto each other;
+- a key that refers to a table which does not exist on the source, made with `foreign_key_checks=0`, has no cascades and is ignored;
+- create the target tables without foreign keys: the target does not need them for this.
+
+The data transfer stops with ERROR and names the table instead of leaving different rows when it cannot repeat a cascade exactly:
+
+- the source account does not see the foreign keys of a transferred table; `SELECT` alone is not enough. The same holds for tables of other databases that the cascade goes through. Add the `REFERENCES` privilege above and enable the data transfer again. A privilege on single tables is not enough for a transferred database. If the error stays and names one table, grant it on that table too;
+- a table with such foreign keys was renamed, dropped or created on the source after the snapshot and before the foreign keys were read. Child rows may already be missing or left over: take a new snapshot. To avoid this, enable the data transfer soon after the snapshot, and before an upgrade let the target catch up. One case is not noticed: a table that was renamed in that period to a name that a `DENY` hides from the account;
+- a parent table outside the allowlist was replaced by another table;
+- at the first start, a cascade through a parent outside the allowlist is still waiting among older changes: its columns cannot be checked. Include the parent in a new snapshot, or take a fresh snapshot and start the transfer before writes resume;
+- rows refer to the changed table through a key that is not an integer, `DATE`, `DECIMAL`, `BINARY`/`VARBINARY` or `CHAR`/`VARCHAR` with printable ASCII values; `ON UPDATE` does not work for text keys. A text key also needs the character set `utf8mb3`, `utf8mb4` or `ascii` and a `general`, `unicode` or `uca1400` collation without a language, or a `_bin` one, with the same letter-case rule on both sides. NO PAD collations are not supported;
+- such a transaction, or a large one, holds text beyond ASCII in a `latin1` column or another character set that is not `utf8mb3`, `utf8mb4` or `ascii`;
+- such a transaction, or a large one, changes a table where a target column has another type than the source column, other than a wider integer or a longer string;
+- a table that a key refers to, and that did not exist when the keys were read, is created;
+- the cascade goes through a table that is not transferred and on to transferred ones, or the columns of a parent table outside the allowlist have changed;
+- a key changed by a cascade is itself referenced with `ON UPDATE CASCADE` or `SET NULL`;
+- one statement deletes a parent row and also writes matching rows into the child table, for example from a trigger, or a `REPLACE` of rows that have children in a table that refers to itself.
+
+`SHOW GLOBAL STATUS LIKE 'Duckdb_cdc_cascades'` tells whether tables with cascading foreign keys can be trusted:
+
+| Value | Meaning |
+|---|---|
+| `COMPLETE` | Cascades have been repeated since the first change of this stream, or the source has no such keys. After a first start with a backlog this is certain once the target has caught up. |
+| `PARTIAL` | A part of the stream was applied without repeating them, by an older version or with `duckdb_cdc_cascades=OFF`. Rows that the source deleted may remain. The plugin does not repair them: take a new snapshot and start a new stream. |
+| `OFF` | Cascades are not repeated. |
+| `UNKNOWN` | The foreign keys have not been read yet, or changes made before they were read are still being applied. |
+
+`COMPLETE` does not cover a temporary return to an older plugin version: after that take a new snapshot too.
+
+`duckdb_cdc_cascades=OFF` returns the old behavior: child rows stay on the target, and queries over them give wrong results.
 
 ## 5. Restart the target and check loading
 
@@ -447,7 +491,7 @@ Apply speed, measured bottlenecks and speedup ideas: `docs/dt-apply-speed-change
 
 - One source and one ordered applier. The legacy mode is limited to one database and blocks events outside it; the allowlist supports DML and whitelisted DDL of selected tables in several databases. Unrecognized DDL is not skipped based only on the name of an excluded table.
 - ROW/FULL/CRC32; MINIMAL, NOBLOB and FULL_NODUP are not supported modes of this MVP.
-- A source transaction is limited to 64 MiB; an oversized transaction cannot be worked around by increasing the apply batch size.
+- A source transaction above 64 MiB is kept in a file of its own in `duckdb_cdc_spool_directory` until it is applied. Such files count towards `duckdb_cdc_spool_bytes`, but one transaction may be larger than this limit, so there must be room for it on the disk. It is applied in one transaction of the target, slower than ordinary changes. One row event of the source may take up to 1 GiB. XA transactions are not supported.
 - Compressed/encrypted event formats are not supported. Do not relax source security requirements for compatibility without separate agreement.
 - A limited DDL whitelist; unsupported or ambiguous DDL stops the stream and keeps the backlog.
 - No automatic bootstrap/resnapshot, failover or XA.

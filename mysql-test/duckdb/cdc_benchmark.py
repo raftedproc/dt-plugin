@@ -431,7 +431,7 @@ def main():
              '--ssl-cert=' + str(tls / 'server-cert.pem'), '--ssl-key=' + str(tls / 'server-key.pem'), '--ssl-ca=' + str(tls / 'cacert.pem')])
         sql('source', "CREATE DATABASE cdc_bench; CREATE USER 'bench'@'127.0.0.1' IDENTIFIED BY '" + password +
             "'; GRANT ALL ON cdc_bench.* TO 'bench'@'127.0.0.1'; GRANT BINLOG ADMIN ON *.* TO 'bench'@'127.0.0.1'; "
-            "CREATE USER 'cdc'@'127.0.0.1' IDENTIFIED BY '" + password + "' REQUIRE SSL; GRANT REPLICATION SLAVE ON *.* TO 'cdc'@'127.0.0.1'")
+            "CREATE USER 'cdc'@'127.0.0.1' IDENTIFIED BY '" + password + "' REQUIRE SSL; GRANT REPLICATION SLAVE, REFERENCES ON *.* TO 'cdc'@'127.0.0.1'")
     wrapper = root / 'workload.lua'
     wrapper.write_text("""dofile('/usr/share/sysbench/oltp_read_write.lua')
 local original = create_table

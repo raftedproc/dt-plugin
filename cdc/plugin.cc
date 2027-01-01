@@ -11,6 +11,7 @@
 #include "reader.h"
 #include "spool.h"
 #include "events.h"
+#include "big_transaction.h"
 #include "applier.h"
 #include "lock_wait.h"
 #include "crc32.h"
@@ -29,6 +30,7 @@
 #include <ctime>
 #include <future>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -79,6 +81,7 @@ static unsigned int inject_workers= 1;
 static my_bool apply_pipeline= true;
 static ulonglong reader_max_tps= 0;
 static my_bool apply_accumulate= true;
+static my_bool cascades= true;
 static ulonglong accumulate_bytes= 512ULL * 1024 * 1024;
 static constexpr size_t max_transaction= 64 * 1024 * 1024;
 
@@ -88,6 +91,7 @@ struct Statistics
   std::string error;
   std::string source_error;
   std::string target_error;
+  std::string cascades= "UNKNOWN";
   ulonglong received= 0;
   ulonglong applied= 0;
   ulonglong retained= 0;
@@ -273,6 +277,14 @@ void NoteSkippedDdl(const std::string &statement, bool changes_queries)
                       "there too", statement.c_str());
   else
     sql_print_information("DuckDB DT: not run on the target: %s; it changes no rows", statement.c_str());
+}
+
+void NoteForeignKeys(const std::string &message, bool warning)
+{
+  if (warning)
+    sql_print_warning("DuckDB DT: %s", message.c_str());
+  else
+    sql_print_information("DuckDB DT: %s", message.c_str());
 }
 
 void WarnDdlMarker(const char *directory)
@@ -526,6 +538,12 @@ static void ReportCheckpoint(void *, const duckdb_checkpoint_report *result)
                       result->error ? result->error : "");
 }
 
+bool CompactionRuns()
+{
+  StatsLock guard;
+  return statistics.compaction_phase != 0;
+}
+
 static void ReportCompaction(void *, const duckdb_compaction_report *result)
 {
   bool failed= false;
@@ -662,6 +680,8 @@ static void Run()
                                                source_position, selection.get(), inject_workers,
                                                apply_pipeline, lock_retry, ddl_directory);
         opened->Accumulate(apply_accumulate, accumulate_bytes);
+        opened->UseForeignKeys(cascades, lower_case_table_names != 0);
+        opened->WhileActive([] { return Active(); });
         if (recover) opened->Recover();
         applier= std::move(opened);
         return true;
@@ -710,6 +730,7 @@ static void Run()
   }
   PendingMetrics pending_metrics;
   uint64_t recovered_commit= 0;
+  std::set<std::string> big_files;
   for (uint64_t sequence= checkpoint.sequence; sequence < last.sequence;)
   {
     auto records= spool.ReadAfter(sequence, batch_limit);
@@ -718,12 +739,15 @@ static void Run()
     for (const auto &record : records)
     {
       auto times= PayloadTimes(record.payload);
+      if (const auto big= FindBigTransaction(record.payload)) big_files.insert(big->file);
       pending_metrics.Add(record.sequence, record.payload.size(), times);
       if (times.commit)
         recovered_commit= times.commit;
       sequence= record.sequence;
     }
   }
+  RemoveBigTransactions(spool.DirectoryFd(), big_files);
+  std::atomic<uint64_t> big_bytes{BigTransactionBytes(spool.DirectoryFd())};
   ReaderConfig config;
   config.host= Value(source_host);
   config.port= source_port;
@@ -736,12 +760,20 @@ static void Run()
   config.tls_key= Value(source_tls_key);
   std::atomic<bool> connected_before{false};
   std::atomic<bool> source_verified{!filtered};
+  std::atomic<bool> schema_known{!applier->NeedsForeignKeys()};
+  std::atomic<bool> schema_wanted{false};
+  std::vector<TableKey> transferred;
+  Checkpoint schema_start;
+  SourceSchema source_schema;
+  if (!cascades)
+    sql_print_warning("DuckDB DT: duckdb_cdc_cascades is OFF; rows that the source changes through foreign keys "
+                      "with CASCADE or SET NULL stay unchanged on the target");
   auto reader_failure_drained= [&] {
     {
       std::lock_guard<std::mutex> guard(reader_lock);
       if (reader_error.empty()) return;
     }
-    if (source_verified.load())
+    if (source_verified.load() && schema_known.load())
     {
       StatsLock guard;
       if (statistics.received > statistics.applied) return;
@@ -756,7 +788,7 @@ static void Run()
     uint64_t records;
   };
   auto spool_figures= [&] {
-    return SpoolFigures{spool.Bytes(), spool.IndexBytes(), spool.Records()};
+    return SpoolFigures{spool.Bytes() + big_bytes.load(), spool.IndexBytes(), spool.Records()};
   };
   auto publish_spool= [&](const SpoolFigures &figures) {
     statistics.retained= figures.bytes;
@@ -768,9 +800,10 @@ static void Run()
   uint64_t reader_retained= retained;
   const uint64_t reader_reserve= max_transaction + spool_group_bytes + 1024 * 1024;
   auto backpressure= [&] {
-    if (reader_retained + reader_reserve >= spool_bytes)
+    const uint64_t files= big_bytes.load();
+    if (reader_retained + files + reader_reserve >= spool_bytes)
       reader_retained= spool.Bytes();
-    return reader_retained + reader_reserve >= spool_bytes;
+    return reader_retained + files + reader_reserve >= spool_bytes;
   };
   {
     StatsLock guard;
@@ -791,6 +824,7 @@ static void Run()
     statistics.buffered_bytes= 0;
     statistics.error.clear();
     statistics.state= "CONNECTING";
+    statistics.cascades= applier->CascadeState();
   }
   std::vector<SpoolRecord> receive_group;
   uint64_t receive_group_bytes= 0;
@@ -806,7 +840,7 @@ static void Run()
     auto us= std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started).count();
     auto figures= spool_figures();
-    reader_retained= figures.bytes;
+    reader_retained= spool.Bytes();
     {
       StatsLock guard;
       uint64_t sequence= last_sequence - receive_group.size() + 1;
@@ -929,7 +963,7 @@ static void Run()
       while (reading.load() && Active())
       {
         flush_due();
-        if (source_verified.load() && backpressure())
+        if (source_verified.load() && schema_known.load() && backpressure())
         {
           const auto full_since= std::chrono::steady_clock::now();
           flush_group();
@@ -946,6 +980,21 @@ static void Run()
           blocked= false;
           connected_before.store(true);
           source_verified.store(true);
+          if (!schema_known.load())
+          {
+            while (!schema_wanted.load() && reading.load() && Active()) Pause(20);
+            if (!schema_wanted.load()) continue;
+            connection.Close();
+            source_schema= ReadSourceSchema(config, schema_start.file, schema_start.position, transferred, [&](const TableKey &table) {
+              if (!selection) return table.database == Value(database);
+              for (const auto &name : {table.database, table.table})
+                for (unsigned char c : name) if (c > 127) return false;
+              return selection->Matches(table);
+            }, [&] { return reading.load() && Active(); });
+            schema_known.store(true);
+            wake.notify_all();
+            continue;
+          }
           const bool full= backpressure();
           {
             StatsLock guard;
@@ -960,6 +1009,7 @@ static void Run()
           if (full) continue;
           std::string format;
           std::string transaction;
+          std::unique_ptr<BigTransactionWriter> big;
           bool standalone= false;
           RawEvent event;
           bool ended= false;
@@ -1018,14 +1068,28 @@ static void Run()
             }
             if (transaction.empty())
               throw std::runtime_error("CDC: upstream transaction has no MariaDB GTID");
-            if (event.bytes.size() > max_transaction - transaction.size())
-              throw std::runtime_error("CDC: source transaction exceeds 64 MiB MVP limit");
-            transaction+= event.bytes;
+            if (!big && event.bytes.size() > max_transaction - transaction.size())
+            {
+              big= std::make_unique<BigTransactionWriter>(spool.DirectoryFd(), transaction);
+              transaction= format;
+            }
+            if (big) big->Add(event.bytes);
+            else transaction+= event.bytes;
             bool finished= type == 16 || (standalone && type == 2);
             if (type == 2 && !standalone)
               finished= DecodeEffects(format + event.bytes, Value(database)).transaction_end;
             if (finished)
             {
+              if (big)
+              {
+                sql_print_information("DuckDB data transfer: a transaction of %llu MiB that ends at %s:%llu is kept in a file of its "
+                                      "own in duckdb_cdc_spool_directory until it is applied",
+                                      static_cast<unsigned long long>(big->Size() >> 20), event.file.c_str(),
+                                      static_cast<unsigned long long>(event.next_position));
+                transaction= big->Finish(event.file, event.next_position);
+                big.reset();
+                big_bytes.store(BigTransactionBytes(spool.DirectoryFd()));
+              }
               append(event.file, event.next_position, std::move(transaction));
               file= event.file;
               position= event.next_position;
@@ -1188,6 +1252,7 @@ static void Run()
     checkpoint= applier->Current();
     publish_applied();
     spool.DiscardThrough(checkpoint.sequence);
+    if (big_bytes.load()) big_bytes.store(BigTransactionBytes(spool.DirectoryFd()));
     std::lock_guard<std::mutex> publication(publication_lock);
     auto figures= spool_figures();
     StatsLock guard;
@@ -1230,6 +1295,12 @@ static void Run()
       {
         reader_failure_drained();
         if (!source_verified.load()) { Pause(20); continue; }
+        if (recovery_ready && applier->NeedsForeignKeys() && !schema_wanted.load())
+        {
+          transferred= applier->TransferredTables();
+          schema_start= applier->Current();
+          schema_wanted.store(true);
+        }
         if (apply_hold_now.load(std::memory_order_relaxed) && recovery_ready)
         {
           lock_wait.End(false);
@@ -1264,6 +1335,13 @@ static void Run()
           });
           recovery_ready= true;
           wake.notify_all();
+        }
+        if (applier->NeedsForeignKeys())
+        {
+          if (!schema_known.load()) { Pause(20); continue; }
+          applier->AdoptForeignKeys(source_schema);
+          StatsLock guard;
+          statistics.cascades= applier->CascadeState();
         }
         bool batch_full= false;
         auto pending_bytes= spool.PendingBytes(applier->Staged().sequence, batch_limit, &batch_full);
@@ -1414,6 +1492,7 @@ static void Run()
           publish_timings();
           StatsLock guard;
           publish_flushes();
+          statistics.cascades= applier->CascadeState();
           statistics.last_apply_us= us;
           statistics.apply_us+= us;
           ++statistics.apply_calls;
@@ -1961,6 +2040,8 @@ static MYSQL_SYSVAR_BOOL(apply_pipeline, apply_pipeline, PLUGIN_VAR_READONLY | P
     "CDC stages the next batch while the previous one is flushed and committed", nullptr, nullptr, true);
 static MYSQL_SYSVAR_BOOL(apply_accumulate, apply_accumulate, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
     "CDC pipeline flushes every batch staged so far in one transaction when the previous flush ends", nullptr, nullptr, true);
+static MYSQL_SYSVAR_BOOL(cascades, cascades, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
+    "Repeat on the target the changes that the source makes through foreign keys with CASCADE or SET NULL", nullptr, nullptr, true);
 static MYSQL_SYSVAR_ULONGLONG(accumulate_bytes, accumulate_bytes, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
     "CDC staged statement bytes at which staging waits for the running flush; staged statements live in memory, so the maximum is 2 GiB", nullptr, nullptr,
     512ULL * 1024 * 1024, 1024, 2ULL * 1024 * 1024 * 1024, 0);
@@ -2005,11 +2086,12 @@ st_mysql_sys_var *variables[]= {
     MYSQL_SYSVAR(batch_timeout_ms), MYSQL_SYSVAR(spool_bytes),
     MYSQL_SYSVAR(spool_group_bytes), MYSQL_SYSVAR(spool_group_timeout_ms),
     MYSQL_SYSVAR(checkpoint_wal_bytes), MYSQL_SYSVAR(checkpoint_max_interval_ms), MYSQL_SYSVAR(vacuum_every), MYSQL_SYSVAR(vacuum_swap), MYSQL_SYSVAR(vacuum_min_dead_percent), MYSQL_SYSVAR(vacuum_max_table_rows), MYSQL_SYSVAR(vacuum_online), MYSQL_SYSVAR(vacuum_copy_rows_per_sec), MYSQL_SYSVAR(inject_workers), MYSQL_SYSVAR(apply_pipeline), MYSQL_SYSVAR(reader_max_tps),
-    MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), nullptr};
+    MYSQL_SYSVAR(apply_accumulate), MYSQL_SYSVAR(accumulate_bytes), MYSQL_SYSVAR(cascades), nullptr};
 
 st_mysql_show_var status[]= {
     {"Duckdb_cdc_state", reinterpret_cast<char *>(ShowState), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_error", reinterpret_cast<char *>(ShowError), SHOW_SIMPLE_FUNC},
+    {"Duckdb_cdc_cascades", reinterpret_cast<char *>(ShowString<&Statistics::cascades>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_received_file", reinterpret_cast<char *>(ShowString<&Statistics::received_file>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_applied_file", reinterpret_cast<char *>(ShowString<&Statistics::applied_file>), SHOW_SIMPLE_FUNC},
     {"Duckdb_cdc_apply_stage", reinterpret_cast<char *>(ShowApplyStage), SHOW_SIMPLE_FUNC},
